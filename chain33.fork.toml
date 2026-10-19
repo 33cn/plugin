@@ -253,6 +253,7 @@ ForkTradeID=1450000
 ForkTradeFixAssetDB=2500000
 ForkTradePrice=3150000
 ForkTradeStatusGate=-1
+ForkTradeFixOverflow=0
 
 [fork.sub.unfreeze]
 Enable=0
