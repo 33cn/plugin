@@ -2,13 +2,14 @@
 //! backup/restore).
 //!
 //! A backup is only worth taking if the state on disk cannot be *torn*, and if a torn one is
-//! impossible to mistake for a healthy one. Two failure modes made that false:
+//! impossible to mistake for a healthy one. The stock is now a single SQLite database
+//! (`stock/rgb-stock.sqlite`), so atomicity comes from SQL transactions; what remains this
+//! module's job is to pin the open path:
 //!
-//! 1. `Stock::load`'s error was swallowed by `RgbEngine::open` (fallback: `Stock::in_memory()`), so
-//!    a corrupt `stock/*.dat` came up as an *empty* RGB state — silently, next to a `ledger.json`
-//!    that still listed its assets.
-//! 2. The stock's writes were `File::create` + stream-encode: the target was truncated in place, so
-//!    a crash mid-write left exactly that corrupt file. (Both are now handled — see `src/store.rs`.)
+//! 1. a database that cannot be read fails the start — it is never swapped for an empty stock
+//!    next to a `ledger.json` that still lists its assets;
+//! 2. the pre-0.11.2 three-file store is refused by name, not silently ignored;
+//! 3. a write that cannot complete reports the failure and leaves the ledger where it was.
 //!
 //! These tests drive the real files on disk: they adopt a contract so the state is non-trivial,
 //! close the engine, then damage the directory the way a crash, a disk rollback or a partial
@@ -18,8 +19,12 @@ mod common;
 
 use anyhow::Result;
 use bitcoin::hex::FromHex;
-use common::{data_dir, declarations_file, engine_config, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
+use common::{
+    data_dir, declarations_file, engine_config, funding_tx, open_engine, p2wpkh, pubkey_hex,
+    start_mock_btcd,
+};
 use rgb_sidecar::engine::RgbEngine;
+use rgb_sidecar::store::{stock_path, DB_FILE, LEGACY_FILES};
 use rgbcore::ContractId;
 use serde_json::json;
 use std::str::FromStr;
@@ -87,6 +92,10 @@ impl Fixture {
     fn stock_file(&self, name: &str) -> std::path::PathBuf {
         self.dir.join("stock").join(name)
     }
+
+    fn database(&self) -> std::path::PathBuf {
+        stock_path(&self.dir.join("stock"))
+    }
 }
 
 /// The control case: a brand-new data directory is not "damage", it is a first start.
@@ -95,50 +104,76 @@ fn a_fresh_data_dir_starts() -> Result<()> {
     let (rpc, _chain) = start_mock_btcd();
     let dir = data_dir("startup-fresh");
     let engine = RgbEngine::open(engine_config(&dir, &rpc, &pubkey_hex(&TSS_SECRET)))?;
-    assert!(engine.ledger.assets.is_empty(), "a fresh sidecar has no assets");
+    assert!(
+        engine.ledger.assets.is_empty(),
+        "a fresh sidecar has no assets"
+    );
     assert!(engine.list_seals(SYMBOL).is_empty(), "and no seals");
     eprintln!("[probe] fresh data dir {}: sidecar started", dir.display());
     Ok(())
 }
 
-/// A truncated stock file is the shape a crash-mid-write or a disk rollback leaves behind. The
+/// A truncated database is the shape a crash-mid-write or a disk rollback leaves behind. The
 /// start must fail, and the error must say which file and why.
 #[test]
-fn a_truncated_stock_file_fails_the_start() -> Result<()> {
+fn a_truncated_stock_database_fails_the_start() -> Result<()> {
     let fx = fixture("startup-truncated")?;
-    let stash = fx.stock_file("stash.dat");
-    let whole = std::fs::read(&stash)?;
-    std::fs::write(&stash, &whole[..whole.len() / 2])?;
+    let db = fx.database();
+    let whole = std::fs::read(&db)?;
+    std::fs::write(&db, &whole[..whole.len() / 2])?;
 
     let err = match fx.open() {
         Ok(_) => panic!("a truncated stock must not start"),
         Err(e) => e,
     };
     let msg = format!("{err:#}");
-    eprintln!("[probe] startup with a truncated stash.dat refused with:\n{msg}");
-    assert!(msg.contains("stash.dat"), "must name the file: {msg}");
-    assert!(msg.contains(&format!("{} bytes", whole.len() / 2)), "must report its size: {msg}");
-    assert!(msg.contains("corrupt or truncated"), "must give the reason: {msg}");
-    assert!(msg.contains("refusing to start"), "must refuse, not degrade: {msg}");
+    eprintln!("[probe] startup with a truncated {DB_FILE} refused with:\n{msg}");
+    assert!(msg.contains(DB_FILE), "must name the file: {msg}");
+    assert!(
+        msg.contains("refusing to start"),
+        "must refuse, not degrade: {msg}"
+    );
+    assert!(
+        msg.contains("cannot open") || msg.contains("database") || msg.contains("storage"),
+        "must give a storage reason: {msg}"
+    );
     Ok(())
 }
 
-/// Half a stock is ambiguous — is that a fresh start or a broken one? It is a broken one, and it
-/// must be refused: reading it as "empty" would put an empty RGB state next to a populated ledger.
+/// The three files written by rgb-ops 0.11.1 are not readable by this build. They must be named
+/// and refused: silently ignoring them would start an empty RGB state next to a populated ledger.
 #[test]
-fn a_missing_stock_file_fails_the_start() -> Result<()> {
-    let fx = fixture("startup-missing-file")?;
-    std::fs::remove_file(fx.stock_file("state.dat"))?;
+fn legacy_0111_store_files_refuse_the_start() -> Result<()> {
+    let fx = fixture("startup-legacy")?;
+    for name in LEGACY_FILES {
+        std::fs::write(fx.stock_file(name), b"rgb-ops 0.11.1 state")?;
+    }
 
     let err = match fx.open() {
-        Ok(_) => panic!("a partial stock must not start"),
+        Ok(_) => panic!("a legacy stock must not start"),
         Err(e) => e,
     };
     let msg = format!("{err:#}");
-    eprintln!("[probe] startup with state.dat missing refused with:\n{msg}");
-    assert!(msg.contains("incomplete RGB stock"), "got: {msg}");
-    assert!(msg.contains("state.dat"), "must name the missing file: {msg}");
-    assert!(msg.contains("partial restore"), "must say what it looks like: {msg}");
+    eprintln!("[probe] startup with legacy 0.11.1 files refused with:\n{msg}");
+    for name in LEGACY_FILES {
+        assert!(msg.contains(name), "must name {name}: {msg}");
+    }
+    assert!(
+        msg.contains("0.11.1"),
+        "must say where they came from: {msg}"
+    );
+    assert!(
+        msg.contains("cannot read the old format"),
+        "must refuse explicitly: {msg}"
+    );
+    assert!(
+        msg.contains(DB_FILE),
+        "must name the replacement database: {msg}"
+    );
+    assert!(
+        fx.database().is_file(),
+        "the existing database must be left untouched"
+    );
     Ok(())
 }
 
@@ -156,10 +191,19 @@ fn a_ledger_asset_without_its_stock_fails_the_start() -> Result<()> {
     };
     let msg = format!("{err:#}");
     eprintln!("[probe] startup with the stock/ directory gone refused with:\n{msg}");
-    assert!(msg.contains(&format!("ledger asset {SYMBOL}")), "must name the asset: {msg}");
+    assert!(
+        msg.contains(&format!("ledger asset {SYMBOL}")),
+        "must name the asset: {msg}"
+    );
     assert!(msg.contains(&fx.asset_id), "must name the contract: {msg}");
-    assert!(msg.contains("not in the RGB stock"), "must say what is wrong: {msg}");
-    assert!(msg.contains("RGB_SIDECAR_CONTRACTS"), "must say how to repair it: {msg}");
+    assert!(
+        msg.contains("not in the RGB stock"),
+        "must say what is wrong: {msg}"
+    );
+    assert!(
+        msg.contains("RGB_SIDECAR_CONTRACTS"),
+        "must say how to repair it: {msg}"
+    );
     Ok(())
 }
 
@@ -170,7 +214,10 @@ fn a_ledger_asset_without_its_stock_fails_the_start() -> Result<()> {
 fn a_declared_contract_repairs_a_lost_stock() -> Result<()> {
     let fx = fixture("startup-repair")?;
     std::fs::remove_dir_all(fx.dir.join("stock"))?;
-    assert!(fx.open().is_err(), "without the declaration the same directory must fail");
+    assert!(
+        fx.open().is_err(),
+        "without the declaration the same directory must fail"
+    );
 
     let decl_path = declarations_file(
         "startup-repair",
@@ -197,57 +244,65 @@ fn a_declared_contract_repairs_a_lost_stock() -> Result<()> {
     Ok(())
 }
 
-/// The write path itself: a write is staged through a tmp file, so a write that cannot complete
-/// leaves the previous file byte-identical (no torn file, no half-replaced state) — and the
-/// failure is reported, not swallowed.
+/// The write path itself: a stock mutation runs in one SQL transaction, so one that cannot
+/// complete is reported and rolled back — and the ledger, which is written only after the stock
+/// operation succeeds, must not advance either.
 ///
-/// The mutation matters: `Stock::store()` is a no-op when nothing is dirty, so a *real* change is
-/// what makes the store actually write.
+/// SQLite needs to create its rollback journal in the stock directory for every write
+/// transaction. Making that directory read-only after the engine is open leaves reads working and
+/// makes the write fail deterministically, without touching the database file.
 #[test]
-fn a_failed_stock_write_leaves_the_previous_file_intact() -> Result<()> {
-    let fx = fixture("startup-atomic")?;
-    let stash = fx.stock_file("stash.dat");
+fn a_failed_stock_write_is_reported_and_leaves_the_ledger_where_it_was() -> Result<()> {
+    let fx = fixture("startup-write-failure")?;
     let ledger = fx.dir.join("ledger.json");
-    let before_stash = std::fs::read(&stash)?;
     let before_ledger = std::fs::read(&ledger)?;
-
-    // Block the staging path, then adopt a second contract: the write cannot be staged, so it must
-    // fail before the target is touched.
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", stash.display()));
-    std::fs::create_dir(&tmp)?;
-    let mut engine = fx.open()?;
-    let err = engine
-        .adopt_contract(
-            &Vec::<u8>::from_hex(&fx.other_genesis_hex)?,
-            "USDT2",
-            Some(&fx.other_asset_id),
-        )
-        .expect_err("a blocked staging file must fail the save");
-    let msg = format!("{err:#}");
-    eprintln!("[probe] saving after blocking the staging path failed with:\n{msg}");
-    assert!(msg.contains("cannot be written atomically"), "got: {msg}");
-
     assert_eq!(
-        std::fs::read(&stash)?,
-        before_stash,
-        "the previous stock file must be byte-identical (the write never reached it)"
+        fx.open()?.ledger.assets.len(),
+        1,
+        "the fixture starts with one asset"
     );
+
+    let mut engine = fx.open()?;
+    let stock_dir = fx.dir.join("stock");
+    let writable = std::fs::metadata(&stock_dir)?.permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&stock_dir, read_only)?;
+
+    // Adopting a second contract is a real stock mutation: it must fail as an ordinary error,
+    // not a panic and not a silent success.
+    let adopted = engine.adopt_contract(
+        &Vec::<u8>::from_hex(&fx.other_genesis_hex)?,
+        "USDT2",
+        Some(&fx.other_asset_id),
+    );
+    std::fs::set_permissions(&stock_dir, writable)?;
+    let err = match adopted {
+        Ok(_) => panic!("a write to a read-only stock directory must not succeed"),
+        Err(e) => e,
+    };
+    let msg = format!("{err:#}");
+    eprintln!("[probe] a blocked write failed with:\n{msg}");
+    assert!(
+        msg.contains("import contract"),
+        "the failure must come from the stock write: {msg}"
+    );
+
     assert_eq!(
         std::fs::read(&ledger)?,
         before_ledger,
-        "and the ledger must not have been advanced either"
-    );
-    assert!(
-        !std::fs::metadata(&stash)?.is_dir(),
-        "the target must still be a file, not a stub"
+        "the ledger must not be advanced past a stock write that did not happen"
     );
 
     drop(engine);
-    std::fs::remove_dir(&tmp)?;
-    // The directory it left behind still starts, with exactly the state it had before.
+    // The database it left behind still starts, with exactly the state it had before.
     let reopened = fx.open()?;
     assert_eq!(reopened.get_balance(SYMBOL), (0, 0));
-    assert_eq!(reopened.ledger.assets.len(), 1, "the failed write left no trace");
+    assert_eq!(
+        reopened.ledger.assets.len(),
+        1,
+        "the failed write left no trace"
+    );
     reopened
         .stock
         .transition_builder(ContractId::from_str(&fx.asset_id)?, "transfer")

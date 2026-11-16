@@ -23,3 +23,21 @@ pub mod wallet;
 
 pub use engine::RgbEngine;
 pub use types::{SealStatus, SealTxOut};
+
+#[cfg(test)]
+mod tests {
+    use rgbstd::contract::IssuerWrapper;
+
+    /// The BFA (Bridged Fungible Asset) schema shipped by `rgb-schemas` must be usable as-is:
+    /// its definition verifies, which is what makes it installable into the stock and therefore
+    /// available for validation and contract reads.
+    #[test]
+    fn bfa_schema_is_available() {
+        assert_eq!(
+            schemata::BridgedFungibleAsset::schema().schema_id(),
+            schemata::BFA_SCHEMA_ID
+        );
+        let rules = schemata::BridgedFungibleAsset::schema_rules();
+        assert_eq!(rules.schema_id(), schemata::BFA_SCHEMA_ID);
+    }
+}

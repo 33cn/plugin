@@ -1,43 +1,34 @@
-//! Atomic, fail-loud persistence for the RGB `Stock`.
+//! Fail-loud persistence for the RGB `Stock`.
 //!
-//! rgb-ops ships `FsBinStore`, and both of its halves are unusable for a system whose state is
-//! supposed to be backable-up:
+//! rgb-ops 0.11.2 persists through a single [`RgbStore`](rgbstd::persistence::RgbStore) backend
+//! and ships one durable implementation, [`SqliteStore`](rgbstd::persistence::sqlite::SqliteStore).
+//! The sidecar uses it directly rather than implementing the 55-method trait:
 //!
-//! - **Write**: `strict_serialize_to_file` is `File::create` + a streaming encode — the target is
-//!   truncated *in place* and then written, with no tmp file, no `fsync` and no `rename`. A crash
-//!   or a failed write leaves a torn file that has already replaced the good one.
-//! - **Read**: `Stock::load`'s error was swallowed by `RgbEngine::open` (which fell back to
-//!   `Stock::in_memory()`), so a torn file came back as an *empty* Stock — silently, next to a
-//!   `ledger.json` that still listed the assets.
+//! - **Atomicity** is SQLite's: every stock operation runs inside one SQL transaction, and a
+//!   failure rolls the whole unit of work back. There is no in-place truncate-then-write to
+//!   interpose on (the reason the previous backend carried its own tmp → fsync → rename layer).
+//! - **Reads fail loudly**: opening a database that is not a valid RGB stock returns an error.
+//!   Nothing here ever degrades to an empty `Stock` next to a populated `ledger.json` — the
+//!   engine's consistency check would then report the divergence, but the sooner the cause is
+//!   named the better.
+//! - **The state stays self-contained under the data directory**: one database file inside
+//!   `stock/`, so copying the data directory is still a complete backup.
 //!
-//! This module keeps the crate's file layout (`stock/{stash,state,index}.dat`, so existing data
-//! dirs keep working) and replaces both halves: writes go through `ledger::write_atomic`
-//! (tmp → fsync → rename → dir fsync), and reads either decode or fail with the file, its size and
-//! the reason. Nothing here degrades to "empty": an absent file is an error, and the one legitimate
-//! "nothing to load yet" case (a brand-new data dir) is an explicit, separately answered question
-//! ([`StockDirState`]).
+//! The pre-0.11.2 backend wrote `stock/{stash,state,index}.dat`. Those files are read-only in
+//! 0.11.2 and cannot be migrated automatically, so their presence is a hard error: silently
+//! ignoring them would start an empty RGB state beside a ledger that still lists its assets.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use amplify::confinement::U32 as U32MAX;
-use nonasync::persistence::{PersistenceError, PersistenceProvider};
-use rgbstd::persistence::fs::FsBinStore;
-use rgbstd::persistence::{MemIndex, MemStash, MemState};
-use strict_encoding::{StrictDeserialize, StrictSerialize};
+use rgbstd::persistence::sqlite::SqliteStock;
 
-use crate::ledger::write_atomic;
+/// File name of the RGB stock database inside [`crate::config::Config::stock_dir`].
+pub const DB_FILE: &str = "rgb-stock.sqlite";
 
-/// What a `stock/` directory holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StockDirState {
-    /// No stock file exists at all: a first start, the caller creates an empty Stock.
-    Fresh,
-    /// All three files exist: load them, and fail loudly if any of them does not decode.
-    Initialized,
-}
+/// Files written by rgb-ops 0.11.1. They are not readable by this build.
+pub const LEGACY_FILES: [&str; 3] = ["stash.dat", "state.dat", "index.dat"];
 
-/// A `stock/` file — or the directory itself — that cannot be used, with the reason.
+/// A stock file — or the directory itself — that cannot be used, with the reason.
 ///
 /// The size is included because it is what makes a truncation self-evident in a log line ("0
 /// bytes", or 40% of what the last healthy backup had).
@@ -56,6 +47,11 @@ impl StoreError {
             reason: reason.into(),
         }
     }
+
+    /// The path the error is about.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl std::fmt::Display for StoreError {
@@ -69,162 +65,55 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// `FsBinStore` with atomic writes and non-swallowing reads. Same file layout.
-#[derive(Clone, Debug)]
-pub struct AtomicFsBinStore {
-    inner: FsBinStore,
-    /// The first write failure that has not been reported yet.
-    ///
-    /// [`PersistenceProvider::store`] has to return `Ok` even when the write failed, because
-    /// rgb-ops performs a write *inside its transactions* and turns any error into
-    /// `rollback_transaction()` — which the in-memory providers implement as `unreachable!()`.
-    /// So a disk error there aborts the process with "entered unreachable code" instead of a
-    /// diagnosable failure. The error is recorded here instead, and
-    /// [`Self::take_write_failure`] hands it to the engine at its persistence boundaries — which
-    /// is where a failed write can be reported to the caller as an ordinary error, and where the
-    /// next successful write converges the disk with the in-memory state (a retry after a
-    /// transient failure loses nothing).
-    ///
-    /// Reporting is deliberately conservative: the flag is kept until it is read, never cleared by
-    /// a later success, so a write that failed is never silently forgotten.
-    pending: Arc<Mutex<Option<String>>>,
+/// The database path for a stock directory.
+pub fn stock_path(dir: &Path) -> PathBuf {
+    dir.join(DB_FILE)
 }
 
-impl AtomicFsBinStore {
-    /// Create (if needed) and open the stock directory.
-    pub fn open(dir: &Path) -> Result<Self, PersistenceError> {
-        let inner = FsBinStore::new(dir.to_path_buf()).map_err(PersistenceError::with)?;
-        Ok(Self { inner, pending: Arc::new(Mutex::new(None)) })
+/// Open (creating and migrating when needed) the SQLite RGB stock in `dir`.
+///
+/// Refuses to start when any legacy 0.11.1 file is present, and propagates any open/decode
+/// failure instead of falling back to a fresh stock. A brand-new directory is a legitimate first
+/// start: it creates an empty database.
+pub fn open_stock(dir: &Path) -> Result<SqliteStock, StoreError> {
+    let legacy: Vec<&str> = LEGACY_FILES
+        .iter()
+        .copied()
+        .filter(|name| dir.join(name).exists())
+        .collect();
+    if !legacy.is_empty() {
+        return Err(StoreError::at(
+            &dir.join(legacy[0]),
+            format!(
+                "found legacy RGB store file(s) {} written by rgb-ops 0.11.1; this build persists \
+                 to {} and cannot read the old format — refusing to start rather than silently \
+                 ignoring the old state. Move the files aside and re-adopt each contract from its \
+                 genesis consignment (RGB_SIDECAR_CONTRACTS).",
+                legacy.join(", "),
+                DB_FILE
+            ),
+        ));
     }
 
-    /// The first write failure since the last call, if any. Callers must treat it as fatal for the
-    /// operation they were performing: the write did **not** happen.
-    pub fn take_write_failure(&self) -> Option<String> {
-        self.pending.lock().ok().and_then(|mut p| p.take())
-    }
-
-    fn record_write_failure(&self, e: PersistenceError) {
-        if let Ok(mut pending) = self.pending.lock() {
-            if pending.is_none() {
-                *pending = Some(format!("{e}"));
-            }
-        }
-    }
-
-    /// Classify the directory, without decoding anything.
-    ///
-    /// A *partial* set of files is an error rather than a fresh start: three files are written
-    /// together and a restore that brought back only some of them must not be read as "nothing
-    /// here yet" — that would start an empty Stock next to a populated ledger, which is precisely
-    /// the silent divergence this module exists to prevent.
-    pub fn state(&self) -> Result<StockDirState, PersistenceError> {
-        let all = [
-            (&self.inner.stash, "stash.dat"),
-            (&self.inner.state, "state.dat"),
-            (&self.inner.index, "index.dat"),
-        ];
-        let missing: Vec<&str> = all
-            .iter()
-            .filter(|(p, _)| !p.exists())
-            .map(|(_, name)| *name)
-            .collect();
-        match missing.len() {
-            0 => Ok(StockDirState::Initialized),
-            n if n == all.len() => Ok(StockDirState::Fresh),
-            _ => Err(PersistenceError::with(StoreError::at(
-                self.inner.stash.parent().unwrap_or(&self.inner.stash),
-                format!(
-                    "incomplete RGB stock: {} missing while the rest are present (a partial \
-                     restore, or a first write that never completed) — refusing to read it as an \
-                     empty state",
-                    missing.join(", ")
-                ),
-            ))),
-        }
-    }
-
-    pub fn stash_path(&self) -> &Path {
-        &self.inner.stash
-    }
-
-    pub fn state_path(&self) -> &Path {
-        &self.inner.state
-    }
-
-    pub fn index_path(&self) -> &Path {
-        &self.inner.index
-    }
-}
-
-fn load_file<T: StrictDeserialize>(path: &Path) -> Result<T, PersistenceError> {
-    T::strict_deserialize_from_file::<U32MAX>(path).map_err(|e| {
-        PersistenceError::with(StoreError::at(
-            path,
-            format!("cannot be decoded ({e}) — the file is corrupt or truncated"),
-        ))
+    std::fs::create_dir_all(dir)
+        .map_err(|e| StoreError::at(dir, format!("cannot create the RGB stock directory: {e}")))?;
+    let path = stock_path(dir);
+    SqliteStock::open(&path).map_err(|e| {
+        StoreError::at(
+            &path,
+            format!(
+                "cannot open the RGB stock database ({e}) — the file is corrupt, truncated, or not \
+                 an RGB stock database"
+            ),
+        )
     })
-}
-
-fn write_file<T: StrictSerialize>(path: &Path, object: &T) -> Result<(), PersistenceError> {
-    let bytes = object
-        .to_strict_serialized::<U32MAX>()
-        .map_err(|e| {
-            PersistenceError::with(StoreError::at(path, format!("cannot be encoded ({e})")))
-        })?
-        .release();
-    write_atomic(path, &bytes).map_err(|e| {
-        PersistenceError::with(StoreError::at(
-            path,
-            format!("cannot be written atomically ({e:#}); the previous file is untouched"),
-        ))
-    })
-}
-
-/// Store, recording (not raising) the failure — see `AtomicFsBinStore::pending`.
-fn store_file<T: StrictSerialize>(
-    store: &AtomicFsBinStore,
-    path: &Path,
-    object: &T,
-) -> Result<(), PersistenceError> {
-    if let Err(e) = write_file(path, object) {
-        store.record_write_failure(e);
-    }
-    Ok(())
-}
-
-impl PersistenceProvider<MemStash> for AtomicFsBinStore {
-    fn load(&self) -> Result<MemStash, PersistenceError> {
-        load_file(&self.inner.stash)
-    }
-
-    fn store(&self, object: &MemStash) -> Result<(), PersistenceError> {
-        store_file(self, &self.inner.stash, object)
-    }
-}
-
-impl PersistenceProvider<MemState> for AtomicFsBinStore {
-    fn load(&self) -> Result<MemState, PersistenceError> {
-        load_file(&self.inner.state)
-    }
-
-    fn store(&self, object: &MemState) -> Result<(), PersistenceError> {
-        store_file(self, &self.inner.state, object)
-    }
-}
-
-impl PersistenceProvider<MemIndex> for AtomicFsBinStore {
-    fn load(&self) -> Result<MemIndex, PersistenceError> {
-        load_file(&self.inner.index)
-    }
-
-    fn store(&self, object: &MemIndex) -> Result<(), PersistenceError> {
-        store_file(self, &self.inner.index, object)
-    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use rgbstd::contract::IssuerWrapper;
+    use schemata::{BridgedFungibleAsset, InflatableFungibleAsset, BFA_SCHEMA_ID, IFA_SCHEMA_ID};
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -236,155 +125,168 @@ mod test {
         dir
     }
 
+    /// A brand-new directory is a first start, and the state is one file under it.
     #[test]
-    fn a_missing_dir_is_fresh_and_a_full_one_is_initialized() {
-        let dir = dir("classify");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        assert_eq!(store.state().unwrap(), StockDirState::Fresh, "no files yet = first start");
-
-        store.store(&MemStash::in_memory()).unwrap();
-        store.store(&MemState::in_memory()).unwrap();
-        store.store(&MemIndex::in_memory()).unwrap();
-        assert_eq!(
-            store.state().unwrap(),
-            StockDirState::Initialized,
-            "all three files present = load them"
+    fn a_fresh_directory_creates_one_database() {
+        let dir = dir("fresh");
+        let stock = open_stock(&dir).expect("a fresh directory must open");
+        assert!(
+            stock.contracts().next().is_none(),
+            "a fresh stock holds no contracts"
+        );
+        assert!(
+            stock_path(&dir).is_file(),
+            "the database must be a file in the stock directory"
         );
 
-        // A partial set is neither fresh nor loadable: it must be refused, not read as empty.
-        std::fs::remove_file(store.state_path()).unwrap();
-        let err = store.state().unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("incomplete RGB stock"), "got: {msg}");
-        assert!(msg.contains("state.dat"), "must name the missing file: {msg}");
-    }
-
-    /// A write is only useful if what comes back is the same state: compare the decoded objects
-    /// with what was stored, for all three files. (The non-empty case — a real contract and its
-    /// seals surviving a restart — is covered end to end by `tests/startup_state.rs`.)
-    #[test]
-    fn a_written_stock_file_reads_back_identical() {
-        fn encoded<T: StrictSerialize>(object: &T) -> Vec<u8> {
-            object.to_strict_serialized::<U32MAX>().unwrap().release()
-        }
-
-        let path = dir("roundtrip");
-        let store = AtomicFsBinStore::open(&path).unwrap();
-        store.store(&MemStash::in_memory()).unwrap();
-        store.store(&MemState::in_memory()).unwrap();
-        store.store(&MemIndex::in_memory()).unwrap();
-        assert!(store.take_write_failure().is_none());
-
-        let stash: MemStash = PersistenceProvider::<MemStash>::load(&store).unwrap();
-        let state: MemState = PersistenceProvider::<MemState>::load(&store).unwrap();
-        let index: MemIndex = PersistenceProvider::<MemIndex>::load(&store).unwrap();
-        assert_eq!(encoded(&stash), encoded(&MemStash::in_memory()));
-        assert_eq!(encoded(&state), encoded(&MemState::in_memory()));
-        assert_eq!(encoded(&index), encoded(&MemIndex::in_memory()));
-    }
-
-    #[test]
-    fn an_absent_file_is_an_error_not_an_empty_state() {
-        let dir = dir("absent");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        // The trait's `load` must never invent an empty object: `state()` is the only place that
-        // may answer "there is nothing here", and it answers it for the *whole* directory.
-        let err = PersistenceProvider::<MemStash>::load(&store).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("stash.dat"), "must name the file: {msg}");
-        assert!(msg.contains("cannot be decoded"), "must give the reason: {msg}");
-    }
-
-    #[test]
-    fn a_corrupt_or_truncated_file_fails_with_the_file_and_its_size() {
-        let dir = dir("corrupt");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        store.store(&MemStash::in_memory()).unwrap();
-
-        // Half a file: keep the first bytes, drop the rest.
-        let good = std::fs::read(store.stash_path()).unwrap();
-        std::fs::write(store.stash_path(), &good[..good.len() / 2]).unwrap();
-        let err = PersistenceProvider::<MemStash>::load(&store).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("stash.dat"), "must name the file: {msg}");
-        assert!(msg.contains(&format!("{} bytes", good.len() / 2)), "must report the size: {msg}");
-        assert!(msg.contains("corrupt or truncated"), "must give the reason: {msg}");
-
-        // Total garbage of the same length is caught the same way.
-        std::fs::write(store.stash_path(), vec![0xffu8; good.len()]).unwrap();
-        assert!(format!("{}", PersistenceProvider::<MemStash>::load(&store).unwrap_err())
-            .contains("stash.dat"));
-    }
-
-    /// The property that makes a backup meaningful: a write either lands completely or leaves the
-    /// previous file in place. Sabotaging the staging path is the cheapest way to prove no write
-    /// ever touches the target before the rename.
-    #[test]
-    fn a_failed_write_leaves_the_previous_file_intact_and_is_reported() {
-        let dir = dir("atomic");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        store.store(&MemStash::in_memory()).unwrap();
-        let before = std::fs::read(store.stash_path()).unwrap();
-        assert!(store.take_write_failure().is_none());
-
-        // Block the staging file: creating it now fails, so the store must fail *before* the
-        // target is touched.
-        let tmp = store.stash_path().with_file_name(format!(
-            "{}.tmp",
-            store.stash_path().file_name().unwrap().to_string_lossy()
-        ));
-        std::fs::create_dir(&tmp).unwrap();
-        // `store` returns Ok by contract (rgb-ops would panic on an error inside a transaction),
-        // but the failure must be waiting for the engine.
-        PersistenceProvider::<MemStash>::store(&store, &MemStash::in_memory()).unwrap();
-        let reported = store.take_write_failure().expect("the failure must be reported, not lost");
-        assert!(reported.contains("cannot be written atomically"), "got: {reported}");
-        assert!(reported.contains("previous file is untouched"), "got: {reported}");
-        assert!(store.take_write_failure().is_none(), "reported once, not repeated forever");
-
-        assert_eq!(
-            std::fs::read(store.stash_path()).unwrap(),
-            before,
-            "the target must be byte-identical to what it was before the failed write"
-        );
-        PersistenceProvider::<MemStash>::load(&store).expect("and it must still decode");
-        std::fs::remove_dir(&tmp).unwrap();
-
-        // A later success must work normally (the flag does not poison the store).
-        PersistenceProvider::<MemStash>::store(&store, &MemStash::in_memory()).unwrap();
-        assert!(store.take_write_failure().is_none(), "a successful write reports nothing");
-    }
-
-    /// The flag is shared with the copies the crate keeps inside the `Stock` — otherwise the
-    /// engine would never see a failure raised by the provider the Stock writes through.
-    #[test]
-    fn the_reported_failure_is_visible_through_a_clone() {
-        let dir = dir("clone");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        let crate_copy = store.clone();
-        let tmp = store.stash_path().with_file_name(format!(
-            "{}.tmp",
-            store.stash_path().file_name().unwrap().to_string_lossy()
-        ));
-        std::fs::create_dir(&tmp).unwrap();
-        // The clone writes (as the Stock's own provider does)…
-        PersistenceProvider::<MemStash>::store(&crate_copy, &MemStash::in_memory()).unwrap();
-        // …and the engine's handle sees it.
-        assert!(store.take_write_failure().is_some());
-        std::fs::remove_dir(&tmp).unwrap();
-    }
-
-    #[test]
-    fn a_successful_write_leaves_no_staging_file_behind() {
-        let dir = dir("clean");
-        let store = AtomicFsBinStore::open(&dir).unwrap();
-        store.store(&MemStash::in_memory()).unwrap();
-        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        let files: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "staging files must not accumulate: {leftovers:?}");
+        assert_eq!(
+            files,
+            vec![DB_FILE.to_string()],
+            "the stock is self-contained: {files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.11.1 state must be named and refused, never silently ignored — ignoring it would start
+    /// an empty RGB state next to a ledger that still lists the assets.
+    #[test]
+    fn legacy_store_files_are_refused_by_name() {
+        let dir = dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stash.dat"), b"old").unwrap();
+        std::fs::write(dir.join("index.dat"), b"old").unwrap();
+
+        let err = open_stock(&dir).expect_err("legacy files must not be read as an empty stock");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("stash.dat"),
+            "must name the legacy file: {msg}"
+        );
+        assert!(
+            msg.contains("index.dat"),
+            "must name every legacy file present: {msg}"
+        );
+        assert!(
+            msg.contains("0.11.1"),
+            "must say where they came from: {msg}"
+        );
+        assert!(
+            msg.contains("cannot read the old format"),
+            "must refuse explicitly: {msg}"
+        );
+        assert!(msg.contains(DB_FILE), "must name the replacement: {msg}");
+        assert!(
+            !stock_path(&dir).exists(),
+            "no database may be created beside them"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is not a SQLite database is an error with the path and the reason — not an
+    /// empty stock.
+    #[test]
+    fn an_unreadable_database_is_an_error_not_an_empty_stock() {
+        let dir = dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = stock_path(&dir);
+        let garbage = vec![0xffu8; 512];
+        std::fs::write(&path, &garbage).unwrap();
+
+        let err = open_stock(&dir).expect_err("garbage must not open as an empty stock");
+        let msg = format!("{err}");
+        assert!(msg.contains(DB_FILE), "must name the file: {msg}");
+        assert!(msg.contains("512 bytes"), "must report its size: {msg}");
+        assert!(msg.contains("cannot open"), "must give the reason: {msg}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            garbage,
+            "a failed open must not modify the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What makes a backup meaningful: everything written by one process is readable by the next.
+    #[test]
+    fn state_written_before_a_restart_reads_back() {
+        let dir = dir("roundtrip");
+        {
+            let mut stock = open_stock(&dir).unwrap();
+            stock
+                .import_schema_definition(InflatableFungibleAsset::schema_definition())
+                .expect("import the IFA schema definition");
+        }
+
+        let stock = open_stock(&dir).expect("the database written above must reopen");
+        let schema = stock
+            .schema(IFA_SCHEMA_ID)
+            .expect("the imported schema must still be there");
+        assert_eq!(schema.schema_id(), IFA_SCHEMA_ID);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Importing the same definition again is a no-op, not a duplicate or a corruption: a restart
+    /// runs the same install path every time.
+    #[test]
+    fn repeated_imports_are_idempotent() {
+        let dir = dir("idempotent");
+        let mut stock = open_stock(&dir).unwrap();
+        for _ in 0..3 {
+            stock
+                .import_schema_definition(InflatableFungibleAsset::schema_definition())
+                .expect("a repeated import must succeed");
+        }
+        let count = stock.schemata().filter_map(Result::ok).count();
+        assert_eq!(
+            count, 1,
+            "one definition is stored once, however often it is imported"
+        );
+        drop(stock);
+
+        let stock = open_stock(&dir).unwrap();
+        assert_eq!(
+            stock.schemata().filter_map(Result::ok).count(),
+            1,
+            "and the count survives a restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two handles on one database serialize their writes (SQLite's own lock) and neither loses
+    /// the other's rows. This is the concurrency guarantee the old file backend did not have.
+    #[test]
+    fn two_handles_write_without_corrupting_the_database() {
+        let dir = dir("concurrent");
+        std::thread::scope(|scope| {
+            let ifa = scope.spawn(|| {
+                let mut stock = open_stock(&dir).unwrap();
+                stock
+                    .import_schema_definition(InflatableFungibleAsset::schema_definition())
+                    .expect("IFA import");
+            });
+            let bfa = scope.spawn(|| {
+                let mut stock = open_stock(&dir).unwrap();
+                stock
+                    .import_schema_definition(BridgedFungibleAsset::schema_definition())
+                    .expect("BFA import");
+            });
+            ifa.join().unwrap();
+            bfa.join().unwrap();
+        });
+
+        let stock = open_stock(&dir).unwrap();
+        assert_eq!(
+            stock.schema(IFA_SCHEMA_ID).unwrap().schema_id(),
+            IFA_SCHEMA_ID
+        );
+        assert_eq!(
+            stock.schema(BFA_SCHEMA_ID).unwrap().schema_id(),
+            BFA_SCHEMA_ID
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

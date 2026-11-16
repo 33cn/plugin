@@ -11,37 +11,39 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use bitcoin::absolute::LockTime;
-use bitcoin::{
-    Address, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-};
+use bitcoin::Network;
+use bitcoin::{Address, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use psrgbt::{RgbOutExt, RgbPsbtExt};
 use rand::Rng;
-use bitcoin::Network;
-use rgbinvoice::Precision;
 use rgbcore::validation::{
-    ResolveWitness, ValidationConfig, WitnessOrdProvider, WitnessResolverError, WitnessStatus,
+    ResolveWitness, SchemaRules, ValidationConfig, WitnessOrdProvider, WitnessResolverError,
+    WitnessStatus,
 };
 use rgbcore::vm::WitnessOrd;
-use rgbcore::{ChainNet, ContractId, Opout, TxoSeal, Txid};
-use rgbstd::containers::{Consignment, ConsignmentExt, Fascia, ValidContract, WitnessBundle};
-use rgbstd::contract::{AllocatedState, ContractBuilder, ContractData, IssuerWrapper, TransitionBuilder};
+use rgbcore::{ChainNet, ContractId, Opout, SchemaId, Txid, TxoSeal};
+use rgbinvoice::Precision;
+use rgbstd::containers::{Consignment, ConsignmentExt, Fascia, WitnessBundle};
+use rgbstd::contract::{
+    AllocatedState, ContractBuilder, ContractData, ContractStateRead, IssuerWrapper,
+    TransitionBuilder,
+};
 use rgbstd::invoice::Amount;
-use rgbstd::persistence::{ContractStateRead, MemContract, Stock};
+use rgbstd::persistence::sqlite::SqliteStock;
 use rgbstd::stl::{AssetSpec, ContractTerms, RicardianContract};
 use rgbstd::txout::{BlindSeal, CloseMethod, TxPtr};
 use rgbstd::{Identity, OutputSeal};
-use schemata::InflatableFungibleAsset;
+use schemata::{BridgedFungibleAsset, InflatableFungibleAsset};
 use strict_types::StrictVal;
 
 use crate::build_store::{key_digest, BuildStore, Pruned};
 use crate::config::Config;
 use crate::invoice::{
-    consignment_from_bytes, consignment_to_bytes, contract_from_bytes, network_to_chainnet,
-    parse_invoice, recipient_id,
+    consignment_from_bytes_with_resolver, consignment_to_bytes, contract_from_bytes_with_resolver,
+    network_to_chainnet, parse_invoice, recipient_id,
 };
 use crate::ledger::{AssetRec, FinalizedWithdrawalRec, Ledger, ReceiveRec, RecordedWithdrawal};
 use crate::rpc::BtcdRpc;
-use crate::store::{AtomicFsBinStore, StockDirState};
+use crate::store::open_stock;
 use crate::types::{recv_status, SealStatus, SealTxOut};
 use crate::wallet::{BtcWallet, WalletUtxo};
 
@@ -113,8 +115,7 @@ impl<'a, R: ResolveWitness> OffchainResolver<'a, R> {
         let embedded = consignment
             .bundles
             .iter()
-            .filter_map(|bundle| bundle.pub_witness.tx())
-            .map(|tx| (tx.compute_txid(), tx.clone()))
+            .map(|bundle| (bundle.witness_id(), bundle.tx.clone()))
             .collect();
         Self::from_embedded(embedded, fallback)
     }
@@ -262,7 +263,7 @@ struct OwnedSeal {
 /// The record lives in the (persisted) ledger, see [`ledger::FinalizedWithdrawalRec`].
 pub struct RgbEngine {
     cfg: Config,
-    pub stock: Stock,
+    pub stock: SqliteStock,
     pub ledger: Ledger,
     /// 冷层：提现构建的重放存档（O3）。热账本里只留 `finalized_withdrawals`，
     /// 构建正文每笔一个文件，只在重放/裁剪时碰。
@@ -272,9 +273,6 @@ pub struct RgbEngine {
     /// 上一次跑归档裁剪的时间（节流：裁剪要列目录，不该跟着 `sync()` 每次都跑）。
     last_prune: Option<std::time::Instant>,
     wallet: BtcWallet,
-    /// The store the `Stock` writes through, kept so a write failure can be reported at the
-    /// engine's persistence boundaries ([`Self::save`]) — see `store::AtomicFsBinStore`.
-    stock_store: AtomicFsBinStore,
     rpc: Arc<BtcdRpc>,
     chain_net: ChainNet,
     tss_script: ScriptBuf,
@@ -286,33 +284,54 @@ pub struct RgbEngine {
     local_anchors: Arc<Mutex<HashMap<Txid, Transaction>>>,
 }
 
+/// Import the schema definitions this sidecar knows how to issue and validate against.
+///
+/// rgb-ops 0.11.2 no longer carries a schema inside a consignment: validation takes
+/// [`SchemaRules`](rgbstd::validation::SchemaRules) from a trusted local source. Importing the
+/// definitions here is what makes that source "the schemas this deployment supports", and it is
+/// why an unknown schema is still rejected. Importing is idempotent, so a restart performs it
+/// harmlessly.
+fn install_builtin_schemas(stock: &mut SqliteStock) -> Result<()> {
+    for definition in [
+        InflatableFungibleAsset::schema_definition(),
+        BridgedFungibleAsset::schema_definition(),
+    ] {
+        let schema_id = definition.schema_id();
+        // Already installed: importing again would rewrite identical rows on every start. A read
+        // that fails for a storage reason is not hidden — the import below raises it.
+        if stock.schema(schema_id).is_ok() {
+            continue;
+        }
+        stock
+            .import_schema_definition(definition)
+            .map_err(|e| anyhow!("schema {schema_id}: {e:?}"))?;
+    }
+    Ok(())
+}
+
 impl RgbEngine {
     pub fn open(cfg: Config) -> Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(&cfg.stock_dir())?;
 
-        // The RGB consensus state is the one thing that cannot be recomputed (see store.rs): a
-        // torn file must abort the start, and only a genuinely empty directory may be read as
-        // "nothing here yet". Anything in between — a corrupt file, a partial restore — is an
-        // error, and the error carries the file, its size and the reason.
-        let store = AtomicFsBinStore::open(&cfg.stock_dir())
-            .map_err(|e| anyhow!("open stock dir {}: {e}", cfg.stock_dir().display()))?;
-        let stock = match store.state().map_err(|e| anyhow!("{e}"))? {
-            StockDirState::Fresh => {
-                let mut s = Stock::in_memory();
-                s.make_persistent(store.clone(), true)
-                    .map_err(|e| anyhow!("initialise stock in {}: {e}", cfg.stock_dir().display()))?;
-                s
-            }
-            StockDirState::Initialized => Stock::load(store.clone(), true).map_err(|e| {
-                anyhow!(
-                    "load RGB stock from {}: {e} — refusing to start (an empty RGB state next to \
-                     a populated ledger is how a lost or half-restored Stock turns into a bridge \
-                     that silently cannot spend what it thinks it holds)",
-                    cfg.stock_dir().display()
-                )
-            })?,
-        };
+        // The RGB consensus state is the one thing that cannot be recomputed (see store.rs). A
+        // database that cannot be opened must abort the start; only a genuinely absent one may be
+        // created. 0.11.1's three-file store is refused rather than ignored.
+        let mut stock = open_stock(&cfg.stock_dir()).map_err(|e| {
+            anyhow!(
+                "open RGB stock in {}: {e} — refusing to start",
+                cfg.stock_dir().display()
+            )
+        })?;
+        // The schemas this sidecar issues and validates against are installed up front, so later
+        // validation reads their verified rules from the store instead of trusting the
+        // consignment. Unknown schemas are therefore still rejected (see `schema_rules_for`).
+        install_builtin_schemas(&mut stock).map_err(|e| {
+            anyhow!(
+                "install RGB schemas in {}: {e} — refusing to start",
+                cfg.stock_dir().display()
+            )
+        })?;
 
         let mut ledger = Ledger::load(&cfg.ledger_path())?;
         // O3 迁移：pre-O3 的账本把提现构建存在热账本里（每次变更全量重写，W=1e4 时 204 MB/
@@ -361,7 +380,6 @@ impl RgbEngine {
         let mut engine = Self {
             cfg,
             stock,
-            stock_store: store.clone(),
             ledger,
             builds,
             build_retain_confirmations: build_retain_confirmations_from_env(),
@@ -380,28 +398,16 @@ impl RgbEngine {
         // the consistency check below on purpose — re-adopting is how a ledger whose Stock was lost
         // gets repaired, so a deployment that declares its contracts can heal itself.
         engine.apply_declared_contracts()?;
-        // A contract adopted during startup whose write failed must not be reported as a healthy
-        // start: the next restart would not find it.
-        if let Some(e) = engine.stock_store.take_write_failure() {
-            return Err(anyhow!("the RGB stock could not be persisted during startup: {e}"));
-        }
         engine.verify_stock_matches_ledger()?;
         Ok(engine)
     }
 
+    /// Persist the sidecar's own bookkeeping.
+    ///
+    /// The RGB stock needs no flush: every stock operation commits its own SQL transaction and
+    /// raises any write failure to its caller, so by the time the ledger is written the RGB state
+    /// is already durable. A stock operation that failed never reaches this point.
     pub fn save(&mut self) -> Result<()> {
-        self.stock
-            .store()
-            .map_err(|e| anyhow!("stock store: {e:?}"))?;
-        // The stock store records a failed write instead of raising it (rgb-ops turns an error
-        // inside its transactions into `rollback_transaction()`, i.e. a panic — see store.rs).
-        // Reported here, *before* the ledger is written: if the RGB state could not be persisted,
-        // the ledger must not move ahead of it.
-        if let Some(e) = self.stock_store.take_write_failure() {
-            return Err(anyhow!(
-                "the RGB stock could not be persisted, refusing to advance the ledger: {e}"
-            ));
-        }
         self.ledger.save(&self.cfg.ledger_path())?;
         Ok(())
     }
@@ -602,7 +608,11 @@ impl RgbEngine {
         // 失败面放得过大。取面额最大的若干笔（合并的目的就是把零散 UTXO 变成一笔大额主池 UTXO，
         // 所以按面额取大是对的），再按 outpoint 排序得到确定性顺序
         // （同一批 UTXO ⇒ 同一笔未签交易 ⇒ 同一 txid，便于重试/排障）。
-        utxos.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.outpoint.to_string().cmp(&b.outpoint.to_string())));
+        utxos.sort_by(|a, b| {
+            b.value
+                .cmp(&a.value)
+                .then_with(|| a.outpoint.to_string().cmp(&b.outpoint.to_string()))
+        });
         utxos.truncate(SWEEP_MAX_INPUTS as usize);
         utxos.sort_by_key(|u| u.outpoint.to_string());
 
@@ -610,7 +620,8 @@ impl RgbEngine {
         // 费估算：P2WSH(CHECKSIG, 71 字节 witnessScript) 输入 ≈ 79 vbytes（41 非见证字节 +
         // 147 字节见证），按 100 取上界（宁可略多付，也不让交易因低估费而永远不上链）；
         // 输出是一个 P2WPKH（8 + 1 + 22）。
-        let est_vbytes = SWEEP_TX_OVERHEAD_VBYTES + SWEEP_P2WSH_INPUT_VBYTES * n + SWEEP_P2WPKH_OUTPUT_VBYTES;
+        let est_vbytes =
+            SWEEP_TX_OVERHEAD_VBYTES + SWEEP_P2WSH_INPUT_VBYTES * n + SWEEP_P2WPKH_OUTPUT_VBYTES;
         let fee = est_vbytes * fee_rate;
         let input_value: u64 = utxos.iter().map(|u| u.value).sum();
         if input_value <= fee + SWEEP_DUST_LIMIT {
@@ -729,11 +740,11 @@ impl RgbEngine {
                     Some(ws) if ws.as_bytes() == registered.as_bytes() => {}
                     Some(ws) => {
                         return Err(anyhow!(
-                            "sweep input {i}: psbt witness script ({}) is not the registered deposit \
+                        "sweep input {i}: psbt witness script ({}) is not the registered deposit \
                              script ({})",
-                            hex_encode(ws.as_bytes()),
-                            hex_encode(registered.as_bytes())
-                        ))
+                        hex_encode(ws.as_bytes()),
+                        hex_encode(registered.as_bytes())
+                    ))
                     }
                     None => {
                         return Err(anyhow!(
@@ -787,7 +798,7 @@ impl RgbEngine {
         if symbol.is_empty() {
             return Err(anyhow!("adopt_contract: empty symbol"));
         }
-        let consignment = contract_from_bytes(genesis_bytes)?;
+        let consignment = contract_from_bytes_with_resolver(genesis_bytes, Some(&self.resolver))?;
         let contract_id = consignment.contract_id();
         let asset_id = contract_id.to_string();
         if let Some(expected) = expected_asset_id {
@@ -877,13 +888,22 @@ impl RgbEngine {
         &mut self,
         consignment: Consignment<false>,
     ) -> Result<ContractSelfDescription> {
+        // The consignment carries only a schema id, so the rules must come from the schemas this
+        // sidecar trusts. An unknown schema is an error, never a default.
+        let rules = self.schema_rules_for(consignment.schema_id())?;
         let config = self.validation_config();
         let valid = consignment
-            .validate(&self.resolver, &config)
+            .validate(&rules, &self.resolver, &config)
             .map_err(|e| anyhow!("genesis consignment invalid: {e}"))?;
         // Best effort: a schema without the standard `spec` global is still adopted, it just cannot
-        // describe its own ticker/precision.
-        let described = describe_contract(&valid);
+        // describe its own ticker/precision. The description is read from the validated bytes
+        // under the same rules; the schema definition itself is already in the stock, which is
+        // what `consignment_data` requires and why this does not change what is described.
+        let data = self
+            .stock
+            .consignment_data(&valid)
+            .map_err(|e| anyhow!("read genesis contract data: {e:?}"))?;
+        let described = describe_contract(&data);
         let resolver = BtcdResolver {
             rpc: self.rpc.clone(),
             chain_net: self.chain_net,
@@ -893,6 +913,20 @@ impl RgbEngine {
             .import_contract(valid, resolver)
             .map_err(|e| anyhow!("import contract: {e:?}"))?;
         Ok(described)
+    }
+
+    /// The verified rules for a schema this sidecar supports, or an error naming the schema.
+    ///
+    /// The rules come from the store, which only holds definitions installed at startup
+    /// ([`install_builtin_schemas`]) — so a consignment naming a schema outside that set is
+    /// rejected instead of being validated against rules it supplied itself.
+    fn schema_rules_for(&self, schema_id: SchemaId) -> Result<SchemaRules> {
+        self.stock.schema_rules(schema_id).map_err(|e| {
+            anyhow!(
+                "schema {schema_id} is not one this sidecar supports (its definition is not \
+                 imported): {e:?}"
+            )
+        })
     }
 
     /// Whether the Stock holds this contract (its genesis/state), i.e. whether anything can be
@@ -940,12 +974,16 @@ impl RgbEngine {
         Ok(())
     }
 
-    /// The RGB validation context. NOTE: the trusted typesystem is still the IFA one, so an
-    /// adopted contract whose schema pulls in types outside that set fails validation here.
+    /// The RGB validation context.
+    ///
+    /// The trusted type system now travels with the [`SchemaRules`] passed to
+    /// `Consignment::validate`, not inside this config (rgb-ops 0.11.2 removed
+    /// `trusted_typesystem`). The trust boundary is unchanged: the rules always come from
+    /// [`Self::schema_rules_for`], i.e. from definitions installed at startup — never from the
+    /// consignment being validated.
     fn validation_config(&self) -> ValidationConfig {
         ValidationConfig {
             chain_net: self.chain_net,
-            trusted_typesystem: InflatableFungibleAsset::types(),
             ..Default::default()
         }
     }
@@ -980,26 +1018,21 @@ impl RgbEngine {
         genesis_utxo: OutPoint,
     ) -> Result<AssetRec> {
         let chain_net = self.chain_net;
-        let schema = InflatableFungibleAsset::schema();
-        let types = InflatableFungibleAsset::types();
-        let scripts = InflatableFungibleAsset::scripts();
+        let rules = InflatableFungibleAsset::schema_rules();
 
         let spec = AssetSpec::with(symbol, name, precision_of(precision)?, None)?;
-        let terms = ContractTerms { text: RicardianContract::default(), media: None };
+        let terms = ContractTerms {
+            text: RicardianContract::default(),
+            media: None,
+        };
         let genesis_seal = BlindSeal::<Txid>::new_random(genesis_utxo.txid, genesis_utxo.vout);
 
-        let builder = ContractBuilder::with(
-            Identity::default(),
-            schema,
-            types.clone(),
-            scripts,
-            chain_net,
-        )
-        .add_global_state("spec", spec)?
-        .add_global_state("terms", terms)?
-        .add_global_state("issuedSupply", Amount::from(issued_supply))?
-        .add_global_state("maxSupply", Amount::from(issued_supply))?
-        .add_fungible_state("assetOwner", genesis_seal, Amount::from(issued_supply))?;
+        let builder = ContractBuilder::with(Identity::default(), rules, chain_net)
+            .add_global_state("spec", spec)?
+            .add_global_state("terms", terms)?
+            .add_global_state("issuedSupply", Amount::from(issued_supply))?
+            .add_global_state("maxSupply", Amount::from(issued_supply))?
+            .add_fungible_state("assetOwner", genesis_seal, Amount::from(issued_supply))?;
 
         let valid_contract = builder.issue_contract()?;
         // The published artifact: a genesis consignment, the same bytes an external issuer
@@ -1060,7 +1093,10 @@ impl RgbEngine {
                      not ours)"
                 )
             })?;
-        Ok(OwnedSeal { outpoint, btc_value: utxo.value })
+        Ok(OwnedSeal {
+            outpoint,
+            btc_value: utxo.value,
+        })
     }
 
     /// Claim the genesis seal of a contract **this bridge issued itself**: register it as a
@@ -1070,7 +1106,12 @@ impl RgbEngine {
     /// place a genesis seal can enter the ledger. The [`OwnedSeal`] argument is what makes that
     /// safe: an adopted contract's genesis seal is its issuer's UTXO, never ours, so it can never
     /// be passed here — nor claimed by mistake.
-    fn claim_genesis_seal(&mut self, asset: &AssetRec, owned: OwnedSeal, amount: i64) -> Result<()> {
+    fn claim_genesis_seal(
+        &mut self,
+        asset: &AssetRec,
+        owned: OwnedSeal,
+        amount: i64,
+    ) -> Result<()> {
         self.ledger.upsert_seal(SealTxOut {
             outpoint: format!("{}", owned.outpoint),
             asset_id: asset.asset_id.clone(),
@@ -1143,7 +1184,11 @@ impl RgbEngine {
             secret_seal_hex: None,
         });
         self.save()?;
-        Ok(ReceiveCreated { invoice, receive_id, recipient_id })
+        Ok(ReceiveCreated {
+            invoice,
+            receive_id,
+            recipient_id,
+        })
     }
 
     // ===================================================================
@@ -1160,11 +1205,18 @@ impl RgbEngine {
         bytes: &[u8],
         expected_amount: Option<i64>,
     ) -> Result<ConsignmentInspection> {
-        let consignment = consignment_from_bytes(bytes)?;
+        let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
         let config = self.validation_config();
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
         let mut inspection = self.inspect(&consignment, expected_amount);
-        match consignment.validate(&resolver, &config) {
+        let validated = self
+            .schema_rules_for(consignment.schema_id())
+            .and_then(|rules| {
+                consignment
+                    .validate(&rules, &resolver, &config)
+                    .map_err(|e| anyhow!("{e}"))
+            });
+        match validated {
             Ok(_) => inspection.valid = true,
             Err(e) => {
                 inspection.valid = false;
@@ -1182,7 +1234,7 @@ impl RgbEngine {
         bytes: &[u8],
         receive_id_hint: Option<&str>,
     ) -> Result<ReceiveRec> {
-        let consignment = consignment_from_bytes(bytes)?;
+        let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
         let config = self.validation_config();
 
         // The hint is resolved *before* the inspection: it names the receive this consignment is
@@ -1200,9 +1252,10 @@ impl RgbEngine {
 
         let inspection = self.inspect(&consignment, hinted.as_ref().map(|r| r.amount_requested));
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
+        let rules = self.schema_rules_for(consignment.schema_id())?;
         let valid = consignment
             .clone()
-            .validate(&resolver, &config)
+            .validate(&rules, &resolver, &config)
             .map_err(|e| anyhow!("consignment invalid: {e}"))?;
 
         // ⚠️ The hint **narrows** which receive this consignment is for; it must never *skip* the
@@ -1321,7 +1374,11 @@ impl RgbEngine {
             }
         }
         self.save()?;
-        Ok(self.ledger.receive(&rec.receive_id).cloned().expect("just settled"))
+        Ok(self
+            .ledger
+            .receive(&rec.receive_id)
+            .cloned()
+            .expect("just settled"))
     }
 
     /// Extract the structural inspection of a consignment (no consensus check).
@@ -1527,17 +1584,25 @@ impl RgbEngine {
             total_input
         };
         if send_amount > total_input {
-            return Err(anyhow!("invoice amount {send_amount} exceeds input total {total_input}"));
+            return Err(anyhow!(
+                "invoice amount {send_amount} exceeds input total {total_input}"
+            ));
         }
         let change_amount = total_input - send_amount;
 
         let recipient_seal = BlindSeal::<TxPtr>::new_random_vout(1);
-        builder =
-            builder.add_fungible_state("assetOwner", recipient_seal, Amount::from(send_amount as u64))?;
+        builder = builder.add_fungible_state(
+            "assetOwner",
+            recipient_seal,
+            Amount::from(send_amount as u64),
+        )?;
         if change_amount > 0 {
             let change_seal = BlindSeal::<TxPtr>::new_random_vout(2);
-            builder = builder
-                .add_fungible_state("assetOwner", change_seal, Amount::from(change_amount as u64))?;
+            builder = builder.add_fungible_state(
+                "assetOwner",
+                change_seal,
+                Amount::from(change_amount as u64),
+            )?;
         }
         let transition = builder.complete_transition()?;
 
@@ -1610,9 +1675,18 @@ impl RgbEngine {
                 })
                 .collect(),
             output: vec![
-                TxOut { value: bitcoin::Amount::from_sat(0), script_pubkey: ScriptBuf::new_op_return([]) },
-                TxOut { value: bitcoin::Amount::from_sat(recipient_btc), script_pubkey: recipient_script.clone() },
-                TxOut { value: bitcoin::Amount::from_sat(change_btc), script_pubkey: change_script.clone() },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(0),
+                    script_pubkey: ScriptBuf::new_op_return([]),
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(recipient_btc),
+                    script_pubkey: recipient_script.clone(),
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(change_btc),
+                    script_pubkey: change_script.clone(),
+                },
             ],
         };
         // 无 RGB change、也无 BTC 找零时才去掉 change 输出；只要有多余 BTC（来自费输入）
@@ -1650,7 +1724,8 @@ impl RgbEngine {
         }
         let transfer: Consignment<true> = self
             .stock
-            .transfer_from_fascia(contract_id, outputs, [], [], &fascia)
+            .transfer_from_fascia(contract_id, outputs, [], [], &fascia, None)
+            .map(|(consignment, _proofs)| consignment)
             .map_err(|e| anyhow!("transfer_from_fascia: {e:?}"))?;
         let consignment = consignment_to_bytes(&transfer)?;
 
@@ -1677,7 +1752,12 @@ impl RgbEngine {
     pub fn wait_tx(&self, txid: Txid, timeout: std::time::Duration) -> Result<()> {
         let start = std::time::Instant::now();
         while start.elapsed() < timeout {
-            if self.rpc.get_transaction(&txid).map(|o| o.is_some()).unwrap_or(false) {
+            if self
+                .rpc
+                .get_transaction(&txid)
+                .map(|o| o.is_some())
+                .unwrap_or(false)
+            {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1834,7 +1914,12 @@ impl RgbEngine {
             .require_network(self.cfg.network)
             .map_err(|e| anyhow!("change address network: {e}"))?
             .script_pubkey();
-        let mismatch = |what: &str| anyhow!("recorded withdrawal {}: {what} differs from the request", rec.txid);
+        let mismatch = |what: &str| {
+            anyhow!(
+                "recorded withdrawal {}: {what} differs from the request",
+                rec.txid
+            )
+        };
         let recipient_out = psbt
             .unsigned_tx
             .output
@@ -1883,7 +1968,12 @@ impl RgbEngine {
         let input_btc_values = psbt
             .inputs
             .iter()
-            .map(|i| i.witness_utxo.as_ref().map(|u| u.value.to_sat()).unwrap_or(0))
+            .map(|i| {
+                i.witness_utxo
+                    .as_ref()
+                    .map(|u| u.value.to_sat())
+                    .unwrap_or(0)
+            })
             .collect();
         Ok(BuildTransferOutcome {
             txid: psbt.unsigned_tx.compute_txid(),
@@ -1951,7 +2041,11 @@ impl RgbEngine {
         // finds it and returns, instead of failing with "no pending withdrawal" or merging the
         // same fascia into the Stock twice. Either way the on-chain burn would never settle.
         if let Some(fin) = self.ledger.finalized_withdrawals.get(&txid.to_string()) {
-            return Ok((txid, fin.recipient_outpoint.clone(), fin.change_outpoint.clone()));
+            return Ok((
+                txid,
+                fin.recipient_outpoint.clone(),
+                fin.change_outpoint.clone(),
+            ));
         }
 
         // Keep the pending entry until the Stock merge succeeded, so a failure here leaves the
@@ -2042,13 +2136,13 @@ impl RgbEngine {
             return vec![];
         };
         let mut opout_to_seal: HashMap<Opout, OutPoint> = HashMap::new();
-        for a in state.fungible_all() {
+        for a in state.fungible_all(None).filter_map(Result::ok) {
             opout_to_seal.insert(a.opout, a.seal.to_outpoint());
         }
-        for a in state.data_all() {
+        for a in state.data_all(None).filter_map(Result::ok) {
             opout_to_seal.insert(a.opout, a.seal.to_outpoint());
         }
-        for a in state.rights_all() {
+        for a in state.rights_all(None).filter_map(Result::ok) {
             opout_to_seal.insert(a.opout, a.seal.to_outpoint());
         }
         let mut out = Vec::new();
@@ -2094,7 +2188,7 @@ impl RgbEngine {
     ///
     /// * `Consignment::validate` (§ single-use-seal pass) consumes every transition input from the
     ///   state built by the transitions processed before it, and fails with `NoPrevState` if the
-    ///   input is not there yet (`rgb-consensus` 0.11.1-rc.11, `validation/validator.rs`,
+    ///   input is not there yet (`rgb-consensus` 0.11.2-rc.2, `validation/validator.rs`,
     ///   `validate_bundles`/`validate_transition`). A valid consignment's bundle order is therefore
     ///   topological: ancestors strictly before descendants.
     /// * The consigning side builds a transfer with `Stock::transfer_from_fascia`, whose
@@ -2130,9 +2224,9 @@ impl RgbEngine {
             for kt in bundle.bundle().known_transitions.iter() {
                 for assigns in kt.transition.assignments.values() {
                     for a in assigns.as_fungible() {
-                        if let Some(seal) = a.revealed_seal() {
+                        if let Some((seal, state)) = a.as_revealed() {
                             let vout = seal.vout();
-                            let amount: Amount = (*a.as_revealed_state()).into();
+                            let amount: Amount = (*state).into();
                             opened.push(OpenedSealInfo {
                                 outpoint: format!("{wtxid}:{vout}"),
                                 amount: amount.value() as i64,
@@ -2178,10 +2272,10 @@ impl RgbEngine {
         for kt in bundle.bundle().known_transitions.iter() {
             for assigns in kt.transition.assignments.values() {
                 for a in assigns.as_fungible() {
-                    let Some(seal) = a.revealed_seal() else {
+                    let Some((seal, state)) = a.as_revealed() else {
                         continue;
                     };
-                    let amount: Amount = (*a.as_revealed_state()).into();
+                    let amount: Amount = (*state).into();
                     let amount = amount.value() as i64;
                     if !accept(amount) {
                         continue;
@@ -2233,19 +2327,22 @@ struct ContractSelfDescription {
 /// [`RgbEngine::adopt_contract`] warns about it, and it is reported over the wire as
 /// [`crate::service::PRECISION_UNKNOWN`] so the bridge can refuse to serve the asset rather than
 /// guess its scale (see `CONFIG.md` §4.4.3).
-fn describe_contract(contract: &ValidContract) -> ContractSelfDescription {
-    let data = contract.contract_data();
-    let precision = global_by_name(&data, "spec")
-        .map(|v| AssetSpec::from_strict_val_unchecked(&v).precision.decimals());
+fn describe_contract<S: ContractStateRead>(data: &ContractData<S>) -> ContractSelfDescription {
+    let precision = global_by_name(data, "spec").map(|v| {
+        AssetSpec::from_strict_val_unchecked(&v)
+            .precision
+            .decimals()
+    });
     // The genesis fungible allocation *is* the issued supply for an IFA contract (issue builds
     // exactly one assignment of `issuedSupply`), and it needs no schema-specific field name.
     let issued_supply = data
         .state
-        .fungible_all()
+        .fungible_all(None)
+        .filter_map(Result::ok)
         .map(|a| Amount::from(a.state).value() as i64)
         .sum();
     ContractSelfDescription {
-        schema: data.schema.name.to_string(),
+        schema: data.schema().name.to_string(),
         precision,
         issued_supply,
     }
@@ -2254,9 +2351,12 @@ fn describe_contract(contract: &ValidContract) -> ContractSelfDescription {
 /// A global-state value by its field name, or `None` when the contract's schema does not declare
 /// that field. `ContractData::global` panics on an unknown name, and an outside issuer's schema
 /// is not ours to trust, so the name is checked against the schema first.
-fn global_by_name(data: &ContractData<MemContract>, name: &'static str) -> Option<StrictVal> {
+fn global_by_name<S: ContractStateRead>(
+    data: &ContractData<S>,
+    name: &'static str,
+) -> Option<StrictVal> {
     let declared = data
-        .schema
+        .schema()
         .global_types
         .iter()
         .any(|(_, details)| details.name.as_str() == name);
@@ -2349,7 +2449,8 @@ mod sweep_tests {
     use bitcoin::CompressedPublicKey;
 
     /// 冻结向量里的那把群公钥（`types/testdata/p2wsh_deposit_vectors.json`）。
-    const VECTOR_TSS_PUB: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const VECTOR_TSS_PUB: &str =
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     /// 不联网的引擎（btcd RPC 指向一个必然连不上的地址；`list_unspent*` 失败即返回空集）。
     fn test_engine() -> RgbEngine {
@@ -2415,7 +2516,10 @@ mod sweep_tests {
         let tss = engine.tss_script().clone();
         let utxos = vec![utxo(0, 20_000, a.clone()), utxo(1, 30_000, b.clone())];
 
-        let build = engine.build_sweep_from_utxos(utxos, 2, 2).unwrap().expect("应该可扫");
+        let build = engine
+            .build_sweep_from_utxos(utxos, 2, 2)
+            .unwrap()
+            .expect("应该可扫");
         assert_eq!(build.input_count, 2);
         assert_eq!(build.input_value, 50_000);
         // 只有一个输出，且**必须是主池脚本**（不变式：桥的自有付款不得落到用户 P2WSH）。
@@ -2428,7 +2532,8 @@ mod sweep_tests {
 
         // 每个输入带**自己的** witnessScript（BIP143 scriptCode 逐输入定义），且真的编进线格式。
         let back = Psbt::deserialize(&build.psbt.serialize()).unwrap();
-        let ws_of = |engine: &RgbEngine, s: &ScriptBuf| engine.wallet.witness_script_for(s).unwrap();
+        let ws_of =
+            |engine: &RgbEngine, s: &ScriptBuf| engine.wallet.witness_script_for(s).unwrap();
         assert_eq!(back.inputs[0].witness_script, Some(ws_of(&engine, &a)));
         assert_eq!(back.inputs[1].witness_script, Some(ws_of(&engine, &b)));
         assert_ne!(back.inputs[0].witness_script, back.inputs[1].witness_script);
@@ -2449,7 +2554,9 @@ mod sweep_tests {
         let mut engine = test_engine();
         let (a, _b) = two_users(&mut engine);
         // 只有 1 笔、阈值 2 ⇒ 不构建（闲时攒够再扫），且**不是错误**。
-        let one = engine.build_sweep_from_utxos(vec![utxo(0, 20_000, a)], 2, 2).unwrap();
+        let one = engine
+            .build_sweep_from_utxos(vec![utxo(0, 20_000, a)], 2, 2)
+            .unwrap();
         assert!(one.is_none());
         let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
     }
@@ -2573,7 +2680,10 @@ mod sweep_tests {
         bad.unsigned_tx.output[0].script_pubkey = a.clone();
         let err = engine.finalize_sweep(&bad).unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("must never land on a user P2WSH"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("must never land on a user P2WSH"),
+            "unexpected error: {msg}"
+        );
 
         // 同一笔交易，只要输出回到主池就通过 —— 证明上面拒的是"付给用户脚本"这件事本身，
         // 不是别的偶发原因。
@@ -2587,9 +2697,13 @@ mod sweep_tests {
     fn as_signed_like_the_go_signer(psbt: &Psbt) -> Psbt {
         let mut signed = psbt.clone();
         for input in signed.inputs.iter_mut() {
-            let ws = input.witness_script.clone().expect("测试夹具里每个输入都带 witnessScript");
+            let ws = input
+                .witness_script
+                .clone()
+                .expect("测试夹具里每个输入都带 witnessScript");
             input.witness_script = None;
-            input.final_script_witness = Some(Witness::from_slice(&[vec![0x30; 71], ws.to_bytes()]));
+            input.final_script_witness =
+                Some(Witness::from_slice(&[vec![0x30; 71], ws.to_bytes()]));
         }
         signed
     }
@@ -2620,13 +2734,18 @@ mod sweep_tests {
         let mut engine = test_engine();
         let (a, b) = two_users(&mut engine);
         let build = engine
-            .build_sweep_from_utxos(vec![utxo(0, 20_000, a.clone()), utxo(1, 30_000, b.clone())], 1, 1)
+            .build_sweep_from_utxos(
+                vec![utxo(0, 20_000, a.clone()), utxo(1, 30_000, b.clone())],
+                1,
+                1,
+            )
             .unwrap()
             .unwrap();
         let mut bad = as_signed_like_the_go_signer(&build.psbt);
         // 把 0 号输入的栈顶换成 1 号用户的脚本（形态完全一致、只是不是这个 prevout 的那份）。
         let other = engine.wallet.witness_script_for(&b).unwrap();
-        bad.inputs[0].final_script_witness = Some(Witness::from_slice(&[vec![0x30; 71], other.to_bytes()]));
+        bad.inputs[0].final_script_witness =
+            Some(Witness::from_slice(&[vec![0x30; 71], other.to_bytes()]));
         let err = engine.finalize_sweep(&bad).unwrap_err();
         assert!(
             format!("{err}").contains("is not the registered deposit script"),
@@ -2634,7 +2753,9 @@ mod sweep_tests {
         );
 
         // 同一笔交易、只要栈顶是对的就能过（证明上面拒的是"脚本不对"这件事本身）。
-        assert!(engine.finalize_sweep(&as_signed_like_the_go_signer(&build.psbt)).is_ok());
+        assert!(engine
+            .finalize_sweep(&as_signed_like_the_go_signer(&build.psbt))
+            .is_ok());
         let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
     }
 
@@ -2673,7 +2794,10 @@ mod sweep_tests {
             .build_sweep_from_utxos(utxos, 2, 1)
             .unwrap()
             .expect("应该可扫");
-        assert_eq!(build.input_count, SWEEP_MAX_INPUTS, "单笔输入数必须被截断到上限");
+        assert_eq!(
+            build.input_count, SWEEP_MAX_INPUTS,
+            "单笔输入数必须被截断到上限"
+        );
 
         // 被选中的是面额最大的那批：最小的一笔（1000）必须落选，最大的一笔必须在。
         let chosen: Vec<u64> = build
@@ -2706,7 +2830,9 @@ mod sweep_tests {
             .unwrap();
         assert_eq!(accepted, 1);
         assert_eq!(all.len(), 2, "并集里既有自己先登记的，也有本次推来的");
-        assert!(all.iter().any(|(u, _)| u == "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"));
+        assert!(all
+            .iter()
+            .any(|(u, _)| u == "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"));
         assert_eq!(engine.deposit_scripts().len(), 2);
         assert!(all.iter().any(|(u, _)| u == user_b));
         assert!(all.iter().any(|(_, s)| s.as_slice() == a.as_bytes()));
@@ -2799,9 +2925,13 @@ mod fill_psbt_inputs_tests {
         ];
         let mut psbt = unsigned_psbt(&[o0, o1]);
 
-        let known: HashMap<ScriptBuf, ScriptBuf> =
-            [(user_pk_script.clone(), user_ws.clone())].into_iter().collect();
-        fill_psbt_inputs(&mut psbt, &[o0, o1], &utxos, &tss, &|s| known.get(s).cloned()).unwrap();
+        let known: HashMap<ScriptBuf, ScriptBuf> = [(user_pk_script.clone(), user_ws.clone())]
+            .into_iter()
+            .collect();
+        fill_psbt_inputs(&mut psbt, &[o0, o1], &utxos, &tss, &|s| {
+            known.get(s).cloned()
+        })
+        .unwrap();
 
         // 每个输入带**自己的**脚本与面额（不再统一填主池脚本）。
         let in0 = psbt.inputs[0].witness_utxo.as_ref().unwrap();
@@ -2854,8 +2984,14 @@ mod fill_psbt_inputs_tests {
         let mut psbt = unsigned_psbt(&[o0]);
         let err = fill_psbt_inputs(&mut psbt, &[o0], &[], &tss, &|_| None).unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("not in the wallet's watch set"), "unexpected error: {msg}");
-        assert!(psbt.inputs[0].witness_utxo.is_none(), "不得留下任何猜出来的 prevout");
+        assert!(
+            msg.contains("not in the wallet's watch set"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            psbt.inputs[0].witness_utxo.is_none(),
+            "不得留下任何猜出来的 prevout"
+        );
     }
 }
 
@@ -2947,7 +3083,9 @@ mod offchain_resolver_tests {
         fn resolve_witness(&self, _: Txid) -> Result<WitnessStatus, WitnessResolverError> {
             Ok(WitnessStatus::Unresolved)
         }
-        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> { Ok(()) }
+        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
+            Ok(())
+        }
     }
 
     /// A chain view that answers everything with a different (wrong) transaction. The embedded
@@ -2955,9 +3093,14 @@ mod offchain_resolver_tests {
     struct WrongChainTx(Transaction);
     impl ResolveWitness for WrongChainTx {
         fn resolve_witness(&self, _: Txid) -> Result<WitnessStatus, WitnessResolverError> {
-            Ok(WitnessStatus::Resolved(self.0.clone(), WitnessOrd::Archived))
+            Ok(WitnessStatus::Resolved(
+                self.0.clone(),
+                WitnessOrd::Archived,
+            ))
         }
-        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> { Ok(()) }
+        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
+            Ok(())
+        }
     }
 
     struct WrongNet;
@@ -3004,13 +3147,12 @@ mod offchain_resolver_tests {
     /// The embedded map really is built from the consignment's bundled witness transactions.
     #[test]
     fn bundled_witness_transactions_are_extracted() {
-        use rgbstd::containers::PubWitness;
         use strict_encoding::StrictDumb;
 
         let tx = tx(5);
         let mut consignment = Consignment::<true>::strict_dumb();
         let mut bundle = WitnessBundle::strict_dumb();
-        bundle.pub_witness = PubWitness::with(tx.clone());
+        bundle.tx = tx.clone();
         consignment.bundles.push(bundle).ok();
 
         let resolver = OffchainResolver::for_consignment(&consignment, &EmptyChain);
@@ -3027,7 +3169,10 @@ mod offchain_resolver_tests {
         let chain_tx = tx(9);
         let chain = WrongChainTx(chain_tx);
         let resolver = OffchainResolver::from_embedded(embedded(embedded_tx.clone()), &chain);
-        match resolver.resolve_witness(embedded_tx.compute_txid()).unwrap() {
+        match resolver
+            .resolve_witness(embedded_tx.compute_txid())
+            .unwrap()
+        {
             WitnessStatus::Resolved(actual, _) => assert_eq!(actual, embedded_tx),
             WitnessStatus::Unresolved => panic!("embedded witness must resolve"),
         }
@@ -3039,7 +3184,10 @@ mod offchain_resolver_tests {
     fn missing_witness_is_not_fabricated() {
         let resolver = OffchainResolver::from_embedded(HashMap::new(), &EmptyChain);
         let unknown = tx(3).compute_txid();
-        assert_eq!(resolver.resolve_witness(unknown).unwrap(), WitnessStatus::Unresolved);
+        assert_eq!(
+            resolver.resolve_witness(unknown).unwrap(),
+            WitnessStatus::Unresolved
+        );
     }
 
     /// Historical bundles without an embedded tx fall back to the existing chain resolver, and the

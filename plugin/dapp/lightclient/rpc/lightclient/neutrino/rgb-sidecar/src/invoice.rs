@@ -1,4 +1,4 @@
-//! RGB invoice build/parse helpers (rgb-invoicing 0.11.1-rc.11).
+//! RGB invoice build/parse helpers (rgb-invoicing 0.11.2-rc.2).
 //!
 //! The sidecar issues **WitnessVout** (address-based) invoices so an external RGB wallet can
 //! pay them without any out-of-band vout coordination. Blinded-receive invoices are a v1
@@ -8,10 +8,11 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, Result};
 use bitcoin::Network;
+use rgbcore::validation::ResolveWitness;
 use rgbcore::{ChainNet, ContractId, SchemaId, SecretSeal};
+use rgbinvoice::{AddressPayload, Beneficiary, Pay2Vout, RgbInvoiceBuilder, XChainNet};
 use rgbstd::containers::Consignment;
 use rgbstd::invoice::{Amount, RgbInvoice};
-use rgbinvoice::{AddressPayload, Beneficiary, Pay2Vout, RgbInvoiceBuilder, XChainNet};
 
 /// Build an address-based RGB invoice for receiving `amount` (asset min units) of
 /// `contract_id` at `script`.
@@ -30,7 +31,10 @@ pub fn build_address_invoice(
     let chain_net = network_to_chainnet(network);
     let payload = AddressPayload::from_script(script)
         .map_err(|e| anyhow!("script to address payload: {e}"))?;
-    let beneficiary = XChainNet::with(chain_net, Beneficiary::WitnessVout(Pay2Vout::new(payload), None));
+    let beneficiary = XChainNet::with(
+        chain_net,
+        Beneficiary::WitnessVout(Pay2Vout::new(payload), None),
+    );
     let mut builder = RgbInvoiceBuilder::new(beneficiary)
         .set_contract(contract_id)
         .set_schema(schema_id)
@@ -111,23 +115,69 @@ pub fn consignment_to_bytes<const TRANSFER: bool>(c: &Consignment<TRANSFER>) -> 
 }
 
 pub fn consignment_from_bytes(bytes: &[u8]) -> Result<Consignment<true>> {
-    deserialize_consignment::<true>(bytes)
+    deserialize_consignment::<true>(bytes, None)
+}
+
+/// [`consignment_from_bytes`], falling back to the legacy V0 wire format and resolving a bare
+/// V0 witness txid through `resolver` when the file carries one.
+pub fn consignment_from_bytes_with_resolver(
+    bytes: &[u8],
+    resolver: Option<&dyn ResolveWitness>,
+) -> Result<Consignment<true>> {
+    deserialize_consignment::<true>(bytes, resolver)
 }
 
 /// Parse a **genesis** (non-transfer) contract consignment — the form an issuer publishes so
 /// that somebody else can adopt the contract. [`consignment_from_bytes`] only accepts the
 /// transfer form, so adoption needs its own entry point.
 pub fn contract_from_bytes(bytes: &[u8]) -> Result<Consignment<false>> {
-    deserialize_consignment::<false>(bytes)
+    deserialize_consignment::<false>(bytes, None)
 }
 
-fn deserialize_consignment<const TRANSFER: bool>(bytes: &[u8]) -> Result<Consignment<TRANSFER>> {
+/// [`contract_from_bytes`], with the same legacy V0 fallback as
+/// [`consignment_from_bytes_with_resolver`].
+pub fn contract_from_bytes_with_resolver(
+    bytes: &[u8],
+    resolver: Option<&dyn ResolveWitness>,
+) -> Result<Consignment<false>> {
+    deserialize_consignment::<false>(bytes, resolver)
+}
+
+/// Decode a V1 consignment, or convert a legacy V0 one.
+///
+/// V1 is tried first: it rejects the V0 version byte at the codec level, so a V0 stream can only
+/// be recognised by trying the frozen V0 layout. A successful V0 conversion is reported, because
+/// the sender is using a wire format this build only reads: V0 is never written again, and the
+/// schema/type system it embedded are dropped in favour of the locally trusted ones.
+fn deserialize_consignment<const TRANSFER: bool>(
+    bytes: &[u8],
+    resolver: Option<&dyn ResolveWitness>,
+) -> Result<Consignment<TRANSFER>> {
     use amplify::confinement::{Confined, U24};
+    use rgbstd::containers::legacy::ConsignmentV0;
     use strict_encoding::StrictDeserialize;
-    let confined: Confined<Vec<u8>, 0, U24> = Confined::try_from(bytes.to_vec())
-        .map_err(|e| anyhow!("consignment too large: {e}"))?;
-    Consignment::<TRANSFER>::from_strict_serialized::<U24>(confined)
-        .map_err(|e| anyhow!("deserialize consignment: {e}"))
+
+    let confined: Confined<Vec<u8>, 0, U24> =
+        Confined::try_from(bytes.to_vec()).map_err(|e| anyhow!("consignment too large: {e}"))?;
+    match Consignment::<TRANSFER>::from_strict_serialized::<U24>(confined.clone()) {
+        Ok(consignment) => Ok(consignment),
+        Err(v1) => {
+            let v0 = ConsignmentV0::<TRANSFER>::from_strict_serialized::<U24>(confined).map_err(
+                |v0| {
+                    anyhow!(
+                        "deserialize consignment: not V1 ({v1}); not the legacy V0 layout either \
+                         ({v0})"
+                    )
+                },
+            )?;
+            eprintln!(
+                "WARNING: received a legacy V0 RGB consignment (rgb-ops 0.11.1 wire format); \
+                 converted to V1 in memory — V0 is read-only, the sender should upgrade"
+            );
+            v0.into_v1(resolver)
+                .map_err(|e| anyhow!("convert legacy V0 consignment to V1: {e}"))
+        }
+    }
 }
 
 pub fn network_to_chainnet(network: Network) -> ChainNet {
@@ -179,7 +229,10 @@ mod tests {
     fn no_endpoint_means_no_transports() {
         let parsed = parse_invoice(&invoice(None)).unwrap();
         assert!(parsed.transports.is_empty());
-        assert!(parse_invoice(&invoice(Some(""))).unwrap().transports.is_empty());
+        assert!(parse_invoice(&invoice(Some("")))
+            .unwrap()
+            .transports
+            .is_empty());
     }
 
     #[test]
@@ -201,7 +254,10 @@ mod tests {
         let s = invoice(Some("rpcs://gw.example.com/0.2/json-rpc"));
         let recipient = recipient_id(&s).unwrap();
         // The identifier carries the chain-net prefix and the beneficiary payload.
-        assert!(recipient.starts_with("bcrt:"), "unexpected recipient id: {recipient}");
+        assert!(
+            recipient.starts_with("bcrt:"),
+            "unexpected recipient id: {recipient}"
+        );
         // Stable across parses and equal to the invoice's own beneficiary rendering.
         assert_eq!(recipient, recipient_id(&s).unwrap());
         let parsed = parse_invoice(&s).unwrap();
@@ -213,5 +269,36 @@ mod tests {
     #[test]
     fn recipient_id_refuses_garbage() {
         assert!(recipient_id("not-an-invoice").is_err());
+    }
+
+    /// The pre-0.11.2 wire format still crosses the boundary: V1 decoding rejects its version
+    /// byte, so the parser must fall back to the frozen V0 layout and hand back a V1 consignment.
+    #[test]
+    fn a_legacy_v0_consignment_is_converted_to_v1() {
+        use rgbstd::containers::legacy::ConsignmentV0;
+        use rgbstd::containers::ConsignmentVer;
+        use strict_encoding::{StrictDumb, StrictSerialize};
+
+        let v0 = ConsignmentV0::<true>::strict_dumb();
+        let bytes = v0
+            .to_strict_serialized::<{ usize::MAX }>()
+            .unwrap()
+            .release();
+        assert_eq!(bytes[0], 0, "a V0 stream starts with the V0 version byte");
+
+        let v1 = consignment_from_bytes(&bytes).expect("legacy V0 must be accepted and converted");
+        assert!(
+            matches!(v1.version, ConsignmentVer::V1),
+            "conversion must produce V1"
+        );
+    }
+
+    /// And a stream that is neither layout is still rejected, naming both attempts.
+    #[test]
+    fn garbage_is_still_rejected() {
+        let err = consignment_from_bytes(&[0u8; 32]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("not V1"), "must say V1 failed: {msg}");
+        assert!(msg.contains("legacy V0"), "must say V0 failed too: {msg}");
     }
 }

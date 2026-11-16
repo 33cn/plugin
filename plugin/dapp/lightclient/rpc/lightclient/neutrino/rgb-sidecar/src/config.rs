@@ -13,7 +13,7 @@ use serde::Deserialize;
 /// (`wpkh(<pubkey>)`), so the sidecar never holds a private key.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Directory for persisted state (Stock bin files + `ledger.json`).
+    /// Directory for persisted state (the SQLite stock + `ledger.json`).
     pub data_dir: PathBuf,
     /// btcd JSON-RPC endpoint, `host:port` (e.g. `btcd:18443`). TLS is used when
     /// `btc_rpc_cert` is set (btcd serves a self-signed cert, CA:TRUE).

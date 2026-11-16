@@ -7,14 +7,14 @@ edition = "2021"
 bdk_wallet = { version = "=3.1.0", features = ["std"] }
 bdk_electrum = { version = "=0.24.0", features = ["use-rustls"] }
 
-# RGB 0.11.1-rc protocol crates (lib names noted in comments)
-rgb-ops = { version = "=0.11.1-rc.11" }                        # lib: rgbstd
-rgb-consensus = { version = "=0.11.1-rc.11", features = ["stl"] }  # lib: rgbcore
-rgb-invoicing = { version = "=0.11.1-rc.11" }                  # lib: rgbinvoice
-rgb-schemas = { version = "=0.11.1-rc.11" }                    # lib: schemata
-rgb-psbt-utils = { version = "=0.11.1-rc.11" }                 # lib: psrgbt
-rgb-strict-encoding = { version = "=1.0.2", features = ["bitcoin"] }  # lib: strict_encoding
-rgb-strict-types = { version = "=1.0.2", features = ["armor"] }       # lib: strict_types
+# RGB 0.11.2-rc protocol crates (lib names noted in comments)
+rgb-ops = { version = "=0.11.2-rc.2", features = ["sqlite", "legacy"] }  # lib: rgbstd
+rgb-consensus = { version = "=0.11.2-rc.2", features = ["stl"] }  # lib: rgbcore
+rgb-invoicing = { version = "=0.11.2-rc.2" }                  # lib: rgbinvoice
+rgb-schemas = { version = "=0.11.2-rc.2" }                    # lib: schemata
+rgb-psbt-utils = { version = "=0.11.2-rc.2" }                 # lib: psrgbt
+rgb-strict-encoding = { version = "=1.0.6", features = ["bitcoin"] }  # lib: strict_encoding
+rgb-strict-types = { version = "=1.0.6", features = ["armor"] }       # lib: strict_types
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,11 +26,6 @@ amplify = "=4.8.1"
 # sidecar already builds C via ring/rustls, so this is about not adding *more* native build chain
 # for a codec whose ratio, measured on a real consignment, is within 7% of zstd/lz4/xz.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-
-# Direct dependency because the sidecar implements its persistence traits: `Stock::load` takes any
-# `PersistenceProvider<MemStash/MemState/MemIndex>`, which is how the stock's writes get made atomic
-# (see src/store.rs). Same version rgb-ops already resolves, so the lockfile gains only this edge.
-nonasync = "0.1.3"
 
 # gRPC server
 tonic = "0.14"

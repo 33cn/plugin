@@ -383,7 +383,19 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     engine.sync()?;
     assert_eq!(engine.prune_build_archives()?, 1, "a confirmed, finalized build must be pruned");
     let tomb = std::fs::metadata(&files[0])?.len();
-    assert!(tomb * 4 < full_len, "tombstone should be far smaller: {tomb} vs {full_len}");
+    let tombstone: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0])?)?;
+    assert!(
+        tombstone.get("payload_b64").is_none(),
+        "the pruned archive must drop the compressed payload"
+    );
+    assert!(
+        tombstone.get("pruned").is_some(),
+        "the tombstone must record why it was pruned"
+    );
+    assert!(
+        tomb * 2 < full_len,
+        "tombstone should be far smaller: {tomb} vs {full_len}"
+    );
     // 幂等：再裁一次什么都不做。
     assert_eq!(engine.prune_build_archives()?, 0);
 

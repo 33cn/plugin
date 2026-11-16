@@ -1,6 +1,6 @@
 //! Spike 3: RGB consensus layer — drive the split RGB crates DIRECTLY
-//! (rgb-consensus 0.11.1-rc.11 + rgb-ops 0.11.1-rc.11 + rgb-schemas 0.11.1-rc.11 +
-//! rgb-psbt-utils 0.11.1-rc.11), NOT rgb-lib.
+//! (rgb-consensus 0.11.2-rc.2 + rgb-ops 0.11.2-rc.2 + rgb-schemas 0.11.2-rc.2 +
+//! rgb-psbt-utils 0.11.2-rc.2), NOT rgb-lib.
 //!
 //! Verifies (with real compiled code, no wallet state / no private keys in the RGB path):
 //!   (a) stateless consignment validation via `Consignment::validate(resolver, config)`
@@ -15,19 +15,19 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use anyhow::{anyhow, Result};
 use amplify::confinement::U24;
+use anyhow::{anyhow, Result};
 // rgb-ops is published under the lib name `rgbstd`; rgb-consensus as `rgbcore`;
 // rgb-invoicing as `rgbinvoice`; rgb-schemas as `schemata`; rgb-psbt-utils as `psrgbt`.
 use psrgbt::{RgbOutExt, RgbPsbtExt};
-use rgbinvoice::Precision;
 use rgbcore::validation::{ResolveWitness, ValidationConfig, WitnessResolverError, WitnessStatus};
 use rgbcore::vm::WitnessOrd;
-use rgbcore::{ChainNet, Opout, Operation, Txid};
+use rgbcore::{ChainNet, Operation, Opout, Txid};
+use rgbinvoice::Precision;
 use rgbstd::containers::{Consignment, ConsignmentExt};
 use rgbstd::contract::{AllocatedState, ContractBuilder, IssuerWrapper, TransitionBuilder};
 use rgbstd::invoice::Amount;
-use rgbstd::persistence::Stock;
+use rgbstd::persistence::sqlite::SqliteStock;
 use rgbstd::stl::{AssetSpec, ContractTerms, RicardianContract};
 use rgbstd::txout::{BlindSeal, CloseMethod, TxPtr};
 use rgbstd::{Identity, OutputSeal};
@@ -74,8 +74,10 @@ fn main() -> Result<()> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let signer_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x11u8; 32])?;
     let signer_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &signer_secret);
-    let tss_pubkey_hex =
-        bitcoin::hex::DisplayHex::to_hex_string(&signer_pubkey.serialize(), bitcoin::hex::Case::Lower);
+    let tss_pubkey_hex = bitcoin::hex::DisplayHex::to_hex_string(
+        &signer_pubkey.serialize(),
+        bitcoin::hex::Case::Lower,
+    );
     let tss_script = {
         let pk = CompressedPublicKey::from_slice(&signer_pubkey.serialize())?;
         Address::p2wpkh(&pk, Network::Regtest).script_pubkey()
@@ -86,29 +88,24 @@ fn main() -> Result<()> {
     // =====================================================================
     // (c) ISSUE an RGB20 (IFA) fungible asset "USDT" (precision 8) on regtest
     // =====================================================================
-    let schema = InflatableFungibleAsset::schema();
-    let types = InflatableFungibleAsset::types();
-    let scripts = InflatableFungibleAsset::scripts();
+    let rules = InflatableFungibleAsset::schema_rules();
 
     let spec = AssetSpec::new("USDT", "Tether USD", Precision::CentiMicro);
-    let terms = ContractTerms { text: RicardianContract::default(), media: None };
+    let terms = ContractTerms {
+        text: RicardianContract::default(),
+        media: None,
+    };
     let issued_supply: u64 = 1_000_000_000; // 10.0 USDT (8 decimals)
 
     let genesis_outpoint = OutPoint::new(Txid::from_str(GENESIS_TXID)?, 0);
     let genesis_seal = BlindSeal::<Txid>::new_random(genesis_outpoint.txid, genesis_outpoint.vout);
 
-    let contract_builder = ContractBuilder::with(
-        Identity::default(),
-        schema.clone(),
-        types.clone(),
-        scripts.clone(),
-        chain_net,
-    )
-    .add_global_state("spec", spec)?
-    .add_global_state("terms", terms)?
-    .add_global_state("issuedSupply", Amount::from(issued_supply))?
-    .add_global_state("maxSupply", Amount::from(issued_supply))?
-    .add_fungible_state("assetOwner", genesis_seal, Amount::from(issued_supply))?;
+    let contract_builder = ContractBuilder::with(Identity::default(), rules.clone(), chain_net)
+        .add_global_state("spec", spec)?
+        .add_global_state("terms", terms)?
+        .add_global_state("issuedSupply", Amount::from(issued_supply))?
+        .add_global_state("maxSupply", Amount::from(issued_supply))?
+        .add_fungible_state("assetOwner", genesis_seal, Amount::from(issued_supply))?;
 
     let valid_contract = contract_builder
         .issue_contract()
@@ -128,24 +125,27 @@ fn main() -> Result<()> {
     //     (Consignment::validate needs only a resolver + a ValidationConfig;
     //      no wallet, no Stock). This is the `ValidateConsignment` gRPC.
     // =====================================================================
-    let resolver0 = MapResolver { txs: Default::default() };
+    let resolver0 = MapResolver {
+        txs: Default::default(),
+    };
     let config0 = ValidationConfig {
         chain_net,
-        trusted_typesystem: types.clone(),
         ..Default::default()
     };
     let validated_contract = valid_contract
         .clone()
         .into_consignment()
-        .validate(&resolver0, &config0)
+        .validate(&rules, &resolver0, &config0)
         .map_err(|e| anyhow!("genesis validate failed: {e:#?}"))?;
     println!(
         "SPIKE3(a): genesis consignment validated statelessly, status={}",
         validated_contract.validation_status().validity()
     );
 
-    // Import into an in-memory Stock (the sidecar's RGB state; not required for (a))
-    let mut stock = Stock::in_memory();
+    // Import into an in-memory Stock (the sidecar's RGB state; not required for (a)). The schema
+    // definition is installed first: 0.11.2 consignments carry only a schema id.
+    let mut stock = SqliteStock::in_memory()?;
+    stock.import_schema_definition(InflatableFungibleAsset::schema_definition())?;
     stock
         .import_contract(validated_contract.clone(), &resolver0)
         .map_err(|e| anyhow!("{e:?}"))?;
@@ -159,8 +159,10 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow!("{e:?}"))?;
     // input: the genesis OS_ASSET assignment at vout 0
     let input_opout = Opout::new(genesis_opid, OS_ASSET, 0);
-    let builder = builder
-        .add_input(input_opout, AllocatedState::from(Amount::from(issued_supply)))?;
+    let builder = builder.add_input(
+        input_opout,
+        AllocatedState::from(Amount::from(issued_supply)),
+    )?;
     // outputs: recipient gets 2.0 USDT at witness-tx vout 1; change 8.0 USDT at vout 2
     let recipient_seal = BlindSeal::<TxPtr>::new_random_vout(1);
     let change_seal = BlindSeal::<TxPtr>::new_random_vout(2);
@@ -189,9 +191,18 @@ fn main() -> Result<()> {
             witness: Witness::new(),
         }],
         output: vec![
-            TxOut { value: bitcoin::Amount::from_sat(0), script_pubkey: ScriptBuf::new_op_return([]) },
-            TxOut { value: bitcoin::Amount::from_sat(60_000), script_pubkey: tss_script.clone() },
-            TxOut { value: bitcoin::Amount::from_sat(39_000), script_pubkey: tss_script.clone() },
+            TxOut {
+                value: bitcoin::Amount::from_sat(0),
+                script_pubkey: ScriptBuf::new_op_return([]),
+            },
+            TxOut {
+                value: bitcoin::Amount::from_sat(60_000),
+                script_pubkey: tss_script.clone(),
+            },
+            TxOut {
+                value: bitcoin::Amount::from_sat(39_000),
+                script_pubkey: tss_script.clone(),
+            },
         ],
     };
     let mut psbt = Psbt::from_unsigned_tx(tx)?;
@@ -220,7 +231,15 @@ fn main() -> Result<()> {
     let recipient_out = OutputSeal::with(witness_txid, 1);
     let change_out = OutputSeal::with(witness_txid, 2);
     let transfer: Consignment<true> = stock
-        .transfer_from_fascia(contract_id, [recipient_out, change_out], [], [], &fascia)
+        .transfer_from_fascia(
+            contract_id,
+            [recipient_out, change_out],
+            [],
+            [],
+            &fascia,
+            None,
+        )
+        .map(|(consignment, _proofs)| consignment)
         .map_err(|e| anyhow!("{e:?}"))?;
 
     // Serialize round-trip (the consignment is fully self-contained)
@@ -235,15 +254,16 @@ fn main() -> Result<()> {
     // needed — this is the `ValidateConsignment` gRPC for transfers.
     // =====================================================================
     let witness_tx = psbt.unsigned_tx.clone();
-    let resolver1 = MapResolver { txs: BTreeMap::from([(witness_txid, witness_tx)]) };
+    let resolver1 = MapResolver {
+        txs: BTreeMap::from([(witness_txid, witness_tx)]),
+    };
     let config1 = ValidationConfig {
         chain_net,
-        trusted_typesystem: types.clone(),
         ..Default::default()
     };
     let validated_transfer = transfer2
         .clone()
-        .validate(&resolver1, &config1)
+        .validate(&rules, &resolver1, &config1)
         .map_err(|e| anyhow!("transfer validate failed: {e:#?}"))?;
     println!(
         "SPIKE3(a): transfer consignment validated statelessly, status={}",
@@ -283,14 +303,22 @@ fn main() -> Result<()> {
     let signed_tx = psbt_signed.extract_tx()?;
     let signed_txid = signed_tx.compute_txid();
     println!("SPIKE3(g4): signed PSBT extracted, signed txid={signed_txid}");
-    assert_eq!(signed_txid, witness_txid, "segwit signing must NOT change the txid");
-    assert!(!signed_tx.input[0].witness.is_empty(), "input must carry the segwit signature");
+    assert_eq!(
+        signed_txid, witness_txid,
+        "segwit signing must NOT change the txid"
+    );
+    assert!(
+        !signed_tx.input[0].witness.is_empty(),
+        "input must carry the segwit signature"
+    );
 
     // Now validate the SAME transfer consignment against the SIGNED tx as witness.
-    let resolver2 = MapResolver { txs: BTreeMap::from([(signed_txid, signed_tx)]) };
+    let resolver2 = MapResolver {
+        txs: BTreeMap::from([(signed_txid, signed_tx)]),
+    };
     let validated_signed = transfer2
         .clone()
-        .validate(&resolver2, &config1)
+        .validate(&rules, &resolver2, &config1)
         .map_err(|e| anyhow!("signed transfer validate failed: {e:#?}"))?;
     println!(
         "SPIKE3(g4): transfer re-validated with the SIGNED witness tx, status={}",

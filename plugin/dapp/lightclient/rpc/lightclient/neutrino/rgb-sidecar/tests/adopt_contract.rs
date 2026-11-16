@@ -17,7 +17,7 @@ mod common;
 use anyhow::Result;
 use bitcoin::hex::FromHex;
 use common::{
-    data_dir, declarations_file, engine_config, funding_tx, open_engine, pubkey_hex, p2wpkh,
+    data_dir, declarations_file, engine_config, funding_tx, open_engine, p2wpkh, pubkey_hex,
     start_mock_btcd,
 };
 use rgb_sidecar::config::load_contract_declarations;
@@ -42,7 +42,8 @@ fn a_published_genesis_is_adopted_by_a_fresh_engine_without_a_balance() -> Resul
 
     // ---- the issuer: builds a contract and publishes its genesis consignment ----
     let mut issuer = open_engine(&data_dir("adopt-issuer"), &rpc, &tss_pubkey)?;
-    let published = issuer.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis_outpoint)?;
+    let published =
+        issuer.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis_outpoint)?;
     let genesis_bytes = Vec::<u8>::from_hex(&published.genesis_consignment_hex)?;
     // The issuer does hold the genesis UTXO, so its balance is the supply it minted.
     assert_eq!(
@@ -53,16 +54,29 @@ fn a_published_genesis_is_adopted_by_a_fresh_engine_without_a_balance() -> Resul
 
     // ---- a completely fresh sidecar (empty ledger, empty Stock) adopts it ----
     let mut adopter = open_engine(&data_dir("adopt-fresh"), &rpc, &tss_pubkey)?;
-    assert!(adopter.ledger.assets.is_empty(), "adopter must start with no assets");
-    assert!(adopter.list_seals(SYMBOL).is_empty(), "adopter must start with no seals");
+    assert!(
+        adopter.ledger.assets.is_empty(),
+        "adopter must start with no assets"
+    );
+    assert!(
+        adopter.list_seals(SYMBOL).is_empty(),
+        "adopter must start with no seals"
+    );
 
     let adopted = adopter.adopt_contract(&genesis_bytes, SYMBOL, None)?;
 
     // (a) the asset is known, and identical to what the issuer published
     assert_eq!(adopted.asset_id, published.asset_id, "adopted contract id");
     assert_eq!(adopted.symbol, SYMBOL);
-    assert_eq!(adopted.precision, Some(8), "precision read from the contract itself");
-    assert_eq!(adopted.issued_supply, ISSUED, "genesis allocation read from the contract");
+    assert_eq!(
+        adopted.precision,
+        Some(8),
+        "precision read from the contract itself"
+    );
+    assert_eq!(
+        adopted.issued_supply, ISSUED,
+        "genesis allocation read from the contract"
+    );
     assert_eq!(
         adopted.schema, "InflatableFungibleAsset",
         "schema name comes from the contract, not from a hard-coded string"
@@ -93,8 +107,15 @@ fn a_published_genesis_is_adopted_by_a_fresh_engine_without_a_balance() -> Resul
 
     // ---- adoption is idempotent, and one contract maps to exactly one symbol ----
     let again = adopter.adopt_contract(&genesis_bytes, SYMBOL, None)?;
-    assert_eq!(again.asset_id, adopted.asset_id, "re-adopting the same contract is a no-op");
-    assert_eq!(adopter.ledger.assets.len(), 1, "re-adopting must not duplicate the record");
+    assert_eq!(
+        again.asset_id, adopted.asset_id,
+        "re-adopting the same contract is a no-op"
+    );
+    assert_eq!(
+        adopter.ledger.assets.len(),
+        1,
+        "re-adopting must not duplicate the record"
+    );
 
     let same_contract_other_symbol = adopter.adopt_contract(&genesis_bytes, "USDT-COPY", None);
     assert!(
@@ -111,10 +132,16 @@ fn a_published_genesis_is_adopted_by_a_fresh_engine_without_a_balance() -> Resul
     let (other_funding, other_outpoint) = funding_tx(&tss_script, GENESIS_BTC, 2);
     chain.lock().unwrap().add_tx(other_funding);
     let other = issuer.issue_asset_at("FAKEUSDT", "Not Tether", 8, 1, other_outpoint)?;
-    assert_ne!(other.asset_id, adopted.asset_id, "the two issuances must be different contracts");
+    assert_ne!(
+        other.asset_id, adopted.asset_id,
+        "the two issuances must be different contracts"
+    );
     let other_bytes = Vec::<u8>::from_hex(&other.genesis_consignment_hex)?;
     let stolen = adopter.adopt_contract(&other_bytes, SYMBOL, None);
-    assert!(stolen.is_err(), "another contract must not take a symbol already in use");
+    assert!(
+        stolen.is_err(),
+        "another contract must not take a symbol already in use"
+    );
     assert!(
         format!("{:#}", stolen.unwrap_err()).contains("already registered"),
         "the refusal must name the symbol collision"
@@ -183,7 +210,8 @@ fn a_declared_contract_is_adopted_at_startup() -> Result<()> {
 
     // The issuer publishes a contract…
     let mut issuer = open_engine(&data_dir("decl-issuer"), &rpc, &tss_pubkey)?;
-    let published = issuer.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis_outpoint)?;
+    let published =
+        issuer.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis_outpoint)?;
 
     // …and the deployment declares it (the shape `RGB_SIDECAR_CONTRACTS` points at).
     let decl_path = declarations_file(
@@ -208,8 +236,15 @@ fn a_declared_contract_is_adopted_at_startup() -> Result<()> {
         Some(published.asset_id.clone()),
         "a declared contract must be adopted during startup"
     );
-    assert_eq!(adopter.get_balance(SYMBOL), (0, 0), "adoption still grants no balance");
-    assert!(adopter.list_seals(SYMBOL).is_empty(), "adoption still writes no seal");
+    assert_eq!(
+        adopter.get_balance(SYMBOL),
+        (0, 0),
+        "adoption still grants no balance"
+    );
+    assert!(
+        adopter.list_seals(SYMBOL).is_empty(),
+        "adoption still writes no seal"
+    );
     adopter
         .stock
         .transition_builder(ContractId::from_str(&published.asset_id)?, "transfer")
@@ -220,7 +255,11 @@ fn a_declared_contract_is_adopted_at_startup() -> Result<()> {
     // every production restart does).
     let restarted = deploy(&dir)?;
     assert_eq!(restarted.get_balance(SYMBOL), (0, 0));
-    assert_eq!(restarted.ledger.assets.len(), 1, "a restart must not duplicate the asset");
+    assert_eq!(
+        restarted.ledger.assets.len(),
+        1,
+        "a restart must not duplicate the asset"
+    );
 
     Ok(())
 }
@@ -262,12 +301,18 @@ fn a_tampered_declaration_fails_the_start() -> Result<()> {
         Err(e) => e,
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("declared contract USDT"), "must name the declaration: {msg}");
+    assert!(
+        msg.contains("declared contract USDT"),
+        "must name the declaration: {msg}"
+    );
     assert!(
         msg.contains("is not the contract in the consignment"),
         "must say the bytes are not that contract: {msg}"
     );
-    assert!(msg.contains(&other.asset_id) && msg.contains(&mine.asset_id), "must show both ids: {msg}");
+    assert!(
+        msg.contains(&other.asset_id) && msg.contains(&mine.asset_id),
+        "must show both ids: {msg}"
+    );
 
     // (2) the mounted hex file is missing: also a start failure, not an empty asset list.
     let missing = declarations_file(
@@ -324,16 +369,15 @@ fn a_non_default_precision_is_carried_through_adoption() -> Result<()> {
 
     // ---- an outside issuer publishes a genesis consignment at precision 6 ----
     let spec = AssetSpec::with(SYMBOL, "Tether USD", Precision::Micro, None)?;
-    let terms = ContractTerms { text: RicardianContract::default(), media: None };
-    let genesis_seal = BlindSeal::<bitcoin::Txid>::new_random(
-        issuer_outpoint.txid,
-        issuer_outpoint.vout,
-    );
+    let terms = ContractTerms {
+        text: RicardianContract::default(),
+        media: None,
+    };
+    let genesis_seal =
+        BlindSeal::<bitcoin::Txid>::new_random(issuer_outpoint.txid, issuer_outpoint.vout);
     let builder = ContractBuilder::with(
         Identity::default(),
-        InflatableFungibleAsset::schema(),
-        InflatableFungibleAsset::types(),
-        InflatableFungibleAsset::scripts(),
+        InflatableFungibleAsset::schema_rules(),
         rgb_sidecar::invoice::network_to_chainnet(bitcoin::Network::Regtest),
     )
     .add_global_state("spec", spec)?
@@ -353,9 +397,20 @@ fn a_non_default_precision_is_carried_through_adoption() -> Result<()> {
         Some(6),
         "the contract's own precision must be adopted verbatim (6, the real USDT case)"
     );
-    assert_ne!(adopted.precision, Some(8), "precision must not be rounded to the old 1e8 hardcode");
-    assert_ne!(adopted.precision, Some(0), "a declared precision must not collapse to indivisible");
-    assert_ne!(adopted.precision, None, "a contract that DOES declare its precision is not unknown");
+    assert_ne!(
+        adopted.precision,
+        Some(8),
+        "precision must not be rounded to the old 1e8 hardcode"
+    );
+    assert_ne!(
+        adopted.precision,
+        Some(0),
+        "a declared precision must not collapse to indivisible"
+    );
+    assert_ne!(
+        adopted.precision, None,
+        "a contract that DOES declare its precision is not unknown"
+    );
 
     // The same value is what the wire carries (a None would become the unknown sentinel).
     assert_eq!(adopted.precision.map(u32::from), Some(6));

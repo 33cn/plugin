@@ -1,7 +1,7 @@
 //! Sidecar application ledger: persistent bookkeeping of assets, RGB seals and receives.
 //!
-//! The RGB consensus state lives in the rgb-ops `Stock` (persisted as bin files by
-//! `FsBinStore`). This JSON ledger is the *sidecar's own* bookkeeping that the Stock does
+//! The RGB consensus state lives in the rgb-ops `Stock` (persisted in the SQLite store, see
+//! [`crate::store`]). This JSON ledger is the *sidecar's own* bookkeeping that the Stock does
 //! not track: symbol→asset mapping, seal lifecycle, receive_id↔SecretSeal mapping and the
 //! incoming-transfer (receive) records surfaced by the gRPC API.
 //!
