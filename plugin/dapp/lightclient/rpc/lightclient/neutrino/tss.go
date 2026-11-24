@@ -62,7 +62,7 @@ const (
 
 	// refreshResultKey CGGMP refresh 阶段的产物（bucket 同 tssBucketName）。
 	//
-	// ⚠️ 这份记录里的 Paillier 私钥素数（paillierP/paillierQ）与 YSecret 的**敏感度等同 share**：
+	// ⚠️ 这份记录里的 Paillier 私钥素数（paillierP/paillierQ）的**敏感度等同 share**：
 	// 拿到 share + 它就能参与组签名。落盘位置、加密与备份范围必须与 dkg-result **完全一致**
 	// （两者同在一个 bucket、同一个 neutrino.db 文件里，按"整个数据目录"备份即可覆盖；
 	// 只备份 dkg-result 是不完整的，见 CONFIG.md §4.3.1）。
@@ -570,7 +570,7 @@ func (t *tssService) loadRefreshFromDB() error {
 	return nil
 }
 
-// saveRefreshToDB 落盘 refresh 产物（连同它对应的 DKG rid）。⚠️ 含 Paillier 私钥素数 + YSecret，
+// saveRefreshToDB 落盘 refresh 产物（连同它对应的 DKG rid）。⚠️ 含 Paillier 私钥素数，
 // 敏感度等同 share，备份范围必须覆盖（见 refreshResultKey 的说明）。
 //
 // 返回 error 是必须的：调用方只有在**确认这份材料已落盘**之后才允许抹掉 DKG 根 share

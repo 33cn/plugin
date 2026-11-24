@@ -191,17 +191,17 @@ func Test_loadRefreshFromDB_matchesDkgRid(t *testing.T) {
 	require.Nil(t, svc.refreshResult, "rid 不符的记录不能被采用")
 
 	// rid 相符：采用。
-	want := &cggmp.RefreshResult{Share: []byte{0x07}, YSecret: []byte{0x08}}
+	want := &cggmp.RefreshResult{Share: []byte{0x07}, PaillierP: []byte{0x08}}
 	putTssRecord(t, dbClient.neutrinoCfg.Database, refreshResultKey, &refreshRecord{
 		DkgRid: hex.EncodeToString(rid), Result: want,
 	})
 	require.NoError(t, svc.loadRefreshFromDB())
 	require.Equal(t, want.Share, svc.refreshResult.Share)
-	require.Equal(t, want.YSecret, svc.refreshResult.YSecret)
+	require.Equal(t, want.PaillierP, svc.refreshResult.PaillierP)
 }
 
 // Test_saveRefreshToDB_roundTrips Persist 的 refresh 记录必须能读回**同样的**材料，且带上 rid。
-// ⚠️ 这份记录含 Paillier 私钥素数 + YSecret（敏感度等同 share），落盘位置与 dkg-result 同桶同库，
+// ⚠️ 这份记录含 Paillier 私钥素数（敏感度等同 share），落盘位置与 dkg-result 同桶同库，
 // 备份范围必须覆盖两者 —— 本用例同时钉住"两份记录都在 tssBucketName 里"。
 func Test_saveRefreshToDB_roundTrips(t *testing.T) {
 	rid := []byte("rid-for-roundtrip")
@@ -211,7 +211,7 @@ func Test_saveRefreshToDB_roundTrips(t *testing.T) {
 			Share:     []byte{0x11, 0x22},
 			PaillierP: []byte{0x33},
 			PaillierQ: []byte{0x44},
-			YSecret:   []byte{0x55},
+			Ssid:      []byte{0x55},
 		},
 		client: newClientWithDB(t),
 	}
@@ -222,7 +222,7 @@ func Test_saveRefreshToDB_roundTrips(t *testing.T) {
 	require.Equal(t, svc.refreshResult.Share, reloaded.refreshResult.Share)
 	require.Equal(t, svc.refreshResult.PaillierP, reloaded.refreshResult.PaillierP)
 	require.Equal(t, svc.refreshResult.PaillierQ, reloaded.refreshResult.PaillierQ)
-	require.Equal(t, svc.refreshResult.YSecret, reloaded.refreshResult.YSecret)
+	require.Equal(t, svc.refreshResult.Ssid, reloaded.refreshResult.Ssid)
 }
 
 // newClientWithDB 造一个只带数据库的中继客户端（tss 记录读写用）。

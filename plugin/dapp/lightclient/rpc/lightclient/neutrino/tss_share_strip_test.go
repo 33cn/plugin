@@ -121,7 +121,7 @@ func Test_ensureRefreshResult_stripsDKGShareAfterPersistingRefresh(t *testing.T)
 		require.Equal(t, rid, dkgRes.Rid)
 		require.Equal(t, refreshSessionName(rid), sessionID)
 		require.NotEmpty(t, dkgRes.Share, "refresh 必须用 DKG 根 share 参与协议")
-		return &cggmp.RefreshResult{Share: []byte{0x09}, YSecret: []byte{0x0a}}, nil
+		return &cggmp.RefreshResult{Share: []byte{0x09}, PaillierP: []byte{0x0a}}, nil
 	})
 
 	require.NoError(t, svc.ensureRefreshResult())
