@@ -417,3 +417,81 @@ fn a_non_default_precision_is_carried_through_adoption() -> Result<()> {
 
     Ok(())
 }
+
+/// A BFA contract (the shape Utexo's bridged USDT takes) describes itself from its own globals.
+///
+/// A BFA genesis has no `spec` global and no initial fungible allocation: it declares `precision`
+/// as a top-level global and grants only a `mintRight`. Reading it through the IFA path yields
+/// precision `None`, which the bridge treats as "unknown scale" and refuses to serve. This pins
+/// that the **schema id** selects the BFA reader, and that "issued at genesis = 0" survives: a
+/// BFA is mintable, so its circulating supply comes from later mint/burn transitions, not from
+/// genesis.
+#[test]
+fn a_bfa_genesis_is_described_from_its_own_precision_global() -> Result<()> {
+    use rgbstd::contract::{ContractBuilder, IssuerWrapper};
+    use rgbstd::invoice::Precision;
+    use rgbstd::stl::{
+        BridgeLocation, ContractTerms, EvmAddress, EvmContract, Name, RicardianContract,
+        UnicodeTicker,
+    };
+    use rgbstd::txout::BlindSeal;
+    use rgbstd::Identity;
+    use schemata::BridgedFungibleAsset;
+
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, _genesis_outpoint) = funding_tx(&tss_script, GENESIS_BTC, 9);
+    chain.lock().unwrap().add_tx(genesis_funding);
+
+    let (_issuer_addr, issuer_script) = p2wpkh(&[0x44; 32]);
+    let (issuer_funding, issuer_outpoint) = funding_tx(&issuer_script, GENESIS_BTC, 10);
+    chain.lock().unwrap().add_tx(issuer_funding);
+
+    // BFA genesis: descriptive globals plus the right to mint. Deliberately no `assetOwner`
+    // allocation — that is only created by a `mint` transition.
+    let mint_right =
+        BlindSeal::<bitcoin::Txid>::new_random(issuer_outpoint.txid, issuer_outpoint.vout);
+    let bridge = BridgeLocation::Evm(EvmContract {
+        chain_id: 1,
+        address: EvmAddress::from_str("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+            .expect("invalid EVM address"),
+    });
+    let terms = ContractTerms {
+        text: RicardianContract::default(),
+        media: None,
+    };
+    let builder = ContractBuilder::with(
+        Identity::default(),
+        BridgedFungibleAsset::schema_rules(),
+        rgb_sidecar::invoice::network_to_chainnet(bitcoin::Network::Regtest),
+    )
+    .add_global_state("ticker", UnicodeTicker::from("USDT"))?
+    .add_global_state("name", Name::from("Bridged Test USD"))?
+    .add_global_state("precision", Precision::Micro)?
+    .add_global_state("terms", terms)?
+    .add_global_state("bridgeLocation", bridge)?
+    .add_rights("mintRight", mint_right)?;
+    let contract: rgbstd::containers::Contract =
+        builder.issue_contract()?.into_consignment().into_contract();
+    let genesis_bytes = rgb_sidecar::invoice::consignment_to_bytes(&contract)?;
+
+    let mut engine = open_engine(&data_dir("adopt-bfa"), &rpc, &tss_pubkey)?;
+    let adopted = engine.adopt_contract(&genesis_bytes, SYMBOL, None)?;
+
+    assert_eq!(
+        adopted.schema, "BridgedFungibleAsset",
+        "the schema name must distinguish BFA from IFA"
+    );
+    assert_eq!(
+        adopted.precision,
+        Some(6),
+        "BFA's precision comes from its top-level `precision` global, not from `spec`"
+    );
+    assert_eq!(
+        adopted.issued_supply, 0,
+        "BFA genesis mints nothing: supply starts at 0 and is tracked from later mint/burn"
+    );
+
+    Ok(())
+}

@@ -32,7 +32,7 @@ use rgbstd::persistence::sqlite::SqliteStock;
 use rgbstd::stl::{AssetSpec, ContractTerms, RicardianContract};
 use rgbstd::txout::{BlindSeal, CloseMethod, TxPtr};
 use rgbstd::{Identity, OutputSeal};
-use schemata::{BridgedFungibleAsset, InflatableFungibleAsset};
+use schemata::{BridgedFungibleAsset, InflatableFungibleAsset, BFA_SCHEMA_ID, IFA_SCHEMA_ID};
 use strict_types::StrictVal;
 
 use crate::build_store::{key_digest, BuildStore, Pruned};
@@ -2309,8 +2309,8 @@ struct ContractSelfDescription {
     /// The contract's own precision, or `None` when it does not declare one.
     ///
     /// **`None` is not `0`.** `0` is a real precision (an indivisible asset); `None` means the
-    /// contract's schema has no `spec` global, so the contract has said nothing about how its
-    /// amounts are scaled. Collapsing the two (as this code used to, via `unwrap_or(0)`) makes
+    /// contract's schema declares no precision of its own, so the contract has said nothing about
+    /// how its amounts are scaled. Collapsing the two (as this code used to, via `unwrap_or(0)`) makes
     /// "we don't know" indistinguishable from "the issuer told us it is indivisible" — and the
     /// bridge then scales a user's decimal input by a number nobody ever stated.
     precision: Option<u8>,
@@ -2321,20 +2321,44 @@ struct ContractSelfDescription {
 ///
 /// Deliberately *not* taken from the caller: whoever adopts a contract should not be able to
 /// misdescribe it, and the same code path has to serve a contract we issued ourselves and one
-/// somebody else did. Best effort by design — a schema without the standard `spec` global is
+/// somebody else did. Best effort by design — a schema without a precision of its own is
 /// still adoptable, because refusing a contract over a missing descriptive field would be worse
 /// than accepting it. But "accepted" is not "silent": the missing precision comes back as `None`,
 /// [`RgbEngine::adopt_contract`] warns about it, and it is reported over the wire as
 /// [`crate::service::PRECISION_UNKNOWN`] so the bridge can refuse to serve the asset rather than
 /// guess its scale (see `CONFIG.md` §4.4.3).
 fn describe_contract<S: ContractStateRead>(data: &ContractData<S>) -> ContractSelfDescription {
-    let precision = global_by_name(data, "spec").map(|v| {
-        AssetSpec::from_strict_val_unchecked(&v)
-            .precision
-            .decimals()
-    });
+    // Dispatch on the schema id, never on the presence of a field name. The two schemas say the
+    // same thing in different places, and reading a field that merely *looks* right would let an
+    // outside schema be described by whichever name we happened to try.
+    let schema_id = data.schema().schema_id();
+    let precision = if schema_id == IFA_SCHEMA_ID {
+        // InflatableFungibleAsset keeps ticker/name/precision together in the standard `spec`
+        // global (`RGBContract.AssetSpec`); this is the behaviour adoption has always had.
+        global_by_name(data, "spec").map(|v| {
+            AssetSpec::from_strict_val_unchecked(&v)
+                .precision
+                .decimals()
+        })
+    } else if schema_id == BFA_SCHEMA_ID {
+        // BridgedFungibleAsset has no `spec`: `ticker`, `name` and `precision` are top-level
+        // globals of their own, so its precision is read from `precision` directly.
+        global_by_name(data, "precision")
+            .map(|v| Precision::from_strict_val_unchecked(&v).decimals())
+    } else {
+        // Unknown schema, unknown precision. A contract cannot reach here today (validation only
+        // accepts schemas installed at startup — see `schema_rules_for`), and a future schema has
+        // to opt in above rather than be described by a guessed field name.
+        None
+    };
     // The genesis fungible allocation *is* the issued supply for an IFA contract (issue builds
     // exactly one assignment of `issuedSupply`), and it needs no schema-specific field name.
+    //
+    // For a BFA contract this sum is 0 by construction, and that is the correct answer: BFA
+    // genesis grants only a `mintRight`, never an `assetOwner` allocation — tokens exist only
+    // after a `mint` transition. The bridge tracks the circulating supply from its own ledger
+    // (mint/burn), so the "issued at genesis" reading here is intentionally 0 rather than a
+    // claim to know how much will be minted later.
     let issued_supply = data
         .state
         .fungible_all(None)
