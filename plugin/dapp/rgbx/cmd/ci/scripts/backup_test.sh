@@ -636,16 +636,19 @@ function drill_wait_para2_caught_up() {
 }
 
 # 等 para2 自己重新发现全部 peer（DHT 重连是异步的；立刻取样可能少一个，把"身份没丢"误判成失败）。
-# 上限沿用 wait_para_dht_discovery 的写法（30 次 × 1s）。
+# 上限与 wait_para_dht_discovery 一致：本机实测四节点重连要 45s 左右，30s 会在忙的机器上误判。
 function drill_wait_para2_peers() {
     local expected="$1"
-    local retries=30 i count
+    local retries=120 i count
     count=0
     for ((i = 0; i < retries; i++)); do
         count=$(peer_count_from_cli "${PARA2_CLI}")
         if [ "${count}" -ge "${expected}" ] 2>/dev/null; then
-            log_step "para2 dht reconnected: ${count} peer(s) (expected >= ${expected})"
+            log_step "para2 dht reconnected: ${count} peer(s) (expected >= ${expected}) after ${i}s"
             return 0
+        fi
+        if (( i > 0 && i % 15 == 0 )); then
+            log_step "para2 dht reconnect still waiting: ${count} peer(s) after ${i}s"
         fi
         sleep 1
     done
