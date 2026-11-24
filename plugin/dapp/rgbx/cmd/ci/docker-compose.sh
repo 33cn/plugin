@@ -853,15 +853,22 @@ function peer_count_from_cli() {
 
 function wait_para_dht_discovery() {
     log_step "wait para dht discovery"
-    local retries=30
+    # Four nodes restarting together need longer than the old 30s budget: measured convergence on a
+    # loaded machine is ~60s, and CI runners are slower than a developer laptop. A longer ceiling
+    # does not weaken the check (it still fails when discovery never happens), it only stops the
+    # result from depending on how busy the host is.
+    local retries=120
     local i
     for ((i = 0; i < retries; i++)); do
         local count
         count=$(peer_count_from_cli "${PARA1_CLI}")
         # In a 4-para topology, para1 should discover at least the other 3 peers,
         if [ "${count}" -ge 4 ]; then
-            log_step "dht ready: para1=${count}"
+            log_step "dht ready: para1=${count} after ${i}s"
             return 0
+        fi
+        if (( i > 0 && i % 15 == 0 )); then
+            log_step "dht discovery still waiting: para1=${count} peers after ${i}s"
         fi
         sleep 1
     done
