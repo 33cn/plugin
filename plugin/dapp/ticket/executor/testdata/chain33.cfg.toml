@@ -195,6 +195,9 @@ useBalance=false
 #系统中所有的fork,默认用chain33的测试网络的
 #但是我们可以替换
 [fork.system]
+# eth-signed transaction envelope checks; -1 keeps the code default (off) and lets each chain opt in at its own height
+ForkEthSignEnvelope=-1
+ForkEthSignEnvelopeV2=-1
 ForkChainParamV1= 0
 ForkCheckTxDup=0
 ForkBlockHash= 1

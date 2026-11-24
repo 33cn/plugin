@@ -1,4 +1,7 @@
 [fork.system]
+# eth-signed transaction envelope checks; -1 keeps the code default (off) and lets each chain opt in at its own height
+ForkEthSignEnvelope=-1
+ForkEthSignEnvelopeV2=-1
 ForkChainParamV1=110000
 ForkChainParamV2=1692674
 ForkCheckTxDup=75260
