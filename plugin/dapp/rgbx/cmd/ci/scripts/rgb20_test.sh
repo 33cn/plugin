@@ -31,9 +31,22 @@ function query_rgb20_balance_units() {
 # executor's Query_<funcName> methods, so no CLI subcommand is needed for observation helpers.
 function rgbx_query() {
     local func_name="$1" payload="$2"
-    curl -s -X POST "http://127.0.0.1:8801" \
-        -H 'Content-Type: application/json' \
-        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.Query\",\"params\":[{\"execer\":\"rgbx\",\"funcName\":\"${func_name}\",\"payload\":${payload}}]}"
+    # An empty body means the RPC never answered (node still starting, port not listening yet), not
+    # that the query failed: assertions that read `.error` would then see nothing and report the
+    # check as failed for the wrong reason. Retry until the node actually answers, then hand back
+    # whatever it said.
+    local out="" i
+    for ((i = 0; i < 30; i++)); do
+        out=$(curl -s -m 5 -X POST "http://127.0.0.1:8801" \
+            -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.Query\",\"params\":[{\"execer\":\"rgbx\",\"funcName\":\"${func_name}\",\"payload\":${payload}}]}")
+        if [ -n "${out}" ]; then
+            printf '%s' "${out}"
+            return 0
+        fi
+        sleep 1
+    done
+    return 0
 }
 
 # normalize_tx_hash：去掉 0x 前缀并转小写。CLI/日志用带 0x 的哈希，节点日志与查询载荷用裸
