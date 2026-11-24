@@ -219,6 +219,61 @@ func TestPollTransport_GatewayHTTPErrorPropagates(t *testing.T) {
 	require.Empty(t, acks)
 }
 
+func TestPollTransport_SettledReceiveWithoutConsignmentIsStillFetched(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+
+	// Simulate the transfer poller winning the race: it sees the sidecar's settled transfer and
+	// settles the local receive before this poller has fetched the consignment bytes.
+	require.NoError(t, adapter.receives.Settle(rec.ReceiveID, strings111, 1, strings111+":1"))
+	stored, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, ReceiveStatusSettled, stored.Status)
+	require.Empty(t, stored.Consignment, "the race leaves the record settled with no bytes")
+
+	// The sidecar answers a repeated provide for an already-settled receive with the settled record.
+	mock.OnProvide = func(_ context.Context, req *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		return &pb.TransferState{
+			ReceiveId: req.ReceiveIdHint, Status: "settled", Amount: rec.Amount,
+			AssetId: mockSidecarAssetID, Txid: strings111, Vout: 1,
+		}, nil
+	}
+	gw := &fakeTransportGateway{consignment: []byte("consignment-bytes")}
+
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks := gw.counts()
+	require.Equal(t, 1, gets,
+		"a settled receive that still lacks the consignment must remain in the transport poll")
+	require.Equal(t, []bool{true}, acks)
+	stored, err = adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, []byte("consignment-bytes"), stored.Consignment)
+	require.Equal(t, "true", stored.GatewayAck)
+	require.Equal(t, ReceiveStatusSettled, stored.Status, "fetching the bytes must not undo the settlement")
+
+	// Once the bytes are stored, the poller leaves the record alone.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks = gw.counts()
+	require.Equal(t, 1, gets)
+	require.Equal(t, []bool{true}, acks)
+}
+
+func TestPollTransport_FinalReceiveIsNotFetched(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+	require.NoError(t, adapter.receives.UpdateStatus(rec.ReceiveID, ReceiveStatusMinted))
+
+	gw := &fakeTransportGateway{consignment: []byte("consignment-bytes")}
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks := gw.counts()
+	require.Equal(t, 0, gets, "a final receive cannot be advanced by a consignment")
+	require.Empty(t, acks)
+}
+
 func TestNextGatewayBackoff(t *testing.T) {
 	require.Equal(t, 2*defaultGatewayPollInterval, nextGatewayBackoff(defaultGatewayPollInterval))
 	require.Equal(t, gatewayMaxBackoff, nextGatewayBackoff(gatewayMaxBackoff))

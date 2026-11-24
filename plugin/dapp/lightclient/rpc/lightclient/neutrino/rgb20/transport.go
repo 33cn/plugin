@@ -77,16 +77,39 @@ func nextGatewayBackoff(current time.Duration) time.Duration {
 	return next
 }
 
-// pollTransportGatewayOnce advances every created receive that has a recipient_id and has not
-// been ACKed yet. It stops the round on the first gateway error so the caller can back off.
+// pollTransportGatewayOnce advances every receive that still needs its consignment fetched from
+// the gateway. It stops the round on the first gateway error so the caller can back off.
+//
+// The delivery state machine must not be gated on the settlement state machine. The sidecar can
+// report a transfer as settled before this node has fetched the consignment: the transfer poll
+// (pollTransfers) settles the receive from the sidecar's settled list, while the bytes only arrive
+// here, and the two pollers run on independent timers. When the transfer poller wins that race the
+// record is already `settled` with no consignment stored, and `submitDeposit` would retry
+// "consignment not provided" forever. `settled` records that still lack the bytes therefore stay in
+// scope here; the sidecar handles a repeated provide for an already-settled receive idempotently
+// (engine.rs provide_consignment returns the existing settled record when it corresponds).
 func (a *Adapter) pollTransportGatewayOnce(ctx context.Context, gw transportGateway) error {
-	recs, err := a.receives.ListByStatus(ReceiveStatusCreated)
+	recs, err := a.receives.ListByStatus("")
 	if err != nil {
-		return fmt.Errorf("list created receives: %w", err)
+		return fmt.Errorf("list receives: %w", err)
 	}
 	for _, rec := range recs {
 		if rec.RecipientID == "" || rec.GatewayAck != "" {
 			// Legacy receive (no sidecar recipient_id) or already ACKed: nothing to poll.
+			continue
+		}
+		switch rec.Status {
+		case ReceiveStatusCreated:
+			// Waiting for the sidecar to settle; fetch so the bytes are stored before it does.
+		case ReceiveStatusSettled:
+			// The transfer poller may have settled the receive before this poller fetched the
+			// consignment (see the doc comment). Keep polling until the bytes are stored; once
+			// they are, there is nothing left to fetch.
+			if len(rec.Consignment) > 0 {
+				continue
+			}
+		default:
+			// minted/failed/timeout/rejected: the receive is final, a consignment cannot advance it.
 			continue
 		}
 		if err := a.pollTransportReceive(ctx, gw, rec); err != nil {
