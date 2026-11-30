@@ -96,4 +96,7 @@ const (
 	ForkTradePriceX = "ForkTradePrice"
 	// ForkTradeStatusGateX only orders in live status can be filled
 	ForkTradeStatusGateX = "ForkTradeStatusGate"
+	// ForkTradeFixOverflowX fix bug: frozen amount int64 overflow in tradeSell/tradeBuyLimit/tradeBuy/tradeSellMarket,
+	// and checkPrice/notSameAsset wrongly called with PriceExec instead of PriceSymbol
+	ForkTradeFixOverflowX = "ForkTradeFixOverflow"
 )

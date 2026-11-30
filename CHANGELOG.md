@@ -1,5 +1,12 @@
 changelog
 
+## [1.77.3](https://github.com/33cn/plugin/compare/v1.77.2...v1.77.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **trade:** reject order amount overflow and validate price symbol ([40c8c8a](https://github.com/33cn/plugin/commit/40c8c8a0dc43d342a59d1b47b321d4d0614f1013))
+
 ## [1.77.2](https://github.com/33cn/plugin/compare/v1.77.1...v1.77.2) (2026-11-27)
 
 
