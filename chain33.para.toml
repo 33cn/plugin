@@ -344,6 +344,8 @@ ForkEthAddressFormat=0
 ForkTxChainIDStrict=-1
 # 创世动作(Genesis)执行高度限制：启用后框架统一拒绝 height != 0 的 Exec_Genesis，防止执行器漏写 height 校验被创世重入；-1 表示关闭
 ForkGenesisOnlyAtHeightZero=0
+# eth签名交易的chain33信封校验启用高度；-1 表示关闭
+ForkEthSignEnvelope=-1
 
 [fork.sub.none]
 ForkUseTimeDelay=0
@@ -367,6 +369,7 @@ ForkMinerExecerCheck=0
 Enable=0
 ForkRetrive=0
 ForkRetriveAsset=0
+ForkRetrivePerformRelay=0
 
 [fork.sub.hashlock]
 Enable=0
@@ -386,6 +389,7 @@ ForkTokenPrice=0
 ForkTokenSymbolWithNumber=0
 ForkTokenCheck= 0
 ForkTokenEvm=0
+ForkTokenFinishCheck=0
 
 [fork.sub.trade]
 Enable=0
@@ -394,6 +398,8 @@ ForkTradeAsset= 0
 ForkTradeID = 0
 ForkTradeFixAssetDB = 0
 ForkTradePrice = 0
+ForkTradeStatusGate = -1
+ForkTradeFixOverflow = 0
 
 [fork.sub.paracross]
 Enable=0
@@ -435,6 +441,11 @@ ForkEVMFixOverflow=0
 # SELFDESTRUCT pays from the executing account: DELEGATECALL/CALLCODE no longer
 # spend the borrowed code contract balance
 ForkEVMSuicidePayer=0
+# Revertible value transfers; -1 keeps the fix off (resolved to MaxHeight)
+ForkEVMTransferRevert=-1
+# Ethereum EVM compatibility set (opcodes/gas/CREATE); -1 keeps it off
+ForkEVMCompat=-1
+
 [fork.sub.blackwhite]
 Enable=0
 ForkBlackWhiteV2=0
@@ -508,6 +519,7 @@ Enable=0
 Enable=0
 ForkTerminatePart=0
 ForkUnfreezeIDX= 0
+ForkUnfreezeDecayBound=0
 
 [fork.sub.autonomy]
 Enable=0
@@ -524,11 +536,13 @@ Enable=0
 Enable=0
 ForkIssuanceTableUpdate=0
 ForkIssuancePrecision=0
+ForkIssuanceRepayOwner=0
 
 [fork.sub.collateralize]
 Enable=0
 ForkCollateralizeTableUpdate=0
 ForkCollateralizePrecision=0
+ForkCollateralizeRepayOwner=0
 
 #对已有的平行链如果不是从0开始同步数据，需要设置这个kvmvccmavl的对应平行链高度的fork，如果从0开始同步，statehash会跟以前mavl的不同
 [fork.sub.store-kvmvccmavl]

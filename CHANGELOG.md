@@ -1,5 +1,79 @@
 changelog
 
+## [1.77.3](https://github.com/33cn/plugin/compare/v1.77.2...v1.77.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **trade:** reject order amount overflow and validate price symbol ([40c8c8a](https://github.com/33cn/plugin/commit/40c8c8a0dc43d342a59d1b47b321d4d0614f1013))
+
+## [1.77.2](https://github.com/33cn/plugin/compare/v1.77.1...v1.77.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* **retrieve:** clear retrieve relation after perform to prevent replay in ForkRetriveAsset branch ([4201663](https://github.com/33cn/plugin/commit/4201663fdcb31dafd1db398c246ef5231ed7010d))
+
+## [1.77.1](https://github.com/33cn/plugin/compare/v1.77.0...v1.77.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* **token:** check global symbol uniqueness in finishCreate to prevent duplicate mint ([7bb9a58](https://github.com/33cn/plugin/commit/7bb9a58f7d5117867c67d40a229b5cc78c85516f))
+
+# [1.77.0](https://github.com/33cn/plugin/compare/v1.76.7...v1.77.0) (2026-11-23)
+
+
+### Bug Fixes
+
+* **ci:** assert the coins delta after the evm2 ticket withdraw ([c09b871](https://github.com/33cn/plugin/commit/c09b871f91b81b8b7b67eebe1516f23f29696394))
+* **ci:** widen the evm2 withdraw balance check boundary ([1cb3010](https://github.com/33cn/plugin/commit/1cb3010833f4c64e37acda5cdd1e6abf85180f76))
+* **dpos:** return instead of dereferencing a missing genesis document ([963de63](https://github.com/33cn/plugin/commit/963de63ffa87abc5dbc8d0197358c3bd842cb030))
+* **evm:** align pre-fork contract nonces and the top-level create path ([18ecfb0](https://github.com/33cn/plugin/commit/18ecfb0b7ad0e308c4634348c06d59a771a31c5c))
+* **evm:** derive internal CREATE addresses from caller nonce behind a fork ([f9e3ed5](https://github.com/33cn/plugin/commit/f9e3ed58909a1079acbe9c9ddd7eff14c05e6a89))
+
+
+### Features
+
+* **evm:** add PUSH0 and BASEFEE behind ForkEVMCompat ([c8f829d](https://github.com/33cn/plugin/commit/c8f829d8e6fe88c15d1c2d6ecf676e88c855ea5d))
+
+## [1.76.7](https://github.com/33cn/plugin/compare/v1.76.6...v1.76.7) (2026-11-20)
+
+
+### Bug Fixes
+
+* **unfreeze:** bound the decay loop so a crafted StartTime cannot halt the chain ([5b204e1](https://github.com/33cn/plugin/commit/5b204e1de8cab386112d2a02296baff0a6c66017))
+* **unfreeze:** match the legacy float round-trip when no period elapsed ([2e31c21](https://github.com/33cn/plugin/commit/2e31c21e8a5a9c3bf43b493e1ae24f788ea060ad))
+* **unfreeze:** replace the loop cap with ForkUnfreezeDecayBound ([d7a0534](https://github.com/33cn/plugin/commit/d7a0534a49cfd52366f07648f59ab746ea8f450b))
+
+## [1.76.6](https://github.com/33cn/plugin/compare/v1.76.5...v1.76.6) (2026-11-19)
+
+
+### Bug Fixes
+
+* **collateralize,issuance:** keep repay record index with record owner ([d9eda59](https://github.com/33cn/plugin/commit/d9eda593a420e0c367d1ee21c321092b08f19162))
+* **collateralize,issuance:** return repaid collateral to borrow record owner ([98b41c8](https://github.com/33cn/plugin/commit/98b41c8e0db168d7436b4fc094ca0adc0c5a1256))
+
+## [1.76.5](https://github.com/33cn/plugin/compare/v1.76.4...v1.76.5) (2026-11-17)
+
+
+### Bug Fixes
+
+* **hashlock:** reject a lock with an empty hash ([f42456f](https://github.com/33cn/plugin/commit/f42456f62c72408751694b735b8dd8e3e29aee96))
+* **trade:** keep the real status of a scheduled sell order ([194f552](https://github.com/33cn/plugin/commit/194f552619894aa14ffb57c51205fe3bdf1e2501))
+* **trade:** limit the status gate to the buy side ([ea87554](https://github.com/33cn/plugin/commit/ea87554ae65b9c4da9478a84acae0b31d79ea643))
+* **trade:** only a live order can be filled ([cdafc87](https://github.com/33cn/plugin/commit/cdafc87b95a74e73adefbd5e30ad4f586dcff729))
+* **trade:** refuse fills of scheduled sell orders created before the fork ([995f738](https://github.com/33cn/plugin/commit/995f738ae7594856946ad129a1d53efa03c79850))
+
+## [1.76.4](https://github.com/33cn/plugin/compare/v1.76.3...v1.76.4) (2026-11-04)
+
+
+### Bug Fixes
+
+* **config:** register ForkEthSignEnvelope in the shipped fork configs ([125ab23](https://github.com/33cn/plugin/commit/125ab2379f6121b77a58d226f1a652e24487713d))
+* **evm:** make reverted value transfers revertible ([8379439](https://github.com/33cn/plugin/commit/83794393d0faec7cbd845ba299e2c8bab100f18d))
+* **evm:** undo reverted value transfers through StateDB.RevertSet ([545f258](https://github.com/33cn/plugin/commit/545f258e43188c879c5c762dda2af3b802a6e31b)), closes [33cn/chain33#1412](https://github.com/33cn/chain33/issues/1412)
+
 ## [1.76.3](https://github.com/33cn/plugin/compare/v1.76.2...v1.76.3) (2026-10-19)
 
 
