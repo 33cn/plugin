@@ -369,6 +369,7 @@ ForkMinerExecerCheck=0
 Enable=0
 ForkRetrive=0
 ForkRetriveAsset=0
+ForkRetrivePerformRelay=0
 
 [fork.sub.hashlock]
 Enable=0
@@ -388,6 +389,7 @@ ForkTokenPrice=0
 ForkTokenSymbolWithNumber=0
 ForkTokenCheck= 0
 ForkTokenEvm=0
+ForkTokenFinishCheck=0
 
 [fork.sub.trade]
 Enable=0
@@ -440,6 +442,8 @@ ForkEVMFixOverflow=0
 ForkEVMSuicidePayer=0
 # Revertible value transfers; -1 keeps the fix off (resolved to MaxHeight)
 ForkEVMTransferRevert=-1
+# Ethereum EVM compatibility set (opcodes/gas/CREATE); -1 keeps it off
+ForkEVMCompat=-1
 
 [fork.sub.blackwhite]
 Enable=0
@@ -515,6 +519,7 @@ Enable=0
 Enable=0
 ForkTerminatePart=0
 ForkUnfreezeIDX= 0
+ForkUnfreezeDecayBound=0
 
 [fork.sub.autonomy]
 Enable=0
