@@ -1,5 +1,12 @@
 changelog
 
+## [1.77.4](https://github.com/33cn/plugin/compare/v1.77.3...v1.77.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **lottery:** reject buy amount overflow ([efa2986](https://github.com/33cn/plugin/commit/efa29869425741932abb7603d861f90fe7d34995))
+
 ## [1.77.3](https://github.com/33cn/plugin/compare/v1.77.2...v1.77.3) (2026-11-30)
 
 
