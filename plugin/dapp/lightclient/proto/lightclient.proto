@@ -109,6 +109,10 @@ message tssSignNotify {
     // BTC 提现加价替换：授权本次替换的链上加价请求（BumpWithdrawFee）txHash。签名节点必须
     // 自己去链上读这条请求的费率，不能相信通知里的声称值。
     bytes           bumpRequestTxHash = 10;
+    // 本轮签名尝试的轮次标识（协调者生成，同一轮的所有签名节点必须使用同一个值）。
+    // CGGMP 会话名会带上它，使同一笔内容的重试落在不同会话名下，上一轮残留的 P2P 消息
+    // 不会被灌进新一轮。
+    uint64          sessionNonce      = 11;
 }
 
 message reqGetBtcHeader {

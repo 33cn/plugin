@@ -7,6 +7,8 @@ import (
 
 	"github.com/33cn/chain33/system/crypto/tss"
 	"github.com/33cn/chain33/system/crypto/tss/cggmp"
+	"github.com/33cn/chain33/types"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/stretchr/testify/require"
@@ -150,7 +152,7 @@ func Test_signMsg_requiresBothResults(t *testing.T) {
 // Test_signPsbtInternal_requiresSigners 签名节点必须用协调者下发的名单；空名单不许"自己凑一个"。
 func Test_signPsbtInternal_requiresSigners(t *testing.T) {
 	svc := &tssService{cfg: tssConfig{Threshold: 3}}
-	_, err := svc.signPsbtInternal([]byte{0x01, 0x02}, nil)
+	_, err := svc.signPsbtInternal([]byte{0x01, 0x02}, nil, 1)
 	require.ErrorContains(t, err, "no signers")
 }
 
@@ -310,4 +312,13 @@ func Test_signMsg_refreshMaterialNotReusedAcrossKeys(t *testing.T) {
 func Test_refreshSessionName_emptyRid(t *testing.T) {
 	require.Equal(t, refreshSessionName(nil), refreshSessionName([]byte{}))
 	require.Equal(t, refreshSessionPrefix, refreshSessionName(nil))
+}
+
+// Test_tssSignNotify_sessionNonceRoundTrips 轮次标识必须真的走签名通知的线格式：
+// 协调者与签名节点靠它算出同一个会话名（见 signSessionName）。
+func Test_tssSignNotify_sessionNonceRoundTrips(t *testing.T) {
+	in := &ltypes.TssSignNotify{TxType: "rgb20-withdraw", SessionNonce: 0x0123456789abcdef}
+	out := &ltypes.TssSignNotify{}
+	require.NoError(t, types.Decode(types.Encode(in), out))
+	require.Equal(t, in.SessionNonce, out.SessionNonce)
 }

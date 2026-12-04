@@ -872,6 +872,7 @@ func (t *tssService) processSignBtcTx(tx *wire.MsgTx, txType string, inputAmount
 		Payload:      payload,
 		BtcTxData:    buf.Bytes(),
 		Signers:      signers,
+		SessionNonce: nextSignSessionNonce(),
 	}
 	if opts != nil {
 		notify.PrevBtcTxData = opts.prevBtcTxData
@@ -881,7 +882,32 @@ func (t *tssService) processSignBtcTx(tx *wire.MsgTx, txType string, inputAmount
 	// Publish notification to all TSS nodes
 	t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	log.Debug("signMsg published notification", "txType", txType, "payload", hex.EncodeToString(payload), "signers", signers)
-	return t.signBtcTx(tx, inputAmounts, signers)
+	return t.signBtcTx(tx, inputAmounts, signers, notify.SessionNonce)
+}
+
+// signSessionNonceSeed 是签名轮次标识的进程内种子。会话名带上轮次标识后，同一笔内容的
+// 重试落在不同会话名下，上一轮残留的 P2P 消息不会被灌进新一轮。
+var signSessionNonceSeed = uint64(time.Now().UnixNano())
+
+// nextSignSessionNonce 返回一个本进程内唯一的轮次标识（发起方生成，随通知下发给所有签名节点）。
+func nextSignSessionNonce() uint64 {
+	return atomic.AddUint64(&signSessionNonceSeed, 1)
+}
+
+// signSessionName 由"被签内容派生的基名"与"轮次标识"拼出 CGGMP 会话名。
+// 同一轮的所有节点必须同名：发起方把 nonce 放进签名通知，各节点据此拼出同一个名字；
+// 重试会换一个 nonce，因此不会与上一轮的会话名（及其残留消息缓冲）撞名。
+func signSessionName(base string, nonce uint64) string {
+	return fmt.Sprintf("%s-%016x", base, nonce)
+}
+
+// validateSignSessionNonce 拒绝没有轮次标识的签名通知：会话名必须每轮不同，
+// 缺失说明通知来自旧版本或被构造过，宁可不签。
+func validateSignSessionNonce(nonce uint64) error {
+	if nonce == 0 {
+		return fmt.Errorf("sign notification carries no session nonce: refusing to start a signing round")
+	}
+	return nil
 }
 
 // signMsg 跑一轮 CGGMP 阈值签名（4 轮）。
@@ -916,7 +942,7 @@ func (t *tssService) signMsg(msg []byte, sessionName string, signers []string) *
 	return result
 }
 
-func (t *tssService) signBtcTx(tx *wire.MsgTx, inputAmounts []int64, signers []string) error {
+func (t *tssService) signBtcTx(tx *wire.MsgTx, inputAmounts []int64, signers []string, sessionNonce uint64) error {
 	if len(tx.TxIn) != len(inputAmounts) {
 		return fmt.Errorf("input count mismatch: tx=%d inputAmounts=%d", len(tx.TxIn), len(inputAmounts))
 	}
@@ -942,7 +968,7 @@ func (t *tssService) signBtcTx(tx *wire.MsgTx, inputAmounts []int64, signers []s
 		sigTask := &signTask{
 			idx:         idx,
 			sigHash:     sigHash,
-			sessionName: fmt.Sprintf("btctx-%s-%d", txHash, idx),
+			sessionName: signSessionName(fmt.Sprintf("btctx-%s-%d", txHash, idx), sessionNonce),
 			signers:     signers,
 			result:      make(chan *signResult, 1),
 		}
@@ -1016,18 +1042,21 @@ func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
 		return nil, fmt.Errorf("marshal withdraw sign payload: %w", err)
 	}
 	signers := t.waitForSufficientSigners()
+	// 每轮签名换一个轮次标识：重试同一笔时不会与上一轮的会话名相撞（见 signSessionName）。
+	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		t.setSignRoundSigners(req.Chain33TxHash, signers)
 		notify := &ltypes.TssSignNotify{
-			TxType:      transactionTypeRgb20Withdraw,
-			Payload:     payload,
-			Psbt:        req.Psbt,
-			Consignment: req.Consignment,
-			Signers:     signers,
+			TxType:       transactionTypeRgb20Withdraw,
+			Payload:      payload,
+			Psbt:         req.Psbt,
+			Consignment:  req.Consignment,
+			Signers:      signers,
+			SessionNonce: sessionNonce,
 		}
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
-	signed, err := t.signPsbtWithSigners(p, signers, func(sigHash []byte, sessionName string) *signResult {
+	signed, err := t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
 		return t.signMsg(sigHash, sessionName, signers)
 	})
 	if err != nil {
@@ -1053,16 +1082,18 @@ func (t *tssService) signPsbtTestOnly(psbtBytes []byte) ([]byte, error) {
 		return nil, fmt.Errorf("decode psbt: %w", err)
 	}
 	signers := t.waitForSufficientSigners()
+	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		notify := &ltypes.TssSignNotify{
-			TxType:  transactionTypeTestSign,
-			Psbt:    psbtBytes,
-			Signers: signers,
+			TxType:       transactionTypeTestSign,
+			Psbt:         psbtBytes,
+			Signers:      signers,
+			SessionNonce: sessionNonce,
 		}
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
 	log.Warn("signPsbtTestOnly signing psbt WITHOUT any withdrawal validation (test-only)", "psbtLen", len(psbtBytes))
-	return t.signPsbtWithSigners(p, signers, func(sigHash []byte, sessionName string) *signResult {
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
 		return t.signMsg(sigHash, sessionName, signers)
 	})
 }
@@ -1106,16 +1137,18 @@ func (t *tssService) signSweepPsbt(psbtBytes []byte) ([]byte, error) {
 		return nil, fmt.Errorf("validate btc sweep before signing: %w", err)
 	}
 	signers := t.waitForSufficientSigners()
+	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		notify := &ltypes.TssSignNotify{
-			TxType:  transactionTypeBtcSweep,
-			Psbt:    psbtBytes,
-			Signers: signers,
+			TxType:       transactionTypeBtcSweep,
+			Psbt:         psbtBytes,
+			Signers:      signers,
+			SessionNonce: sessionNonce,
 		}
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
 	log.Info("signSweepPsbt signing sweep psbt", "psbtLen", len(psbtBytes), "signers", len(signers))
-	return t.signPsbtWithSigners(p, signers, func(sigHash []byte, sessionName string) *signResult {
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
 		return t.signMsg(sigHash, sessionName, signers)
 	})
 }
@@ -1141,7 +1174,10 @@ func (t *tssService) handleBtcSweepSign(notify *ltypes.TssSignNotify) error {
 	}); err != nil {
 		return fmt.Errorf("validate btc sweep: %w", err)
 	}
-	if _, err := t.signPsbtInternal(notify.Psbt, notify.Signers); err != nil {
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		return err
+	}
+	if _, err := t.signPsbtInternal(notify.Psbt, notify.Signers, notify.SessionNonce); err != nil {
 		return fmt.Errorf("sign btc sweep psbt: %w", err)
 	}
 	log.Info("handleBtcSweepSign signed sweep psbt", "psbtLen", len(notify.Psbt))
@@ -1262,7 +1298,7 @@ func (t *tssService) publishSignRejection(payloadBytes []byte, err error) {
 // len(peers) == threshold 且各参与节点名单完全一致，而"本地重算"在连通性视图不完全一致时
 // 会算出不同的子集（组签名里每个节点只把消息发给自己名单上的人 ⇒ 名单不一致直接整轮失败）。
 // 协调者给出的名单由 handleSignNotify 统一校验过（恰好 threshold 个 + Birkhoff 条件）。
-func (t *tssService) signPsbtInternal(psbtBytes []byte, signers []string) ([]byte, error) {
+func (t *tssService) signPsbtInternal(psbtBytes []byte, signers []string, sessionNonce uint64) ([]byte, error) {
 	if len(signers) == 0 {
 		return nil, fmt.Errorf("no signers for this round")
 	}
@@ -1270,14 +1306,14 @@ func (t *tssService) signPsbtInternal(psbtBytes []byte, signers []string) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("decode psbt: %w", err)
 	}
-	return t.signPsbtWithSigners(p, signers, func(sigHash []byte, sessionName string) *signResult {
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
 		return t.signMsg(sigHash, sessionName, signers)
 	})
 }
 
 // signPsbtWithSigners 对 PSBT 逐输入签名并写 partial_sigs（signFn 可注入，便于单测）。
 // 侧车 BuildWithdrawal 产出的 PSBT 已固定输入/输出与 RGB 承诺锚点，TSS 只签 witness（Spike 2 §5 结论）。
-func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, signFn psbtSignFunc) ([]byte, error) {
+func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessionNonce uint64, signFn psbtSignFunc) ([]byte, error) {
 	if p == nil || p.UnsignedTx == nil {
 		return nil, fmt.Errorf("psbt invalid: missing unsigned tx")
 	}
@@ -1326,17 +1362,11 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, signF
 			return nil, fmt.Errorf("calc sig hash for input %d: %w", i, err)
 		}
 		sigHashes[i] = sigHash
-		// 会话名由被签内容派生（不是随机的）：**各参与节点必须算出同一个名**，否则收不到彼此的
-		// 消息（见 cggmp README 的 ssid 说明）。
-		//
-		// 代价是重试同一笔时会复用同一个会话名，于是上一轮迟到/残留的消息可能被 chain33 的会话
-		// 注册表（未注册会话的消息按会话名缓存、注册时回灌，上限 32 条）灌进重试轮 ⇒ 该轮以
-		// register session failed / state Init -> Failed 结束。这是**快速失败**：chain33 侧
-		// 注册失败/会话注销时会把该会话连同缓存消息一起丢掉（cggmp/session.go 的
-		// registerSession/removeSession），所以既不会卡住这个名字、也不会把残留带进下一轮，
-		// 下一轮从干净状态重来（E2E 实测出现过一次，下一轮自愈）。要彻底消除"当轮混入残留"，
-		// 只能把轮次标识随通知下发、让会话名每轮变化，见 CONFIG.md §4.3.3。
-		sessions[i] = fmt.Sprintf("psbt-%s-%d", txHash, i)
+		// 会话名由被签内容与轮次标识共同派生（不是纯随机的）：**各参与节点必须算出同一个名**，
+		// 否则收不到彼此的消息（见 cggmp README 的 ssid 说明）。轮次标识由协调者随签名通知下发，
+		// 因此同一轮各节点同名、而同一笔内容的重试会换一个新名 —— 上一轮迟到/残留的消息按旧名
+		// 缓存，不会在注册新会话时被灌进新一轮（见 chain33 cggmp/session.go 的会话注册表）。
+		sessions[i] = signSessionName(fmt.Sprintf("psbt-%s-%d", txHash, i), sessionNonce)
 	}
 	for i := range p.Inputs {
 		result := signFn(sigHashes[i], sessions[i])
@@ -1934,15 +1964,19 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 		}
 	}
 
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		log.Error("handleSignNotify", "type", notify.TxType, "err", err)
+		return
+	}
 	if notify.TxType == transactionTypeWithdraw {
 		// Every participating signer persists "I signed a payment for this burn" immediately after
 		// its signing round succeeds and before the handler reports success. The record is what
 		// makes this node refuse a later Unlock for the same burn (threshold-intersection safety).
 		err = t.signAndRecordOnParticipant(notify.Payload, func() error {
-			return t.signBtcTx(tx, inputAmounts, notify.Signers)
+			return t.signBtcTx(tx, inputAmounts, notify.Signers, notify.SessionNonce)
 		})
 	} else {
-		err = t.signBtcTx(tx, inputAmounts, notify.Signers)
+		err = t.signBtcTx(tx, inputAmounts, notify.Signers, notify.SessionNonce)
 	}
 	if err != nil {
 		log.Error("handleSignNotify signBtcTx", "type", notify.TxType, "err", err)
@@ -2014,11 +2048,14 @@ func (t *tssService) handleRgb20WithdrawSign(notify *ltypes.TssSignNotify) error
 	if err != nil {
 		return err
 	}
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		return err
+	}
 	// Every participating signer persists the signed-payment fact after its PSBT signing round
 	// succeeds and before reporting success; a failed write fails the handler (the signed PSBT is
 	// not released). This is what lets the node refuse a later Unlock for the same burn.
 	if err := t.signAndRecordOnParticipant(payload.Chain33TxHash, func() error {
-		_, err := t.signPsbtInternal(psbtBytes, notify.Signers)
+		_, err := t.signPsbtInternal(psbtBytes, notify.Signers, notify.SessionNonce)
 		return err
 	}); err != nil {
 		return fmt.Errorf("sign rgb20 withdrawal psbt: %w", err)
@@ -2138,9 +2175,12 @@ func (t *tssService) handleTestSignNotify(notify *ltypes.TssSignNotify) error {
 	if len(notify.Psbt) == 0 {
 		return fmt.Errorf("test sign notify without psbt")
 	}
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		return err
+	}
 	log.Warn("handleTestSignNotify signing psbt WITHOUT any withdrawal validation (test-only)",
 		"psbtLen", len(notify.Psbt))
-	if _, err := t.signPsbtInternal(notify.Psbt, notify.Signers); err != nil {
+	if _, err := t.signPsbtInternal(notify.Psbt, notify.Signers, notify.SessionNonce); err != nil {
 		return err
 	}
 	return nil

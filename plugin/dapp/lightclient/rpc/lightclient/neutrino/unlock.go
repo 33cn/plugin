@@ -180,13 +180,15 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	if err != nil {
 		return fmt.Errorf("unlock: marshal payload: %w", err)
 	}
+	sessionNonce := nextSignSessionNonce()
 	n.tss.pubMsg(tssSignNotifyTopic, types.Encode(&ltypes.TssSignNotify{
-		TxType:  transactionTypeRgbxUnlock,
-		Payload: claimed,
-		Signers: signers,
+		TxType:       transactionTypeRgbxUnlock,
+		Payload:      claimed,
+		Signers:      signers,
+		SessionNonce: sessionNonce,
 	}))
 
-	sessionName := unlockSessionName(msg)
+	sessionName := unlockSessionName(msg, sessionNonce)
 	res := n.tss.signMsg(rtypes.UnlockSignDigest(msg), sessionName, signers)
 	if res.err != nil {
 		return fmt.Errorf("unlock: tss sign: %w", res.err)
@@ -223,10 +225,11 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	return nil
 }
 
-// unlockSessionName CGGMP 会话名：必须由**被签内容**派生，协调者与签名节点各自算出的名字要一致。
-// 用完整摘要而不是随机值，重试同一笔时会复用同一个名字（与 PSBT 路径同一口径）。
-func unlockSessionName(msg *rtypes.UnlockAsset) string {
-	return "rgbx-unlock-" + hex.EncodeToString(rtypes.UnlockSignDigest(msg))
+// unlockSessionName CGGMP 会话名：由**被签内容**与**轮次标识**共同派生，协调者与签名节点
+// 各自算出的名字要一致。轮次标识随签名通知下发，因此同一笔内容的重试会换一个新名，
+// 上一轮残留的消息不会混进新一轮。
+func unlockSessionName(msg *rtypes.UnlockAsset, sessionNonce uint64) string {
+	return signSessionName("rgbx-unlock-"+hex.EncodeToString(rtypes.UnlockSignDigest(msg)), sessionNonce)
 }
 
 // isWithdrawAlreadyFinalError 链上是否已有该 burn 的终态。错误经 gRPC 回包只保留文本，因此按
@@ -279,7 +282,10 @@ func (t *tssService) handleUnlockSign(notify *ltypes.TssSignNotify) error {
 		Amount:      pending.GetAmount(),
 		Owner:       pending.GetFromAddress(),
 	}
-	res := t.signMsg(rtypes.UnlockSignDigest(msg), unlockSessionName(msg), notify.Signers)
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		return err
+	}
+	res := t.signMsg(rtypes.UnlockSignDigest(msg), unlockSessionName(msg, notify.SessionNonce), notify.Signers)
 	if res.err != nil {
 		return res.err
 	}

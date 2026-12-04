@@ -62,7 +62,7 @@ func TestSweepPsbt_SeveralWitnessScriptsSignAndVerify(t *testing.T) {
 	p, _ := psbtFor(t, []psbtInputSpec{inA, inB},
 		[]*wire.TxOut{wire.NewTxOut(total-1500, f.mainPoolScript)})
 
-	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, f.signFn())
+	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, 1, f.signFn())
 	require.NoError(t, err, "多脚本输入的扫集必须能走完整签名 + finalize")
 
 	sp, err := psbt.NewFromRawBytes(bytes.NewReader(signed), false)
@@ -112,7 +112,7 @@ func TestSweepPsbt_MismatchedWitnessScriptMustFail(t *testing.T) {
 	p, _ := psbtFor(t, []psbtInputSpec{swappedA, swappedB},
 		[]*wire.TxOut{wire.NewTxOut(total-1500, f.mainPoolScript)})
 
-	_, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, f.signFn())
+	_, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, 1, f.signFn())
 	require.Error(t, err, "witnessScript 与 prevout program 不绑定时必须拒签")
 	require.Contains(t, err.Error(), "does not hash to the prevout program")
 	t.Logf("FAIL(对调 witnessScript 被拒): %v", err)

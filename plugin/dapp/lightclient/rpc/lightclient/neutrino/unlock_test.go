@@ -231,13 +231,14 @@ func Test_unlockDigestVerifiable(t *testing.T) {
 }
 
 // Test_unlockSessionName deterministic: every signer must derive the same CGGMP session name
-// from the same signed content.
+// from the same signed content and the same round nonce, and a retry must change it.
 func Test_unlockSessionName(t *testing.T) {
 	msg, err := newUnlockAsset(testWithdrawPending(), testWithdrawPayload())
 	require.NoError(t, err)
-	require.Equal(t, unlockSessionName(msg), unlockSessionName(msg))
+	require.Equal(t, unlockSessionName(msg, 7), unlockSessionName(msg, 7), "同内容同轮次必须同名")
+	require.NotEqual(t, unlockSessionName(msg, 7), unlockSessionName(msg, 8), "重试（新轮次）必须换名")
 
 	other := proto.Clone(msg).(*rtypes.UnlockAsset)
 	other.Amount++
-	require.NotEqual(t, unlockSessionName(msg), unlockSessionName(other))
+	require.NotEqual(t, unlockSessionName(msg, 7), unlockSessionName(other, 7))
 }

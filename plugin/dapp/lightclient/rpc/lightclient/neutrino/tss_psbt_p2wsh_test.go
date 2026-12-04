@@ -181,7 +181,7 @@ func TestSignPsbtWithSigners_p2wshSpendVerifies(t *testing.T) {
 		witnessScript: f.witnessScript,
 	}}, []*wire.TxOut{wire.NewTxOut(f.value-1000, f.mainPoolScript)})
 
-	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, f.signFn())
+	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, 1, f.signFn())
 	require.NoError(t, err, "带 witness_script 的 P2WSH 输入必须能走完整签名 + finalize")
 
 	sp, err := psbt.NewFromRawBytes(bytes.NewReader(signed), false)
@@ -215,13 +215,13 @@ func TestSignPsbtWithSigners_p2wshWrongScriptCodeMustFail(t *testing.T) {
 	//     的后果）：签名路径必须拒绝，而不是照着 program 签出一个链上必废的签名。
 	pA, _ := psbtFor(t, []psbtInputSpec{{outpoint: op, pkScript: f.pkScript, value: f.value,
 		witnessScript: f.pkScript}}, outs)
-	_, errA := svc.signPsbtWithSigners(pA, []string{"self"}, f.signFn())
+	_, errA := svc.signPsbtWithSigners(pA, []string{"self"}, 1, f.signFn())
 	require.Error(t, errA)
 	t.Logf("FAIL(a) witnessScript=output program 被拒: %v", errA)
 
 	// (b) 摘掉 WitnessScript：P2WSH 输入没有 scriptCode 可用，必须拒绝。
 	pB, _ := psbtFor(t, []psbtInputSpec{{outpoint: op, pkScript: f.pkScript, value: f.value}}, outs)
-	_, errB := svc.signPsbtWithSigners(pB, []string{"self"}, f.signFn())
+	_, errB := svc.signPsbtWithSigners(pB, []string{"self"}, 1, f.signFn())
 	require.Error(t, errB)
 	t.Logf("FAIL(b) 摘掉 WitnessScript 被拒: %v", errB)
 
@@ -254,7 +254,7 @@ func TestSignPsbtWithSigners_p2wshWrongScriptCodeMustFail(t *testing.T) {
 	tampered[len(tampered)-1] ^= 0x01
 	pD, _ := psbtFor(t, []psbtInputSpec{{outpoint: op, pkScript: f.pkScript, value: f.value,
 		witnessScript: tampered}}, outs)
-	_, errD := svc.signPsbtWithSigners(pD, []string{"self"}, f.signFn())
+	_, errD := svc.signPsbtWithSigners(pD, []string{"self"}, 1, f.signFn())
 	require.Error(t, errD)
 	t.Logf("FAIL(d) witnessScript 与 prevout program 不绑定被拒: %v", errD)
 }
@@ -299,7 +299,7 @@ func TestSignPsbtWithSigners_multiScriptMultiSighash(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, bytes.Equal(h0, h1), "两个不同 witnessScript 的输入必须算出不同 sighash")
 
-	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, f.signFn())
+	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, 1, f.signFn())
 	require.NoError(t, err)
 	sp, err := psbt.NewFromRawBytes(bytes.NewReader(signed), false)
 	require.NoError(t, err)
@@ -341,7 +341,7 @@ func TestSignPsbtWithSigners_mixedP2WSHAndP2WPKH(t *testing.T) {
 		wire.NewTxOut(f.value-500, f.mainPoolScript),
 	})
 
-	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, f.signFn())
+	signed, err := f.newSigningService(t).signPsbtWithSigners(p, []string{"self"}, 1, f.signFn())
 	require.NoError(t, err)
 	sp, err := psbt.NewFromRawBytes(bytes.NewReader(signed), false)
 	require.NoError(t, err)
@@ -355,4 +355,93 @@ func TestSignPsbtWithSigners_mixedP2WSHAndP2WPKH(t *testing.T) {
 	require.NoError(t, verifyInputWithEngine(t, tx, 0, f.pkScript, f.value))
 	require.NoError(t, verifyInputWithEngine(t, tx, 1, p2wpkhScript, f.value))
 	t.Logf("PASS: 同一笔 tx 里 P2WSH 与 P2WPKH 输入各自 finalize 且都验签通过 txid=%s", tx.TxHash())
+}
+
+// ---------------------------------------------------------------------------
+// 会话名按轮次隔离：同一笔内容的重试必须换一个 CGGMP 会话名
+// ---------------------------------------------------------------------------
+
+// Test_signSessionName_perAttempt 基名相同、轮次标识不同 ⇒ 会话名不同（重试不会与上一轮撞名）；
+// 同一轮次 ⇒ 同名（各签名节点必须算出同一个名字）。
+// 反向：会话名忽略 nonce 时 NotEqual 断言变红。
+func Test_signSessionName_perAttempt(t *testing.T) {
+	const base = "psbt-00ff-0"
+	require.Equal(t, signSessionName(base, 101), signSessionName(base, 101), "同一轮各节点必须同名")
+	require.NotEqual(t, signSessionName(base, 101), signSessionName(base, 102), "重试必须换名")
+	require.NotContains(t, signSessionName(base, 101), base+"-0000000000000000")
+	require.Error(t, validateSignSessionNonce(0), "没有轮次标识的通知必须被拒")
+	require.NoError(t, validateSignSessionNonce(1))
+}
+
+// TestSignPsbtWithSigners_sessionNamePerAttempt 同一条 PSBT 的两次签名尝试（不同轮次标识）
+// 必须传给 CGGMP 不同的会话名；同一轮次重放时必须同名。
+// 反向：signPsbtWithSigners 忽略 sessionNonce（回到 psbt-<txid>-<i>）时，NotEqual 断言变红。
+func TestSignPsbtWithSigners_sessionNamePerAttempt(t *testing.T) {
+	f := newP2WSHSignFixture(t)
+	build := func() *psbt.Packet {
+		p, _ := psbtFor(t, []psbtInputSpec{{
+			outpoint:      wire.OutPoint{Hash: f.fundingTx.TxHash(), Index: 0},
+			pkScript:      f.pkScript,
+			value:         f.value,
+			witnessScript: f.witnessScript,
+		}}, []*wire.TxOut{wire.NewTxOut(f.value-1000, f.mainPoolScript)})
+		return p
+	}
+	capture := func(dst *[]string) psbtSignFunc {
+		inner := f.signFn()
+		return func(sigHash []byte, sessionName string) *signResult {
+			*dst = append(*dst, sessionName)
+			return inner(sigHash, sessionName)
+		}
+	}
+	svc := f.newSigningService(t)
+	var attempt1, attempt2, replay []string
+	_, err := svc.signPsbtWithSigners(build(), []string{"self"}, 101, capture(&attempt1))
+	require.NoError(t, err)
+	_, err = svc.signPsbtWithSigners(build(), []string{"self"}, 202, capture(&attempt2))
+	require.NoError(t, err)
+	_, err = svc.signPsbtWithSigners(build(), []string{"self"}, 101, capture(&replay))
+	require.NoError(t, err)
+
+	require.Len(t, attempt1, 1)
+	require.Len(t, attempt2, 1)
+	require.Equal(t, attempt1, replay, "同一轮次在各节点必须同名")
+	require.NotEqual(t, attempt1[0], attempt2[0], "重试必须换会话名，否则上一轮残留消息会被灌进新一轮")
+	require.Equal(t, signSessionName(fmt.Sprintf("psbt-%s-%d", build().UnsignedTx.TxHash(), 0), 101), attempt1[0])
+}
+
+// Test_signBtcTx_sessionNamePerAttempt 同一条 BTC 交易的重试必须换会话名（每个输入名按轮次隔离）。
+// 反向：signBtcTx 回到 btctx-<txid>-<idx> 时，NotEqual 断言变红。
+func Test_signBtcTx_sessionNamePerAttempt(t *testing.T) {
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pkScript := append([]byte{0x00, 0x14}, bytes.Repeat([]byte{0x11}, 20)...)
+	svc := &tssService{
+		tssPublicKey: priv.PubKey(),
+		pkScript:     pkScript,
+		signTaskCh:   make(chan *signTask, 4),
+	}
+	names := make(chan string, 4)
+	go func() {
+		for task := range svc.signTaskCh {
+			names <- task.sessionName
+			// signBtcTx 只把结果拼进 witness，不在此处验签。
+			task.result <- &signResult{sig: []byte{0x30, 0x00}}
+		}
+	}()
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("btc-withdraw")), Index: 0}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1000, pkScript))
+	amounts := []int64{2000}
+
+	require.NoError(t, svc.signBtcTx(tx, amounts, []string{"p1"}, 11))
+	first := <-names
+	require.NoError(t, svc.signBtcTx(tx, amounts, []string{"p1"}, 12))
+	second := <-names
+
+	txHash := tx.TxID()
+	require.Equal(t, signSessionName(fmt.Sprintf("btctx-%s-%d", txHash, 0), 11), first)
+	require.Equal(t, signSessionName(fmt.Sprintf("btctx-%s-%d", txHash, 0), 12), second)
+	require.NotEqual(t, first, second, "重试同一笔交易必须换会话名")
 }
