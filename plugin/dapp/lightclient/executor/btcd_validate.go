@@ -270,7 +270,28 @@ func (h *btcHeaderContext) Timestamp() int64 {
 }
 
 func (h *btcHeaderContext) Parent() blockchain.HeaderCtx {
-	return h.parent
+	if h.parent != nil {
+		return h.parent
+	}
+	// Attach 上下文（checkBtcHeaders 里 newBtcHeaderContext(prevHeader, nil, localDB)）没有内存
+	// 父链，而 btcd 的 CalcPastMedianTime 是用 Parent() 逐级回溯的，不走 RelativeAncestorCtx 的
+	// localDB 兜底。结果：每批**首个**头只有"前一个头"一个时间样本，真实网络里时间戳偶然回退
+	// （signet 201248 比 201247 早，但仍高于过去 11 块的中位数）就会被误判 ErrBtcHeaderTimeTooOld。
+	// 这里用 localDB 把父链补齐（高度每次 -1，不会成环）；hash 对不上（分支不同）时不补。
+	if h.localDB == nil || h.header.GetHeight() == 0 {
+		return nil
+	}
+	parentHeight := h.header.GetHeight() - 1
+	parentHeader, err := getBtcHeader(h.localDB, parentHeight)
+	if err != nil {
+		return nil
+	}
+	if parentHeader.GetHash() != h.header.GetPreviousHash() {
+		return nil
+	}
+	parent := newBtcHeaderContext(parentHeader, nil, h.localDB)
+	h.parent = parent
+	return parent
 }
 
 func (h *btcHeaderContext) RelativeAncestorCtx(distance int32) blockchain.HeaderCtx {
