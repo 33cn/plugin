@@ -148,8 +148,11 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 		}
 		// 首次提交时(prevCtx=nil)无法获取前置上下文，仅首个header跳过context校验。
 		if prevCtx != nil {
-			// 首次导入且刚好在难度调整点，如果缺少历史祖先，则仅校验sanity与顺序。
-			if isBootstrap && !canValidateHeaderContext(prevCtx, chainCtx) {
+			// 缺少历史祖先时，仅校验 sanity 与顺序（难度上下文算不出来，但 PoW/顺序仍要过）。
+			// 这个条件**不能只在 bootstrap 批生效**：无锚点网络从创世起链时 localDB 没有高度 0
+			// 的头，而首个难度调整点（2016）落在后续批里 —— 只按 isBootstrap 判断会让头链在第一个
+			// 调整点被确定性拒收（ErrBtcHeaderVerify），此后永久停滞（signet 实测）。
+			if !canValidateHeaderContext(prevCtx, chainCtx) {
 				prevHeader = h
 				prevCtx = newBtcHeaderContext(h, prevCtx, l.GetLocalDB())
 				continue
