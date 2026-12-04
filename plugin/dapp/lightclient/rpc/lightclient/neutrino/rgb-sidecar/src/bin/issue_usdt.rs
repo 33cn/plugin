@@ -33,6 +33,18 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Target chain, from `RGB_BTC_NETWORK` (default regtest). On signet there is no mining, so the
+/// TSS address must instead be funded directly from a faucet and `BTC_FUNDING_WIF` is unused.
+fn network_from_env() -> Network {
+    match env_or("RGB_BTC_NETWORK", "regtest").as_str() {
+        "signet" => Network::Signet,
+        "testnet" | "testnet3" => Network::Testnet,
+        "testnet4" => Network::Testnet4,
+        "mainnet" | "bitcoin" => Network::Bitcoin,
+        _ => Network::Regtest,
+    }
+}
+
 fn pubkey_hex(secret: &[u8; 32]) -> Result<String> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sk = bitcoin::secp256k1::SecretKey::from_slice(secret)?;
@@ -49,21 +61,26 @@ fn fund_tss_address(
     rpc: &BtcdRpc,
     mining_wif: &str,
     dest_script: &ScriptBuf,
+    network: Network,
 ) -> Result<String> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let key = PrivateKey::from_wif(mining_wif).map_err(|e| anyhow!("bad BTC_FUNDING_WIF: {e}"))?;
     // The test harness mines regtest to the key derived from privHex=...0001 (btcctl generate);
     // that WIF must be the one passed via BTC_FUNDING_WIF or no coinbase is spendable.
     let pk = key.public_key(&secp);
-    let miner_addr = Address::p2pkh(&pk, Network::Regtest);
+    let miner_addr = Address::p2pkh(&pk, network);
     let miner_script = miner_addr.script_pubkey();
 
     // Find a mature coinbase output paying the mining key; warm the chain up first if needed.
-    let best = rpc.get_block_count()?;
-    if best < COINBASE_MATURITY_CONFS as u64 {
-        let need = COINBASE_MATURITY_CONFS as u64 + 4 - best;
-        println!("mining {need} warm-up blocks (best={best})");
-        rpc.mine_blocks(need as u32)?;
+    // Only regtest can be mined here — on a public chain fund the TSS address from a faucet and
+    // leave BTC_FUNDING_WIF unset so this path is skipped.
+    if network == Network::Regtest {
+        let best = rpc.get_block_count()?;
+        if best < COINBASE_MATURITY_CONFS as u64 {
+            let need = COINBASE_MATURITY_CONFS as u64 + 4 - best;
+            println!("mining {need} warm-up blocks (best={best})");
+            rpc.mine_blocks(need as u32)?;
+        }
     }
     let txs = rpc.search_txs_for_script(&miner_script)?;
     let mut chosen: Option<(OutPoint, u64)> = None;
@@ -124,7 +141,9 @@ fn fund_tss_address(
     tx.input[0].script_sig = script_sig;
 
     let txid = rpc.send_raw_transaction(&tx)?;
-    rpc.mine_blocks(1)?;
+    if network == Network::Regtest {
+        rpc.mine_blocks(1)?;
+    }
     Ok(txid.to_string())
 }
 
@@ -150,13 +169,14 @@ async fn main() -> Result<()> {
         Some(PathBuf::from(btc_cert))
     };
 
+    let network = network_from_env();
     let cfg = Config {
         data_dir: data_dir.clone().into(),
         btc_rpc_host: btc_host.clone(),
         btc_rpc_user: btc_user.clone(),
         btc_rpc_pass: btc_pass.clone(),
         btc_rpc_cert: cert_path.clone(),
-        network: Network::Regtest,
+        network,
         tss_pubkey_hex: tss_pubkey_hex.clone(),
         grpc_listen: "0.0.0.0:0".into(),
         contracts: Vec::new(),
@@ -166,7 +186,7 @@ async fn main() -> Result<()> {
         &btc_user,
         &btc_pass,
         cert_path.as_deref(),
-        Network::Regtest,
+        network,
     )?);
     let mut engine = RgbEngine::open(cfg)?;
 
@@ -175,13 +195,16 @@ async fn main() -> Result<()> {
     println!("TSS address: {tss_addr}");
 
     let funding_wif = env_or("BTC_FUNDING_WIF", "");
-    if funding_wif.is_empty() {
-        return Err(anyhow!("BTC_FUNDING_WIF env required to fund the TSS address on btcd"));
-    }
     engine.sync()?;
     let unspents = engine.list_unspent_btc()?;
     if unspents.is_empty() {
-        let fund_txid = fund_tss_address(&rpc, &funding_wif, &tss_script)?;
+        if funding_wif.is_empty() {
+            return Err(anyhow!(
+                "TSS address {tss_addr} has no UTXO and BTC_FUNDING_WIF is empty: \
+                 send it mining-coinbase funds on regtest, or fund it from a faucet and rerun"
+            ));
+        }
+        let fund_txid = fund_tss_address(&rpc, &funding_wif, &tss_script, network)?;
         println!("funded TSS address, txid={fund_txid}");
         engine.sync()?;
         println!("TSS BTC unspents after fund: {}", engine.list_unspent_btc()?.len());

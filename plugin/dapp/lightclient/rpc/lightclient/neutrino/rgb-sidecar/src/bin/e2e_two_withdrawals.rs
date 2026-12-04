@@ -51,6 +51,33 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Target chain from `RGB_BTC_NETWORK` (default regtest).
+fn network_from_env() -> Network {
+    match env_or("RGB_BTC_NETWORK", "regtest").as_str() {
+        "signet" => Network::Signet,
+        "testnet" | "testnet3" => Network::Testnet,
+        "testnet4" => Network::Testnet4,
+        "mainnet" | "bitcoin" => Network::Bitcoin,
+        _ => Network::Regtest,
+    }
+}
+
+/// Confirm one block: regtest mines it, a public chain waits for the next one (signet targets one
+/// per ten minutes, so allow up to half an hour).
+fn confirm_block(rpc: &BtcdRpc, network: Network) -> Result<()> {
+    if network == Network::Regtest {
+        return rpc.mine_blocks(1);
+    }
+    let start = rpc.get_block_count()?;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        if rpc.get_block_count()? > start {
+            return Ok(());
+        }
+    }
+    Err(anyhow!("timed out waiting for the next block"))
+}
+
 fn pubkey_hex(secret: &[u8; 32]) -> Result<String> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sk = bitcoin::secp256k1::SecretKey::from_slice(secret)?;
@@ -92,17 +119,24 @@ fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
 
 /// Fund `dest_script` from a mature coinbase paying the fixed regtest mining key. btcd has no
 /// wallet, so the coinbase is spent with a raw signed tx (same approach as `issue_usdt`).
-fn fund_address(rpc: &BtcdRpc, mining_wif: &str, dest_script: &ScriptBuf) -> Result<String> {
+fn fund_address(
+    rpc: &BtcdRpc,
+    mining_wif: &str,
+    dest_script: &ScriptBuf,
+    network: Network,
+) -> Result<String> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let key = PrivateKey::from_wif(mining_wif).map_err(|e| anyhow!("bad BTC_FUNDING_WIF: {e}"))?;
     let pk = key.public_key(&secp);
-    let miner_script = Address::p2pkh(&pk, Network::Regtest).script_pubkey();
+    let miner_script = Address::p2pkh(&pk, network).script_pubkey();
 
-    let best = rpc.get_block_count()?;
-    if best < COINBASE_MATURITY_CONFS as u64 {
-        let need = COINBASE_MATURITY_CONFS as u64 + 4 - best;
-        println!("mining {need} warm-up blocks (best={best})");
-        rpc.mine_blocks(need as u32)?;
+    if network == Network::Regtest {
+        let best = rpc.get_block_count()?;
+        if best < COINBASE_MATURITY_CONFS as u64 {
+            let need = COINBASE_MATURITY_CONFS as u64 + 4 - best;
+            println!("mining {need} warm-up blocks (best={best})");
+            rpc.mine_blocks(need as u32)?;
+        }
     }
     let txs = rpc.search_txs_for_script(&miner_script)?;
     let mut chosen: Option<(OutPoint, u64)> = None;
@@ -155,13 +189,18 @@ fn fund_address(rpc: &BtcdRpc, mining_wif: &str, dest_script: &ScriptBuf) -> Res
         .push_key(&pk)
         .into_script();
     let txid = rpc.send_raw_transaction(&tx)?;
-    rpc.mine_blocks(1)?;
+    confirm_block(rpc, network)?;
     Ok(txid.to_string())
 }
 
 fn main() -> Result<()> {
     let data_dir = env_or("RGB_SIDECAR_DATA_DIR", "/tmp/rgb-spike/sidecar-two-withdrawals");
     std::fs::remove_dir_all(&data_dir).ok();
+    let network = network_from_env();
+    // BTC paid to the deposit address in the same tx as the RGB transfer. The regtest default is
+    // 100k sats; signet runs use much less because the TSS is funded from a faucet.
+    let recipient_btc: u64 = env_or("E2E_RECIPIENT_BTC", "100000").parse()?;
+    let tss_min_funding: u64 = env_or("E2E_TSS_MIN_FUNDING", &TSS_MIN_FUNDING_SAT.to_string()).parse()?;
 
     let btc_host = env_or("RGB_BITCOIND_RPC", "127.0.0.1:18443");
     let btc_user = env_or("RGB_BITCOIND_USER", "root");
@@ -176,7 +215,7 @@ fn main() -> Result<()> {
         btc_rpc_user: btc_user.clone(),
         btc_rpc_pass: btc_pass.clone(),
         btc_rpc_cert: cert_path.clone(),
-        network: Network::Regtest,
+        network,
         tss_pubkey_hex,
         grpc_listen: "0.0.0.0:0".into(),
         contracts: Vec::new(),
@@ -186,7 +225,7 @@ fn main() -> Result<()> {
         &btc_user,
         &btc_pass,
         cert_path.as_deref(),
-        Network::Regtest,
+        network,
     )?);
     let mut engine = RgbEngine::open(cfg)?;
 
@@ -196,28 +235,33 @@ fn main() -> Result<()> {
     // "has witness data, but segwit isn't active yet". Measured: still `lockedin` at height 290,
     // `active` at 490, so mine well past the tallest candidate window boundary (432).
     const SEGWIT_ACTIVE_HEIGHT: u64 = 500;
-    let best = rpc.get_block_count()?;
-    if best < SEGWIT_ACTIVE_HEIGHT {
-        let need = SEGWIT_ACTIVE_HEIGHT - best;
-        println!("mining {need} blocks so segwit activates (best={best})");
-        rpc.mine_blocks(need as u32)?;
+    if network == Network::Regtest {
+        let best = rpc.get_block_count()?;
+        if best < SEGWIT_ACTIVE_HEIGHT {
+            let need = SEGWIT_ACTIVE_HEIGHT - best;
+            println!("mining {need} blocks so segwit activates (best={best})");
+            rpc.mine_blocks(need as u32)?;
+        }
     }
 
     // 1. Fund the TSS address (btcd has no wallet: spend a mature coinbase from the fixed
-    //    mining key).
+    //    mining key). On a public chain the TSS is funded from a faucet instead.
     let tss_addr = engine.tss_address().to_string();
     let tss_script = engine.tss_script().clone();
     let funding_wif = env_or("BTC_FUNDING_WIF", "");
-    if funding_wif.is_empty() {
-        return Err(anyhow!("BTC_FUNDING_WIF env required to fund the TSS address on btcd"));
-    }
     engine.sync()?;
     // Fund unless the TSS already holds a coin big enough to be the genesis seal *and* to carry
     // the deposit's BTC output: dust change left behind by an earlier run must not be reused as
     // the genesis seal.
     let largest = engine.list_unspent_btc()?.iter().map(|u| u.value).max().unwrap_or(0);
-    if largest < TSS_MIN_FUNDING_SAT {
-        let fund_txid = fund_address(&rpc, &funding_wif, &tss_script)?;
+    if largest < tss_min_funding {
+        if funding_wif.is_empty() {
+            return Err(anyhow!(
+                "TSS {tss_addr} holds {largest} sats (< {tss_min_funding}) and BTC_FUNDING_WIF is \
+                 empty: fund it from a faucet, or lower E2E_TSS_MIN_FUNDING"
+            ));
+        }
+        let fund_txid = fund_address(&rpc, &funding_wif, &tss_script, network)?;
         println!("funded TSS={tss_addr} txid={fund_txid} (largest utxo was {largest})");
         engine.sync()?;
     }
@@ -229,7 +273,7 @@ fn main() -> Result<()> {
     // 3. Deposit: the "user" pays 1.0 USDT to a receive invoice (TSS script).
     let user_addr = Address::p2wpkh(
         &CompressedPublicKey::from_slice(&hex_decode(&pubkey_hex(&USER_SECRET)?)?)?,
-        Network::Regtest,
+        network,
     );
     let created = engine.create_receive("USDT", DEPOSIT_AMOUNT, None)?;
     let (invoice, receive_id) = (created.invoice, created.receive_id);
@@ -248,11 +292,11 @@ fn main() -> Result<()> {
         &invoice,
         &user_addr.script_pubkey(),
         2,
-        100_000,
+        recipient_btc,
     )?;
     let signed_pay = sign_psbt(&pay.psbt, &TSS_SECRET)?;
     engine.broadcast(&signed_pay.clone().extract_tx()?)?;
-    rpc.mine_blocks(1)?;
+    confirm_block(&rpc, network)?;
     engine.wait_tx(pay.txid, std::time::Duration::from_secs(15))?;
     let rec = engine.provide_consignment(&pay.consignment, Some(&receive_id))?;
     assert_eq!(rec.status, "settled", "deposit did not settle");
@@ -264,7 +308,7 @@ fn main() -> Result<()> {
     // 4/5. Two consecutive withdrawals of 0.5 USDT each: the second one must spend the change
     //      seal opened by the first.
     let user_invoice = build_address_invoice(
-        Network::Regtest,
+        network,
         &user_addr.script_pubkey(),
         asset.asset_id.parse()?,
         InflatableFungibleAsset::schema().schema_id(),
@@ -299,7 +343,7 @@ fn main() -> Result<()> {
 
         let signed_w = sign_psbt(&w.psbt, &TSS_SECRET)?;
         engine.broadcast(&signed_w.clone().extract_tx()?)?;
-        rpc.mine_blocks(1)?;
+        confirm_block(&rpc, network)?;
         engine.wait_tx(w.txid, std::time::Duration::from_secs(15))?;
         let (txid, recip, change) = engine.finalize_withdrawal(&signed_w)?;
         assert_eq!(txid, w.txid, "finalize txid mismatch");
