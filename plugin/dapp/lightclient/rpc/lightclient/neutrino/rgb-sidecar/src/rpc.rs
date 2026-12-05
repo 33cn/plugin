@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -122,7 +123,12 @@ impl BtcdRpc {
         network: Network,
     ) -> Result<Self> {
         let scheme = if cert.is_some() { "https" } else { "http" };
-        let mut builder = ureq::AgentBuilder::new();
+        // Bounded RPC: an unreachable node (e.g. a dropped port-forward) must surface as an
+        // error the caller can retry, not block the bridge/sidecar forever.
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30));
         if let Some(cert_path) = cert {
             let pinned = CertificateDer::from_pem_file(cert_path)
                 .with_context(|| format!("read btcd cert {}", cert_path.display()))?;

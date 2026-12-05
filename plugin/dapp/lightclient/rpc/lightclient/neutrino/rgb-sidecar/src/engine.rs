@@ -1411,6 +1411,22 @@ impl RgbEngine {
     pub fn sync(&mut self) -> Result<(bool, Vec<String>)> {
         self.wallet.sync()?;
         let unspents = self.wallet.list_unspent();
+        // `list_unspent` maps an RPC failure to an empty set. Treating that as "no UTXOs" would
+        // wrongly mark every live seal Consumed (the transition below is one-way), so an empty
+        // view while the ledger still holds live seals is treated as "no information" and skipped.
+        // A genuinely all-spent wallet still has the pool/change path; this guard only avoids
+        // destroying state on a flaky RPC.
+        let has_live_seals = self
+            .ledger
+            .seals
+            .values()
+            .any(|s| matches!(s.status, SealStatus::Minted | SealStatus::PendingMint));
+        if unspents.is_empty() && has_live_seals {
+            eprintln!(
+                "rgb-sidecar: sync skipped: empty wallet view while live seals exist (btcd RPC failure?)"
+            );
+            return Ok((false, Vec::new()));
+        }
         let unspent_outpoints: std::collections::BTreeSet<String> = unspents
             .iter()
             .filter(|u| u.script_pubkey == self.tss_script)
