@@ -1,0 +1,11 @@
+.env
+runtime.env
+RUNLOG.md
+backups/
+data/
+_btc/
+_grpc/
+*.log
+bin/signet-btc
+bin/signet-grpc
+bin/rgb-deposit-sign
