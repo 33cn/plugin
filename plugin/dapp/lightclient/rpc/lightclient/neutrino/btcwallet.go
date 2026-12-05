@@ -15,6 +15,7 @@ import (
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -123,6 +124,8 @@ type btcWallet struct {
 
 	minPendingHeight int32
 	processedHeight  int32
+	// notifyStalledLoggedAt 限流"钱包通知流疑似停摆"的告警，避免每分钟一条。
+	notifyStalledLoggedAt time.Time
 
 	// TSS相关
 	tssAddress  btcutil.Address
@@ -154,6 +157,8 @@ type btcWallet struct {
 	blockCache *btcBlockCache
 	// blockVerboseFn 可选：注入 getblockverbose 实现（默认走 rpcClient），仅测试用。
 	blockVerboseFn btcBlockVerboseFetcher
+	// txVerboseFn 可选：注入 getrawtransaction(verbose) 实现（默认走 rpcClient），仅测试用。
+	txVerboseFn func(*chainhash.Hash) (*btcjson.TxRawResult, error)
 	// selectInputsFn 可选：注入提现输入的选择与锁定（默认走钱包 listUnspent + LeaseOutput），仅测试用。
 	selectInputsFn func(target, feeRate btcutil.Amount, sticky *UTXO) ([]*UTXO, btcutil.Amount, error)
 	// sendRawTxFn 可选：注入 sendrawtransaction 实现（默认走 rpcClient / chainClient），仅测试用。
@@ -182,6 +187,8 @@ type btcPendingTx struct {
 	chain33DepositAddress string // Chain33充值地址（= P2WSH 派生里的 userID，由充值脚本反解得到）
 	withdrawAddress       string
 	chain33WithdrawTxHash []byte // Chain33提现交易哈希
+	// nextResolveAt 限流：链上兜底查询每个 pending 最多每 pendingResolveInterval 一次。
+	nextResolveAt time.Time
 }
 
 func newBtcWallet(n *neutrinoClient) (*btcWallet, error) {
@@ -566,6 +573,7 @@ func (b *btcWallet) monitorTransactions() {
 					"minPendingHeight", b.minPendingHeight, "bestHeight", b.client.getBestBlockHeight())
 			}
 			b.updateTransactionConfirmations()
+			b.warnIfNotifyStreamStalled()
 		case <-replayTicker.C:
 			b.replaySignedWithdrawTxs()
 		}
@@ -626,6 +634,9 @@ func (b *btcWallet) updateTransactionConfirmations() {
 	bestHeight := b.client.getBestBlockHeight()
 	log.Debug("updateTransactionConfirmations", "bestBlock", bestHeight, "pendingTxs", len(b.pendingTxs))
 	for txHash, pending := range b.pendingTxs {
+		if pending.blockHeight <= 0 && !pending.notified {
+			b.resolvePendingBlockFromChain(txHash, pending)
+		}
 		if pending.blockHeight > 0 && bestHeight > 0 {
 			pending.confirmations = bestHeight - pending.blockHeight + 1
 		}
@@ -639,6 +650,91 @@ func (b *btcWallet) updateTransactionConfirmations() {
 
 	}
 
+}
+
+// pendingResolveInterval 是链上兜底查询的节流间隔。
+const pendingResolveInterval = 30 * time.Second
+
+// txVerboseEndpoint returns the getrawtransaction(verbose) implementation to use, if any.
+// The injected fetcher takes precedence so tests never need a live btcd.
+func (b *btcWallet) txVerboseEndpoint() func(*chainhash.Hash) (*btcjson.TxRawResult, error) {
+	if b.txVerboseFn != nil {
+		return b.txVerboseFn
+	}
+	if b.rpcClient != nil {
+		return b.rpcClient.GetRawTransactionVerbose
+	}
+	return nil
+}
+
+// resolvePendingBlockFromChain asks the node where a pending transaction landed.
+//
+// The confirmation path normally learns the block from the wallet's notification stream: a
+// broadcast transaction is registered with blockHeight = -1 and only the notification fills it in.
+// If that stream stops (the neutrino rescan goroutine exits, for example), confirmations stay 0
+// forever and the chain33 burn of a withdrawal never gets confirmed even though the payout is
+// deeply mined. Fall back to a direct node lookup so confirmation does not depend on that stream.
+// Only unconfirmed entries are queried, and the wallet path keeps precedence whenever it runs.
+func (b *btcWallet) resolvePendingBlockFromChain(txHash chainhash.Hash, pending *btcPendingTx) {
+	if pending == nil || pending.blockHeight > 0 {
+		return
+	}
+	now := time.Now()
+	if now.Before(pending.nextResolveAt) {
+		return
+	}
+	pending.nextResolveAt = now.Add(pendingResolveInterval)
+
+	verbose := b.txVerboseEndpoint()
+	if verbose == nil {
+		return
+	}
+	raw, err := verbose(&txHash)
+	if err != nil || raw == nil || raw.Confirmations <= 0 || raw.BlockHash == "" {
+		return
+	}
+	blockHash, err := chainhash.NewHashFromStr(raw.BlockHash)
+	if err != nil {
+		return
+	}
+	blocks := b.blockVerboseEndpoint()
+	if blocks == nil {
+		return
+	}
+	block, err := blocks(blockHash)
+	if err != nil || block == nil || block.Height <= 0 {
+		return
+	}
+	pending.blockHeight = int32(block.Height)
+	pending.blockHash = *blockHash
+	log.Info("resolvePendingBlockFromChain filled a pending tx the wallet notify stream missed",
+		"txHash", txHash.String(), "blockHeight", block.Height, "type", pending.txType)
+}
+
+// notifyStalledGap 是"钱包通知流疑似停摆"的判定差距：还有 pending 且钱包处理高度落后链 tip 超过这个值。
+const (
+	notifyStalledGap         = 6
+	notifyStalledLogInterval = 10 * time.Minute
+)
+
+// warnIfNotifyStreamStalled surfaces a dead wallet notification stream. It is the only signal
+// that the notify path stopped while blocks keep arriving; without it a stalled stream looks
+// exactly like "nothing happened yet".
+func (b *btcWallet) warnIfNotifyStreamStalled() {
+	if len(b.pendingTxs) == 0 || b.processedHeight <= 0 || b.client == nil {
+		return
+	}
+	bestHeight := b.client.getBestBlockHeight()
+	if bestHeight <= 0 || bestHeight-b.processedHeight < notifyStalledGap {
+		return
+	}
+	now := time.Now()
+	if now.Before(b.notifyStalledLoggedAt.Add(notifyStalledLogInterval)) {
+		return
+	}
+	b.notifyStalledLoggedAt = now
+	log.Error("wallet notify stream looks stalled: pending txs exist while the chain tip moves on",
+		"chainTip", bestHeight, "walletProcessed", b.processedHeight, "pendingTxs", len(b.pendingTxs))
 }
 
 func (b *btcWallet) addPendingTx(pending *btcPendingTx) {
