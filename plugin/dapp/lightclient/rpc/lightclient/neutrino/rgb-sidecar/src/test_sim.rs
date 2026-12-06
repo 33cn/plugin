@@ -182,11 +182,19 @@ impl SimulateExt for RgbEngine {
             .ok_or_else(|| anyhow!("asset {asset_symbol} not issued"))?;
         let net = self.network();
         let user_addr = crate::wallet::user_test_address(net)?;
+        let contract_id = asset.asset_id.parse()?;
+        // Same rule as `create_receive`: the schema comes from the contract, not from a constant.
+        let schema_id = self
+            .stock
+            .contract_data(contract_id)
+            .map_err(|e| anyhow!("read contract schema: {e:?}"))?
+            .schema()
+            .schema_id();
         crate::invoice::build_address_invoice(
             net,
             &user_addr.script_pubkey(),
-            asset.asset_id.parse()?,
-            crate::invoice::ifa_schema_id(),
+            contract_id,
+            schema_id,
             amount as u64,
             None,
         )

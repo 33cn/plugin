@@ -24,7 +24,7 @@
 //! `fsync` 失败现在是**硬错误**（改前被 `.ok()` 吞掉）：dirty page 没落盘就 rename，崩溃后可能
 //! 留下一个被截断的账本 —— 对一个管钱的状态文件，宁可当场报错也不要留下这种可能。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -146,6 +146,17 @@ pub struct Ledger {
     pub settled_by_outpoint: BTreeMap<String, String>,
     /// Finalized withdrawals by txid.
     pub finalized_withdrawals: BTreeMap<String, FinalizedWithdrawalRec>,
+    /// RGB allocations (`opid/type/index`) already consumed by an **accepted delivery**.
+    ///
+    /// The RGB Stock intentionally keeps conflicting spenders of one opout (it must, so a reorg
+    /// can flip which one stands); it therefore does not refuse a second spend. The sidecar
+    /// cannot delegate single-use to it: the BTC seal behind the allocation is what ultimately
+    /// settles the conflict, but a delivery is validated *before* its anchor tx is mined. This
+    /// set is the application-level single-use check for the terminal transition of each
+    /// accepted consignment — for a BFA `mint` it is what stops the same mint right from minting
+    /// twice. Per-allocation ancestor inputs are not recorded: they are history, not spends this
+    /// delivery asks for.
+    pub spent_opouts: BTreeSet<String>,
     /// Pre-O3 `withdrawal_builds` read back from an old `ledger.json`.
     ///
     /// [`Ledger::load`] parks them here so [`crate::engine::RgbEngine::open`] can move them into the
@@ -171,6 +182,8 @@ struct LedgerFile {
     settled_by_outpoint: BTreeMap<String, String>,
     #[serde(default)]
     finalized_withdrawals: BTreeMap<String, FinalizedWithdrawalRec>,
+    #[serde(default)]
+    spent_opouts: BTreeSet<String>,
     /// Legacy: pre-O3 the build archive lived here. Read for migration, never written back.
     #[serde(default)]
     withdrawal_builds: BTreeMap<String, RecordedWithdrawal>,
@@ -185,6 +198,7 @@ struct LedgerFileRef<'a> {
     receives: &'a BTreeMap<String, ReceiveRec>,
     settled_by_outpoint: &'a BTreeMap<String, String>,
     finalized_withdrawals: &'a BTreeMap<String, FinalizedWithdrawalRec>,
+    spent_opouts: &'a BTreeSet<String>,
 }
 
 impl Ledger {
@@ -202,6 +216,7 @@ impl Ledger {
             receives: file.receives,
             settled_by_outpoint: file.settled_by_outpoint,
             finalized_withdrawals: file.finalized_withdrawals,
+            spent_opouts: file.spent_opouts,
             legacy_builds: file.withdrawal_builds,
         })
     }
@@ -226,6 +241,7 @@ impl Ledger {
             receives: &self.receives,
             settled_by_outpoint: &self.settled_by_outpoint,
             finalized_withdrawals: &self.finalized_withdrawals,
+            spent_opouts: &self.spent_opouts,
         };
         let json = serde_json::to_vec_pretty(&file)?;
         write_atomic(path, &json)
@@ -249,6 +265,18 @@ impl Ledger {
 
     pub fn upsert_seal(&mut self, seal: SealTxOut) {
         self.seals.insert(seal.outpoint.clone(), seal);
+    }
+
+    // ---- RGB single-use (spent allocations) ----
+
+    /// Whether `opout` was already consumed by an accepted delivery.
+    pub fn is_opout_spent(&self, opout: &str) -> bool {
+        self.spent_opouts.contains(opout)
+    }
+
+    /// Record that `opout` is now consumed and may not be spent again.
+    pub fn mark_opout_spent(&mut self, opout: String) {
+        self.spent_opouts.insert(opout);
     }
 
     pub fn seals_for<'a>(&'a self, symbol: &'a str) -> impl Iterator<Item = &'a SealTxOut> + 'a {
@@ -449,6 +477,36 @@ mod tests {
         let back = Ledger::load(&path).unwrap();
         assert!(back.legacy_builds.is_empty());
         assert_eq!(back.seals.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The RGB single-use set must survive a restart (a double mint must stay refused across
+    /// restarts), and an older ledger without the field must read as "nothing spent yet".
+    #[test]
+    fn spent_opouts_round_trip_and_default_empty() {
+        let dir = temp_dir("spent");
+        let path = dir.join("ledger.json");
+        fs::create_dir_all(&dir).unwrap();
+        let node = serde_json::json!({
+            "assets": {}, "seals": {}, "receives": {}, "settled_by_outpoint": {},
+            "finalized_withdrawals": {}
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&node).unwrap()).unwrap();
+
+        let mut l = Ledger::load(&path).unwrap();
+        assert!(
+            l.spent_opouts.is_empty(),
+            "an older ledger has spent nothing"
+        );
+        assert!(!l.is_opout_spent("aa/bb/0"));
+        l.mark_opout_spent("aa/bb/0".to_string());
+        l.save(&path).unwrap();
+
+        let back = Ledger::load(&path).unwrap();
+        assert!(
+            back.is_opout_spent("aa/bb/0"),
+            "the single-use set must survive a restart"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

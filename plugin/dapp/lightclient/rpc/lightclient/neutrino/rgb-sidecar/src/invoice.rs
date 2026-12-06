@@ -59,13 +59,6 @@ pub fn recipient_id(invoice: &str) -> Result<String> {
     Ok(invoice.beneficiary.to_string())
 }
 
-/// The IFA/RGB20 schema id (used by the test-sim to build user invoices).
-pub fn ifa_schema_id() -> SchemaId {
-    use rgbstd::contract::IssuerWrapper;
-    use schemata::InflatableFungibleAsset;
-    InflatableFungibleAsset::schema().schema_id()
-}
-
 /// A parsed invoice's essential data for building a transfer to it.
 #[derive(Clone, Debug)]
 pub struct ParsedInvoice {

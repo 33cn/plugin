@@ -15,21 +15,27 @@ use bitcoin::Network;
 use bitcoin::{Address, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use psrgbt::{RgbOutExt, RgbPsbtExt};
 use rand::Rng;
+use rgbcore::prelude::Operation;
 use rgbcore::validation::{
-    ResolveWitness, SchemaRules, ValidationConfig, WitnessOrdProvider, WitnessResolverError,
+    Claim, ResolveWitness, SchemaRules, ValidationConfig, WitnessOrdProvider, WitnessResolverError,
     WitnessStatus,
 };
 use rgbcore::vm::WitnessOrd;
-use rgbcore::{ChainNet, ContractId, Opout, SchemaId, Txid, TxoSeal};
+use rgbcore::{ChainNet, ContractId, OpId, Opout, SchemaId, Txid, TxoSeal};
 use rgbinvoice::Precision;
-use rgbstd::containers::{Consignment, ConsignmentExt, Fascia, WitnessBundle};
+use rgbstd::containers::{
+    ClaimResolverError, Consignment, ConsignmentExt, Fascia, ResolveClaim, ValidConsignment,
+    WitnessBundle,
+};
 use rgbstd::contract::{
-    AllocatedState, ContractBuilder, ContractData, ContractStateRead, IssuerWrapper,
-    TransitionBuilder,
+    AllocatedState, ContractBuilder, ContractData, ContractStateRead, FilterIncludeAll,
+    IssuerWrapper, TransitionBuilder,
 };
 use rgbstd::invoice::Amount;
 use rgbstd::persistence::sqlite::SqliteStock;
-use rgbstd::stl::{AssetSpec, ContractTerms, RicardianContract};
+use rgbstd::stl::{
+    AssetSpec, BlockNumber, BridgeLocation, ContractTerms, Name, RicardianContract, UnicodeTicker,
+};
 use rgbstd::txout::{BlindSeal, CloseMethod, TxPtr};
 use rgbstd::{Identity, OutputSeal};
 use schemata::{BridgedFungibleAsset, InflatableFungibleAsset, BFA_SCHEMA_ID, IFA_SCHEMA_ID};
@@ -176,6 +182,24 @@ pub struct OpenedSealInfo {
     pub asset_id: String,
 }
 
+/// Result of a BFA `mint` (see [`RgbEngine::mint_bfa`]).
+///
+/// `consignment` is the transfer an outside holder would receive; `psbt` is the unsigned carrier
+/// transaction (TSS signs it), and `opid`/`txid`/`amount`/`before_block` are exactly the fields the
+/// mint's lock claim commits to. They are exposed so a test (or a bridge) can confirm that claim
+/// rather than trusting the mint blindly.
+#[derive(Clone, Debug)]
+pub struct MintOutcome {
+    pub asset_id: String,
+    pub txid: Txid,
+    pub opid: OpId,
+    pub amount: i64,
+    pub before_block: u64,
+    pub recipient_outpoint: String,
+    pub consignment: Vec<u8>,
+    pub psbt: Psbt,
+}
+
 /// Result of creating a deposit receive.
 ///
 /// `recipient_id` is the invoice's beneficiary identifier used by the RGB HTTP JSON-RPC
@@ -282,6 +306,15 @@ pub struct RgbEngine {
     /// Txs built by `build_transfer` that are not yet broadcast (withdrawal anchors awaiting TSS
     /// signature). Shared with `resolver` so pre-broadcast consignment validation can resolve them.
     local_anchors: Arc<Mutex<HashMap<Txid, Transaction>>>,
+    /// External confirmation for RGB [`Claim`]s.
+    ///
+    /// BFA (`BridgedFungibleAsset`) is the only schema this sidecar knows whose scripts push a
+    /// claim: a `mint` transition is valid only once the bridge committed to in the contract's
+    /// `bridgeLocation` confirms the lock. `None` means no such external view is configured, and
+    /// a claim-bearing consignment is **refused with an explicit error** rather than accepted
+    /// unverified (see [`Self::validate_consignment_checked`]). IFA never pushes a claim, so this
+    /// has no effect on the existing asset path.
+    claim_resolver: Option<Box<dyn ResolveClaim + Send + Sync>>,
 }
 
 /// Import the schema definitions this sidecar knows how to issue and validate against.
@@ -392,6 +425,7 @@ impl RgbEngine {
             resolver,
             pending_withdrawals: HashMap::new(),
             local_anchors,
+            claim_resolver: None,
         };
         // Declared contracts are part of startup, not of the first request that needs them: a
         // declaration that does not hold up must fail the start (see the method). They run before
@@ -890,10 +924,12 @@ impl RgbEngine {
     ) -> Result<ContractSelfDescription> {
         // The consignment carries only a schema id, so the rules must come from the schemas this
         // sidecar trusts. An unknown schema is an error, never a default.
-        let rules = self.schema_rules_for(consignment.schema_id())?;
-        let config = self.validation_config();
-        let valid = consignment
-            .validate(&rules, &self.resolver, &config)
+        let valid = self
+            .validate_consignment_checked(
+                consignment,
+                &self.resolver,
+                self.claim_resolver.as_deref(),
+            )
             .map_err(|e| anyhow!("genesis consignment invalid: {e}"))?;
         // Best effort: a schema without the standard `spec` global is still adopted, it just cannot
         // describe its own ticker/precision. The description is read from the validated bytes
@@ -988,6 +1024,116 @@ impl RgbEngine {
         }
     }
 
+    /// Configure the external bridge view used to confirm RGB `Claim`s.
+    ///
+    /// Only BFA `mint` transitions push one. Without this, a consignment carrying mint history is
+    /// rejected with an error naming the unconfirmed claims — never accepted on the strength of
+    /// its own bytes alone.
+    pub fn set_claim_resolver(&mut self, resolver: Box<dyn ResolveClaim + Send + Sync>) {
+        self.claim_resolver = Some(resolver);
+    }
+
+    /// Validate a consignment **including** the external claims its schema pushes.
+    ///
+    /// This is the single validation entry point for both genesis and transfer consignments. It
+    /// runs the deterministic phase, resolves witnesses through `witness_resolver`, and only then
+    /// handles claims:
+    ///
+    /// * IFA (and any schema whose scripts never call `plc`) has no claims, so this is exactly the
+    ///   old `Consignment::validate` behaviour.
+    /// * BFA `mint` pushes a [`Claim::Lock`]. The contract commits to its `bridgeLocation`, which is
+    ///   what a claim resolver is checked against, and every field of the claim (opid, witness tx,
+    ///   amount, `beforeBlock`) must be confirmed by it. With no resolver configured, the
+    ///   consignment is refused — silently dropping the claim would accept a mint nobody verified.
+    fn validate_consignment_checked<const TRANSFER: bool>(
+        &self,
+        consignment: Consignment<TRANSFER>,
+        witness_resolver: &impl ResolveWitness,
+        claim_resolver: Option<&(dyn ResolveClaim + Send + Sync)>,
+    ) -> Result<ValidConsignment<TRANSFER>> {
+        let rules = self.schema_rules_for(consignment.schema_id())?;
+        let config = self.validation_config();
+        let mut pending = consignment
+            .validate_deterministic(&rules, &config)
+            .map_err(|e| anyhow!("consignment invalid: {e}"))?;
+        pending
+            .pending()
+            .resolve_all(witness_resolver)
+            .map_err(|e| anyhow!("consignment witness resolution: {e}"))?;
+
+        let unresolved = pending.pending().unresolved_claims().count();
+        if unresolved > 0 {
+            let location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
+                .map_err(|e| {
+                    anyhow!(
+                        "consignment requires {unresolved} external bridge claim(s), but its \
+                         schema does not declare a BFA `bridgeLocation`: {e}"
+                    )
+                })?;
+            let resolver = claim_resolver.ok_or_else(|| {
+                anyhow!(
+                    "consignment requires {unresolved} external bridge claim(s) (a BFA `mint`); \
+                     no claim resolver is configured for this deployment, refusing to accept it \
+                     unverified"
+                )
+            })?;
+            pending
+                .resolve_all_claims(location, &DynClaimResolver(resolver))
+                .map_err(|e| anyhow!("consignment claim confirmation: {e}"))?;
+        }
+        Ok(pending.finalize())
+    }
+
+    /// The opouts spent by a transfer consignment's **terminal** transition.
+    ///
+    /// Bundles are topologically ordered and the delivered transition is the DAG's only maximal
+    /// element (see [`Self::inspect_opened_seals`]), so it is the last bundle. Ancestor inputs are
+    /// history: they were already accepted once and re-checking them would reject every later
+    /// delivery of the same contract.
+    fn terminal_opouts(consignment: &Consignment<true>) -> Vec<Opout> {
+        consignment
+            .bundles
+            .last()
+            .map(|bundle| {
+                bundle
+                    .bundle()
+                    .known_transitions
+                    .iter()
+                    .flat_map(|known| known.transition.inputs().into_iter())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Refuse a delivery whose terminal transition re-spends an allocation already consumed.
+    ///
+    /// RGB consensus cannot do this: the Stock deliberately indexes conflicting spenders of one
+    /// opout (a reorg may need either). The Bitcoin seal behind the allocation ultimately settles
+    /// the conflict, but a consignment is validated *before* its anchor is mined, so accepting it
+    /// on consensus alone would let the same mint right (or the same allocation) be delivered
+    /// twice. This is the single-use check at the point the sidecar takes ownership.
+    fn ensure_terminal_opouts_unspent(&self, consignment: &Consignment<true>) -> Result<()> {
+        self.ensure_opouts_unspent(&Self::terminal_opouts(consignment))
+    }
+
+    fn ensure_opouts_unspent(&self, opouts: &[Opout]) -> Result<()> {
+        for opout in opouts {
+            if self.ledger.is_opout_spent(&opout.to_string()) {
+                return Err(anyhow!(
+                    "RGB allocation {opout} was already spent by an accepted delivery: refusing \
+                     a second spend (double mint/transfer)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_terminal_opouts_spent(&mut self, consignment: &Consignment<true>) {
+        for opout in Self::terminal_opouts(consignment) {
+            self.ledger.mark_opout_spent(opout.to_string());
+        }
+    }
+
     /// Issue an RGB20 (IFA) fungible asset. The genesis seal is a real TSS UTXO.
     pub fn issue_asset(
         &mut self,
@@ -1048,6 +1194,273 @@ impl RgbEngine {
         let asset = self.adopt_contract(&genesis_bytes, symbol, None)?;
         self.claim_genesis_seal(&asset, owned, issued_supply as i64)?;
         Ok(asset)
+    }
+
+    /// Issue a BFA (`BridgedFungibleAsset`) contract at an explicit genesis outpoint.
+    ///
+    /// A BFA genesis is structurally different from IFA and that difference is the whole point:
+    ///
+    /// * `ticker`, `name` and `precision` are top-level globals (there is no `AssetSpec`), so the
+    ///   contract describes itself without an IFA-shaped `spec`;
+    /// * it grants a single `mintRight` and **no** `assetOwner` allocation, so genesis supply is
+    ///   zero — tokens exist only after `mint` transitions;
+    /// * it commits to the external bridge it is minted against (`bridgeLocation`), which is what
+    ///   a mint's lock claim must be confirmed at.
+    ///
+    /// Nothing is claimed into the balance here. The genesis outpoint becomes the seal of the
+    /// `mintRight`, which [`Self::mint_bfa`] later spends. It is still verified to be a TSS wallet
+    /// UTXO, exactly like IFA issuance, because the mint's carrier transaction spends it and must
+    /// be signable by the group.
+    pub fn issue_bfa_asset_at(
+        &mut self,
+        symbol: &str,
+        ticker: &str,
+        name: &str,
+        precision: u8,
+        bridge: BridgeLocation,
+        genesis_utxo: OutPoint,
+    ) -> Result<AssetRec> {
+        if let Some(a) = self.ledger.asset(symbol) {
+            return Ok(a.clone());
+        }
+        let chain_net = self.chain_net;
+        let rules = BridgedFungibleAsset::schema_rules();
+        let terms = ContractTerms {
+            text: RicardianContract::default(),
+            media: None,
+        };
+        let mint_right = BlindSeal::<Txid>::new_random(genesis_utxo.txid, genesis_utxo.vout);
+
+        let builder = ContractBuilder::with(Identity::default(), rules, chain_net)
+            .add_global_state("ticker", UnicodeTicker::from_str(ticker)?)?
+            .add_global_state("name", Name::from_str(name)?)?
+            .add_global_state("precision", precision_of_bfa(precision)?)?
+            .add_global_state("terms", terms)?
+            .add_global_state("bridgeLocation", bridge)?
+            .add_rights("mintRight", mint_right)?;
+
+        let valid_contract = builder.issue_contract()?;
+        let contract: rgbstd::containers::Contract =
+            valid_contract.clone().into_consignment().into_contract();
+        let genesis_bytes = consignment_to_bytes(&contract)?;
+
+        // Ownership is checked before anything is written; see `issue_asset_at`.
+        self.verify_genesis_seal_owned(genesis_utxo)?;
+        self.adopt_contract(&genesis_bytes, symbol, None)
+    }
+
+    /// Pick a TSS UTXO for a BFA genesis and issue there (see [`Self::issue_bfa_asset_at`]).
+    pub fn issue_bfa_asset(
+        &mut self,
+        symbol: &str,
+        ticker: &str,
+        name: &str,
+        precision: u8,
+        bridge: BridgeLocation,
+    ) -> Result<AssetRec> {
+        if let Some(a) = self.ledger.asset(symbol) {
+            return Ok(a.clone());
+        }
+        let genesis_utxo = self.pick_genesis_utxo()?;
+        self.issue_bfa_asset_at(symbol, ticker, name, precision, bridge, genesis_utxo)
+    }
+
+    /// Mint `amount` of an adopted BFA into `recipient_script`.
+    ///
+    /// This is the test/issuer-side counterpart of receiving a mint: it builds the `mint`
+    /// transition, commits it to a carrier transaction, validates the resulting consignment
+    /// (including the lock claim the BFA script pushes) and lands it in the Stock.
+    ///
+    /// The mint right is an **input** of the transition, so consensus itself enforces "who may
+    /// mint" (only a holder of that allocation) and "at most once" (the allocation is consumed;
+    /// a second mint has no mint right to spend). The schema script enforces the **amount**: the
+    /// sum of the fungible outputs must equal the `issuedSupply` global. Both are exercised before
+    /// anything is merged.
+    ///
+    /// The carrier transaction is returned as an unsigned PSBT rather than broadcast: signing is
+    /// TSS's job (the sidecar holds no keys), and on a public chain it must be broadcast before the
+    /// minted seal can be spent. Until then the ledger records the seal as pending.
+    pub fn mint_bfa(
+        &mut self,
+        symbol: &str,
+        amount: u64,
+        before_block: u64,
+        recipient_script: &ScriptBuf,
+    ) -> Result<MintOutcome> {
+        if amount == 0 {
+            return Err(anyhow!("mint amount must be non-zero"));
+        }
+        self.wallet.sync()?;
+        let asset = self
+            .ledger
+            .asset(symbol)
+            .cloned()
+            .ok_or_else(|| anyhow!("asset {symbol} not issued"))?;
+        let contract_id = ContractId::from_str(&asset.asset_id)?;
+
+        // The live mint right and the bridge location the contract commits to.
+        let (bridge, mint_opout, mint_outpoint) = {
+            let wrapper = self
+                .stock
+                .contract_wrapper::<BridgedFungibleAsset>(contract_id)
+                .map_err(|e| anyhow!("read BFA contract {}: {e:?}", asset.asset_id))?;
+            let bridge = wrapper.bridge_location();
+            let right = wrapper
+                .mint_rights(&FilterIncludeAll)
+                .next()
+                .transpose()
+                .map_err(|e| anyhow!("read mintRight: {e}"))?
+                .ok_or_else(|| {
+                    PermanentError(format!(
+                        "asset {symbol} has no live mintRight: its genesis mint right has already \
+                         been consumed, and a mint right is spendable exactly once"
+                    ))
+                })?;
+            (bridge, right.opout, right.seal.to_outpoint())
+        };
+
+        // ---- the mint transition ----
+        let mut builder = self
+            .stock
+            .transition_builder(contract_id, "mint")
+            .map_err(|e| anyhow!("transition_builder (mint): {e:?}"))?;
+        builder = builder
+            .add_metadata("beforeBlock", BlockNumber::from(before_block))
+            .map_err(|e| anyhow!("mint beforeBlock: {e}"))?;
+        builder = builder
+            .add_global_state("issuedSupply", Amount::from(amount))
+            .map_err(|e| anyhow!("mint issuedSupply: {e}"))?;
+        builder = builder.add_input(mint_opout, AllocatedState::Void)?;
+        let recipient_seal = BlindSeal::<TxPtr>::new_random_vout(1);
+        builder = builder.add_fungible_state("assetOwner", recipient_seal, Amount::from(amount))?;
+        let transition = builder.complete_transition()?;
+        let opid = transition.id();
+
+        // ---- carrier transaction ----
+        // The mint right's seal is spent by this tx. Its value funds the recipient dust output
+        // and change back to the TSS pool, so the PSBT is signable by the group.
+        let wallet_utxos = self.wallet.list_unspent();
+        let mint_utxo = wallet_utxos
+            .iter()
+            .find(|u| u.outpoint == mint_outpoint)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "mintRight outpoint {mint_outpoint} is not a live TSS wallet UTXO: the mint \
+                     carrier transaction spends it and must be signable by the group"
+                )
+            })?;
+        const DUST_SAT: u64 = 546;
+        if mint_utxo.value < DUST_SAT {
+            return Err(anyhow!(
+                "mintRight UTXO {mint_outpoint} holds {} sats, below the {DUST_SAT}-sat carrier dust output",
+                mint_utxo.value
+            ));
+        }
+        let change_btc = mint_utxo.value - DUST_SAT;
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: mint_outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: bitcoin::Amount::from_sat(0),
+                    script_pubkey: ScriptBuf::new_op_return([]),
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(DUST_SAT),
+                    script_pubkey: recipient_script.clone(),
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(change_btc),
+                    script_pubkey: self.tss_script.clone(),
+                },
+            ],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx)?;
+        fill_psbt_inputs(
+            &mut psbt,
+            &[mint_outpoint],
+            &wallet_utxos,
+            &self.tss_script,
+            &|script| self.wallet.witness_script_for(script),
+        )?;
+        psbt.push_rgb_transition(transition)?;
+        psbt.outputs[0].set_opret_host();
+        psbt.outputs[0].set_mpc_entropy(rand::rng().random::<u64>())?;
+        psbt.set_rgb_close_method(CloseMethod::OpretFirst);
+        let fascia = psbt.rgb_commit()?;
+        let txid = psbt.get_txid();
+        self.local_anchors
+            .lock()
+            .unwrap()
+            .insert(txid, psbt.unsigned_tx.clone());
+
+        let outputs = vec![OutputSeal::with(txid, 1)];
+        let transfer = self
+            .stock
+            .transfer_from_fascia(contract_id, outputs, [], [], &fascia, None)
+            .map(|(consignment, _proofs)| consignment)
+            .map_err(|e| anyhow!("transfer_from_fascia (mint): {e:?}"))?;
+        let consignment_bytes = consignment_to_bytes(&transfer)?;
+        let resolver = OffchainResolver::for_consignment(&transfer, &self.resolver);
+
+        // The lock claim this very mint pushes. Confirming exactly this claim is what validates
+        // the mint: opid, witness tx, amount and `beforeBlock` all have to match.
+        let expected = Claim::Lock {
+            opid,
+            witness_id: txid,
+            amount,
+            before_block,
+        };
+        let claims = ExactClaimResolver {
+            chain_id: bridge_chain_id(&bridge),
+            expected,
+        };
+        // A mint right is single-use. The Stock alone would index a second spender of the same
+        // opout, so the sidecar's own spent-allocation set is what refuses a duplicate mint here
+        // (and in `provide_consignment` for a delivery received from outside).
+        let terminal_opouts = Self::terminal_opouts(&transfer);
+        self.ensure_opouts_unspent(&terminal_opouts)?;
+        let valid = self.validate_consignment_checked(transfer, &resolver, Some(&claims))?;
+        self.stock
+            .accept_transfer(valid, &self.resolver)
+            .map_err(|e| anyhow!("accept_transfer (mint): {e:?}"))?;
+        for opout in terminal_opouts {
+            self.ledger.mark_opout_spent(opout.to_string());
+        }
+        self.local_anchors.lock().unwrap().remove(&txid);
+
+        let recipient_outpoint = format!("{txid}:1");
+        self.ledger.upsert_seal(SealTxOut {
+            outpoint: recipient_outpoint.clone(),
+            asset_id: asset.asset_id.clone(),
+            asset_symbol: asset.symbol.clone(),
+            amount: amount as i64,
+            btc_value: DUST_SAT as i64,
+            maturity_height: 0,
+            // Pending until the carrier tx is signed and mined; `sync` promotes it when the
+            // wallet sees the UTXO.
+            status: SealStatus::PendingMint,
+            secret_seal_hex: None,
+        });
+        self.save()?;
+
+        Ok(MintOutcome {
+            asset_id: asset.asset_id,
+            txid,
+            opid,
+            amount: amount as i64,
+            before_block,
+            recipient_outpoint,
+            consignment: consignment_bytes,
+            psbt,
+        })
     }
 
     /// Adopt every contract this deployment declared (`Config::contracts`). Runs once, as part
@@ -1159,7 +1572,16 @@ impl RgbEngine {
             .asset(asset_symbol)
             .ok_or_else(|| anyhow!("asset {asset_symbol} not issued"))?;
         let contract_id = ContractId::from_str(&asset.asset_id)?;
-        let schema_id = InflatableFungibleAsset::schema().schema_id();
+        // The invoice advertises the schema the **contract** commits to, not a hard-coded IFA id:
+        // handing a BFA contract an IFA schema id would tell the payer to build the wrong kind of
+        // transfer. Reading it from the Stock is also what keeps this correct for any future
+        // schema a deployment adopts.
+        let schema_id = self
+            .stock
+            .contract_data(contract_id)
+            .map_err(|e| anyhow!("read contract schema for {}: {e:?}", asset.asset_id))?
+            .schema()
+            .schema_id();
         let invoice = crate::invoice::build_address_invoice(
             self.cfg.network,
             &self.tss_script,
@@ -1206,16 +1628,13 @@ impl RgbEngine {
         expected_amount: Option<i64>,
     ) -> Result<ConsignmentInspection> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
-        let config = self.validation_config();
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
         let mut inspection = self.inspect(&consignment, expected_amount);
-        let validated = self
-            .schema_rules_for(consignment.schema_id())
-            .and_then(|rules| {
-                consignment
-                    .validate(&rules, &resolver, &config)
-                    .map_err(|e| anyhow!("{e}"))
-            });
+        let validated = self.validate_consignment_checked(
+            consignment,
+            &resolver,
+            self.claim_resolver.as_deref(),
+        );
         match validated {
             Ok(_) => inspection.valid = true,
             Err(e) => {
@@ -1235,7 +1654,6 @@ impl RgbEngine {
         receive_id_hint: Option<&str>,
     ) -> Result<ReceiveRec> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
-        let config = self.validation_config();
 
         // The hint is resolved *before* the inspection: it names the receive this consignment is
         // meant to settle, and its `amount_requested` is what tells the inspection which opened
@@ -1252,11 +1670,11 @@ impl RgbEngine {
 
         let inspection = self.inspect(&consignment, hinted.as_ref().map(|r| r.amount_requested));
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let rules = self.schema_rules_for(consignment.schema_id())?;
-        let valid = consignment
-            .clone()
-            .validate(&rules, &resolver, &config)
-            .map_err(|e| anyhow!("consignment invalid: {e}"))?;
+        let valid = self.validate_consignment_checked(
+            consignment.clone(),
+            &resolver,
+            self.claim_resolver.as_deref(),
+        )?;
 
         // ⚠️ The hint **narrows** which receive this consignment is for; it must never *skip* the
         // checking. The Go bridge always sends one (`rgb20/deposit.go:111`), so the un-hinted search
@@ -1338,11 +1756,16 @@ impl RgbEngine {
             .ok_or_else(|| anyhow!("consignment opens no seal at the TSS script"))?;
         let (txid, vout) = split_outpoint(&recipient_outpoint)?;
 
+        // Single-use is checked here, before anything is written: the Stock allows conflicting
+        // spenders by design, and a delivery is validated before its anchor is mined.
+        self.ensure_terminal_opouts_unspent(&consignment)?;
+
         // Accept into the RGB consensus state BEFORE updating the ledger, so the new seal's
         // assignment (opout) is queryable by later transfers/withdrawals.
         self.stock
             .accept_transfer(valid, &resolver)
             .map_err(|e| anyhow!("accept_transfer: {e:?}"))?;
+        self.record_terminal_opouts_spent(&consignment);
 
         self.ledger.mark_settled(
             &rec.receive_id,
@@ -2315,6 +2738,64 @@ fn precision_of(p: u8) -> Result<Precision> {
         2 => Ok(Precision::Centi),
         8 => Ok(Precision::CentiMicro),
         _ => Err(anyhow!("unsupported precision {p} (supported: 0, 2, 8)")),
+    }
+}
+
+/// Map a decimal count to [`Precision`] for a BFA contract.
+///
+/// BFA declares `precision` as its own global, and an issuer may choose any value RGB supports
+/// (Tether's USDT is 6). Unlike [`precision_of`], which is the IFA issuance path and deliberately
+/// keeps its existing 0/2/8 restriction, this accepts the whole `Precision` range.
+fn precision_of_bfa(p: u8) -> Result<Precision> {
+    Precision::try_from(p).map_err(|_| anyhow!("unsupported BFA precision {p} (must be 0..=18)"))
+}
+
+/// The EIP-155 chain id a BFA `bridgeLocation` commits to.
+fn bridge_chain_id(location: &BridgeLocation) -> u64 {
+    match location {
+        BridgeLocation::Evm(contract) => contract.chain_id,
+    }
+}
+
+/// A claim resolver that confirms exactly one known claim and nothing else.
+///
+/// Used by [`RgbEngine::mint_bfa`] to validate the mint it just built: the expected
+/// [`Claim::Lock`] is derived from the transition itself (opid, carrier txid, amount,
+/// `beforeBlock`), so confirming it proves that validation read every field rather than waving the
+/// mint through.
+/// Adapter that lets a `&dyn ResolveClaim` be passed where `Sized` is required.
+struct DynClaimResolver<'a>(&'a (dyn ResolveClaim + Send + Sync));
+
+impl ResolveClaim for DynClaimResolver<'_> {
+    fn evm_chain_id(&self) -> Result<u64, ClaimResolverError> {
+        self.0.evm_chain_id()
+    }
+
+    fn is_confirmed(
+        &self,
+        location: &BridgeLocation,
+        claim: &Claim,
+    ) -> Result<bool, ClaimResolverError> {
+        self.0.is_confirmed(location, claim)
+    }
+}
+
+struct ExactClaimResolver {
+    chain_id: u64,
+    expected: Claim,
+}
+
+impl ResolveClaim for ExactClaimResolver {
+    fn evm_chain_id(&self) -> Result<u64, ClaimResolverError> {
+        Ok(self.chain_id)
+    }
+
+    fn is_confirmed(
+        &self,
+        _location: &BridgeLocation,
+        claim: &Claim,
+    ) -> Result<bool, ClaimResolverError> {
+        Ok(claim == &self.expected)
     }
 }
 

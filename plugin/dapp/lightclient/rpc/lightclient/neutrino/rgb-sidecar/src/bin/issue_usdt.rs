@@ -12,6 +12,7 @@
 //!   with a raw signed tx, then mines to confirm.
 
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -23,6 +24,7 @@ use bitcoin::{Address, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn
 use rgb_sidecar::config::Config;
 use rgb_sidecar::engine::RgbEngine;
 use rgb_sidecar::rpc::BtcdRpc;
+use rgbstd::stl::{BridgeLocation, EvmAddress, EvmContract};
 
 const TSS_SECRET: [u8; 32] = [0x11; 32];
 const COINBASE_MATURITY_CONFS: i64 = 101; // regtest coinbase spendable after 100 blocks on top
@@ -31,6 +33,24 @@ const FUND_FEE_SAT: u64 = 2_000;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_u64(key: &str, default: u64) -> Result<u64> {
+    match std::env::var(key) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| anyhow!("{key}={raw:?} is not a u64: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+/// Write a hex artifact next to the ledger so the next step (TSS signing / hand-off) can pick it
+/// up. The file, not stdout: a mint consignment is ~12 KB of hex.
+fn write_hex_artifact(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use bitcoin::hex::DisplayHex;
+    std::fs::write(path, bytes.to_lower_hex_string())
+        .map_err(|e| anyhow!("write {}: {e}", path.display()))
 }
 
 /// Target chain, from `RGB_BTC_NETWORK` (default regtest). On signet there is no mining, so the
@@ -212,11 +232,73 @@ async fn main() -> Result<()> {
         println!("TSS already funded: {} unspent UTXO(s)", unspents.len());
     }
 
-    if engine.ledger.asset("USDT").is_some() {
-        println!("USDT already issued, skipping");
+    let symbol = "USDT";
+    let schema = env_or("RGB_ISSUE_SCHEMA", "ifa").to_ascii_lowercase();
+
+    if schema == "bfa" {
+        let ticker = env_or("RGB_BFA_TICKER", symbol);
+        let name = env_or("RGB_BFA_NAME", "Tether USD");
+        let precision = env_u64("RGB_BFA_PRECISION", 6)? as u8;
+        let default_mint = 100u64
+            .checked_mul(10u64.pow(u32::from(precision)))
+            .ok_or_else(|| anyhow!("mint amount overflows at precision {precision}"))?;
+        let mint_amount = env_u64("RGB_BFA_MINT_AMOUNT", default_mint)?;
+        let before_block = env_u64("RGB_BFA_BEFORE_BLOCK", 1)?;
+        let chain_id = env_u64("RGB_BFA_BRIDGE_CHAIN_ID", 1)?;
+        let bridge_addr = env_or(
+            "RGB_BFA_BRIDGE_ADDRESS",
+            "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        );
+        let bridge = BridgeLocation::Evm(EvmContract {
+            chain_id,
+            address: EvmAddress::from_str(&bridge_addr)
+                .map_err(|e| anyhow!("RGB_BFA_BRIDGE_ADDRESS {bridge_addr}: {e}"))?,
+        });
+
+        if engine.ledger.asset(symbol).is_some() {
+            println!("{symbol} already issued, skipping");
+        } else {
+            // BFA genesis mints nothing: it declares ticker/name/precision and grants a mint right.
+            let asset = engine.issue_bfa_asset(symbol, &ticker, &name, precision, bridge)?;
+            println!("issued {symbol} asset_id={}", asset.asset_id);
+        }
+        engine.save()?;
+
+        // Mint the whole test supply to the TSS address, i.e. into the bridge's own balance.
+        let recipient_script = engine.tss_script().clone();
+        match engine.mint_bfa(symbol, mint_amount, before_block, &recipient_script) {
+            Ok(mint) => {
+                let artifact_dir = PathBuf::from(&data_dir);
+                let psbt_path = artifact_dir.join("bfa-mint.psbt.hex");
+                let consignment_path = artifact_dir.join("bfa-mint.consignment.hex");
+                write_hex_artifact(&psbt_path, &mint.psbt.serialize())?;
+                write_hex_artifact(&consignment_path, &mint.consignment)?;
+                println!(
+                    "mint txid={} opid={} amount={} outpoint={} before_block={}",
+                    mint.txid, mint.opid, mint.amount, mint.recipient_outpoint, mint.before_block
+                );
+                println!(
+                    "mint psbt={} (unsigned: TSS signs and broadcasts it)",
+                    psbt_path.display()
+                );
+                println!("mint consignment={}", consignment_path.display());
+            }
+            Err(e) => {
+                // A rerun finds the mint right already consumed (or its BTC seal already spent on
+                // chain). Both mean "this test asset is already minted", not a failure.
+                let msg = format!("{e:#}");
+                if msg.contains("already spent") || msg.contains("not a live TSS wallet UTXO") {
+                    println!("mint already done, skipping: {msg}");
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    } else if engine.ledger.asset(symbol).is_some() {
+        println!("{symbol} already issued, skipping");
     } else {
-        let asset = engine.issue_asset("USDT", "Tether USD", 8, 10_000_000_000)?; // 100.0 USDT
-        println!("issued USDT asset_id={}", asset.asset_id);
+        let asset = engine.issue_asset(symbol, "Tether USD", 8, 10_000_000_000)?; // 100.0 USDT
+        println!("issued {symbol} asset_id={}", asset.asset_id);
     }
     engine.save()?;
     let assets = engine.list_assets();
@@ -230,7 +312,7 @@ async fn main() -> Result<()> {
             a.issued_supply
         );
     }
-    let seals = engine.list_seals("USDT");
+    let seals = engine.list_seals(symbol);
     for s in &seals {
         println!(
             "seal: outpoint={} amount={} status={:?}",
