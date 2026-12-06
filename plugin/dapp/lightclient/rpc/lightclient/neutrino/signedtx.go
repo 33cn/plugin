@@ -180,6 +180,24 @@ func (n *neutrinoClient) persistSignedWithdrawTxBestEffort(burnTxHash []byte, tx
 	}
 }
 
+// hasUnconfirmedSignedPayout reports whether a payout for this burn may already be live on
+// the bitcoin network without being confirmed yet.
+//
+// Two traces count, both of which survive a process restart: the replay record (written
+// right after a successful broadcast, before the withdraw state is updated) and the
+// broadcasted withdraw state. A read error is returned so the caller can fail closed:
+// being unable to prove "no signed payout" must never turn into a second payout.
+func (n *neutrinoClient) hasUnconfirmedSignedPayout(burnTxHash []byte, state []byte) (bool, error) {
+	if bytes.Equal(state, withdrawStatusSent) {
+		return true, nil
+	}
+	raw, err := n.signedWithdrawTxStorage().Get(burnTxHash)
+	if err != nil {
+		return false, err
+	}
+	return len(raw) > 0, nil
+}
+
 // dropSignedWithdrawTx removes the replay record after the burn is confirmed. The
 // signed-payment marker in signedPaymentBucket is intentionally left untouched.
 func (n *neutrinoClient) dropSignedWithdrawTx(burnTxHash []byte) {

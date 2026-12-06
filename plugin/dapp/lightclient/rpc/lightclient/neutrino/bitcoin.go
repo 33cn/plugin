@@ -344,8 +344,17 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 	// 反过来，签名/广播进行中时受理方必须等它结束再重新检查 hasSignedPayment。
 	n.paymentMu.Lock()
 	defer n.paymentMu.Unlock()
-	if isAbandoningState(n.getWithdrawState(req.chain33WithdrawHash)) {
-		return fmt.Errorf("withdraw %s is being abandoned", hex.EncodeToString(req.chain33WithdrawHash))
+	txHash := hex.EncodeToString(req.chain33WithdrawHash)
+	state := n.getWithdrawState(req.chain33WithdrawHash)
+	if isAbandoningState(state) {
+		return fmt.Errorf("withdraw %s is being abandoned", txHash)
+	}
+	// A burn chain33 already settled must never be signed again. This gate used to exist
+	// only on the withdrawReqChan intake; a request that was already sitting in the retry
+	// queue kept calling buildWithdrawTx once per tick after the local confirm landed.
+	if bytes.Equal(state, withdrawStatusConfirmed) {
+		log.Debug("processWithdrawRequest skip: withdrawal is already settled", "txHash", txHash)
+		return nil
 	}
 	// 已经换过更高费率的版本时，绝不能再签一次原始低费率交易：周期性重扫可能重新投递同一条
 	// pending，若这里照常构造原始交易，会覆盖输入金额记录，甚至把旧版本重新广播出去。
@@ -354,13 +363,32 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		if applied, ok := n.getAppliedWithdrawFeeRate(req.chain33WithdrawHash); ok &&
 			int64(req.feeRate) < int64(applied) {
 			log.Debug("processWithdrawRequest skip: a higher-fee replacement is already applied",
-				"txHash", hex.EncodeToString(req.chain33WithdrawHash),
+				"txHash", txHash,
 				"originalFeeRate", req.feeRate, "appliedFeeRate", applied)
 			return nil
 		}
 	}
+	// Never build a second payout while a signed payout for this burn may already be live
+	// on the bitcoin network. A stale wallet UTXO view after a restart used to rebuild the
+	// payout; the duplicate could only be rejected as an orphan because its inputs were
+	// already spent by the original payout. The persisted replay record (written after a
+	// successful broadcast) and the broadcasted state are the two traces that survive a
+	// restart. Rebroadcasting the exact original bytes is owned by the replay path.
+	// Explicit fee replacements (req.bump != nil) are the RBF path and stay allowed.
+	if req.bump == nil {
+		alreadySigned, err := n.hasUnconfirmedSignedPayout(req.chain33WithdrawHash, state)
+		if err != nil {
+			// Fail closed: without a trustworthy answer, do not risk a second payout.
+			log.Error("processWithdrawRequest check existing signed payout", "txHash", txHash, "err", err)
+			return err
+		}
+		if alreadySigned {
+			log.Debug("processWithdrawRequest skip: a signed payout is already broadcast and unconfirmed",
+				"txHash", txHash)
+			return nil
+		}
+	}
 
-	txHash := hex.EncodeToString(req.chain33WithdrawHash)
 	tx, inputAmounts, lockedUTXOs, err := n.bw.buildWithdrawTx(req)
 	if err != nil {
 		log.Error("processWithdrawRequest buildWithdrawTx", "txHash", txHash, "err", err)
@@ -723,6 +751,27 @@ func (n *neutrinoClient) retryRgb20Withdraw(p *rtypes.PendingTx, logMsg string) 
 	return true
 }
 
+// retryWithdrawRequests runs one pass over the native-BTC withdrawal retry queue and
+// returns the requests that still need a retry. A request leaves the queue as soon as
+// processWithdrawRequest reports success or skips it (settled, abandoning, an already
+// broadcast signed payout); only failures stay queued.
+func (n *neutrinoClient) retryWithdrawRequests(requests []*withdrawRequest) []*withdrawRequest {
+	pending := requests[:0]
+	for _, p := range requests {
+		// A burn accepted for manual abandonment never goes back to settlement; its
+		// unlock retries are driven by abandonWorker (see abandon.go).
+		if !settlementAllowed(n.getWithdrawState(p.chain33WithdrawHash)) {
+			log.Debug("withdrawalProcessor skip settlement for abandoned withdraw",
+				"txHash", hex.EncodeToString(p.chain33WithdrawHash))
+			continue
+		}
+		if err := n.processWithdrawRequest(p); err != nil {
+			pending = append(pending, p)
+		}
+	}
+	return pending
+}
+
 // withdrawalProcessor 监听chain33主链上比特币提现请求, 构造提现交易到比特币网络，并向chain33主链提交rgbx confirm交易
 func (n *neutrinoClient) withdrawalProcessor() {
 	withdrawalChan := n.bw.GetWithdrawChannel()
@@ -739,20 +788,7 @@ func (n *neutrinoClient) withdrawalProcessor() {
 		case <-n.ctx.Done():
 			return
 		case <-retryTicker.C:
-			tempWithdraws := withdrawReqList
-			withdrawReqList = withdrawReqList[:0]
-			for _, p := range tempWithdraws {
-				// A burn accepted for manual abandonment never goes back to settlement; its
-				// unlock retries are driven by abandonWorker (see abandon.go).
-				if !settlementAllowed(n.getWithdrawState(p.chain33WithdrawHash)) {
-					log.Debug("withdrawalProcessor skip settlement for abandoned withdraw",
-						"txHash", hex.EncodeToString(p.chain33WithdrawHash))
-					continue
-				}
-				if err := n.processWithdrawRequest(p); err != nil {
-					withdrawReqList = append(withdrawReqList, p)
-				}
-			}
+			withdrawReqList = n.retryWithdrawRequests(withdrawReqList)
 			tempRgb20 := rgb20WithdrawRetry
 			rgb20WithdrawRetry = rgb20WithdrawRetry[:0]
 			for _, p := range tempRgb20 {
