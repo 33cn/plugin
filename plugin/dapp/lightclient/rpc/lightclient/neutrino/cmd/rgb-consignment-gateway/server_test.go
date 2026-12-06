@@ -370,6 +370,39 @@ func TestAckLifecycle(t *testing.T) {
 	requireRPCError(t, resp, -200)
 }
 
+func TestNackDoesNotConsumeConsignment(t *testing.T) {
+	_, ts, _ := newTestServer(t, nil)
+	recipient := "nack-recipient"
+
+	_, resp := postMultipart(t, ts, consignmentFields(recipient, testTxID, nil), []byte("first"), true)
+	requireResult(t, resp, true)
+
+	// The first consumer rejects the consignment.
+	_, resp = rpcCall(t, ts, "ack.post", map[string]any{"recipient_id": recipient, "txid": testTxID, "ack": false})
+	requireResult(t, resp, true)
+	_, resp = rpcCall(t, ts, "ack.get", map[string]any{"recipient_id": recipient, "txid": testTxID})
+	requireResult(t, resp, false)
+
+	// It stays retrievable for the receive it actually belongs to.
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	require.Nil(t, resp.Error)
+	var got struct {
+		Consignment string `json:"consignment"`
+		TxID        string `json:"txid"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Result, &got))
+	assert.Equal(t, testTxID, got.TxID)
+	assert.Equal(t, "first", mustDecodeBase64String(t, got.Consignment))
+
+	// Accepting afterwards revises the verdict; an accepted consignment is consumed.
+	_, resp = rpcCall(t, ts, "ack.post", map[string]any{"recipient_id": recipient, "txid": testTxID, "ack": true})
+	requireResult(t, resp, true)
+	_, resp = rpcCall(t, ts, "ack.get", map[string]any{"recipient_id": recipient, "txid": testTxID})
+	requireResult(t, resp, true)
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	requireRPCError(t, resp, -400)
+}
+
 func TestProtocolErrors(t *testing.T) {
 	_, ts, _ := newTestServer(t, nil)
 

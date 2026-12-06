@@ -117,17 +117,144 @@ func TestStorePostAckPersistence(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, created)
 
-	_, err = s1.postAck("recipient", "", true)
-	require.ErrorIs(t, err, errAckConflict)
-
+	// A NACK is durable too, and it does not consume the consignment.
 	s2, err := openStore(dir, time.Hour, testLogger())
 	require.NoError(t, err)
 	ack, err := s2.getAck("recipient", "")
 	require.NoError(t, err)
 	require.NotNil(t, ack)
 	assert.False(t, *ack)
+	_, data, err := s2.get("recipient")
+	require.NoError(t, err, "a NACKed consignment must stay retrievable")
+	assert.Equal(t, "data", string(data))
+
+	// A later consumer can still accept what the first one rejected; acceptance is final.
+	created, err = s2.postAck("recipient", testTxID, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	_, err = s2.postAck("recipient", testTxID, false)
+	require.ErrorIs(t, err, errAckConflict)
+	_, _, err = s2.get("recipient")
+	require.ErrorIs(t, err, errNotFound)
 
 	_, err = s2.getAck("missing", "")
+	require.ErrorIs(t, err, errNotFound)
+}
+
+// A stale consumer that fetched a consignment and NACKed it must not remove it from the queue
+// nor block the entries behind it: the next consignment is delivered first, and the rejected one
+// is retried afterwards so the receive it actually belongs to can still accept it.
+func TestStoreNackDoesNotSwallowTheConsignment(t *testing.T) {
+	s, err := openStore(t.TempDir(), time.Hour, testLogger())
+	require.NoError(t, err)
+
+	_, err = s.post("tss-script", testTxID, nil, []byte("first"))
+	require.NoError(t, err)
+	_, err = s.post("tss-script", testTxID2, nil, []byte("second"))
+	require.NoError(t, err)
+
+	e, data, err := s.get("tss-script")
+	require.NoError(t, err)
+	assert.Equal(t, testTxID, e.TxID)
+	assert.Equal(t, "first", string(data))
+
+	// A stale receive rejects the consignment it was not meant for.
+	created, err := s.postAck("tss-script", e.TxID, false)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// ack=false is reported as a rejection, never as an ACK.
+	ack, err := s.getAck("tss-script", e.TxID)
+	require.NoError(t, err)
+	require.NotNil(t, ack)
+	assert.False(t, *ack)
+
+	// The next consignment is delivered normally; the NACKed one no longer blocks the queue.
+	next, nextData, err := s.get("tss-script")
+	require.NoError(t, err)
+	assert.Equal(t, testTxID2, next.TxID)
+	assert.Equal(t, "second", string(nextData))
+
+	// A txid-less ACK follows the same order as get, so it lands on the pending entry, not on the
+	// rejected one behind it. Accepting consumes it.
+	created, err = s.postAck("tss-script", "", true)
+	require.NoError(t, err)
+	require.True(t, created)
+	secondAck, err := s.getAck("tss-script", testTxID2)
+	require.NoError(t, err)
+	require.NotNil(t, secondAck)
+	assert.True(t, *secondAck)
+	firstAck, err := s.getAck("tss-script", e.TxID)
+	require.NoError(t, err)
+	require.NotNil(t, firstAck)
+	assert.False(t, *firstAck, "the txid-less ACK must not land on the rejected consignment")
+
+	// Once nothing else is pending, the rejected consignment is retried and can be accepted.
+	retried, retriedData, err := s.get("tss-script")
+	require.NoError(t, err)
+	assert.Equal(t, e.TxID, retried.TxID)
+	assert.Equal(t, "first", string(retriedData))
+	created, err = s.postAck("tss-script", retried.TxID, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	_, _, err = s.get("tss-script")
+	require.ErrorIs(t, err, errNotFound)
+}
+
+// Repeated delivery and restarts preserve order and ACK state; a NACK stays pending (deferred)
+// rather than being treated as confirmed.
+func TestStoreRepeatedDeliveryAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	s1, err := openStore(dir, time.Hour, testLogger())
+	require.NoError(t, err)
+	_, err = s1.post("r", testTxID, nil, []byte("first"))
+	require.NoError(t, err)
+	_, err = s1.post("r", testTxID2, nil, []byte("second"))
+	require.NoError(t, err)
+
+	// Fetching does not consume: a consumer that loses the result sees the same entry again.
+	for i := 0; i < 2; i++ {
+		e, data, err := s1.get("r")
+		require.NoError(t, err)
+		assert.Equal(t, testTxID, e.TxID)
+		assert.Equal(t, "first", string(data))
+	}
+
+	// The NACK is durable; after a restart the rejected entry is still deferred behind the
+	// consignment that has never been rejected.
+	_, err = s1.postAck("r", testTxID, false)
+	require.NoError(t, err)
+	s2, err := openStore(dir, time.Hour, testLogger())
+	require.NoError(t, err)
+	e, data, err := s2.get("r")
+	require.NoError(t, err)
+	assert.Equal(t, testTxID2, e.TxID)
+	assert.Equal(t, "second", string(data))
+	ack, err := s2.getAck("r", testTxID)
+	require.NoError(t, err)
+	require.NotNil(t, ack)
+	assert.False(t, *ack, "the rejection survives the restart")
+
+	// Accepting the head leaves only the rejected entry, which is retried and can be accepted by
+	// a later consumer; the accepted state survives another restart.
+	_, err = s2.postAck("r", testTxID2, true)
+	require.NoError(t, err)
+	e, data, err = s2.get("r")
+	require.NoError(t, err)
+	assert.Equal(t, testTxID, e.TxID)
+	assert.Equal(t, "first", string(data))
+	_, err = s2.postAck("r", testTxID, true)
+	require.NoError(t, err)
+
+	s3, err := openStore(dir, time.Hour, testLogger())
+	require.NoError(t, err)
+	for _, txid := range []string{testTxID, testTxID2} {
+		ack, err := s3.getAck("r", txid)
+		require.NoError(t, err)
+		require.NotNil(t, ack)
+		assert.True(t, *ack)
+	}
+	_, _, err = s3.get("r")
 	require.ErrorIs(t, err, errNotFound)
 }
 

@@ -22,8 +22,8 @@ responsible for validating consignments and broadcasting transactions.
 | --- | --- |
 | `server.info` | Returns `protocol_version: "0.2"`, the server version, uptime in seconds and `chain_title` (the configured chain title; the bridge compares it at startup). |
 | `consignment.post` | Stores the uploaded bytes. First upload returns `true`; the identical file returns `false`; a different file for an existing `recipient_id` returns `-101`. |
-| `consignment.get` | Returns the oldest not-yet-ACKed consignment for the recipient as `{consignment, txid, vout?}` (base64); `-400` if none. Several consignments may share one `recipient_id` (address-based invoices do); they are delivered in order, and an ACK consumes the one returned. |
-| `ack.post` | Records an ACK/NACK. First post returns `true`; the same value returns `false`; a different value returns `-100`; no consignment returns `-300`. |
+| `consignment.get` | Returns the oldest not-yet-ACKed consignment for the recipient as `{consignment, txid, vout?}` (base64); `-400` if none. Several consignments may share one `recipient_id` (address-based invoices do); they are delivered in order. A positive ACK consumes the one returned; a NACK keeps it queued but defers it behind entries that were never rejected, because a NACK may come from a stale consumer that was not the intended recipient. |
+| `ack.post` | Records an ACK/NACK. First post returns `true`; the same value returns `false`; a different value returns `-100`; no consignment returns `-300`. A NACK is not final: it can later be changed to a positive ACK; changing a positive ACK back is a conflict. |
 | `ack.get` | Returns `true`, `false`, or `null` (no ACK yet); `-400` if the consignment is absent. |
 | `media.post`, `media.get` | Not implemented: returns `-32601`. No media storage is provided. |
 

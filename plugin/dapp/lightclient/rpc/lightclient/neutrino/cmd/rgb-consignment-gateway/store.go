@@ -223,26 +223,69 @@ func (s *store) post(recipientID, txid string, vout *uint32, data []byte) (bool,
 	return true, nil
 }
 
-// get returns the oldest consignment for recipientID that has not been ACKed.
+// accepted reports whether e carries a positive ACK.
+func accepted(e *entry) bool {
+	return e.Ack != nil && *e.Ack
+}
+
+// pendingLocked returns the consignment a consumer should receive next. A NACK is a verdict
+// too, but it never consumes the entry: the rejection may come from a stale consumer that was
+// not the intended recipient (every address-based invoice to the same script shares a
+// recipient_id). NACKed entries are therefore kept, but deferred behind entries that have never
+// been rejected, so one stale take cannot block the queue. When only rejected entries remain the
+// oldest is retried, letting the receive the consignment actually belongs to accept it.
+//
+// The order depends only on persisted state (Ack, queue order), so a restart delivers the same
+// entry a running process would.
+func (s *store) pendingLocked(recipientID string, now time.Time) *entry {
+	var fresh, rejected *entry
+	for _, e := range s.entries[recipientID] {
+		if s.expired(e, now) || accepted(e) {
+			continue
+		}
+		if e.Ack == nil {
+			if fresh == nil {
+				fresh = e
+			}
+		} else if rejected == nil {
+			rejected = e
+		}
+	}
+	if fresh != nil {
+		return fresh
+	}
+	return rejected
+}
+
+// newestLocked returns the newest live entry for a recipient, or nil.
+func (s *store) newestLocked(recipientID string, now time.Time) *entry {
+	var newest *entry
+	for _, e := range s.entries[recipientID] {
+		if !s.expired(e, now) {
+			newest = e
+		}
+	}
+	return newest
+}
+
+// get returns the next consignment for recipientID as ordered by pendingLocked. Only a positive
+// ACK consumes an entry.
 func (s *store) get(recipientID string) (entry, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := s.now()
-	for _, e := range s.entries[recipientID] {
-		if s.expired(e, now) || e.Ack != nil {
-			continue
-		}
-		data, err := os.ReadFile(s.blobPath(e.Hash))
-		if err != nil {
-			return entry{}, nil, fmt.Errorf("read consignment blob: %w", err)
-		}
-		out := *e
-		out.Vout = copyUint32(e.Vout)
-		out.Ack = copyBool(e.Ack)
-		return out, data, nil
+	e := s.pendingLocked(recipientID, s.now())
+	if e == nil {
+		return entry{}, nil, errNotFound
 	}
-	return entry{}, nil, errNotFound
+	data, err := os.ReadFile(s.blobPath(e.Hash))
+	if err != nil {
+		return entry{}, nil, fmt.Errorf("read consignment blob: %w", err)
+	}
+	out := *e
+	out.Vout = copyUint32(e.Vout)
+	out.Ack = copyBool(e.Ack)
+	return out, data, nil
 }
 
 // getAck returns (nil, nil) when the consignment exists but has not been
@@ -273,36 +316,33 @@ func (s *store) getAck(recipientID, txid string) (*bool, error) {
 	return copyBool(target.Ack), nil
 }
 
-// postAck records an ACK. With txid set it targets that consignment; otherwise
-// it targets the oldest un-ACKed one (the one get would have returned).
+// postAck records an ACK. With txid set it targets that consignment; otherwise it targets the
+// consignment get would have returned (pendingLocked), falling back to the newest live one so
+// repeating the same ACK is idempotent and a different value is a conflict.
+//
+// A NACK is not final: the entry stays pending (and is deferred) so a later consumer that
+// validates the same consignment can still accept it. A positive ACK is final; changing it back
+// is a conflict.
 func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	var target, firstUnacked, newest *entry
-	for _, e := range s.entries[recipientID] {
-		if s.expired(e, now) {
-			continue
+	var target *entry
+	if txid == "" {
+		target = s.pendingLocked(recipientID, now)
+		if target == nil {
+			target = s.newestLocked(recipientID, now)
 		}
-		newest = e
-		if txid != "" {
+	} else {
+		for _, e := range s.entries[recipientID] {
+			if s.expired(e, now) {
+				continue
+			}
 			if e.TxID == txid {
 				target = e
 				break
 			}
-			continue
-		}
-		if e.Ack == nil && firstUnacked == nil {
-			firstUnacked = e
-		}
-	}
-	if txid == "" {
-		// Prefer the next un-ACKed consignment; if every one is already ACKed, fall back to the
-		// newest so repeating the same ACK is idempotent and a different value is a conflict.
-		target = firstUnacked
-		if target == nil {
-			target = newest
 		}
 	}
 	if target == nil {
@@ -312,11 +352,15 @@ func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
 		if *target.Ack == ack {
 			return false, nil
 		}
-		return false, errAckConflict
+		if *target.Ack {
+			return false, errAckConflict
+		}
+		// A rejected consignment may be accepted later; the assignment below records that.
 	}
+	prev := target.Ack
 	target.Ack = &ack
 	if err := s.writeIndex(target); err != nil {
-		target.Ack = nil
+		target.Ack = prev
 		return false, err
 	}
 	return true, nil
