@@ -7,7 +7,7 @@ import (
 
 // var version control
 var (
-	Version   = "1.74.0"
+	Version   = "1.77.4"
 	GitCommit string
 	BuildTime string
 	// GoVersion system go version

@@ -13,6 +13,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common/crypto"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/model"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/params"
+	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 	"github.com/holiman/uint256"
 )
 
@@ -531,6 +532,18 @@ func opMstore8(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	return nil, nil
 }
 
+// PUSH0 指令，将零压入栈（EIP-3855）
+func opPush0(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	callContext.stack.push(new(uint256.Int))
+	return nil, nil
+}
+
+// BASEFEE 指令，chain33 没有 base fee 机制，固定返回 0
+func opBaseFee(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	callContext.stack.push(new(uint256.Int))
+	return nil, nil
+}
+
 // 加载合约状态数据
 func opSload(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	loc := callContext.stack.peek()
@@ -641,10 +654,20 @@ func opCreate(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 		gas          = callContext.contract.Gas
 	)
 
+	if evm.IsEVMCompat() {
+		// EIP-150：CREATE 最多使用剩余 Gas 的 63/64
+		gas = gas - gas/64
+	}
+
 	callContext.contract.UseGas(gas)
 	stackvalue := size
 
 	addr := common.NewContractAddress(evm.Origin, evm.TxHash)
+	if evm.IsEVMCompat() {
+		// 以太坊语义：地址由调用者地址与调用者 nonce 派生
+		creator := callContext.contract.Address()
+		addr = common.NewEvmContractAddressRaw(creator, evm.accountNonce(creator))
+	}
 
 	if !value.IsZero() && evm.CheckIsEthTx() {
 		// value 是coins的值，opcall 中默认是 1e18,框架默认coins 1e8 ，需要对value 处理成精度1e8的值
@@ -659,7 +682,8 @@ func opCreate(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	res, _, returnGas, suberr := evm.Create(callContext.contract, addr, input, gas, "innerContract", "", value.Uint64())
 
 	// 出错时压栈0，否则压栈创建出来的合约对象的地址
-	if suberr != nil && suberr != model.ErrCodeStoreOutOfGas {
+	// fork 开启时 ErrCodeStoreOutOfGas 与其它错误一致，整体失败并压栈0
+	if suberr != nil && (suberr != model.ErrCodeStoreOutOfGas || evm.IsEVMCompat()) {
 		log15.Error("evm contract opCreate instruction error,value", suberr, value)
 		stackvalue.Clear()
 	} else {
@@ -687,13 +711,28 @@ func opCreate2(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	)
 
 	// Apply EIP150
-	gas = gas / 2
+	if evm.IsEVMCompat() {
+		// EIP-150：CREATE2 最多使用剩余 Gas 的 63/64
+		gas = gas - gas/64
+	} else {
+		gas = gas / 2
+	}
 	callContext.contract.UseGas(gas)
 	// reuse size int for stackvalue
 	stackvalue := size
 	//TODO: use uint256.Int instead of converting with toBig()
 	bigEndowment := big0
 	if !endowment.IsZero() {
+		bigEndowment = endowment.ToBig()
+	}
+	if evm.IsEVMCompat() && !endowment.IsZero() && evm.CheckIsEthTx() {
+		// value 是coins的值，opcall 中默认是 1e18,框架默认coins 1e8 ，需要对value 处理成精度1e8的值
+		newValue := evm.ethPrecision2Chain33Standard(endowment.ToBig())
+		bigValue, overflow := uint256.FromBig(newValue)
+		if overflow {
+			panic("opCreate2: value wrong format")
+		}
+		endowment = *bigValue
 		bigEndowment = endowment.ToBig()
 	}
 
@@ -712,13 +751,8 @@ func opCreate2(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	log15.Info("opCreate2", "callContext.contract.Address()", callContext.contract.Address(),
 		"salt", saltStr, "suberr", suberr)
 	// 出错时压栈0，否则压栈创建出来的合约对象的地址
-	if suberr != nil && suberr != model.ErrCodeStoreOutOfGas {
-		log15.Error("evm contract opCreate instruction error,endowment,salt", suberr, bigEndowment, salt)
-		stackvalue.Clear()
-	} else {
-		stackvalue.SetBytes(newContractAddr.Bytes())
-	}
 	if suberr != nil {
+		log15.Error("evm contract opCreate instruction error,endowment,salt", suberr, bigEndowment, salt)
 		stackvalue.Clear()
 	} else {
 		stackvalue.SetBytes(newContractAddr.Bytes())
@@ -903,10 +937,22 @@ func opStop(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 // 自毁操作
 func opSuicide(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	beneficiary := callContext.stack.pop()
-	balance := evm.StateDB.GetBalance(callContext.contract.Address().String())
+	address := callContext.contract.Address()
+	balance := evm.StateDB.GetBalance(address.String())
+	// The payer is the executing account from ForkEVMSuicidePayer on, so that reading the
+	// balance, paying it out and suiciding all refer to the same account.
+	payer := address
+	if !evm.cfg.IsDappFork(evm.BlockNumber.Int64(), evmtypes.ExecutorName, evmtypes.ForkEVMSuicidePayer) {
+		// Before the fork the payer is the account whose code was borrowed. Under CALL/CREATE
+		// that is the same address, but under DELEGATECALL/CALLCODE it is not: the amount was
+		// read from the executing account while the money came from the code owner, so a proxy
+		// could spend an unrelated contract's balance on a beneficiary of its choosing. Kept
+		// unchanged below the activation height so historical blocks replay identically.
+		payer = *callContext.contract.CodeAddr
+	}
 	// 合约自毁后，将剩余金额返还给创建者
-	evm.StateDB.AddBalance(common.Uint256ToAddress(&beneficiary).String(), (*callContext.contract.CodeAddr).String(), balance)
-	evm.StateDB.Suicide(callContext.contract.Address().String())
+	evm.StateDB.AddBalance(common.Uint256ToAddress(&beneficiary).String(), payer.String(), balance)
+	evm.StateDB.Suicide(address.String())
 	return nil, nil
 }
 
