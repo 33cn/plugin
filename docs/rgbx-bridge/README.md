@@ -1,6 +1,6 @@
 # RGB 桥交付文档
 
-chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的交付文档集。三份文档分别面向不同读者：
+chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的交付文档集。四份文档分别面向不同读者：
 
 | 文档 | 读者 | 内容 |
 | --- | --- | --- |
@@ -32,3 +32,19 @@ gateway 之前架构的旧文档（TSS 地址 + OP_RETURN 充值、RGB Proxy、�
 仍具参考价值：`PERF_P2WSH.md`（性能口径与基准）、`RGB_USDT_ONBOARDING.md`（对外接入需求单）、
 `BACKUP_RECOVERY.md`（备份设计与缺口清单）、`WITHDRAW_LOCK_MODEL.md`（解锁模型）、
 网关 `README.md`（协议 0.2 与事件账本）。
+
+## 环境要求
+
+- **chain33 最低版本 v1.75.6**（含 CGGMP TTL 修复；本仓 `go.mod` 对 chain33 无 `replace`）。
+  跨版本升级必须**整组一起做**，不要新旧版本混跑。
+- BFA（`BridgedFungibleAsset`）资产的侧车需配 `RGB_SIDECAR_EVM_CLAIM_RESOLVER`（≥2 个独立的
+  Arbitrum JSON-RPC），见 [CONFIG.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/CONFIG.md) §4.4.10。
+
+## 验收环境
+
+两个 harness 都是**验收/测试环境，不是生产部署物**：
+
+- regtest E2E：[plugin/dapp/rgbx/cmd/ci/](../../plugin/dapp/rgbx/cmd/ci/)。
+- signet harness：[plugin/dapp/rgbx/cmd/ci/signet/](../../plugin/dapp/rgbx/cmd/ci/signet/)。它对外部
+  Bitcoin 节点（默认 signet）运行，**没有本地 btcd、也不挖矿**，每个"挖 N 块"变成"等公链前进 N 块"；
+  入口为 `./run.sh phase0`～`phase3`（或 `./run.sh all`）。

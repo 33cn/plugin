@@ -21,9 +21,9 @@ responsible for validating consignments and broadcasting transactions.
 | Method | Behaviour |
 | --- | --- |
 | `server.info` | Returns `protocol_version: "0.2"`, the server version, uptime in seconds and `chain_title` (the configured chain title; the bridge compares it at startup). |
-| `consignment.post` | Stores the uploaded bytes. First upload returns `true`; the identical file returns `false`; a different file for an existing `recipient_id` returns `-101`. |
+| `consignment.post` | Stores the uploaded bytes. First upload returns `true`; the identical file returns `false`; a different file for an existing `(recipient_id, txid)` returns `-101`; a different `txid` is queued under the same `recipient_id`. |
 | `consignment.get` | Returns the oldest not-yet-ACKed consignment for the recipient as `{consignment, txid, vout?}` (base64); `-400` if none. Several consignments may share one `recipient_id` (address-based invoices do); they are delivered in order. A positive ACK consumes the one returned; a NACK keeps it queued but defers it behind entries that were never rejected, because a NACK may come from a stale consumer that was not the intended recipient. |
-| `ack.post` | Records an ACK/NACK. First post returns `true`; the same value returns `false`; a different value returns `-100`; no consignment returns `-300`. A NACK is not final: it can later be changed to a positive ACK; changing a positive ACK back is a conflict. |
+| `ack.post` | Records an ACK/NACK. First post returns `true`; the same value returns `false`; a different value returns `-100`; no consignment returns `-300`. When `txid` is omitted, the target is the consignment `consignment.get` would return. A NACK is not final: it can later be changed to a positive ACK; changing a positive ACK back is a conflict. |
 | `ack.get` | Returns `true`, `false`, or `null` (no ACK yet); `-400` if the consignment is absent. |
 | `media.post`, `media.get` | Not implemented: returns `-32601`. No media storage is provided. |
 
@@ -235,8 +235,9 @@ The server handles `SIGINT`/`SIGTERM` with a graceful shutdown.
 
 - Consignment bytes are stored once, addressed by their SHA-256 under
   `<data-dir>/blobs/`.
-- `<data-dir>/index/<sha256(recipient_id)>.json` maps a recipient ID to the
-  blob hash, `txid`, optional `vout`, creation time and ACK state.
+- `<data-dir>/index/<sha256(recipient_id + "\x00" + txid)>.json` holds one
+  consignment's index record: recipient ID, `txid`, optional `vout`, blob hash,
+  creation time and ACK state. One index file exists per `(recipient_id, txid)`.
 - Files are written to `<data-dir>/tmp/`, fsynced, renamed into place, and the
   containing directory is fsynced. A crash leaves either the old state or the
   complete new state.
@@ -246,8 +247,10 @@ The server handles `SIGINT`/`SIGTERM` with a graceful shutdown.
   are removed.
 - The store is rebuilt from the index at startup, so restarts preserve
   consignments, ACK state and idempotency.
-- A recipient ID is immutable for its lifetime: a different file or a changed
-  ACK is rejected. After the TTL expires the ID can be reused.
+- A recipient ID may hold several consignments (address-based invoices share one).
+  Each `(recipient_id, txid)` entry is immutable: a different file is rejected,
+  and a positive ACK cannot be changed back to a NACK. A NACK may later become a
+  positive ACK. After its TTL expires, an entry can be reused.
 
 ## Privacy and security
 

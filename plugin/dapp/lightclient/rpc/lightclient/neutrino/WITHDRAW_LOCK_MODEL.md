@@ -1,7 +1,10 @@
 # 提现「锁定模型」设计文档
 
 分支：`feat-rgb-usdt-integration`　　仓库：`33cn/plugin`
-本文只做设计，不含任何代码改动。所有事实均标注 `file:line`，全部来自静态阅读（见文末「覆盖边界」）。
+
+> **状态：设计已实现**（分支 `feat-rgb-usdt-integration`，含 `UnlockAsset` / `Exec_Unlock` /
+> `AbandonWithdraw` 与 `Query_GetCrossChainLockAddress`）。本文保留为**决策记录**，不是待实施的
+> 设计稿。文中的 `file:line` 是写作时的静态阅读快照，已随实现漂移，定位以符号名为准。
 
 ---
 
@@ -17,7 +20,7 @@
 
 所以今天的形态是：**锁定是单向的**。资产确实离开了用户余额（用户视角就是「没了」），但它躺在锁定地址里，而**从锁定地址出来的路只有一条 —— `Burn`**。
 
-全仓 grep 锁定地址的引用（`crosschain.go:150,166`、`exec.go:256,257`、以及测试），除 `Burn` 外没有任何一条把额度转回用户的路；全仓 grep `Unlock|Refund|Cancel|abandon` 在 rgbx 与 lightclient 的生产代码里**零命中**（命中的全是 `sync.RWMutex.Unlock`）。
+本文写作时，锁定地址的额度只有 `Burn` 一个出口，没有任何一条把额度转回用户的路——这正是本设计要补的缺口。对应的解锁实现（`UnlockAsset` / `Exec_Unlock`）、人工放弃（`AbandonWithdraw`）与锁定地址查询（`Query_GetCrossChainLockAddress`）已随分支落地。
 
 因此本任务的准确定义是：
 
@@ -104,7 +107,7 @@
 |---|---|---|---|---|
 | — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:335-427` |
 | `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:500-505`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（非 RGB20）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
-| `Locked` | `Released` | **待定，见 §8-Q1** | **待定** | **待新增** |
+| `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 
 ### 2.3 禁止的迁移
 
@@ -170,9 +173,9 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 
 **所以「放弃证书」可以直接复用这条路径**：链上按同一套口径算消息、用同一把公钥验签。BTC 与 RGB20 两条提现路径都能用。
 
-### 3.4 需要新增什么（具体到字段）
+### 3.4 落地字段与 action（已实现）
 
-**需要新增的**：
+**已实现的**：
 
 1. 一个 proto 消息（`plugin/dapp/rgbx/proto/rgbx.proto`），语义 = 一笔**放弃授权**：
    ```
@@ -301,7 +304,7 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 
 ---
 
-## 6. 改动清单
+## 6. 改动清单（已实现，保留作决策记录）
 
 ### A. 链上（**动共识路径**）
 
@@ -338,14 +341,14 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 |---|---|---|
 | C1 | `build/ci/rgbx-ci/scripts/rgb20_test.sh` | 新增「拒绝后解锁」场景（§7-1）；新增防重放与互斥负例（§7-3/4/5） |
 | C2 | `build/ci/rgbx-ci/scripts/btc_test.sh` | 扩 `scenario_user_withdraw_auto_confirm`（`:197-224`）的断言：锁定地址余额归零 + 终态键 = settled |
-| C3 | `build/ci/rgbx-ci/scripts/assertions.sh` | 若需要：加一个"锁定地址余额"断言（今天**没有锁定地址的查询入口**，可能需要新增 query 或直接用 CLI 查该地址的资产余额） |
+| C3 | `build/ci/rgbx-ci/scripts/assertions.sh` | 锁定地址余额断言用 `Query_GetCrossChainLockAddress`（已实现）取地址，再按 symbol 查余额 |
 | C4 | `build/ci/rgbx-ci/testcase.sh` | 把新场景挂进 `testcase_entry`（`:15-74`） |
 
 ---
 
 ## 7. E2E 用例清单
 
-前置说明：锁定地址是 `ExecAddress(RgbxX + "-crosschain-lock")`（`account.go:12-14`）。**今天没有查询它的 RPC 入口**，用例 1/2/4/5 需要它的余额断言 —— 要么新增一个 query，要么用既有 `chain33-cli` 按地址查该 symbol 的余额（C3 待补这一条）。
+前置说明：锁定地址由 `crossChainLockAddress`（`ExecAddress(RgbxX + "-crosschain-lock")`）确定性派生。查询入口是 `Query_GetCrossChainLockAddress`（按 symbol 返回该地址）；用例 1/2/4/5 需要它的余额断言，可用该 query 取地址后再查余额（C3 已同步）。
 
 | # | 用例 | 断言 |
 |---|---|---|
@@ -385,11 +388,14 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 >
 > **Q5 结论**：不设时限、不设自动处置。长期无人认领只能人工 / 治理处理，记为待办，不在本次实现范围。
 
-**Q1 —— 解锁的授权者是谁？（决定 §2.3 的迁移授权与 §3 的落地形态，影响面最大）**
+**Q1 —— 解锁的授权者（已拍板并按组签名实现）**
 
-- **(a) 链上验「门限放弃证书」**：`UnlockAsset` 必须携带组公钥可验证的 `thresholdSig`。与主会话结论 3 自洽，单节点作不了恶。代价：桥侧要新增一个签名轮次类型（B1）+ 一个把证书送到用户手里的渠道（链上事件？侧车 API？CLI 自取？）——这条渠道本身是新增的攻击面与新增的失败点。
-- **(b) 只认 `CommitAddress` 提交**：授权判据直接用现成的 `from == rgbxCfg.CommitAddress`（现成代码 `checktx.go:500-505`）。实现最省、无新渠道。代价：**持该地址者 = 单点 = 可以先解锁再付款**，与"单节点作不了恶"的目标直接冲突。
-- **(c) 超时后用户自提**：链上只查"pending 已超过 N 个高度"。**与主会话结论 1/2 冲突**（超时不等于未签名），会把"已签但确认慢"的提现误放，等于把 `ErrWithdrawConfirmTimeoutNotAllowed`（`checktx.go:63,541-546`）这条刻意关掉的路重新打开。**建议排除，但请确认。**
+结论：(a) 链上验门限组签名；`UnlockAsset.unlockSig` 已实现，`checkUnlock` / `Exec_Unlock` 复用
+CGGMP 组签名验签路径。以下选项保留作取舍记录：
+
+- **(a) 链上验「门限放弃证书」**（**已采用**）：`UnlockAsset` 携带组公钥可验证的 `unlockSig`。与主会话结论 3 自洽，单节点作不了恶。决议明确**不需要**把证书送到用户手里的渠道：提交者是谁无关紧要，桥自行收集后提交即可。
+- **(b) 只认 `CommitAddress` 提交**（未采用）：授权判据直接用现成的 `from == rgbxCfg.CommitAddress`。实现最省、无新渠道；代价是**持该地址者 = 单点 = 可以先解锁再付款**，与"单节点作不了恶"的目标直接冲突。
+- **(c) 超时后用户自提**（未采用）：链上只查"pending 已超过 N 个高度"。**与主会话结论 1/2 冲突**（超时不等于未签名），会把"已签但确认慢"的提现误放，等于把 `ErrWithdrawConfirmTimeoutNotAllowed` 这条刻意关掉的路重新打开。
 
 **Q2 —— "已达成签名"的判定放在链上还是桥侧？（决定 C3 残余风险归属）**
 

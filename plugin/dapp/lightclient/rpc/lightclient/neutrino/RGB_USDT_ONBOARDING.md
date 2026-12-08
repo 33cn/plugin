@@ -21,7 +21,7 @@
 ## 1. 背景（我方是谁、要做什么）
 
 - 我方运营一条 Bitcoin ↔ Chain33 的跨链桥，已上线 BTC 跨链；现扩展至 **RGB 资产**，首个目标是 **RGB 上的 USDT**。
-- 技术栈：**RGB v0.11.1**（侧车基于 `rgb-* 0.11.1-rc.11`），侧车自持 TSS 门限签名与 Bitcoin 索引，**自行完成 RGB 客户端侧验证**，不依赖外部验证服务。
+- 技术栈：**RGB v0.11.2-rc.2**（侧车基于 `rgb-* 0.11.2-rc.2`），侧车自持 TSS 门限签名与 Bitcoin 索引，**自行完成 RGB 客户端侧验证**，不依赖外部验证服务。
 - 桥的形态：用户在 Bitcoin 侧把 USDT 转入桥地址 → 桥在 Chain33 侧 1:1 铸造封装资产；反向为提现。桥**不发行 USDT**，只搬运现有的 USDT 合约状态。
 
 ---
@@ -35,7 +35,7 @@
 | 3 | **权威公布的 contractId / assetId**（`rgb:...`） | 公开可引用的权威值，用于交叉核对"我们解析出来的 == 你们公布的" | 配置项；发现不一致时立即停止接入而非静默接错资产 | **P0** |
 | 4 | **该合约所用的 schema**（名字 + 版本 / schema id）**，以及 interface / implementation 及其版本** | 决定我方代码**是否需要适配**（见 §4，这是工作量的主要变量）。**只给 schema 名不够**：转账构造依赖 interface 层定义的名字（我方当前按 IFA 约定使用 transition `transfer`、assignment `assetOwner`），interface/implementation 有差异同样会失败 | 判断兼容性；决定是否需扩展验证与发票构造逻辑 | **P0** |
 | 5 | **元数据**：ticker、name、精度（小数位）、最小单位、发行量语义（固定 / 可增发） | 精度与最小单位直接决定金额换算与最小充提额；搞错会导致金额错位 | 配置资产注册项（符号、精度、最小充提） | P1 |
-| 6 | **合约的 global state 字段**：是否存在标准的 `spec` 全局（其中含精度等元数据）？字段名是什么？ | 我方从合约自述读取精度；**若缺这个字段，我方侧车当前会静默取 0**（不报错），一路错到金额换算 | 修正精度读取路径；否则需在配置里显式钉精度 | P1 |
+| 6 | **合约的 global state 字段**：是否存在标准的 `spec` 全局（其中含精度等元数据）？字段名是什么？ | 我方从合约自述读取精度：IFA 读 `spec`，BFA（`BridgedFungibleAsset`）读顶层 `precision`。**两者都没有时，侧车上报 `4294967295`（未知精度）并由桥拒绝服务，不会静默取 0**；请确认实际字段名与值 | 核对精度读取路径；必要时在配置里显式钉精度 | P1 |
 | 7 | **网络与链**：主网标识；以及**是否存在 testnet / signet / regtest 上的同名或同构合约**可供先行联调 | 我方不希望第一次握手就发生在主网真金白银上 | 决定先联调还是直接对主网；决定我方节点的网络配置 | **P0** |
 | 8 | **创世（及后续）锚定交易的可取性**：这些 Bitcoin 交易能否用不带 blockhash 的 `getrawtransaction` 取到？ | 校验 consignment 必须解析其锚定的 Bitcoin 交易；若节点未开交易索引就取不到，**校验会直接失败** | 决定我方 Bitcoin 后端必须开 `--txindex` 且持有全链数据（我方自备，但需贵方确认交易本身可公开取到） | **P0** |
 | 9 | **你们期望的对接形态**：由我方自持索引与验证、只从你们取合约数据？还是要求必须经你们的 transport / indexer / 节点？ | 两种形态对我方的架构与依赖面影响不同；我方倾向于自持验证（也符合 RGB 的模型） | 确定边界与依赖 | P1 |
@@ -52,10 +52,10 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 侧车支持"**adopt 外部合约**" | **改造中** | 侧车原先只能自己发行合约（即只能认识自己造的合约）；现已改造为**单一接入路径**：投喂任意合约的 genesis consignment → 解析 → 校验 → 登记。自身发行也走同一条路径，不存在特权后门。 |
+| 侧车支持"**adopt 外部合约**" | **已实现**（`AdoptContract`） | 侧车原先只能自己发行合约（即只能认识自己造的合约）；现已改造为**单一接入路径**：投喂任意合约的 genesis consignment → 解析 → 校验 → 登记。自身发行也走同一条路径，不存在特权后门。 |
 | 合约身份校验（充值路径） | 机制已有，**待配置真实合约** | 每笔充值在"落账前 / 提交铸造前 / 签名节点签名前"三处都比对资产身份；未配置合约标识时降级为显式告警。接入时把 USDT 的 contractId 写入配置即生效。 |
-| schema 适配 | **取决于 §4 的结果** | 我方验证配置当前以 IFA（`InflatableFungibleAsset`）的类型集合为信任集；发票构造处的 schema 标识目前也是 IFA。**若 USDT 使用其他 schema，这两处需要按实际 schema 改造。** `[内部]` |
-| 精度与最小单位接线 | 待元数据 | 侧车从合约自述读取精度（adopt 路径不受我方发行路径的精度枚举限制），桥侧配置需同步。 |
+| schema 适配 | **已实现 BFA 支持** | 验证信任集已纳入 BFA（`BridgedFungibleAsset`）；receive invoice 由合约 schema 驱动（BFA 的 invoice 声明 BFA schema），IFA 路径保留。若实际 interface / implementation 仍有差异，转账构造的 transition / assignment 名字可能仍需适配。 |
+| 精度与最小单位接线 | **已实现** | adopt 路径从合约自述读取精度（IFA 的 `spec` / BFA 的顶层 `precision`），不受我方发行路径的精度枚举限制；未知精度上报 `4294967295`，由桥拒绝服务，不静默取 0。桥侧配置需同步。 |
 | 主网运行前置 | 待确认 | 校验创世 consignment 需要能解析**主网锚定交易**的 Bitcoin 后端。具体硬前提（我方自备，列出以便共同确认可行）：Bitcoin 节点必须开启**交易索引**（btcd `--txindex`）并持有**全链数据** —— 因为需要不带 blockhash 的 `getrawtransaction`。资源与配置由我方承担，仅需贵方确认锚定交易本身可公开取到（见 §2 第 8 项）。 |
 
 ---
@@ -64,8 +64,10 @@
 
 拿到第 2 项（genesis consignment）后，我方**第一步不做任何代码改动**，而是直接跑一次现有的只读校验：
 
-- **动作**：把 consignment 字节投给我方侧车已有的只读验证入口（gRPC `ValidateConsignment`）。该接口是**确定性、无副作用**的：不写状态、不碰私钥，只回答"这份合约数据是否自洽、其身份是什么"。`[内部] rgb-sidecar/src/engine.rs:935`
-- **前置**：一个配置为主网、且能解析主网锚定交易（创世那笔 UTXO）的侧车实例。校验需要解析创世锚点的见证交易，因此**只用离线文件不够**，这一点我方会提前准备好。
+- **动作**：把 consignment 字节投给我方侧车已有的只读验证入口（gRPC `ValidateConsignment`）。该接口**无本地写副作用**：不写本地状态、不碰私钥，只回答"这份合约数据是否自洽、其身份是什么"。确定性校验之后，BFA 的 mint 还会查询外部 EVM claim（≥2 个 Arbitrum JSON-RPC），因此对 BFA **不是纯本地计算**；结果不一致或未配置 resolver 会直接拒绝。`[内部] rgb-sidecar/src/engine.rs` 的 `validate_consignment_checked`（约在 `:1048`）。
+- **前置**：一个配置为主网、且能解析主网锚定交易（创世那笔 UTXO）的侧车实例；若合约是 BFA，还必须配置
+  `RGB_SIDECAR_EVM_CLAIM_RESOLVER`（≥2 个独立的 Arbitrum 端点）。校验需要解析创世锚点的见证交易，
+  因此**只用离线文件不够**，这一点我方会提前准备好。
 - **判据**：
 
   | 结果 | 含义 | 后续工作量 |
@@ -74,6 +76,9 @@
   | **不通过**（如报"类型不在信任集内"或解析失败） | 需要按实际 schema 做适配 | **≈ 3–5 天**：扩展验证类型集 + 调整发票构造 + 回归 |
 
 - **产出**：一条可复现的命令 + **原始输出全文**（成功或失败的原文），双方据此对齐，避免"我们这边通不过"这类无信息量的往返。
+
+**BFA mint 未配置 claim resolver 是硬拒绝，不是告警**：错误会明确写"no claim resolver is configured
+... refusing to accept it unverified"，链上不会接受一个未验证的 mint。
 
 **这也是本需求单唯一真正关键的动作**——其余都是拿到数据后的例行接线。
 
@@ -85,8 +90,8 @@
 
 | # | 待确认项 | 为什么关键 |
 |---|---|---|
-| R1 | **USDT 所用 schema（及 interface / implementation）是否为 IFA 兼容？**（v0.11.1 中 NIA / IFA / CFA / UDA / PFA 并存） | 直接决定 §4 落在"1 天"还是"3–5 天"。我方验证类型集、发票 schema 标识、以及转账构造用的 transition/assignment 名字目前都绑定 IFA 约定，**三者任一有差异都要改**。 |
-| R1b | **合约的 global state 是否含标准 `spec`（精度等元数据）？**（见 §2 第 6 项） | 缺它时我方侧车当前**静默取精度 0**（不报错），金额会一路错下去；须由贵方确认字段名，或由我方在配置里显式钉精度。 |
+| R1 | **USDT 所用 schema（及 interface / implementation）是否为 IFA 兼容？**（v0.11.2-rc.2 中 NIA / IFA / CFA / UDA / PFA 与 BFA 并存） | 验证类型集已纳入 BFA，receive invoice 也按合约 schema 驱动；若 interface / implementation 仍有差异，转账构造用的 transition / assignment 名字可能仍需适配。 |
+| R1b | **合约的 global state 是否含可识别的精度字段？**（见 §2 第 6 项：IFA 的 `spec` / BFA 的顶层 `precision`） | 两者都没有时，侧车上报 `4294967295`（未知精度）并拒绝服务，**不会静默取 0**；须由贵方确认字段名，或由我方在配置里显式钉精度。 |
 | R2 | **genesis consignment 的形态**：是否自包含？是否包含 blinded terminal？承诺方式是 opret 还是 tapret？ | 影响我方解析与验证路径；blinded 部分若不随 consignment 提供，我方无法独立验证。 |
 | R3 | **创世 consignment 能否从公开入口取到？** 我方可查到的 transport 入口（如 `rpcs://rgb-proxy-mainnet.utexo.com/json-rpc`）是按**收款方的 blinded UTXO 领取转账**设计的（`consignment.get`），**创世数据未必在该入口的可取范围内** | 若取不到，只能由发行方直接交付文件；这决定第 2 项能否自助获取，也决定未来是否每次都要人工介入。 |
 | R4 | **是否有测试网 / signet / regtest 的可用样本** | 我方强烈希望能先在非主网环境跑通全链路。若没有，则首次联调即主网。 |

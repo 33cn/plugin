@@ -422,10 +422,12 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   见 `submitMainChainTxUntilSuccess`）。于是 share 与链上不一致的节点仍能"参与签名"，但产出的签名
   链上/其他节点不认——**表现是静默失灵而不是报错**（提现卡住、充值签名无效），所以默认拒绝启动。
 - 典型成因：share 丢失后自动 re-DKG、换过钥、或从别的环境恢复过数据（`neutrino.db` 与链不是同一代）。
-- 比对口径（两边字段形态不同，按可得判据退化）：
-  - 链上 `CrossChainInfo.pubkey` 非空（RGB20 symbol 走这条）→ 比对压缩公钥逐字节相等；
-  - 链上没有 pubkey（BTC：`CommitDKG` 不带该字段）→ 退化为比对
-    `hash160(本地组公钥) == pkScript[2:]`（与链上 `checkCommitDKG` 同一口径，与网络无关）；
+- 比对口径：
+  - **所有 symbol（含 `BTC` / `XBTC`）的正常路径都是比对压缩公钥逐字节相等**：`checkCommitDKG`
+    对所有 symbol 都强制 33 字节压缩公钥，并校验 `hash160(pubkey) == pkScript[2:]`
+    （P2WSH 充值地址 = f(userID, tssPub)，缺了公钥充值无法判定）；
+  - 链上记录没有 pubkey 时（只可能是 `checkCommitDKG` 硬切前的历史记录）→ 退化为比对
+    `hash160(本地组公钥) == pkScript[2:]`；新提交的记录一律带 pubkey，这条只剩防御意义；
   - 链上两者都没有 → 没有判据，不判定。
 - **三种情形不判定**（不把正常的当异常）：① 链上还没有该 symbol 的 `CrossChainInfo`（DKG 尚未
   commit，或主链查询不可用/不支持）；② 本地还没有 DKG 结果（首次启动、DKG 还没跑）；③ 本地 DKG
@@ -558,10 +560,13 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 | 同上 | 等于合约精度 | 通过 |
 | 同上 | 别的值 | **拒绝启动**（静态分歧；链上那份是前端/CLI 的换算依据，不能将就） |
 | 同上 | 记录的类别不是 RGB20 | **拒绝启动** |
-| `4294967295`（未知：合约 schema 没有 `spec` global） | — | **拒绝启动** |
+| `4294967295`（未知：合约没有可识别的精度全局） | — | **拒绝启动** |
 | 大于 `rgbx` 的 `MaxPrecision`（8） | — | **拒绝启动** |
 | 侧车里查不到该 `assetId`（合约没被 adopt） | — | **拒绝启动** |
 
+- 精度的来源按 schema 区分：IFA（`InflatableFungibleAsset`）读 `spec` global；
+  BFA（`BridgedFungibleAsset`）读**顶层 `precision` global**（BFA 没有 `spec`）。
+  两者都读不到才是"未知"（`4294967295`），侧车不会静默取 0。
 - 拒绝启动的理由是同一个：精度算错会让金额整体差 `10^n` 倍且**全程静默**（用户以为在提 1 USDT，
   链上烧掉的是 100 USDT 对应的最小单位）。日志里会一次列出**所有**对不上的合约。
 - `contracts[].assetId` 为空时**跳过**（此时无法确定是哪个合约）并打 WARN：空 assetId 本身
@@ -831,6 +836,64 @@ The breaker is deliberately not self-clearing: a systematic payout mismatch mean
 accounting or fee configuration is wrong, and an operator must look at it before payments resume.
 Retries of a single burn are counted once, so a repeatedly rejected withdrawal cannot trip it.
 
+#### 4.4.10 EVM claim resolver（BFA 铸造的外部凭证）
+
+BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发生在 Arbitrum 上，RGB 侧无从
+自证。侧车默认**拒绝**这类 consignment；要让 BFA mint 通过，必须配置一个 EVM claim resolver。
+
+- **开关**：环境变量 `RGB_SIDECAR_EVM_CLAIM_RESOLVER` 指向一个 JSON 文件；变量未设置或为空即未配置。
+  文件只在侧车**启动时**读取一次，改动后需重启侧车。
+- **一个进程只支持一个 resolver、一个 bridge 合约**：resolver 的 `chainId` / `contractAddress`
+  会与合约自述的 `bridgeLocation` 逐项比对，不一致即拒绝该 claim。
+- **查询必须打到至少 2 个互不相同的 `rpcUrls`**：每个端点都会查，结果按区块哈希对齐后必须一致；
+  任一端点不可达、超时或结果不一致都算失败，不会"取多数"或静默采信单个端点。生产环境不要用
+  同一 provider 的两个入口充当"两个端点"。
+- **`witnessId` 未配置 = 该字段不可验证**：resolver 会继续按 `opid` / `amount` / `beforeBlock` /
+  `confirmations` 判定，并在 stderr 明确报告 witness 不可验证，不会当成已验证。配置了 `witnessId`
+  但不匹配则 claim 不通过。
+- **未配置 resolver 时 BFA mint 是硬拒绝**：错误为
+  `no claim resolver is configured ... refusing to accept it unverified`，不是告警放行。
+
+字段（JSON 使用 camelCase，顶层未知字段会被拒绝）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `chainId` | bridge 合约所在 EVM 链的 EIP-155 chain id（Utexo 文档口径为 Arbitrum One `42161`） |
+| `contractAddress` | 记录锁仓的 bridge 合约地址 |
+| `rpcUrls` | JSON-RPC 端点数组，至少 2 个且互不相同；必须是 `http://` 或 `https://` |
+| `confirmations` | 记录达到多少确认后才算 confirmed |
+| `timeoutMs` | 每个 JSON-RPC 请求的超时（毫秒，必须 > 0） |
+| `query.mode` | `logs`（`eth_getLogs`）或 `call`（只读 `eth_call`） |
+
+`logs` 模式按事件读记录：`eventTopic` 是 `topic0`，`fromBlock` 可选；`opid` / `witnessId` 用
+`source`（`topic` 或 `data`）+ `index` / `offset` + `byteOrder`（`internal` 或 `display`，不猜）
+定位，`amount` 用 `source`（`topic` 或 `data`）+ `index` / `offset` + `type`（`uint256` 或 `uint64`）。
+`call` 模式用 `selector` + `opidByteOrder` 调用读方法，再按 `offset` 解析 `amount` / `blockNumber` /
+`witnessId`。
+
+最小示例（字段布局须按 Utexo 实际 ABI 填写）：
+
+```json
+{
+  "chainId": 42161,
+  "contractAddress": "0x0000000000000000000000000000000000000000",
+  "rpcUrls": ["https://arb1.example-a.net", "https://arb1.example-b.net"],
+  "confirmations": 12,
+  "timeoutMs": 5000,
+  "query": {
+    "mode": "logs",
+    "eventTopic": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "fromBlock": 0,
+    "opid": { "source": "topic", "index": 1, "byteOrder": "display" },
+    "amount": { "source": "data", "offset": 0, "type": "uint256" },
+    "witnessId": { "source": "data", "offset": 32, "byteOrder": "internal" }
+  }
+}
+```
+
+启动成功会打印 `EVM claim resolver enabled from <path>`；配置错误（端点不足、重复、非 HTTP(S)、
+超时非正、地址不可解析等）会让侧车启动失败。
+
 ## 5. Bitcoin 节点关键配置项
 
 以下示例使用 `bitcoin.conf` 格式说明关键配置（btcd/bitcoin-core 参数名有差异时，以节点实现文档为准）。
@@ -855,7 +918,9 @@ rpcpassword=<strong-password>
 # rpcssl=1
 # rpcsslcertificatechainfile=/path/to/rpc.cert
 
-# 交易与地址索引（建议开启）
+# 交易与地址索引（txindex 必须开启）
+# 侧车校验 consignment 要用不带 blockhash 的 getrawtransaction，提现确认兜底也读交易；
+# 节点还必须保留全链交易数据，否则上述查询会失败。
 txindex=1
 addrindex=1
 
@@ -874,6 +939,9 @@ peerblockfilters=1
 
 补充说明（参考 Bitcoin Core Neutrino 模式文档）：
 
+- `txindex=1` 是**硬前提**，不是建议：侧车解析 consignment 锚定的 Bitcoin 交易依赖不带 blockhash 的
+  `getrawtransaction`，提现确认的兜底路径也读交易；节点还必须保留**全链交易数据**（见
+  `RGB_USDT_ONBOARDING.md` §2 第 8 项与 §3）。
 - Bitcoin Core 需支持 BIP157/BIP158（常见要求为 0.21.0+）
 - 首次开启 `blockfilterindex=1` 后，节点会重建过滤索引，过程可能较慢
 - 如果不希望节点对外自动发现，可在 `bitcoin.conf` 配置 `discover=0`
