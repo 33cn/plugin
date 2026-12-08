@@ -159,6 +159,41 @@ impl std::fmt::Display for PermanentError {
 
 impl std::error::Error for PermanentError {}
 
+/// A well-formed consignment that does not settle the receive the caller named.
+///
+/// Address-based invoices make every invoice share one `recipient_id` (the TSS script), so a
+/// consumer polling for its own receive regularly fetches a consignment that belongs to a
+/// *different* receive. That is a normal routing result, not a failure: the gRPC layer reports it
+/// as `FAILED_PRECONDITION` so the bridge can leave the consignment for its real receive instead of
+/// ACKing (and thereby consuming) it. It must never travel as `INTERNAL`: the bridge treats
+/// `INTERNAL` as an infrastructure failure and keeps retrying, and it must not be able to mistake a
+/// stale consumer's fetch for a verdict on the bytes.
+#[derive(Debug)]
+pub struct NotForReceive(pub String);
+
+impl std::fmt::Display for NotForReceive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for NotForReceive {}
+
+/// A consignment the sidecar inspected and affirmatively refused (malformed, invalid, or a
+/// double spend). The gRPC layer reports it as `INVALID_ARGUMENT`, which is the only signal that
+/// lets the bridge ACK the delivery as rejected; infrastructure failures stay `INTERNAL` and are
+/// retried without an ACK.
+#[derive(Debug)]
+pub struct ConsignmentRejected(pub String);
+
+impl std::fmt::Display for ConsignmentRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ConsignmentRejected {}
+
 /// Result of a consignment inspection.
 #[derive(Clone, Debug)]
 pub struct ConsignmentInspection {
@@ -1051,11 +1086,18 @@ impl RgbEngine {
         witness_resolver: &impl ResolveWitness,
         claim_resolver: Option<&(dyn ResolveClaim + Send + Sync)>,
     ) -> Result<ValidConsignment<TRANSFER>> {
-        let rules = self.schema_rules_for(consignment.schema_id())?;
+        // Typed wrappers let `provide_consignment` separate a consignment the sidecar can never
+        // accept from failures of the local infrastructure (btcd/electrum, the claim RPC). The
+        // witness/claim resolvers talk to external services, so their errors stay plain (the gRPC
+        // layer maps those to `INTERNAL` and the bridge retries); the schema and deterministic
+        // checks are decided from bytes alone and are therefore explicit verdicts.
+        let rules = self
+            .schema_rules_for(consignment.schema_id())
+            .map_err(|e| NotForReceive(format!("this sidecar cannot validate the schema: {e}")))?;
         let config = self.validation_config();
         let mut pending = consignment
             .validate_deterministic(&rules, &config)
-            .map_err(|e| anyhow!("consignment invalid: {e}"))?;
+            .map_err(|e| ConsignmentRejected(format!("consignment invalid: {e}")))?;
         pending
             .pending()
             .resolve_all(witness_resolver)
@@ -1653,28 +1695,22 @@ impl RgbEngine {
         bytes: &[u8],
         receive_id_hint: Option<&str>,
     ) -> Result<ReceiveRec> {
-        let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
+        let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))
+            .map_err(|e| ConsignmentRejected(format!("consignment bytes: {e}")))?;
 
         // The hint is resolved *before* the inspection: it names the receive this consignment is
         // meant to settle, and its `amount_requested` is what tells the inspection which opened
         // seal is the delivery rather than a recipient output of the history it carries (#77).
         let hinted = match receive_id_hint {
             None => None,
-            Some(h) => Some(
-                self.ledger
-                    .receive(h)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("receive_id_hint names unknown receive {h}"))?,
-            ),
+            Some(h) => Some(self.ledger.receive(h).cloned().ok_or_else(|| {
+                // The bridge polls this receive, so its id should exist locally; a miss means this
+                // node no longer owns the receive (restore/rollover). Nothing to settle here.
+                NotForReceive(format!("receive_id_hint names unknown receive {h}"))
+            })?),
         };
 
         let inspection = self.inspect(&consignment, hinted.as_ref().map(|r| r.amount_requested));
-        let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let valid = self.validate_consignment_checked(
-            consignment.clone(),
-            &resolver,
-            self.claim_resolver.as_deref(),
-        )?;
 
         // ⚠️ The hint **narrows** which receive this consignment is for; it must never *skip* the
         // checking. The Go bridge always sends one (`rgb20/deposit.go:111`), so the un-hinted search
@@ -1685,12 +1721,58 @@ impl RgbEngine {
         // or a different amount, settled whatever receive was named — and `mark_settled` then wrote
         // the *delivered* asset and amount into that receive.
         //
-        // So: every path below compares the consignment against the receive, and a hint that does
-        // not line up is an error rather than a silent fall-through to some other receive (which
-        // would misattribute the consignment instead of rejecting it).
+        // So: every path compares the consignment against the receive, and a hint that does not
+        // line up is a skip rather than a silent fall-through to some other receive (which would
+        // misattribute the consignment).
         let corresponds = |r: &ReceiveRec| {
             r.asset_id == inspection.asset_id && r.amount_requested == inspection.recipient_amount
         };
+
+        // Decide "this is not the hinted receive" from the structural inspection *before* consensus
+        // validation. Every address-based invoice shares one recipient_id, so the bytes may be a
+        // delivery for a different receive; whether that delivery is valid is not this consumer's
+        // verdict, and reporting it as rejected would freeze (and NACK) a receive it never targeted.
+        if let Some(r) = &hinted {
+            if r.status == recv_status::SETTLED {
+                if !corresponds(r) {
+                    return Err(NotForReceive(format!(
+                        "consignment does not correspond to already-settled receive {}: consignment asset={} amount={}, receive asset={} amount_requested={} settled_amount={}",
+                        r.receive_id,
+                        inspection.asset_id,
+                        inspection.recipient_amount,
+                        r.asset_id,
+                        r.amount_requested,
+                        r.settled_amount
+                    ))
+                    .into());
+                }
+            } else if r.status != recv_status::WAITING_COUNTERPARTY {
+                // A dead receive (failed/timeout) cannot be settled by any consignment; say so
+                // instead of falling through, which would settle a *different* receive.
+                return Err(NotForReceive(format!(
+                    "hinted receive {} is in status {} and cannot be settled by a consignment",
+                    r.receive_id, r.status
+                ))
+                .into());
+            } else if !corresponds(r) {
+                return Err(NotForReceive(format!(
+                    "consignment does not correspond to hinted receive {}: consignment asset={} amount={}, receive asset={} amount_requested={}",
+                    r.receive_id,
+                    inspection.asset_id,
+                    inspection.recipient_amount,
+                    r.asset_id,
+                    r.amount_requested
+                ))
+                .into());
+            }
+        }
+
+        let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
+        let valid = self.validate_consignment_checked(
+            consignment.clone(),
+            &resolver,
+            self.claim_resolver.as_deref(),
+        )?;
 
         // Idempotent re-settle: the Go bridge uploads the consignment AFTER the test-sim already
         // settled the receive. Return the existing settled record instead of erroring so the bridge
@@ -1699,37 +1781,7 @@ impl RgbEngine {
         // consignment claiming to have settled it.
         if let Some(r) = &hinted {
             if r.status == recv_status::SETTLED {
-                if !corresponds(r) {
-                    return Err(anyhow!(
-                        "consignment does not correspond to already-settled receive {}: consignment asset={} amount={}, receive asset={} amount_requested={} settled_amount={}",
-                        r.receive_id,
-                        inspection.asset_id,
-                        inspection.recipient_amount,
-                        r.asset_id,
-                        r.amount_requested,
-                        r.settled_amount
-                    ));
-                }
                 return Ok(r.clone());
-            }
-            // A dead receive (failed/timeout) cannot be settled by any consignment; say so instead
-            // of falling through, which would settle a *different* receive using this hint.
-            if r.status != recv_status::WAITING_COUNTERPARTY {
-                return Err(anyhow!(
-                    "hinted receive {} is in status {} and cannot be settled by a consignment",
-                    r.receive_id,
-                    r.status
-                ));
-            }
-            if !corresponds(r) {
-                return Err(anyhow!(
-                    "consignment does not correspond to hinted receive {}: consignment asset={} amount={}, receive asset={} amount_requested={}",
-                    r.receive_id,
-                    inspection.asset_id,
-                    inspection.recipient_amount,
-                    r.asset_id,
-                    r.amount_requested
-                ));
             }
         }
 
@@ -1743,22 +1795,21 @@ impl RgbEngine {
                 .cloned(),
         };
         let rec = candidate.ok_or_else(|| {
-            anyhow!(
+            NotForReceive(format!(
                 "no pending receive matches asset {} amount {}",
-                inspection.asset_id,
-                inspection.recipient_amount
-            )
+                inspection.asset_id, inspection.recipient_amount
+            ))
         })?;
 
-        let recipient_outpoint = inspection
-            .recipient_seal
-            .clone()
-            .ok_or_else(|| anyhow!("consignment opens no seal at the TSS script"))?;
+        let recipient_outpoint = inspection.recipient_seal.clone().ok_or_else(|| {
+            NotForReceive("consignment opens no seal at the TSS script".to_string())
+        })?;
         let (txid, vout) = split_outpoint(&recipient_outpoint)?;
 
         // Single-use is checked here, before anything is written: the Stock allows conflicting
         // spenders by design, and a delivery is validated before its anchor is mined.
-        self.ensure_terminal_opouts_unspent(&consignment)?;
+        self.ensure_terminal_opouts_unspent(&consignment)
+            .map_err(|e| ConsignmentRejected(format!("{e}")))?;
 
         // Accept into the RGB consensus state BEFORE updating the ledger, so the new seal's
         // assignment (opout) is queryable by later transfers/withdrawals.

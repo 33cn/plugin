@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use bitcoin::{OutPoint, ScriptBuf, Txid};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
-use rgb_sidecar::engine::RgbEngine;
+use rgb_sidecar::engine::{ConsignmentRejected, NotForReceive, RgbEngine};
 use rgb_sidecar::invoice::consignment_from_bytes;
 use rgbstd::containers::ConsignmentExt;
 
@@ -194,5 +194,53 @@ fn second_deposit_of_the_same_amount_does_not_reuse_the_first_outpoint() -> Resu
         .find(|s| s.outpoint == first_seal.to_string())
         .expect("the first deposit's seal is still in the ledger");
     assert_eq!(first.status.as_str(), "consumed");
+    Ok(())
+}
+
+/// A stale consumer routinely fetches a consignment that belongs to another receive: every
+/// address-based invoice shares one `recipient_id`. That must be a *typed* skip the gRPC layer can
+/// report as `FAILED_PRECONDITION` (bridge: no ACK, keep polling), never a plain internal error
+/// that the bridge would either retry as infrastructure or turn into a NACK (#98).
+#[test]
+fn consignment_for_another_receive_is_a_typed_skip_not_a_rejection() -> Result<()> {
+    let mut h = harness("wrong-receive")?;
+    let (first_seal, _first_txid) = h.deposit(h.genesis, 1_000_000)?;
+
+    let stale = h.engine.create_receive(SYMBOL, 44_000, None)?;
+    let matching = h.engine.create_receive(SYMBOL, 55_000, None)?;
+    let pay = h.engine.build_transfer(
+        SYMBOL,
+        &[first_seal],
+        &matching.invoice,
+        &h.tss_script,
+        FEE_RATE,
+        RECIPIENT_BTC,
+    )?;
+
+    // Presented for the wrong receive: skip, and leave the bytes for the right one.
+    let err = h
+        .engine
+        .provide_consignment(&pay.consignment, Some(&stale.receive_id))
+        .expect_err("a consignment for another receive cannot settle this one");
+    assert!(
+        err.downcast_ref::<NotForReceive>().is_some(),
+        "expected NotForReceive, got: {err}"
+    );
+
+    // The intended receive still settles normally after the skip.
+    let rec = h
+        .engine
+        .provide_consignment(&pay.consignment, Some(&matching.receive_id))?;
+    assert_eq!(rec.settled_amount, 55_000);
+
+    // Malformed bytes are an affirmative rejection, a different status code on the wire.
+    let err = h
+        .engine
+        .provide_consignment(b"not a consignment", Some(&matching.receive_id))
+        .expect_err("malformed bytes must be rejected");
+    assert!(
+        err.downcast_ref::<ConsignmentRejected>().is_some(),
+        "expected ConsignmentRejected, got: {err}"
+    );
     Ok(())
 }

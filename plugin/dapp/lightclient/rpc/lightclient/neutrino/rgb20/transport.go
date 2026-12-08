@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -121,10 +122,12 @@ func (a *Adapter) pollTransportGatewayOnce(ctx context.Context, gw transportGate
 
 // pollTransportReceive fetches, validates and ACKs one receive.
 //
-// Funds correctness: ACK true only after the sidecar accepted the consignment. A sidecar
-// rejection is ACKed false. Transport/sidecar-unavailable errors are *not* ACKed at all — the
-// bridge cannot conclude the consignment is invalid, so it retries later instead of telling the
-// payer "rejected".
+// Funds correctness: ACK true only after the sidecar accepted the consignment. ACK false only for
+// an explicit sidecar rejection. A consignment that belongs to a different receive gets no ACK at
+// all — address-based invoices share one recipient_id, so fetching someone else's consignment is a
+// normal result for a stale receive, and it must stay queued for the receive it actually settles.
+// Transport/sidecar-unavailable errors are not ACKed either: the bridge cannot conclude the bytes
+// are invalid, so it retries later instead of telling the payer "rejected".
 func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway, rec *ReceiveRecord) error {
 	res, err := gw.ConsignmentGet(ctx, rec.RecipientID)
 	if errors.Is(err, ErrConsignmentNotFound) {
@@ -136,31 +139,89 @@ func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway,
 
 	st, err := a.ProvideConsignment(ctx, res.Consignment, rec.ReceiveID)
 	if err != nil {
-		if !isConsignmentRejection(err) {
+		switch consignmentVerdictOf(err) {
+		case consignmentNotForReceive:
+			// No ACK, no GatewayAck write: this receive keeps polling, and the consignment stays
+			// available for the receive it does settle.
+			log.Debug("rgb20 transport: consignment does not settle this receive; leaving it queued",
+				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
+			return nil
+		case consignmentRejected:
+			log.Error("rgb20 transport: sidecar rejected the consignment, recording ACK false",
+				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
+			return a.recordTransportAck(ctx, gw, rec, res.TxID, false)
+		default:
 			return fmt.Errorf("provide consignment (transient, will retry): %w", err)
 		}
-		log.Error("rgb20 transport: sidecar rejected the consignment, recording ACK false",
-			"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
-		return a.recordTransportAck(ctx, gw, rec, res.TxID, false)
 	}
-	// The sidecar is the authority on the settled outpoint. The gateway's txid is advisory; a
-	// mismatch is worth surfacing but must not turn a successfully validated transfer into a NACK.
-	if res.TxID != "" && st != nil && st.Txid != "" && !strings.EqualFold(res.TxID, st.Txid) {
-		log.Warn("rgb20 transport: gateway txid differs from the settled outpoint",
-			"receiveId", rec.ReceiveID, "gatewayTxid", res.TxID, "settledTxid", st.Txid)
+
+	// The ACK locates the consignment by the txid the gateway stored it under (the transport id),
+	// never by the sidecar's settled txid: the gateway indexes consignment.post by the payer's
+	// txid, so a different-looking settled id answers -300 and the ACK retries forever (#99). The
+	// sidecar id is only a consistency signal; a mismatch is surfaced but must not redirect the ACK.
+	if err := ackTxidMismatch(res.TxID, st); err != nil {
+		log.Error("rgb20 transport: sidecar settled txid differs from the transport txid; ACKing with the transport txid",
+			"receiveId", rec.ReceiveID, "err", err)
 	}
-	settledTxid := ""
-	if st != nil {
-		settledTxid = st.Txid
+	return a.recordTransportAck(ctx, gw, rec, res.TxID, true)
+}
+
+// consignmentVerdict is how the bridge must react to the sidecar's answer to ProvideConsignment.
+// The sidecar encodes the business outcome in the gRPC status code (see proto/rgb_sidecar.proto).
+type consignmentVerdict int
+
+const (
+	// consignmentTransient: no verdict (RPC/transport failure, sidecar-internal error). Retry,
+	// never ACK.
+	consignmentTransient consignmentVerdict = iota
+	// consignmentNotForReceive: the bytes do not settle this receive. Skip without ACK.
+	consignmentNotForReceive
+	// consignmentRejected: the sidecar affirmatively refused the bytes. ACK false.
+	consignmentRejected
+)
+
+// consignmentVerdictOf classifies the sidecar error. Only the two codes the sidecar documents as
+// business outcomes are interpreted; every other code (including plain Go errors, which
+// status.FromError reports as Unknown) is infrastructure and retried without an ACK.
+func consignmentVerdictOf(err error) consignmentVerdict {
+	st, ok := status.FromError(err)
+	if !ok {
+		return consignmentTransient
 	}
-	return a.recordTransportAck(ctx, gw, rec, settledTxid, true)
+	switch st.Code() {
+	case codes.FailedPrecondition:
+		return consignmentNotForReceive
+	case codes.InvalidArgument:
+		return consignmentRejected
+	default:
+		return consignmentTransient
+	}
+}
+
+// ackTxidMismatch reports a sidecar settled txid that differs from the transport txid. It is
+// informational only: the ACK always targets the transport txid.
+func ackTxidMismatch(transportTxid string, st *pb.TransferState) error {
+	if transportTxid == "" || st == nil || st.Txid == "" {
+		return nil
+	}
+	if strings.EqualFold(transportTxid, st.Txid) {
+		return nil
+	}
+	return fmt.Errorf("sidecar settled txid %s differs from transport txid %s", st.Txid, transportTxid)
 }
 
 // recordTransportAck posts the ACK and persists it. A repeated ACK with the same value is
 // idempotent at the gateway (it answers false); once persisted, the receive is never polled again.
+//
+// txid must be the transport id returned by ConsignmentGet: the gateway locates the consignment
+// it should mark by that id, and an empty id falls back to "whatever get would return", which is
+// ambiguous when several consignments share a recipient_id.
 func (a *Adapter) recordTransportAck(ctx context.Context, gw transportGateway, rec *ReceiveRecord,
 	txid string, ack bool) error {
 
+	if txid == "" {
+		return fmt.Errorf("refusing to ack(%t) without the transport txid", ack)
+	}
 	created, err := gw.AckPost(ctx, rec.RecipientID, txid, ack)
 	if err != nil {
 		return fmt.Errorf("ack.post(%t): %w", ack, err)
@@ -178,20 +239,4 @@ func (a *Adapter) recordTransportAck(ctx context.Context, gw transportGateway, r
 	log.Info("rgb20 transport: consignment ACK recorded",
 		"receiveId", stored.ReceiveID, "ack", ack, "created", created)
 	return nil
-}
-
-// isConsignmentRejection distinguishes "the sidecar validated and refused this consignment"
-// from "the sidecar could not be reached / is shutting down". Only the former is a NACK.
-func isConsignmentRejection(err error) bool {
-	st, ok := status.FromError(err)
-	if !ok {
-		// Local failures (state store, encoding) are retryable, not a validation verdict.
-		return false
-	}
-	switch st.Code() {
-	case codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.ResourceExhausted:
-		return false
-	default:
-		return true
-	}
 }

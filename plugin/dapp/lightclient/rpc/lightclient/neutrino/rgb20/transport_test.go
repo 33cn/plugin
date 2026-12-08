@@ -16,10 +16,12 @@ import (
 type fakeTransportGateway struct {
 	mu          sync.Mutex
 	consignment []byte
+	txid        string // defaults to strings111
 	getErr      error
 	ackErr      error
 	gets        int
 	acks        []bool
+	ackTxids    []string
 }
 
 func (f *fakeTransportGateway) ConsignmentGet(_ context.Context, recipientID string) (*ConsignmentResult, error) {
@@ -32,18 +34,23 @@ func (f *fakeTransportGateway) ConsignmentGet(_ context.Context, recipientID str
 	if len(f.consignment) == 0 {
 		return nil, ErrConsignmentNotFound
 	}
-	return &ConsignmentResult{Consignment: f.consignment, TxID: strings111}, nil
+	txid := f.txid
+	if txid == "" {
+		txid = strings111
+	}
+	return &ConsignmentResult{Consignment: f.consignment, TxID: txid}, nil
 }
 
 const strings111 = "1111111111111111111111111111111111111111111111111111111111111111"
 
-func (f *fakeTransportGateway) AckPost(_ context.Context, _, _ string, ack bool) (bool, error) {
+func (f *fakeTransportGateway) AckPost(_ context.Context, _, txid string, ack bool) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.ackErr != nil {
 		return false, f.ackErr
 	}
 	f.acks = append(f.acks, ack)
+	f.ackTxids = append(f.ackTxids, txid)
 	return len(f.acks) == 1, nil
 }
 
@@ -51,6 +58,12 @@ func (f *fakeTransportGateway) counts() (int, []bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.gets, append([]bool(nil), f.acks...)
+}
+
+func (f *fakeTransportGateway) ackedTxids() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.ackTxids...)
 }
 
 // newTransportTestAdapter connects an adapter to the mock sidecar without starting the
@@ -76,8 +89,13 @@ func newTransportTestAdapter(t *testing.T, mock *MockSidecar, cfg func(*Config))
 
 func newPendingReceive(t *testing.T, adapter *Adapter) *ReceiveRecord {
 	t.Helper()
+	return newPendingReceiveForRequest(t, adapter, "req-1")
+}
+
+func newPendingReceiveForRequest(t *testing.T, adapter *Adapter, requestID string) *ReceiveRecord {
+	t.Helper()
 	rec, err := adapter.DepositFlow(context.Background(), signedDepositRequest(t, &DepositRequest{
-		RequestID:   "req-1",
+		RequestID:   requestID,
 		AssetSymbol: "RGB20_USDT",
 		Amount:      1000,
 		Chain33Addr: "1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk",
@@ -137,6 +155,7 @@ func TestPollTransport_SuccessAcksTrueAndIsIdempotent(t *testing.T) {
 	gets, acks := gw.counts()
 	require.Equal(t, 1, gets)
 	require.Equal(t, []bool{true}, acks)
+	require.Equal(t, []string{strings111}, gw.ackedTxids(), "the ACK targets the transport txid")
 	stored, err := adapter.receives.Get(rec.ReceiveID)
 	require.NoError(t, err)
 	require.Equal(t, "true", stored.GatewayAck)
@@ -154,8 +173,10 @@ func TestPollTransport_ValidationFailureAcksFalse(t *testing.T) {
 	defer cleanup()
 	rec := newPendingReceive(t, adapter)
 
+	// The sidecar marks an affirmative refusal with INVALID_ARGUMENT (see the proto's
+	// ProvideConsignment contract); that is the only verdict that becomes a NACK.
 	mock.OnProvide = func(context.Context, *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
-		return nil, status.Error(codes.Internal, "consignment invalid: no seal at the TSS script")
+		return nil, status.Error(codes.InvalidArgument, "consignment invalid: no seal at the TSS script")
 	}
 	gw := &fakeTransportGateway{consignment: []byte("bad-consignment")}
 
@@ -169,6 +190,123 @@ func TestPollTransport_ValidationFailureAcksFalse(t *testing.T) {
 	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
 	_, acks = gw.counts()
 	require.Equal(t, []bool{false}, acks, "repeated polling must not re-ACK")
+}
+
+// A consignment that belongs to another receive is a normal result for a stale consumer: every
+// address-based invoice shares one recipient_id. It must not be ACKed (a positive ACK would
+// consume the consignment and the receive it really settles would never see it), must not freeze
+// the stale receive, and the next receive in the same round must still be processed.
+func TestPollTransport_NotForThisReceiveLeavesItForTheNextReceive(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	stale := newPendingReceiveForRequest(t, adapter, "req-stale")
+	matching := newPendingReceiveForRequest(t, adapter, "req-matching")
+
+	mock.OnProvide = func(_ context.Context, req *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		if req.ReceiveIdHint == stale.ReceiveID {
+			return nil, status.Error(codes.FailedPrecondition, "consignment does not correspond to hinted receive")
+		}
+		return &pb.TransferState{
+			ReceiveId: req.ReceiveIdHint, Status: "settled", Amount: matching.Amount,
+			AssetId: mockSidecarAssetID, Txid: strings111,
+		}, nil
+	}
+	gw := &fakeTransportGateway{consignment: []byte("consignment-bytes")}
+
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks := gw.counts()
+	require.Equal(t, 2, gets, "both receives are polled in the same round")
+	require.Equal(t, []bool{true}, acks, "only the receive the consignment settles is ACKed")
+
+	staleStored, err := adapter.receives.Get(stale.ReceiveID)
+	require.NoError(t, err)
+	require.Empty(t, staleStored.GatewayAck, "a non-matching consignment must not freeze the receive")
+	require.Equal(t, ReceiveStatusCreated, staleStored.Status)
+
+	matchingStored, err := adapter.receives.Get(matching.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, "true", matchingStored.GatewayAck)
+
+	// The stale receive keeps polling: it may still receive a consignment of its own.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks = gw.counts()
+	require.Equal(t, 3, gets)
+	require.Equal(t, []bool{true}, acks)
+}
+
+// INTERNAL is an infrastructure failure, not a verdict: it must neither become a NACK nor be
+// mistaken for "not this receive".
+func TestPollTransport_InternalErrorDoesNotAck(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+
+	mock.OnProvide = func(context.Context, *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		return nil, status.Error(codes.Internal, "btcd rpc failure while resolving the witness")
+	}
+	gw := &fakeTransportGateway{consignment: []byte("consignment-bytes")}
+
+	err := adapter.pollTransportGatewayOnce(context.Background(), gw)
+	require.Error(t, err)
+	_, acks := gw.counts()
+	require.Empty(t, acks, "an infrastructure error is not a rejection")
+	stored, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Empty(t, stored.GatewayAck)
+}
+
+// #99: the gateway indexes a consignment by the txid the payer posted. The sidecar's settled txid
+// is not that index key, so the ACK must target the transport txid even when the two differ —
+// otherwise the gateway answers -300 and the ACK retries forever.
+func TestPollTransport_AckTargetsTransportTxid(t *testing.T) {
+	const transportTxid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const sidecarTxid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+
+	mock.OnProvide = func(context.Context, *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		return &pb.TransferState{
+			ReceiveId: rec.ReceiveID, Status: "settled", Amount: rec.Amount,
+			AssetId: mockSidecarAssetID, Txid: sidecarTxid,
+		}, nil
+	}
+	gw := &fakeTransportGateway{consignment: []byte("consignment-bytes"), txid: transportTxid}
+
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	gets, acks := gw.counts()
+	require.Equal(t, 1, gets)
+	require.Equal(t, []bool{true}, acks, "a valid transfer is still ACKed true")
+	require.Equal(t, []string{transportTxid}, gw.ackedTxids(),
+		"the ACK must locate the consignment by the transport txid, not the sidecar's settled txid")
+}
+
+func TestAckTxidMismatch(t *testing.T) {
+	require.NoError(t, ackTxidMismatch("", &pb.TransferState{Txid: "b"}), "no transport txid, nothing to compare")
+	require.NoError(t, ackTxidMismatch("a", nil))
+	require.NoError(t, ackTxidMismatch("a", &pb.TransferState{}), "sidecar provided no txid")
+	require.NoError(t, ackTxidMismatch("ABC", &pb.TransferState{Txid: "abc"}), "case is not a mismatch")
+	err := ackTxidMismatch("aaaa", &pb.TransferState{Txid: "bbbb"})
+	require.Error(t, err, "a differing sidecar txid is reported")
+	require.Contains(t, err.Error(), "aaaa")
+	require.Contains(t, err.Error(), "bbbb")
+}
+
+func TestRecordTransportAckRefusesEmptyTxid(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+	gw := &fakeTransportGateway{}
+
+	err := adapter.recordTransportAck(context.Background(), gw, rec, "", true)
+	require.Error(t, err)
+	_, acks := gw.counts()
+	require.Empty(t, acks, "an ACK without the transport txid would target an ambiguous entry")
 }
 
 func TestPollTransport_TransientSidecarErrorDoesNotAck(t *testing.T) {

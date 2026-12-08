@@ -10,7 +10,9 @@ use bitcoin::psbt::Psbt;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
-use crate::engine::{ConsignmentInspection, PermanentError, RgbEngine};
+use crate::engine::{
+    ConsignmentInspection, ConsignmentRejected, NotForReceive, PermanentError, RgbEngine,
+};
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
 
@@ -36,6 +38,28 @@ fn err(e: anyhow::Error) -> Status {
     match e.downcast::<PermanentError>() {
         Ok(p) => Status::failed_precondition(p.0),
         Err(e) => Status::internal(format!("{e}")),
+    }
+}
+
+/// The status-code contract of `ProvideConsignment` (see `proto/rgb_sidecar.proto`).
+///
+/// The bridge keys its ACK decision on the code alone, so this mapping is the protocol:
+///   - `FAILED_PRECONDITION`: the bytes do not settle the hinted receive. Address-based invoices
+///     share one `recipient_id`, so this is a normal result for a stale consumer — skip, no ACK.
+///   - `INVALID_ARGUMENT`: the sidecar affirmatively rejected the bytes — ACK false.
+///   - anything else (`INTERNAL`, transport codes): infrastructure, retry without an ACK.
+///
+/// `PermanentError` also maps to `FAILED_PRECONDITION` through [`err`]; `provide_consignment`
+/// never produces it today (it is an `adopt`/`build_withdrawal` error), and the bridge's
+/// no-ACK-on-`FAILED_PRECONDITION` handling is harmless if that ever changes.
+fn provide_consignment_status(e: anyhow::Error) -> Status {
+    let e = match e.downcast::<NotForReceive>() {
+        Ok(r) => return Status::failed_precondition(r.0),
+        Err(e) => e,
+    };
+    match e.downcast::<ConsignmentRejected>() {
+        Ok(r) => Status::invalid_argument(r.0),
+        Err(e) => err(e),
     }
 }
 
@@ -132,7 +156,7 @@ impl RgbSidecar for RgbSidecarService {
         };
         let rec = engine
             .provide_consignment(&req.consignment, hint)
-            .map_err(err)?;
+            .map_err(provide_consignment_status)?;
         Ok(Response::new(TransferState {
             receive_id: rec.receive_id,
             status: rec.status,
@@ -476,5 +500,32 @@ mod tests {
         // And the record's other fields still travel as usual.
         assert_eq!(info.asset_symbol, "USDT");
         assert_eq!(info.asset_id, "rgb:test-contract");
+    }
+
+    /// `ProvideConsignment` separates the two business outcomes from infrastructure failures by
+    /// status code; the bridge keys its ACK decision on exactly this mapping.
+    #[test]
+    fn provide_consignment_status_separates_business_outcomes_from_infrastructure() {
+        let not_for_receive: anyhow::Error =
+            NotForReceive("belongs to another receive".into()).into();
+        assert_eq!(
+            provide_consignment_status(not_for_receive).code(),
+            tonic::Code::FailedPrecondition,
+            "a non-matching consignment must be skippable, not a rejection"
+        );
+
+        let rejected: anyhow::Error = ConsignmentRejected("bad signature".into()).into();
+        assert_eq!(
+            provide_consignment_status(rejected).code(),
+            tonic::Code::InvalidArgument,
+            "only an explicit refusal becomes a NACK"
+        );
+
+        let infrastructure: anyhow::Error = anyhow::anyhow!("btcd unavailable");
+        assert_eq!(
+            provide_consignment_status(infrastructure).code(),
+            tonic::Code::Internal,
+            "an infrastructure failure must stay retryable"
+        );
     }
 }

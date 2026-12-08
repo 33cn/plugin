@@ -3298,6 +3298,13 @@ const _ = grpc.SupportPackageIsVersion6
 type RgbSidecarClient interface {
 	// ---- 充值 ----
 	CreateReceive(ctx context.Context, in *CreateReceiveRequest, opts ...grpc.CallOption) (*ReceiveData, error)
+	// ProvideConsignment 的业务结果由 gRPC status code 承载（不新增响应字段，旧消费端行为不变）：
+	//   FAILED_PRECONDITION -> consignment 合法但**不属于本次 receive**。地址型发票共用同一个
+	//                          recipient_id，过期 receive 取到别人的 consignment 是正常结果；
+	//                          消费端必须不发 ACK、不冻结该 receive，留给真正的 receive。
+	//   INVALID_ARGUMENT    -> 侧车明确拒绝这份 consignment（字节非法/校验失败/双花），消费端可 ACK false。
+	//   其它（INTERNAL / UNAVAILABLE / DEADLINE_EXCEEDED ...）-> 基础设施错误，消费端不 ACK、稍后重试。
+	// 不得用 INTERNAL 承载前两种业务语义。
 	ProvideConsignment(ctx context.Context, in *ProvideConsignmentRequest, opts ...grpc.CallOption) (*TransferState, error)
 	ListTransfers(ctx context.Context, in *ListTransfersRequest, opts ...grpc.CallOption) (*ListTransfersResponse, error)
 	// ---- 只读校验（签名节点用，确定性、与钱包状态无关性由实现保证并返回 synced_height）----
@@ -3478,6 +3485,13 @@ func (c *rgbSidecarClient) ParseInvoice(ctx context.Context, in *ParseInvoiceReq
 type RgbSidecarServer interface {
 	// ---- 充值 ----
 	CreateReceive(context.Context, *CreateReceiveRequest) (*ReceiveData, error)
+	// ProvideConsignment 的业务结果由 gRPC status code 承载（不新增响应字段，旧消费端行为不变）：
+	//   FAILED_PRECONDITION -> consignment 合法但**不属于本次 receive**。地址型发票共用同一个
+	//                          recipient_id，过期 receive 取到别人的 consignment 是正常结果；
+	//                          消费端必须不发 ACK、不冻结该 receive，留给真正的 receive。
+	//   INVALID_ARGUMENT    -> 侧车明确拒绝这份 consignment（字节非法/校验失败/双花），消费端可 ACK false。
+	//   其它（INTERNAL / UNAVAILABLE / DEADLINE_EXCEEDED ...）-> 基础设施错误，消费端不 ACK、稍后重试。
+	// 不得用 INTERNAL 承载前两种业务语义。
 	ProvideConsignment(context.Context, *ProvideConsignmentRequest) (*TransferState, error)
 	ListTransfers(context.Context, *ListTransfersRequest) (*ListTransfersResponse, error)
 	// ---- 只读校验（签名节点用，确定性、与钱包状态无关性由实现保证并返回 synced_height）----
