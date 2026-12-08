@@ -25,10 +25,6 @@ chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的交付文档集。四份文档
 
 ## 文档一致性
 
-gateway 之前架构的旧文档（TSS 地址 + OP_RETURN 充值、RGB Proxy、旧的 `[neutrino.RGB20]` 配置字段）
-已删除，包括 `FUNCTIONAL.md`、`TECHNICAL.md`、`TECHNICAL1.md`、`WHITEPAPER.md`、
-`RGB_USDT_INTEGRATION.md`、`RGB_USDT_PRODUCT.md`、`LAUNCH_READINESS.md`。
-
 仍具参考价值：`PERF_P2WSH.md`（性能口径与基准）、`RGB_USDT_ONBOARDING.md`（对外接入需求单）、
 `BACKUP_RECOVERY.md`（备份设计与缺口清单）、`WITHDRAW_LOCK_MODEL.md`（解锁模型）、
 网关 `README.md`（协议 0.2 与事件账本）。

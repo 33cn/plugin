@@ -2,9 +2,6 @@
 
 > 用途：对外沟通用的接入请求。本文只提**我们需要的输入**与**我们承诺做的动作**，不涉及商务条款。
 > 标注 `[内部]` 的行是我方实现细节，对外发送前可删。
-> 版本 2026-09-22 · 状态：待发出。相对 09-21 版：§2 第 4 项补 interface/implementation 及版本，
-> 新增第 6 项（global state 字段）与第 8 项（锚定交易可取性），并明确 genesis 必须按
-> `Consignment<false>` 严格序列化提供。被采纳自一次内部排查（侧车接入路径的实际缺口）。
 
 ---
 
@@ -64,9 +61,9 @@
 
 拿到第 2 项（genesis consignment）后，我方**第一步不做任何代码改动**，而是直接跑一次现有的只读校验：
 
-- **动作**：把 consignment 字节投给我方侧车已有的只读验证入口（gRPC `ValidateConsignment`）。该接口**无本地写副作用**：不写本地状态、不碰私钥，只回答"这份合约数据是否自洽、其身份是什么"。确定性校验之后，BFA 的 mint 还会查询外部 EVM claim（≥2 个 Arbitrum JSON-RPC），因此对 BFA **不是纯本地计算**；结果不一致或未配置 resolver 会直接拒绝。`[内部] rgb-sidecar/src/engine.rs` 的 `validate_consignment_checked`（约在 `:1048`）。
+- **动作**：把 consignment 字节投给我方侧车已有的只读验证入口（gRPC `ValidateConsignment`）。该接口**无本地写副作用**：不写本地状态、不碰私钥，只回答"这份合约数据是否自洽、其身份是什么"。确定性校验之后，BFA 的 mint 还会查询外部 EVM claim，因此对 BFA **不是纯本地计算**；未配置 resolver 会直接拒绝。`[内部] rgb-sidecar/src/engine.rs` 的 `validate_consignment_checked`（约在 `:1048`）。
 - **前置**：一个配置为主网、且能解析主网锚定交易（创世那笔 UTXO）的侧车实例；若合约是 BFA，还必须配置
-  `RGB_SIDECAR_EVM_CLAIM_RESOLVER`（≥2 个独立的 Arbitrum 端点）。校验需要解析创世锚点的见证交易，
+  EVM claim resolver（内部细节见 `CONFIG.md` §4.4.10）。校验需要解析创世锚点的见证交易，
   因此**只用离线文件不够**，这一点我方会提前准备好。
 - **判据**：
 

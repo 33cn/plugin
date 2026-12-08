@@ -1,5 +1,10 @@
 # RGB Sidecar — Spike 2 Report
 
+> **历史 spike 报告（已过时）**：本文记录的是写作时的可行性 spike，**不是现状文档**。当前实现已改为
+> **每用户 P2WSH 充值地址**、`rgb-* 0.11.2-rc.2` 与现行侧车（16 个 RPC）；现状见
+> `CONFIG.md` §4.1.3 与 `docs/rgbx-bridge/`。下文涉及 `0.11.1-rc.11`、11 个 RPC、共享 TSS 地址的
+> 断言均已被取代，仅作历史记录。
+
 **Goal of the spike series:** decide whether a small Rust "sidecar" daemon can provide RGB
 consensus (validate consignments, build state transitions + unsigned PSBTs, track seals) in
 **watch-only** mode for a chain33 cross-chain bridge, under the constraint that the TSS GG18
@@ -150,6 +155,8 @@ Note: rgb-lib internally uses the **same split crates** we drive directly below 
 engine and only replace rgb-lib's BIP32 wallet shell.
 
 ### The split crates we drive directly (all **compiled and run** here)
+
+> **已过时**：下表 pin 的是写作时的 `0.11.1-rc.11`；现行侧车使用 `rgb-* 0.11.2-rc.2`（见 `Cargo.toml`）。
 
 | crate | version | lib name in code |
 |---|---|---|
@@ -427,7 +434,7 @@ src/ledger.rs                  # persistent JSON ledger (assets/seals/receives)
 src/wallet.rs                  # watch-only single-script bdk wallet + electrum sync
 src/invoice.rs                 # RGB invoice build/parse + consignment (de)serialization
 src/engine.rs                  # RgbEngine: Stock + ledger + wallet orchestration
-src/service.rs                 # tonic RgbSidecar impl (all 11 RPCs)
+src/service.rs                 # tonic RgbSidecar impl (all 11 RPCs at spike time; now 16)
 src/main.rs                    # gRPC server binary (env-configured)
 src/bin/e2e.rs                 # standalone regtest E2E (the acceptance test)
 src/bin/grpc_smoke.rs          # in-process gRPC client smoke test
@@ -436,7 +443,8 @@ src/bin/spike2_utxo.rs         # Spike 2 preserved
 src/bin/spike3_rgb.rs          # Spike 3 preserved
 ```
 
-All 11 RPCs are implemented: CreateReceive, ProvideConsignment, ListTransfers,
+All 11 RPCs are implemented at spike time (the current sidecar exposes 16, including
+`RegisterDepositScripts`): CreateReceive, ProvideConsignment, ListTransfers,
 ValidateConsignment, Sync, ListSeals, GetBalance, ListAssets, BuildWithdrawal,
 FinalizeWithdrawal, ParseBtcTx.
 
@@ -487,6 +495,10 @@ pending-mint  --Sync sees the UTXO confirmed-->  minted  --spent as input-->  co
   when the outpoint is spent.
 
 **Receive attribution under the shared script** (the §4(d) design, implemented):
+
+> **已过时**：现行实现是**每用户 P2WSH 充值地址**（`CONFIG.md` §4.1.3），不再是共享的 TSS 地址；
+> 下述 WitnessVout 共享脚本只适用于本文写作时的 spike。
+
 - Receives use **WitnessVout (address-based) invoices** — the bridge's TSS address. No
   out-of-band vout coordination needed.
 - On `ProvideConsignment`: the engine validates the consignment, finds the **opened seal at

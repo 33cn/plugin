@@ -335,7 +335,9 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
     故每个节点都把自己那份下发给**本地侧车**、并接收侧车回带的**并集**（proto 的
     `RegisterDepositScripts`；启动、发放新地址后立即各一次，另每 30s 兜一次）。侧车不采信下发内容：
     逐条按自己的 `tssPub` 重新派生核对，对不上整批拒（桥与侧车的群公钥必须一致）。
-    前提是这些节点共用同一个侧车；每节点各带一个互不相通的侧车时，这条通道退化为"各管各的"。
+    **侧车部署形态待定**（每签名节点一个 vs 全组共用一个，见交付评审与 `02-1` §4 待拍板）：
+    共用一个侧车时这条通道是全局并集；每节点各带一个互不相通的侧车时退化为"各管各的"。两种形态对
+    watch 集、备份范围与单点风险的影响见 `02-1-部署与配置.md` §4。
 
 #### 4.1.4 扫集：把用户 P2WSH 上的充值归集回主池
 
@@ -607,21 +609,14 @@ symbol，单位是**该资产的最小单位**，与 §4.4.3 链上记录的精�
 `rgb20.contracts[].withdrawFee`：本地配置会让每个签名节点各有一份，漏配/配错就会对同一笔提现
 给出不同结论；读链上之后所有节点看到的是同一个值。
 
-用治理两步流程设置（apply → autonomy 审批通过后 approve）：
+用治理两步流程设置（命令见 `docs/rgbx-bridge/02-5-治理与日常操作.md` §4：`bridge-config-apply`
+提案 → autonomy 董事会审批 → `bridge-config-approve` 落地）。
+
+查询生效值（前端也应从这里读，不要手填；查询语义以 `docs/rgbx-bridge/03-前端对接.md` §2 为准）：
 
 ```bash
-# 1) 提案：把 RGB20_USDT 的固定手续费设为 1000 个最小单位
-chain33-cli rgbx bridge-config-apply \
-  --asset-symbol RGB20_USDT \
-  --rgb20-withdraw-fee RGB20_USDT=1000 \
-  --fields rgb20WithdrawFee
-# 2) 董事会审批通过后，由提案人提交 bridge-config-approve（引用 itemId 与上面那笔 apply 的哈希）
-```
-
-查询生效值（前端也应从这里读，不要手填）：
-
-```bash
-chain33-cli rgbx get-bridge-config --asset-symbol RGB20_USDT
+chain33-cli rgbx get-effective-bridge-config --asset-symbol RGB20_USDT
+# → withdrawFeeMinUnits
 ```
 
 **Asymmetric timelock**：治理审批通过后，收紧方向的改动（暂停、降低限额/费率上限、提高手续费）
@@ -647,9 +642,10 @@ chain33-cli rgbx get-bridge-config --asset-symbol RGB20_USDT
 "发出额 ≤ pending"的上界判据不会拦，只有这条会计较。
 
 **副作用（拒绝发生在链上锁定之后）**：用户提交 `rgbx withdraw` 时链上 `Exec_Withdraw` 已经把这笔
-金额从用户余额转进了**锁定地址**，而锁定地址出来的路目前**只有结算时 `Burn` 这一条**。因此被拒的
-这笔提现会一直躺在锁定地址里，直到「解锁」路径落地（独立任务，见 `WITHDRAW_LOCK_MODEL.md`）；
-桥**不做**自动退款，也不会换个金额放款（放款金额只有一个来源：链上 pending 与用户发票）。
+金额从用户余额转进了**锁定地址**。锁定地址的出口有两条：结算时 `Burn`，以及**解锁**
+（`UnlockAsset` / `Exec_Unlock`，含人工 `abandon-withdraw`，见 `WITHDRAW_LOCK_MODEL.md`）。因此被拒的
+这笔提现会一直躺在锁定地址里，直到走解锁路径退回；桥**不做**自动退款，也不会换个金额放款（放款金额
+只有一个来源：链上 pending 与用户发票）。
 
 **跨节点一致性与失败语义**：每个签名节点都从链上读同一份配置做同样的比对
 （`tssService.validateRgb20WithdrawSign` —— 协调者声称什么都不算数），所以不存在"配置不一致"这一
@@ -754,15 +750,6 @@ Deposit flow:
 
 The old bridge endpoints (`/rgbx/v1/deposit`, `/rgbx/v1/consignment`) are gone.
 
-Steps 4-6 of the deposit transport:
-
-1. The bridge persists `recipient_id` on the local receive record.
-2. It polls `consignment.get(recipient_id)`. `-400` ("not found") means "not delivered yet".
-3. A returned consignment goes through the existing `ProvideConsignment` path (sidecar
-   validation + settlement).
-4. Accepted: `ack.post(recipient_id, true)`. Rejected: `ack.post(recipient_id, false)`.
-   The ACK result is persisted, so repeated polling is idempotent.
-
 Failure semantics:
 
 - Validation failure (sidecar answered and refused) → `ack.post(false)`. The bridge never ACKs
@@ -805,9 +792,8 @@ automatically.
   (`bridge-event-outbox` bucket in the bridge wallet DB), posted, and only deleted after the
   gateway acknowledges it. Delivery never blocks the money path; retries back off from 2s to
   2min, and an event the gateway refuses with a 4xx is dropped with an ERROR log.
-- Event types: `deposit.settled`, `deposit.minted`, `deposit.rejected`, `withdraw.locked`,
-  `withdraw.broadcast`, `withdraw.consignment`, `withdraw.settled`, `withdraw.unlocked`,
-  `withdraw.bumped`, `sweep.completed`, `treasury.snapshot` (reserved).
+- Event types and payloads: see `docs/rgbx-bridge/03-前端对接.md` §8.4 and the gateway README
+  (the authoritative list).
 - The bridge never sends key material, invoice contents or consignment bytes. The gateway is a
   mirror, not the authoritative ledger; an operator's statistics backend reads it with
   `GET /bridge/events/query?cursor=N&limit=M`. The gateway can be started with a separate
@@ -975,10 +961,10 @@ peerblockfilters=1
 - 主链 `guardianParachainTitle == 平行链 Title`
 - `commitAddress/commitAddr/authAccount` 与私钥管理匹配
 - 主链 `[exec.sub.lightclient].commitAddress` **非空**（留空节点起不来）
-- **所有节点同一个 build**（中继与执行器共用 btcd 内置锚点表；不同 build 的锚点集合不同，头链会在某个
-  高度静默停滞）：头链提交起点 = 本网络最高锚点 + 1 由两边各自本地推出、**不需要配置**（当前 mainnet
-  `810000` → `810001`、testnet3 `2344474` → `2344475`；没有锚点的网络 → `1`），配套关系由中继启动期
-  断言自动校验（不同源会 fail-closed 并打印链上锚点与它期望的起点）
+- **所有节点同一个 build**（锚点表由 btcd 内置，见 2.1.1；不同 build 的锚点集合不同，头链会在某个
+  高度静默停滞）
+- 头链提交起点 = 本网络最高锚点 + 1，由中继与执行器各自由同一份 checkpoint 表本地推出，**不需要配置**；
+  推导、启动期断言与不一致时的处置见 4.1.1
 - `blockConfirmations` 符合环境安全要求（测试可低，生产应高）
 - `mainChainConfirmations` 与本链的出块速度和重组风险匹配（默认 6）：它只影响本链 pending 的
   等待深度，与 BTC 的 `blockConfirmations` 无关
@@ -1066,16 +1052,12 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - 授权地址不匹配：`commitAddress/commitAddr/authAccount` 与私钥不对应
 - `commitAddress` 留空：节点启动失败（`[exec.sub.lightclient].commitAddress must not be empty`），
   见 2.1；不是 bug，是防止头链写入权对全网开放
-- 首个 BTC 头被拒（`ErrBtcHeaderNoAnchor`）：bootstrap 起点既不是创世、也没命中锚点表。错误信息里
-  已经给出本网络已知锚点高度列表与期望的首个提交高度（= 最高锚点 + 1，日志键名见下），照做即可（见 2.1.1）。
-  中继侧同一问题会在启动期先报一次 fail-closed 的 ERROR（见 4.1.1 的 L2 断言），不必等到运行期。
-  注意该值不是配置项：执行器那条信息里的 `expectedRelayStartHeight` 就是它，给出的值应当与
-  中继本地推出的起点一致（两边同源，见 4.1.1）
+- 首个 BTC 头被拒（`ErrBtcHeaderNoAnchor`）：bootstrap 起点既不是创世、也没命中锚点表；按 2.1.1 的锚点
+  规则处置（错误信息已给出本网络已知锚点与期望的首个提交高度）
 - 启动期 ERROR "the locally derived bootstrap start height does not match the on-chain btc checkpoint,
-  refusing to submit btc headers"：与上一条同源 —— 中继**本地推出**的起点与主链执行器给出的锚点不配套，
-  说明两者**不是同一个 build / 不是同一版 btcd**（锚点表不同源），中继按 fail-closed 不发交易。
-  让两边同源（升级 btcd / 换同一个 build）后重启即恢复；日志里的 `onChainAnchorHeight` 与
-  `onChainExpectedLocalStartHeight` 说明链上认为该是哪一对值（见 4.1.1）。**没有**配置项可改
+  refusing to submit btc headers"：中继本地推出的起点与主链执行器给出的锚点不配套，说明两者**不是
+  同一个 build / 不是同一版 btcd**（锚点表不同源），中继按 fail-closed 不发交易；让两边同源后重启即
+  恢复（见 4.1.1）。**没有**配置项可改
 - 读不到历史充值（重启后/换机后老充值不出现）：中继只重放钱包自己看得见的交易，而钱包能看见哪些由它的
   生日（`btcwallet.db` 创建时刻）决定 —— 全新节点首启、或 `btcwallet.db` 被清/重建，都看不到更早的充值，
   且**没有任何配置能改变这一点**（唯一恢复途径是从备份还原 `btcwallet.db`，见 4.1.2）

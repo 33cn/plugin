@@ -339,10 +339,10 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 
 | # | 文件 | 改动 |
 |---|---|---|
-| C1 | `build/ci/rgbx-ci/scripts/rgb20_test.sh` | 新增「拒绝后解锁」场景（§7-1）；新增防重放与互斥负例（§7-3/4/5） |
-| C2 | `build/ci/rgbx-ci/scripts/btc_test.sh` | 扩 `scenario_user_withdraw_auto_confirm`（`:197-224`）的断言：锁定地址余额归零 + 终态键 = settled |
-| C3 | `build/ci/rgbx-ci/scripts/assertions.sh` | 锁定地址余额断言用 `Query_GetCrossChainLockAddress`（已实现）取地址，再按 symbol 查余额 |
-| C4 | `build/ci/rgbx-ci/testcase.sh` | 把新场景挂进 `testcase_entry`（`:15-74`） |
+| C1 | `plugin/dapp/rgbx/cmd/ci/scripts/rgb20_test.sh` | 新增「拒绝后解锁」场景（§7-1）；新增防重放与互斥负例（§7-3/4/5） |
+| C2 | `plugin/dapp/rgbx/cmd/ci/scripts/btc_test.sh` | 扩 `scenario_user_withdraw_auto_confirm`（`:197-224`）的断言：锁定地址余额归零 + 终态键 = settled |
+| C3 | `plugin/dapp/rgbx/cmd/ci/scripts/assertions.sh` | 锁定地址余额断言用 `Query_GetCrossChainLockAddress`（已实现）取地址，再按 symbol 查余额 |
+| C4 | `plugin/dapp/rgbx/cmd/ci/testcase.sh` | 把新场景挂进 `testcase_entry`（`:15-74`） |
 
 ---
 
@@ -434,7 +434,7 @@ CGGMP 组签名验签路径。以下选项保留作取舍记录：
 - rgbx 执行器：`crosschain.go`（全文）、`exec.go`（全文）、`exec_local.go`（全文）、`kv.go`（全文）、`operation.go`（全文）、`query.go`（全文）、`account.go`（全文）、`threshold.go`（全文）、`checktx.go` 的 `:55-160` / `:280-660`、`validate_proof.go` 的 `:67-230` / `:385-415`。
 - rgbx 类型：`types/operation.go` `:1-80`、`types/asset.go` 片段、`types/rgbx.go` 片段（action 表）、`proto/rgbx.proto`（grep，未见 `WithdrawAsset` 定义 —— 该消息不在 `rgbx.proto` 里，可能由别处生成，**未追**）。
 - 桥侧：`neutrino/bitcoin.go` `:300-800`、`neutrino/rgb20withdraw.go`（全文）、`neutrino/rgb20/withdraw.go`（全文）、`neutrino/tss.go` `:160-240` / `:605-700` / `:740-1030`、`neutrino/config.go` `:177-186`、`neutrino/rgbx.go` `:100-180`。
-- E2E：`build/ci/rgbx-ci/testcase.sh`（全文）、`scripts/assertions.sh`（全文）、`scripts/btc_test.sh` `:197-239`、`scripts/rgb20_test.sh`（函数清单 + `:464-500` / `:220-255` 片段）。
+- E2E：`plugin/dapp/rgbx/cmd/ci/testcase.sh`（全文）、`scripts/assertions.sh`（全文）、`scripts/btc_test.sh` `:197-239`、`scripts/rgb20_test.sh`（函数清单 + `:464-500` / `:220-255` 片段）。
 - `plugin/dapp/rgbx/cmd/ci/docker-compose.sh` 的 `:98` / `:333`（grep）。
 
 **没读（因此本文任何涉及它们的论断都不成立）**：
@@ -445,7 +445,7 @@ CGGMP 组签名验签路径。以下选项保留作取舍记录：
 - `tss.go` 的 `:240-605` / `:1030-1387` / `:1387-end`（含 `handleRgb20WithdrawSign` / `validateRgb20WithdrawSign` 主体、BTC 侧 `handleSignNotify` 完整实现、`processSignBtcTx`）。
 - `neutrino/client.go`、`deposit_address.go`、`sweep.go`、`btcwallet.go`；`rgb20/` 下的 `adapter.go` / `deposit.go` / `precision.go` / `seal.go` / `receive.go`。
 - Rust 侧车全部（只 grep 到 `invoice.rs:57` 的 `parse_invoice` 存在，**没读实现**）。
-- `build/ci/rgbx-ci/docker-compose.sh`（harness 主体，未读）。
+- `plugin/dapp/rgbx/cmd/ci/docker-compose.sh`（harness 主体，未读）。
 - **另一个 worktree**（`~/git/worktree/plugin-btc-crosschain-demo`，分支 `demo/btc-crosschain`）**完全没碰**。
 
 **方法边界**：
@@ -457,7 +457,7 @@ CGGMP 组签名验签路径。以下选项保留作取舍记录：
 
 1. **「组签名可被链上 `verifyThresholdSig` 验证」未实测**。我据 `ToBtcecSignature`（`tss.go:765`）产出 DER 签名、且充值路径已用同一套 `btcec.ParsePubKey` + `ecdsa.ParseDERSignature` + `Verify`（`threshold.go:42-53`）验证同源签名，推断成立；但**没有实跑**一次"CGGMP 签出来的签名能否通过 `verifyThresholdSig`"。这是 §3 整节的技术前提，**建议实现前先写一个探针验证**。
 2. `WithdrawAsset` 这个 proto 消息**不在** `plugin/dapp/rgbx/proto/rgbx.proto` 里（grep 无命中），我没找到它的定义文件。因此 §3.4 里 `UnlockAsset` 该加在哪个 proto 文件、以及新消息的编号分配，**未最终确定**。
-3. 锁定地址**当前没有任何查询入口**（`query.go` 全文里没有），§7 的几条余额断言怎么落地未定。
+3. ~~锁定地址当前没有任何查询入口~~ —— **已解决**：`Query_GetCrossChainLockAddress` 已实现（§7 的余额断言用它取地址后按 symbol 查余额）。
 4. BTC 侧 `minChangeAmount`、`stickyUTXO` 的完整生命周期（`btcwallet.go` 未读）未核实，§5 的 #14/#15 只按 RGB20 侧的行为描述。
 5. 桥侧 `broadcastOutcomeIsSuccess` / `txKnownToNode`（`rgb20withdraw.go:118-141`）在纯 neutrino 部署（无全节点 RPC）下退化为"按广播结果判定"（`rgb20withdraw.go:118-120` 注释），这对 §5-#14 的判定有影响，**未展开**。
 6. 「桥不能作恶」的信任假设我只按主会话结论 3 复述（3/4 门限），**没有独立论证** 3/4 之外的合谋面（例如 guardian 节点与桥运营方是否同一实体）—— 那需要看部署形态，不在代码里。

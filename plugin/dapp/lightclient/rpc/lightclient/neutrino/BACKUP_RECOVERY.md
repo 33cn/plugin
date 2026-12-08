@@ -17,7 +17,7 @@
 
 ## 0. 摘要
 
-**必须备份的只有 4 类东西**，其余都能从链或从钱包重建：
+**必须备份的只有 5 类东西**，其余都能从链或从钱包重建：
 
 | # | 状态 | 为什么不可放弃 |
 |---|---|---|
@@ -27,12 +27,16 @@
 | **B4** | 主链（`main`）自己的 `datadir` | `main` 在 compose 里**只有 1 个节点**：它是 `CrossChainInfo` / 已铸供应量 / 操作台账的**唯一持有者** |
 | **B5** | 每节点的 **libp2p 身份私钥**（`system/p2p/dht/addrbook.go` 的 `privkey` 记录，落在节点 datadir 的 addrbook 库里） | TSS 认的身份就是 **libp2p peer id**，且由传输层认证（`cggmp/errors.go:16` 的 `errMissingPeerID`）。**只恢复 share、不恢复这个私钥 ⇒ 节点回来时 peer id 变了，组内不认它**，恢复就不是"换台机器"而是"换了个成员"。详见下方 §2.1 |
 
+> **与运维源清单的对应**：在 `docs/rgbx-bridge/02-2-备份与恢复.md` §1 里这 5 类归为四类源 ——
+> `main` datadir（B4）、`paraN` datadir（B1、B3 与 `btcwallet.db`）、`paraN` addrbook（B5）、
+> 侧车 `/data`（B2）。本节按"不可放弃的最小单元"编号，运维按源组织。
+
 **§2.1 为什么 B5 必须进清单**
 
 TSS 协议层一切寻址都用 peer id：`pm.SelfID()` / `pm.PeerIDs()`（`cggmp/api.go:105/131`），消息里带的 peer id 由**传输层认证**（不是发送方自称）。所以：
 
 - **换机器 = 无损**，只要同时恢复两样：**(a) TSS share**（B1）与 **(b) libp2p 身份私钥**（B5）。peer id 由私钥派生（`addrbook.go:122-142`），私钥不变则 peer id 不变 ⇒ 对 TSS 而言**组网配置根本没变**（同一批 ID、同一份 bks、同样的份额），不需要任何重新组网动作。
-- **只恢复 (a)、丢了 (b) ⇒ 节点回来是个新成员**，旧组不认它，得走加节点/重组流程（见 `docs/rgbx-bridge/01-系统设计.md` 的 TSS 生命周期说明）。
+- **只恢复 (a)、丢了 (b) ⇒ 节点回来是个新成员**，旧组不认它，得走加节点/重组流程（见 `CONFIG.md` §4.3 的 TSS 密钥材料与 re-DKG 约束）。
 - ⇒ **备份清单把这两样按同一等级对待**：它们是"恢复一个节点"的两个必需件，缺一不可。
 
 **风险分级一句话**：B1 丢 = 完蛋（资金锁死，不可逆）；B2 丢 = 完蛋（资产认知与 consignment 消失，
@@ -254,79 +258,14 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 
 ---
 
-## 3. 恢复流程
+## 3. 恢复流程（操作步骤见 02-2）
 
-### 3.1 单节点恢复（同代还原 —— **唯一可靠路径**）
+冷备、整组/单节点还原、演练验收与回滚窗口的**操作步骤**统一见
+`docs/rgbx-bridge/02-2-备份与恢复.md` §4；本文不重复，只记录设计前提：
 
-**前提**：链上 `CrossChainInfo` 已存在（即该组已 commit DKG）。此时**绝不允许 re-DKG**
-（✅ `tss.go:114-143` `errRedkgRefusedOnChainWithoutLocalShare` 会 panic 拒绝启动 —— 这是**特性不是 bug**）。
-
-```
-① 停掉该 para 容器（不要动其他节点）
-② 判断「备份的哪一代」：备份里的 cggmp-dkg-result 必须与链上 CrossChainInfo 同代
-     - 判据：取备份里 dkg-result 的群公钥，与链上 pubkey 比（BTC 走 hash160(群公钥)==pkScript[2:]，
-       见 CONFIG.md §4.3.1）
-③ 还原两样东西，且必须是同一时刻的样本：
-     - <paraN-data>/paradatadir/lightclient/neutrino.db     ← 含 rgbx-tss
-     - <paraN-data>/paradatadir/lightclient/btcwallet.db    ← 生日 + tx store
-④ 起容器，看启动日志：
-     - "ensureDKG load from local db"        = DKG 记录载入成功（根 share 可能已被抹掉，属稳态）
-     - share 自检未 panic                    = 与链同代
-     - 记录里已无根 share 是稳态（首次 refresh 后已抹掉），不是故障；只要 refresh 记录可用即可签名
-     - 若 refresh 记录缺失或损坏：**不能靠重跑 refresh 恢复**（根 share 已抹掉），只能从同代离线备份还原；
-       两者都缺时节点会 fail-closed（`errTssKeyMaterialLost`）
-⑤ 验证：该节点参与一笔真实签名（或 E2E 场景）
-```
-
-> **G1 已实现（2026-10-24）**：`cmd/rgb-tss-tool` 可以在节点停止时把 `rgbx-tss`
-> 单独导出成 JSON（`export --db ... --out ...`），并导入到目标 `neutrino.db`
-> （`import --file ... --db ... [--force]`）。导出文件含群公钥、rid、share id，
-> 导入后逐字节读回校验；覆盖已有值时先写 `<db>.tss-backup-<unix>`。用法与限制见
-> `cmd/rgb-tss-tool/README.md`。②的「哪一代」比对仍要靠群公钥对链上记录，但不再需要
-> 打开 bbolt 手工找记录。导出的仍只是**单节点 share**，恢复集群依旧需要 ≥threshold 份。
-
-### 3.2 侧车从零恢复
-
-```
-① 停 rgb-sidecar（避免半写状态被 tar）
-② 还原整个 /data（ledger.json + stock/ + builds/ + user_scripts.json）
-   或：还原 /data + 重新声明合约（用 RGB_SIDECAR_CONTRACTS 文件，见下）
-③ 起侧车，看启动日志：
-     - "RGB_SIDECAR_CONTRACTS: N contract(s) declared"
-     - apply_declared_contracts 失败即启动失败（✅ engine.rs:300-303，这是设计：坏声明不能看起来像「资产没了」）
-④ 对账：拿链上 opsupply-（已铸总量）与侧车 get_balance 比
-```
-
-**如果要「从零重建」而不是「还原备份」**（即 `/data` 真的没了）：
-
-```
-① 拿回每个合约的 genesis consignment 原始字节
-     - 声明式资产：运维的 RGB_SIDECAR_CONTRACTS 文件里还有（已由 `BACKUP_EXTRA_FILES` 纳入备份，
-       见 §4 G3）
-     - 自发行资产：**没有出口**（缺口 G0，本文件的核心缺口）
-② 起一个空 /data 的侧车 + 声明文件 → 合约会被 adopt 进 Stock
-③ **但 historical state 不会回来**：seals / receives / 已发生的 transfer 全部丢失
-     - 需要从链上重建「哪些 seal 属于桥、多少量」——链上只有 opsupply-（累计铸/毁）
-       与 oprec- 台账（✅ kv.go:33-41），**没有 per-seal 明细**
-     - ⇒ 只能得到一个「合约存在但余额为 0」的侧车（⚠️ 推断：未验证 adopt 后 Stock 的实际可操作状态）
-④ 结论：**这不是一条真正可用的恢复路径**，只是「让服务能起来」
-```
-
-### 3.3 全组从零（灾难：share 全丢或链重建）
-
-**这是设计上必须避免的状态**（✅ `CONFIG.md:427-429`）：唯一出路是**整组 + 链一起重建**
-（全新链上没有旧 `CrossChainInfo`）。代价：**旧地址下的一切 BTC 与已铸 RGB20 全部作废**。
-⇒ 这是「备份没做好」的终局，不是恢复方案。
-
-### 3.4 恢复后的自检清单
-
-| 检查 | 怎么做 | 谁做 |
-|---|---|---|
-| share 与链同代 | 启动日志无 panic + `CONFIG.md §4.3.1` 的 fail-closed | 自动 |
-| share 自检覆盖不到的「share 完好性」 | **没有自动检查**（与 G2 无关，见 §6 ❓1） | ❌ 无 |
-| 侧车账 ↔ 链上供应量对账 | 人工：`chain33-cli` 查 `opsupply-` vs 侧车 `GetBalance` | 人工 |
-| 侧车 Stock ↔ ledger 一致 | **有检查**：启动时逐个核对 ledger 资产在 Stock 中有合约，缺失即拒启（`verify_stock_matches_ledger`）；已声明合约可重新 adopt 修复。跨文件的快照一致性靠停机冷备保证（G4 已按最小方案关闭），在线快照未实现 | 自动 |
-| `btcwallet.db` 生日是否覆盖历史 | **没有检查**（缺口 G7） | ❌ 无 |
+- 链上 `CrossChainInfo` 已存在（该组已 commit DKG）时**绝不允许 re-DKG**；share 丢失后 re-DKG 会换出
+  链上写死不可改的新群公钥，旧地址资金永久锁死（见 §2.1、`CONFIG.md` §4.3.2）。
+- `neutrino.db` 与 `btcwallet.db` 必须**同一时刻**取样、同代还原（跨文件状态见 G4）。
 
 ---
 
@@ -338,94 +277,17 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 |---|---|---|---|---|
 | **G0** | **`genesis_consignment_hex` 只写不读 + 无 Stock 导出入口**；自发行资产的 genesis 无处可寻 | 侧车 `/data` 全丢 = **合约认知永久丢失**，不可逆 | **1–2 人日**（加一个 `ExportContract` RPC 或 CLI：`Stock::export_contract` 已有库函数）+ 0.5 人日（`issue_usdt` 把 genesis hex 落盘 / 打印） | 侧车 proto 改动 |
 | ~~G1~~ | ~~**没有「从 `neutrino.db` 单独导出/导入 `rgbx-tss`」的工具**~~ —— **已落地（2026-10-24）**：`cmd/rgb-tss-tool export/import` 在节点停止时只导出 `rgbx-tss` bucket（JSON、0600），导入前写回滚副本、无 `--force` 时拒绝覆盖，并校验群公钥/rid；用法见该目录 `README.md` | 备份不再必须整库拷贝；恢复仍要求 ≥3/4 份且同代 | 已完成 | — |
-| ~~G2~~ | ~~**`stock/*.dat` 写非原子 + 载入失败静默降级成空 Stock**~~ —— **已落地（2026-10-24）**：三份文件改为 tmp → `fsync` → `rename` → 目录 `fsync`；载入/完整性失败一律**拒绝启动**，不再有 in-memory 空 Stock（`store.rs`、`engine.rs`） | 现在损坏的 `stock/*.dat` 或残缺的文件集会让启动**带路径、大小与原因失败**；`ledger` 有资产而 Stock 没有时也拒启（除非该合约已声明，可重新 adopt 修复）。写失败在持久化边界上报为错误，ledger 不会先于 Stock 前进 | 已完成（见下方【订正 2026-10-24】） | 已修复 |
+| ~~G2~~ | ~~**`stock/*.dat` 写非原子 + 载入失败静默降级成空 Stock**~~ —— **已落地（2026-10-24）**：三份文件改为 tmp → `fsync` → `rename` → 目录 `fsync`；载入/完整性失败一律**拒绝启动**，不再有 in-memory 空 Stock（`store.rs`、`engine.rs`） | 现在损坏的 `stock/*.dat` 或残缺的文件集会让启动**带路径、大小与原因失败**；`ledger` 有资产而 Stock 没有时也拒启（除非该合约已声明，可重新 adopt 修复）。写失败在持久化边界上报为错误，ledger 不会先于 Stock 前进 | 已完成 | 已修复 |
 | ~~G3~~ | ~~**`RGB_SIDECAR_CONTRACTS` 声明文件不在 `/data`、无备份约定**~~ —— **已关闭（纳入备份清单）**：`cold_backup.sh` 的 `BACKUP_EXTRA_FILES` 把它按 `extra/<label>` 打包并计入清单校验，`restore_backup.sh` 用 `RESTORE_EXTRA_TARGETS` 放回；运维口径见 `docs/rgbx-bridge/02-2-备份与恢复.md` §1/§3 | 声明文件随包保存，风险降到与其它备份成员相同 | 已完成 | — |
 | ~~G4~~ | ~~**`/data` 无一致性快照点**~~ —— **已按最小方案关闭**：冷备流程是「停 → 打包 → 起」，侧车在打包期间不写；`docs/rgbx-bridge/02-2-备份与恢复.md` §3 已明确「备份前必须停侧车」。**注意**：`Snapshot` RPC / 在线一致性快照**未实现**，在线热备仍不可用 | 一致性由停机窗口保证；在线快照仍缺失 | 已完成（文档方案，0.5 人日） | 侧车 |
 | **G5** | **dapp localdb 无重建入口** | localdb 丢 ⇒ 掉队停机，只能等一次带版本升级的发布或临时开逃生阀 | （已在 `CONFIG.md:56-66` 记为后续项） | — |
 | **G6** | **生产主链拓扑**（单主节点或多节点） | 单主节点时 `main-data` 丢 = 链丢 = 全部合约状态丢，**与 B1/B2 同级、必须备份**；多节点时可从 P2P 同步 | 拓扑要求 | — |
-| ~~G7~~ | ~~**`btcwallet.db` 生日没有自检**~~ —— **已落地**：启动时 `checkWalletBirthday` 比对钱包生日与头链起点，覆盖不到历史时打印 `ALERT wallet birthday cannot cover chain history`；E2E 探针会删除 `btcwallet.db` 并断言告警出现（`backup_test.sh` 的 `scenario_wallet_birthday_guard`）。触发条件是「`btcwallet.db` 丢了/被重建」，**不是**「从旧备份恢复」（原措辞方向错了，见下方【订正 2026-09-22】） | 重建钱包会被立即发现，不再静默漏充值 | 已完成 | — |
-| ~~G8~~ | ~~**无恢复演练**~~ —— **已落地**：`rgbx/cmd/ci/scripts/backup_test.sh`（备 → 真的销毁卷 → 还原 → 起 → 断言 → 跑业务）。覆盖面与不模拟的场景见 §4.1 | 每次 E2E 都执行完整恢复链路 | 已完成 | — |
+| ~~G7~~ | ~~**`btcwallet.db` 生日没有自检**~~ —— **已落地**：启动时 `checkWalletBirthday` 比对钱包生日与头链起点，覆盖不到历史时打印 `ALERT wallet birthday cannot cover chain history`；E2E 探针会删除 `btcwallet.db` 并断言告警出现（`backup_test.sh` 的 `scenario_wallet_birthday_guard`）。触发条件是「`btcwallet.db` 丢了/被重建」，**不是**「从旧备份恢复」。 | 重建钱包会被立即发现，不再静默漏充值 | 已完成 | — |
+| ~~G8~~ | ~~**无恢复演练**~~ —— **已落地**：`rgbx/cmd/ci/scripts/backup_test.sh`（备 → 真的销毁卷 → 还原 → 起 → 断言 → 跑业务）。覆盖面与不模拟的场景见 `docs/rgbx-bridge/02-2-备份与恢复.md` §4.2 | 每次 E2E 都执行完整恢复链路 | 已完成 | — |
 
 **合计**：G0 ≈ **1.5–2.5 人日**（G1/G2/G3/G4/G7 已关闭；G5 为后续项）；G8 的恢复演练已落地为 E2E 场景。
 G4 若要做在线快照（`Snapshot` RPC），仍需另计 2–3 人日。
 → 与 `docs/rgbx-bridge/02-运维手册.md` 的备份章节是同一批工作。
-
-**【订正 2026-10-24】G2 已修复：stock 的写现在是原子的，载入失败是 fail-closed**
-
-本节上半部分与 §0/§1.2 的原文描述的是**修复前**的行为（`File::create` 直接写目标文件、`Stock::load`
-失败回退到 `Stock::in_memory()`）。现行行为以代码为准（`rgb-sidecar/src/store.rs`、`engine.rs`）：
-
-- **写**：三份 `stock/*.dat` 都经 `ledger::write_atomic`（`<name>.dat.tmp` → 写 → `fsync` → `rename`
-  → 目录 `fsync`）。任何时刻目标文件要么是旧完整版本、要么是新完整版本。`rgb-ops` 在事务内要求
-  `store()` 返回 `Ok`，所以写失败被记录并由 `RgbEngine::save()` 在持久化边界的**下一次调用**上报为
-  错误——此时 `ledger.json` **不会**先于 Stock 前进。
-- **读**：只有 `stock/` 下三份文件**全都不存在**才视为首次启动（空 Stock，行为与原来一致）；任何一份
-  缺失（部分还原/首个写没写完）、或存在但解码失败/读失败，启动**直接失败**，错误带文件路径、字节数与
-  原因。不再有"静默空 Stock"。
-- **ledger ↔ Stock 一致性**：启动末尾逐个核对 ledger 里的资产在 Stock 中都有合约，缺一个就拒启；若该
-  合约在 `RGB_SIDECAR_CONTRACTS` 里声明了，则先按 genesis consignment 重新 adopt（这是"只有
-  `ledger.json` 被还原"时的修复路径）。
-- **仍未解决**：三份文件是**逐个**提交的，文件之间不是事务；中断会留下不完整文件集——现在它表现为
-  **拒绝启动**（可诊断），而不是静默错乱。彻底消除需要 journal（属 G4 的一致性快照范畴）。
-- 由此，§6 的 ❓4（`adopt_contract` 在 Stock 空/ledger 有时的行为）与 ❓8（文件不存在与文件损坏是否
-  同一种 `Err`）都已由上述实现回答。
-
-**【订正 2026-09-22】G7 的方向（原文写反了，会误导运维）**
-
-原文说"从旧备份恢复后**可能**看不见某些历史充值"。**恰恰相反**：
-
-- **从旧备份恢复 → 看得见**。还原回来的 `btcwallet.db` 里生日仍是原始 T0，而 `SyncedTo` 是备份那刻的 tip；启动后钱包从 `SyncedTo` 向前回扫（`wallet/rescan.go:305-308` 取 `startStamp = SyncedTo()`），覆盖 `[备份 tip, now]` —— 这一段完全在生日之后，不会被 `StartTime` 截断。也就是说**备份齐全时，停机期间的充值恢复后能补回来**。
-- **`btcwallet.db` 丢了 / 被重建 → 才静默漏**。此时走 `wallet.CreateWatchingOnly(..., types.Now())`（`btcwallet.go:172-179`，**这一步没有任何日志**），生日变成"现在 − 48h"，**更早的充值永远看不见**；而且症状是"账面上一切正常、钱不在账上" —— 没有 ERROR、没有 WARN，只有一行 `newBtcWallet open wallet success ... birthtime` 的 INFO。
-
-**对备份清单的直接含义**：`btcwallet.db` 里**没有任何私钥**（watch-only），很容易被人当成"可重建"而排除在备份之外 —— **但它是不可替代的 P0**。丢了它等于此后所有早于"重建时刻 − 48h"的充值静默不入账。已在必需清单里（`scripts/cold_backup.sh` 的 `para1:lightclient/btcwallet.db`），此处的订正是为了不让"可重建"的直觉把它从清单里划掉。
-
-**判定强度（如实标注）**：以上是**静态读码**（上游 pinned 源码 + 我们零覆盖）推出来的结论，**未实测**。要实测用 G8 演练加两臂：A 臂=停桥前备份 → 停桥后打一笔充值 → 销毁还原 → 起桥，预期日志出现该笔 `detected deposit`（**若不出现，则上面"恢复后能补回"的判断错**）；B 臂=只删 `btcwallet.db` 保留其余再起，预期**静默**漏该笔。regtest 下也可用 `setmocktime` 把链时间推到 T0 来免等 3 天。
-
-### 4.1 G8 演练的覆盖范围
-
-**自动演练断言**（每轮 E2E 最后一个场景，`RGBX_BACKUP_DRILL=0` 可跳过）：
-
-1. 备份包的**自校验** —— 清单里每个文件的大小 + sha256 在还原时逐个核对；`restore_backup.sh --dry-run`
-   **在动手销毁之前**先拿同一组参数跑一遍，参数写错时数据还在。
-2. 销毁是**真的**（6 个卷，`find -delete`，断言剩 0 个文件），不是"假装清掉"。
-3. 还原后**状态逐项相等**，不是"起来一个空壳"：
-   - chain33 侧余额；
-   - 侧车账本指纹（资产 id + seal 数 + 可支配额）；
-   - **TSS peer 名单**（这条才是 B5 的证明 —— libp2p 身份私钥回来了；不一致意味着节点以新成员身份回归，老 share 全部作废）；
-   - 4 个 para 的钱包身份（authAccount 地址在位）。
-4. 还原后**业务仍可用**：跑一笔提现 —— 走完 TSS 签名 → 侧车 BuildWithdrawal → signPsbt → BTC 广播 → 链上销毁。
-
-**自动演练不模拟的场景（上线前必须单独验证）**：
-
-- **还原后的充值路径不在自动演练内**。演练最后那笔"充值"只在还原后的账本**仍有 `minted` seal 时**才跑得起来；
-  而 test-sim 的"用户付款"是**用桥自己的 seal 模拟**的（`simulate_user_pay` 花掉桥的 seal、找零回 TSS 脚本），
-  主套件的充值+提现循环会把这些 seal 耗尽（实测备份那一刻：5 consumed + 1 pending-mint，**零 minted**）。
-  这是 **fixture 限制，生产里没有对应物**（真实用户带自己的 USDT 付款，不花桥的余额）。
-  演练遇到这种情况会**显式打出 SKIPPED 并说明边界**，不静默通过。
-- **单节点恢复已在自动演练中实现**（`scenario_single_node_restore`，每轮 E2E 在整组场景之后跑）：从整组包里用
-  `restore_backup.sh --only para2` 只还原一个 para（validator），断言
-  ① 该节点的 **TSS peer 名单与还原前完全一致**（B5：libp2p 身份私钥随包回来，不是"新成员"）；
-  ② 钱包身份在位（authAccount 私钥 = para 共识签名钥 + TSS 提交钥，且是在任何 seed/import 之前断言的）；
-  ③ 节点追平主链后参与一笔真实提现（TSS 签名 → 侧车 BuildWithdrawal → BTC 广播 → 链上销毁）。
-  **不模拟**：跨机器/跨属主（同机同用户）、启动日志行（`ensureDKG load from local db` 等）的断言、
-  refresh 协调步骤、以及 ≤ 30 分钟用时统计。
-- **全组从零不在自动演练内**（`/data` 全丢 + 重新 adopt），见 §3.3；上线前必须单独演练。
-- **备份年龄永远是 0**：演练在停服后立刻打包、立刻还原，btcd 不前进，所以"用一份 N 小时前的包恢复"没有被测到。
-  若生产主链是单节点（§2.5），还原旧包会回滚停机窗口内的 `CreateReceive`/consignment，而 BTC 侧付款真实发生
-  ⇒ 这批充值需要用户重传；这个场景必须在上线前用非 0 年龄的包单独验证。
-- **备份源本身是否健康不验**：`btcwallet.db` 只验存在与 sha256，无法证明其生日覆盖历史（若该文件此前被误删重建，
-  备份照常 PASS，但更早的充值永久不可见，见 G7 与 `checkWalletBirthday` 的启动告警）；四份 share 只验"与活文件一致"，
-  不证明每份都可用（share 可用性，见 §6 ❓1）；`sidecar:stock` 只验存在，语义一致性靠停机冷备（G4 最小方案）
-  与提现腿间接覆盖，**没有**在线快照检查。
-- **不模拟**：跨机器/跨属主恢复（tar 保留 uid/gid；演练同机同用户）、备份包异地留存/传输损坏、
-  备份或还原中途断电与网络分区。以上场景上线前必须单独验证。
-- **网关数据不在演练范围内**（见 §2.6）：六个卷不包含 `gateway-data`，销毁/还原都不涉及它。
-
-**金额口径（踩过的坑）**：演练里"还原后跑业务"的金额**必须跟着还原后的实际状态走**，不能用默认值 ——
-默认充值是 `RGB20_DEPOSIT_AMOUNT=1000000`、默认提现是 `RGB20_WITHDRAW_AMOUNT=500000`，
-而还原后的账本/余额是前面场景的**残余**（实测用户余额 0.0004 = 40000 最小单位）。
-直接用默认值会得到 `insufficient USDT ... have 0` 和 `ErrInsufficientBalance`，
-**看起来像"还原失败"，实则金额选错**。换算口径：display 余额 × 1e8 = 最小单位。
 
 ---
 

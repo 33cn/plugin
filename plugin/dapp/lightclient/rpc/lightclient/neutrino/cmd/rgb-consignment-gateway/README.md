@@ -204,7 +204,7 @@ Every option can be set by flag or environment variable. Flags take precedence.
 | `--bridge-token` | `RGB_GATEWAY_BRIDGE_TOKEN` | empty | Bearer token for `/bridge/*`. Must be at least 16 characters and configured together with `--chain-title`. |
 | `--tls-cert` / `--tls-key` | `RGB_GATEWAY_TLS_CERT` / `RGB_GATEWAY_TLS_KEY` | empty | Serve TLS directly. Empty serves plain HTTP (put it behind a TLS-terminating proxy instead). |
 | `--client-ca` | `RGB_GATEWAY_CLIENT_CA` | empty | CA bundle for client certificates. When set, `/bridge/*` requires mTLS in addition to the token. Requires `--tls-cert`. |
-| `--events-token` | `RGB_GATEWAY_EVENTS_TOKEN` | empty | Optional read-only token for `GET /bridge/events*` (audit/statistics backends). Must differ from `--bridge-token`; POST with it returns `403`. |
+| `--events-token` | `RGB_GATEWAY_EVENTS_TOKEN` | empty | Optional read-only token for `GET /bridge/events*` (audit/statistics backends). Must be at least 16 characters and differ from `--bridge-token`; POST with it returns `403`. |
 | `--events-retention` | `RGB_GATEWAY_EVENTS_RETENTION` | `2160h` (90 days) | How long bridge ledger events are kept. |
 
 Durations use Go syntax (`168h`, `30m`); sizes are plain bytes.
