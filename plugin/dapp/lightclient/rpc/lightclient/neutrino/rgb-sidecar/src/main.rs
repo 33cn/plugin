@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use bitcoin::Network;
 use rgb_sidecar::config::Config;
 use rgb_sidecar::engine::RgbEngine;
+use rgb_sidecar::evm_claim::{EvmClaimConfig, EvmClaimResolver, CONFIG_ENV};
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecarServer;
 use rgb_sidecar::service::RgbSidecarService;
 
@@ -64,7 +65,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         grpc_listen: grpc_listen.clone(),
         contracts,
     };
-    let engine = RgbEngine::open(cfg)?;
+    let mut engine = RgbEngine::open(cfg)?;
+    // BFA mints push an external `Claim::Lock`; without a resolver the engine refuses them. The
+    // resolver is opt-in via a JSON config file so the chain/contract details never live in the
+    // sidecar's own `Config` (an operator can mount and rotate the file independently).
+    if let Ok(path) = std::env::var(CONFIG_ENV) {
+        let path = path.trim();
+        if !path.is_empty() {
+            let config = EvmClaimConfig::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+            let resolver = EvmClaimResolver::from_config(config).map_err(|e| e.to_string())?;
+            engine.set_claim_resolver(Box::new(resolver));
+            println!("EVM claim resolver enabled from {path}");
+        }
+    }
     let service = RgbSidecarService::new(engine);
 
     // Test-only simulation HTTP server (E2E driver), disabled unless RGB_SIDECAR_TEST_LISTEN is set.

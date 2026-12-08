@@ -12,6 +12,7 @@ pub mod pb {
 pub mod build_store;
 pub mod config;
 pub mod engine;
+pub mod evm_claim;
 pub mod invoice;
 pub mod ledger;
 pub mod rpc;
