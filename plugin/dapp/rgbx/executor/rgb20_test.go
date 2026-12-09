@@ -111,6 +111,11 @@ func Test_computeDepositSignMessage_deterministic(t *testing.T) {
 	raw := types.Encode(dep)
 	h := sha256.Sum256(raw)
 	require.Equal(t, h[:], m1)
+
+	// sealScript is part of the signed message: changing it changes the digest, so the TSS
+	// signature covers the beneficiary seal.
+	dep.SealScript = []byte{0x51}
+	require.NotEqual(t, m1, computeDepositSignMessage(dep))
 }
 
 // Test_formatDkgConfirmationsKey_bySymbol BL-2：同地址不同 symbol 的确认集合互不污染。
@@ -217,6 +222,11 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	}
 	userSig := ecdsa.Sign(userPriv, depositrequest.MessageHash(rgbxCfg.GuardianParachainTitle, userReq)).Serialize()
 
+	// The beneficiary seal is the user's dedicated RGB seal script, derived from the same TSS
+	// pubkey used by registration / BTC deposits.
+	sealScript, err := rtypes.DeriveRgbSealPkScript(depAddr, pub)
+	require.NoError(t, err)
+
 	dep := &rtypes.DepositAsset{
 		Amount:           1000,
 		DepositAddress:   depAddr,
@@ -225,6 +235,7 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 		RequestTimestamp: userReq.Timestamp,
 		RequestPubkey:    userPub,
 		RequestSignature: userSig,
+		SealScript:       sealScript,
 		TxProof: &rtypes.BtcTxProof{
 			TxData:      txData,
 			BlockHeight: 100,
@@ -247,6 +258,12 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	// 链上登记的类别是 RGB20，充值才走 thresholdSig 门禁分支（不再按符号字面量判断）。
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, pub)
+	// BTC 记录提供 seal 派生所用的 TSS 群公钥（与 RGB20 记录同一把钥）。
+	setCrossChainInfoForTest(t, state, rtypes.BTCSymbol, rtypes.CrossChainAssetBtc,
+		rtypes.BTCChainPrecision, pub)
+	// 资产身份由 crossChainAssetMeta 一次性回填；缺任何一项 RGB 充值都应 fail-closed。
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		[]byte("contract-id"), []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
 
 	// RGB20 分支：SPV 通过 + thresholdSig 验签通过，CheckTx 返回 nil。
 	value.Deposit = dep
@@ -259,6 +276,34 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	value.Deposit = bad
 	tx.Payload = types.Encode(action)
 	require.ErrorIs(t, r.CheckTx(tx, 0), ErrInvalidThresholdSig)
+
+	// 篡改 seal 并**重新签** thresholdSig：签名本身有效（攻击者控制协调者 / TSS 门限），
+	// 链上仍必须按派生脚本拒绝 —— 归属不能只靠签名方的自觉。
+	wrongSeal := proto.Clone(dep).(*rtypes.DepositAsset)
+	wrongSeal.SealScript = append([]byte{}, sealScript...)
+	wrongSeal.SealScript[2] ^= 0x01
+	wrongSeal.ThresholdSig = ecdsa.Sign(priv, computeDepositSignMessage(wrongSeal)).Serialize()
+	value.Deposit = wrongSeal
+	tx.Payload = types.Encode(action)
+	require.ErrorIs(t, r.CheckTx(tx, 0), ErrInvalidDepositSealScript)
+
+	// 空 seal 同样拒绝（即使签名覆盖的是空 seal 并合法）。
+	emptySeal := proto.Clone(dep).(*rtypes.DepositAsset)
+	emptySeal.SealScript = nil
+	emptySeal.ThresholdSig = ecdsa.Sign(priv, computeDepositSignMessage(emptySeal)).Serialize()
+	value.Deposit = emptySeal
+	tx.Payload = types.Encode(action)
+	require.ErrorIs(t, r.CheckTx(tx, 0), ErrInvalidDepositSealScript)
+
+	// 资产身份缺失（contractId 未回填）也必须 fail-closed。
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		nil, []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
+	value.Deposit = dep
+	tx.Payload = types.Encode(action)
+	require.ErrorIs(t, r.CheckTx(tx, 0), ErrRgbAssetIdentityNotSet)
+	// 恢复身份，后续用例继续走完整门禁。
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		[]byte("contract-id"), []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
 
 	// 篡改签名请求的内容（时间戳）并**重新签** thresholdSig：模拟一个控制协调者的攻击者
 	// （TSS 门禁过得去），用户签名仍然对不上 → 请求校验必须拒绝。
@@ -274,6 +319,92 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	value.Deposit = dep
 	tx.Payload = types.Encode(action)
 	require.ErrorIs(t, r.CheckTx(tx, 0), ErrDepositRequestReplay)
+}
+
+// Test_Exec_Deposit_rgb20Seal 执行器侧（绕过 CheckTx 的纵深防御）同样要求：
+// 资产身份已配置、sealScript 非空且等于该用户的 RGB seal 脚本；BTC 分支不受影响。
+func Test_Exec_Deposit_rgb20Seal(t *testing.T) {
+	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pub := priv.PubKey().SerializeCompressed()
+
+	userPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	userPub := userPriv.PubKey().SerializeCompressed()
+	depAddr := address.PubKeyToAddr(-1, userPub)
+
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		6, pub)
+	setCrossChainInfoForTest(t, state, rtypes.BTCSymbol, rtypes.CrossChainAssetBtc,
+		rtypes.BTCChainPrecision, pub)
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		[]byte("contract-id"), []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
+
+	sealScript, err := rtypes.DeriveRgbSealPkScript(depAddr, pub)
+	require.NoError(t, err)
+
+	buildDeposit := func(requestID string, seal []byte) *rtypes.DepositAsset {
+		t.Helper()
+		userReq := depositrequest.Request{
+			RequestID:   requestID,
+			Chain33Addr: depAddr,
+			AssetSymbol: rtypes.RGB20USDTSymbol,
+			Amount:      1000,
+			Timestamp:   1_700_000_001,
+		}
+		userSig := ecdsa.Sign(userPriv, depositrequest.MessageHash(rgbxCfg.GuardianParachainTitle, userReq)).Serialize()
+		dep := &rtypes.DepositAsset{
+			Amount:           1000,
+			DepositAddress:   depAddr,
+			AssetSymbol:      rtypes.RGB20USDTSymbol,
+			RequestId:        userReq.RequestID,
+			RequestTimestamp: userReq.Timestamp,
+			RequestPubkey:    userPub,
+			RequestSignature: userSig,
+			SealScript:       seal,
+			TxProof:          &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, requestID, 1000)},
+		}
+		dep.ThresholdSig = ecdsa.Sign(priv, computeDepositSignMessage(dep)).Serialize()
+		return dep
+	}
+
+	// Correct seal: Exec accepts.
+	receipt, err := r.Exec_Deposit(buildDeposit("exec-rgb-seal-ok", sealScript), signedTestTx("exec-rgb-seal-ok"), 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, receipt.GetKV())
+
+	// Wrong seal (re-signed so the threshold signature itself is valid): rejected by the chain.
+	wrongSeal := append([]byte{}, sealScript...)
+	wrongSeal[2] ^= 0x01
+	_, err = r.Exec_Deposit(buildDeposit("exec-rgb-seal-wrong", wrongSeal), signedTestTx("exec-rgb-seal-wrong"), 1)
+	require.ErrorIs(t, err, ErrInvalidDepositSealScript)
+
+	// Empty seal: rejected even when the signature covers the empty seal.
+	_, err = r.Exec_Deposit(buildDeposit("exec-rgb-seal-empty", nil), signedTestTx("exec-rgb-seal-empty"), 2)
+	require.ErrorIs(t, err, ErrInvalidDepositSealScript)
+
+	// Missing identity: fail closed before the deposit can mint.
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		[]byte("contract-id"), nil, rtypes.RgbSealScriptVersionV1)
+	_, err = r.Exec_Deposit(buildDeposit("exec-rgb-seal-noidentity", sealScript), signedTestTx("exec-rgb-seal-noidentity"), 3)
+	require.ErrorIs(t, err, ErrRgbAssetIdentityNotSet)
+	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
+		[]byte("contract-id"), []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
+
+	// BTC branch is unchanged: a BTC-class deposit ignores sealScript entirely (the binding is
+	// the output-scan done in CheckTx, not this field).
+	btcDeposit := &rtypes.DepositAsset{
+		Amount:         500,
+		DepositAddress: depAddr,
+		AssetSymbol:    rtypes.BTCSymbol,
+		// Deliberately unrelated bytes: the BTC path must not look at this field.
+		SealScript: []byte{0xde, 0xad, 0xbe, 0xef},
+		TxProof:    &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, "exec-btc-seal-ignored", 500)},
+	}
+	_, err = r.Exec_Deposit(btcDeposit, signedTestTx("exec-btc-seal-ignored"), 4)
+	require.NoError(t, err)
 }
 
 // Test_execCommitDKG_rgb20_pubkey Exec_CommitDKG 存 pubkey，形成 CrossChainInfo。

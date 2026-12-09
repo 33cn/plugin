@@ -86,6 +86,14 @@ func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 		elog.Error("checkRegisterDepositScript empty user id", "txHash", txHash)
 		return ErrInvalidDepositScriptRequest
 	}
+	// Registration derives both the BTC deposit script and the RGB seal script from the same
+	// userID. The RGB seal prepends "rgb-seal:", so a userID that is valid for the BTC script
+	// may still be too long for the RGB one; reject it here instead of failing at Exec time.
+	if len(userID) > rtypes.MaxRgbSealUserIDLen {
+		elog.Error("checkRegisterDepositScript user id too long for rgb seal", "txHash", txHash,
+			"userIDLen", len(userID), "maxRgbSealUserIDLen", rtypes.MaxRgbSealUserIDLen)
+		return ErrInvalidDepositScriptRequest
+	}
 	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
 	if err != nil {
 		elog.Error("checkRegisterDepositScript getCrossChainInfo", "txHash", txHash,
@@ -103,6 +111,11 @@ func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 // deriveDepositScriptItem derives the address and pkScript for a user. It reads the BTC
 // group pubkey from consensus state and the BTC network name from the lightclient query,
 // matching the helpers used by the deposit/withdraw paths.
+//
+// Both scripts are derived here, from the same (userID, tssPub):
+//   - the BTC deposit script (P2WSHDepositSpecV1), and
+//   - the dedicated RGB seal script (RgbSealScriptVersionV1), which is domain-separated with
+//     the "rgb-seal:" prefix so it never collides with the BTC deposit script.
 func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem, error) {
 	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
 	if err != nil {
@@ -120,22 +133,36 @@ func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem
 		elog.Error("deriveDepositScriptItem derive pkScript", "userID", userID, "err", err)
 		return nil, ErrInvalidDepositScriptRequest
 	}
+	rgbPkScript, err := rtypes.DeriveRgbSealPkScript(userID, tssPub)
+	if err != nil {
+		elog.Error("deriveDepositScriptItem derive rgb seal pkScript", "userID", userID, "err", err)
+		return nil, ErrInvalidDepositScriptRequest
+	}
 	netName, err := r.getBtcNetName()
 	if err != nil {
 		elog.Error("deriveDepositScriptItem getBtcNetName", "userID", userID, "err", err)
 		return nil, err
 	}
-	address, err := rtypes.DeriveDepositAddress(userID, tssPub, ltypes.GetBtcChainParams(netName))
+	params := ltypes.GetBtcChainParams(netName)
+	address, err := rtypes.DeriveDepositAddress(userID, tssPub, params)
 	if err != nil {
 		elog.Error("deriveDepositScriptItem derive address", "userID", userID,
 			"netName", netName, "err", err)
 		return nil, ErrInvalidDepositScriptRequest
 	}
+	rgbAddress, err := rtypes.DeriveRgbSealAddress(userID, tssPub, params)
+	if err != nil {
+		elog.Error("deriveDepositScriptItem derive rgb seal address", "userID", userID,
+			"netName", netName, "err", err)
+		return nil, ErrInvalidDepositScriptRequest
+	}
 	return &rtypes.DepositScriptItem{
-		UserID:   userID,
-		Address:  address,
-		PkScript: hex.EncodeToString(pkScript),
-		Spec:     rtypes.P2WSHDepositSpecV1,
+		UserID:      userID,
+		Address:     address,
+		PkScript:    hex.EncodeToString(pkScript),
+		Spec:        rtypes.P2WSHDepositSpecV1,
+		RgbPkScript: hex.EncodeToString(rgbPkScript),
+		RgbAddress:  rgbAddress,
 	}, nil
 }
 

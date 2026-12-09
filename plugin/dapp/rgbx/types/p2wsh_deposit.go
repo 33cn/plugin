@@ -43,10 +43,23 @@ const (
 	// 见 C0 §6⑥-A；版本信息由 registry / 查询返回值携带）。
 	P2WSHDepositSpecV1 = "p2wsh-deposit-v1"
 
+	// RgbSealScriptVersionV1 CrossChainInfo.rgbSealScriptVersion 的"本版派生"取值。
+	// 0 = 未设置；1 = 本文件 DeriveRgbSealPkScript 的实现。链上只接受 0 与 1。
+	RgbSealScriptVersionV1 uint32 = 1
+
 	// MaxDepositUserIDLen userID（chain33 地址串原始字节）的最大长度。
 	// 上限 75 = 最小 push 编码（OP_PUSHBYTES_n，n ∈ [1,75]）的分界：
 	// 超过 75 字节就必须用 OP_PUSHDATA1，规格未定义、拒绝。
 	MaxDepositUserIDLen = 75
+
+	// MaxRgbSealUserIDLen RGB seal 脚本里 push 的是 "rgb-seal:" + userID，整个数据
+	// 必须仍落在最小 push 的上限内，因此 userID 的有效上限比 BTC 充值脚本少一个前缀长度。
+	MaxRgbSealUserIDLen = MaxDepositUserIDLen - len(rgbSealDomainPrefix)
+
+	// rgbSealDomainPrefix 把 RGB seal 脚本与 BTC 充值脚本做域分隔：同一 (userID, tssPub)
+	// 两个脚本（进而两个地址）必然不同，避免 RGB invoice 的收款脚本被当成 BTC 充值脚本
+	// 认领，反之亦然。
+	rgbSealDomainPrefix = "rgb-seal:"
 
 	// depositTssPubKeyLen 压缩 secp256k1 公钥长度。只接受压缩格式：
 	// 非压缩（65 字节）会让脚本与地址随提交格式漂移，规格明确禁止。
@@ -123,6 +136,75 @@ func DeriveDepositWitnessScript(userID string, tssPub []byte) ([]byte, error) {
 	return append(script, txscript.OP_CHECKSIG), nil
 }
 
+// DeriveRgbSealWitnessScript 派生**每用户 RGB seal** 的 witnessScript（冻结规格 v1）。
+//
+//	witnessScript := push("rgb-seal:" || userID) || OP_DROP || push(tssPub) || OP_CHECKSIG
+//
+// 结构与 BTC 充值脚本完全相同，只有被 push 的标签多了 "rgb-seal:" 域前缀 —— 因此同一
+// (userID, tssPub) 得到的 RGB program / 地址必然不同于 BTC 充值脚本。这是本仓对该派生的
+// **唯一实现**：侧车 / 桥 / 执行器必须调用这里，不允许各写一份。
+//
+// userID 是 chain33 地址串的原始字节（禁止 ToUpper/Trim/hex 解码）。前缀计入 push 长度，
+// 所以 userID 的有效上限是 MaxRgbSealUserIDLen（66），超过即 ErrInvalidDepositUserID。
+func DeriveRgbSealWitnessScript(userID string, tssPub []byte) ([]byte, error) {
+	if len(userID) == 0 || len(userID) > MaxDepositUserIDLen {
+		return nil, ErrInvalidDepositUserID
+	}
+	pub, err := ParseDepositTssPubKey(tssPub)
+	if err != nil {
+		return nil, err
+	}
+	// The combined label is what gets pushed; appendCanonicalPush enforces the 75-byte push
+	// limit, which is why userIDs longer than MaxRgbSealUserIDLen fail here.
+	script, err := appendCanonicalPush(nil, []byte(rgbSealDomainPrefix+userID))
+	if err != nil {
+		return nil, err
+	}
+	script = append(script, txscript.OP_DROP)
+	if script, err = appendCanonicalPush(script, pub); err != nil {
+		return nil, err
+	}
+	return append(script, txscript.OP_CHECKSIG), nil
+}
+
+// DeriveRgbSealPkScript 派生 RGB seal 的 pkScript（= witness v0 program，34 字节）。
+//
+//	pkScript := OP_0 || push(SHA256(witnessScript))
+//
+// 与 BTC 充值脚本一样，执行器只比这个值（不需要 bech32 / 网络参数）。
+func DeriveRgbSealPkScript(userID string, tssPub []byte) ([]byte, error) {
+	witnessScript, err := DeriveRgbSealWitnessScript(userID, tssPub)
+	if err != nil {
+		return nil, err
+	}
+	return witnessScriptPkScript(witnessScript), nil
+}
+
+// DeriveRgbSealAddress 派生 RGB seal 在指定网络上的 bech32 地址。
+//
+// 只有发放地址 / 展示 / 测试向量需要它；执行器一律只比 pkScript。
+func DeriveRgbSealAddress(userID string, tssPub []byte, params *chaincfg.Params) (string, error) {
+	if params == nil {
+		return "", ErrInvalidTssPubKey
+	}
+	witnessScript, err := DeriveRgbSealWitnessScript(userID, tssPub)
+	if err != nil {
+		return "", err
+	}
+	program := sha256.Sum256(witnessScript)
+	addr, err := btcutil.NewAddressWitnessScriptHash(program[:], params)
+	if err != nil {
+		return "", err
+	}
+	return addr.String(), nil
+}
+
+// witnessScriptPkScript 把 witnessScript 包装为 witness v0 program。
+func witnessScriptPkScript(witnessScript []byte) []byte {
+	program := sha256.Sum256(witnessScript)
+	return append([]byte{txscript.OP_0, byte(len(program))}, program[:]...)
+}
+
 // DeriveDepositPkScript 派生用户充值地址的 pkScript（= witness v0 program）。
 //
 // pkScript := OP_0 || push(SHA256(witnessScript))，34 字节。
@@ -132,8 +214,7 @@ func DeriveDepositPkScript(userID string, tssPub []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	program := sha256.Sum256(witnessScript)
-	return append([]byte{txscript.OP_0, byte(len(program))}, program[:]...), nil
+	return witnessScriptPkScript(witnessScript), nil
 }
 
 // DeriveDepositAddress 派生用户在指定网络上的 bech32 充值地址。

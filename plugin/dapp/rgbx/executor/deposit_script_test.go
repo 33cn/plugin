@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
@@ -88,10 +89,18 @@ func TestDepositScript_ExecStoresAndLogs(t *testing.T) {
 	require.NoError(t, err)
 	expectPkScript, err := rtypes.DeriveDepositPkScript(userID, f.tssPub)
 	require.NoError(t, err)
+	expectRgbAddress, err := rtypes.DeriveRgbSealAddress(userID, f.tssPub, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	expectRgbPkScript, err := rtypes.DeriveRgbSealPkScript(userID, f.tssPub)
+	require.NoError(t, err)
 
 	require.Equal(t, userID, item.GetUserID())
 	require.Equal(t, expectAddress, item.GetAddress())
 	require.Equal(t, hex.EncodeToString(expectPkScript), item.GetPkScript())
+	require.Equal(t, expectRgbAddress, item.GetRgbAddress())
+	require.Equal(t, hex.EncodeToString(expectRgbPkScript), item.GetRgbPkScript())
+	require.NotEqual(t, item.GetAddress(), item.GetRgbAddress(), "RGB seal must not reuse the BTC deposit address")
+	require.NotEqual(t, item.GetPkScript(), item.GetRgbPkScript(), "RGB seal must not reuse the BTC deposit script")
 	require.Equal(t, rtypes.P2WSHDepositSpecV1, item.GetSpec())
 	require.Equal(t, height, item.GetHeight())
 	require.Equal(t, int32(3), item.GetIndex())
@@ -104,6 +113,8 @@ func TestDepositScript_ExecStoresAndLogs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, item.GetAddress(), stored.GetAddress())
 	require.Equal(t, item.GetPkScript(), stored.GetPkScript())
+	require.Equal(t, item.GetRgbAddress(), stored.GetRgbAddress())
+	require.Equal(t, item.GetRgbPkScript(), stored.GetRgbPkScript())
 	require.Equal(t, item.GetSpec(), stored.GetSpec())
 }
 
@@ -128,6 +139,10 @@ func TestDepositScript_Idempotent(t *testing.T) {
 	require.NoError(t, types.Decode(second.GetLogs()[0].GetLog(), secondItem))
 	require.Equal(t, firstItem.GetAddress(), secondItem.GetAddress())
 	require.Equal(t, firstItem.GetPkScript(), secondItem.GetPkScript())
+	require.Equal(t, firstItem.GetRgbAddress(), secondItem.GetRgbAddress())
+	require.Equal(t, firstItem.GetRgbPkScript(), secondItem.GetRgbPkScript())
+	require.NotEmpty(t, firstItem.GetRgbAddress())
+	require.NotEmpty(t, firstItem.GetRgbPkScript())
 	require.Equal(t, firstItem.GetHeight(), secondItem.GetHeight())
 	require.Equal(t, firstItem.GetIndex(), secondItem.GetIndex())
 
@@ -148,6 +163,15 @@ func TestDepositScript_QueryUnregistered(t *testing.T) {
 	// Empty user id is an argument error, not "not bound".
 	_, err = f.r.Query_GetDepositAddress(&types.ReqString{})
 	require.ErrorIs(t, err, types.ErrInvalidParam)
+}
+
+// TestDepositScript_RejectsUserIDTooLongForRgbSeal The RGB seal prepends "rgb-seal:" to the
+// userID, so CheckTx rejects ids that are too long for that push even when the BTC script
+// alone could be built. This keeps the tx out of the mempool instead of failing at Exec.
+func TestDepositScript_RejectsUserIDTooLongForRgbSeal(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	err := r.checkRegisterDepositScript("tx", strings.Repeat("a", rtypes.MaxRgbSealUserIDLen+1))
+	require.ErrorIs(t, err, ErrInvalidDepositScriptRequest)
 }
 
 func TestDepositScript_RejectsMissingOrInvalidBtcInfo(t *testing.T) {

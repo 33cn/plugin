@@ -58,7 +58,22 @@ var (
 	// （充值地址错 / tssPub 换代 / 用户打到了别的地址）。与 ErrInvalidDepositAmount 分开，
 	// 便于桥侧把"地址不对"与"金额不对"区分开。旧 OP_RETURN 承诺口径（ErrInvalidDepositCommitment）
 	// 已随硬切删除：v1 的绑定完全由派生承担（见 validate_proof.go 的"充值绑定"注释）。
-	ErrInvalidDepositScript             = errors.New("invalid deposit p2wsh script")
+	ErrInvalidDepositScript = errors.New("invalid deposit p2wsh script")
+	// ErrRgbAssetIdentityNotSet the RGB20 asset has no contractId / schemaId / seal-script
+	// version recorded yet. Those are issuance-time facts written once by crossChainAssetMeta;
+	// until they are set the RGB deposit path fails closed (BTC-class assets never read them).
+	ErrRgbAssetIdentityNotSet = errors.New("rgb asset identity is not configured")
+	// ErrInvalidDepositSealScript an RGB20 deposit's sealScript is empty or does not equal the
+	// per-user RGB seal program derived from (depositAddress, BTC TSS pubkey). It is covered
+	// by thresholdSig, but is also checked explicitly: a group signature over an empty/wrong
+	// seal must not be able to redirect the mint.
+	ErrInvalidDepositSealScript = errors.New("invalid rgb deposit seal script")
+	// ErrRgbAssetIdentityConflict crossChainAssetMeta tries to change an RGB identity value
+	// that is already recorded. Identity is write-once (like precision).
+	ErrRgbAssetIdentityConflict = errors.New("rgb asset identity already recorded with another value")
+	// ErrUnsupportedRgbSealScriptVersion an unknown seal derivation version was submitted.
+	// Only 0 (unset) and 1 (this derivation) are defined.
+	ErrUnsupportedRgbSealScriptVersion  = errors.New("unsupported rgb seal script version")
 	ErrInvalidWithdrawFeeRate           = errors.New("invalid withdraw fee rate")
 	ErrInvalidAssetSymbol               = errors.New("invalid asset symbol")
 	ErrInvalidBtcTxProof                = errors.New("invalid btc tx proof")
@@ -489,6 +504,18 @@ func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossCh
 			"symbol", symbol, "onChainPrecision", info.GetPrecision(), "submittedPrecision", precision)
 		return ErrCrossChainPrecisionAlreadySet
 	}
+	// RGB 资产身份（contractId / schemaId / seal 版本）与精度走同一套一次性语义：
+	// 未设置可写、相同可幂等重发、已设置成别的值一律拒绝。
+	if _, _, _, err = mergeCrossChainMetaIdentity(info, meta); err != nil {
+		elog.Error("checkCrossChainMeta rgb asset identity", "txHash", txHash, "symbol", symbol,
+			"err", err, "onChainContractIdLen", len(info.GetContractId()),
+			"onChainSchemaIdLen", len(info.GetSchemaId()),
+			"onChainSealVersion", info.GetRgbSealScriptVersion(),
+			"submittedContractIdLen", len(meta.GetContractId()),
+			"submittedSchemaIdLen", len(meta.GetSchemaId()),
+			"submittedSealVersion", meta.GetRgbSealScriptVersion())
+		return err
+	}
 	return nil
 }
 
@@ -678,6 +705,18 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 	// RGB20 分支：跳过链上 OP_RETURN 承诺与链上金额校验（RGB 金额在 consignment 内，由侧车验证），
 	// 改验 TSS 阈值签名 thresholdSig（btcec 直验 C=sha256(Encode(DepositAsset{thresholdSig:nil}))）。
 	if rtypes.IsRgb20CrossChainAsset(info) {
+		// Fail closed until the asset identity (contract / schema / seal-script version) has been
+		// recorded, and require the beneficiary seal to be this user's dedicated RGB seal script.
+		if err := checkRgbAssetIdentity(txHash, info); err != nil {
+			elog.Error("checkDeposit rgb asset identity", "txHash", txHash,
+				"symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
+		if err := r.checkRgbDepositSeal(txHash, deposit); err != nil {
+			elog.Error("checkDeposit rgb deposit seal", "txHash", txHash,
+				"symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
 		if err := verifyThresholdSig(info.GetPubkey(), deposit); err != nil {
 			elog.Error("checkDeposit rgb20 verifyThresholdSig", "txHash", txHash, "symbol", deposit.GetAssetSymbol(), "err", err)
 			return err

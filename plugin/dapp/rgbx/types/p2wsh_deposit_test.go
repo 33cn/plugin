@@ -281,6 +281,94 @@ func TestIsDepositWitnessScriptShape(t *testing.T) {
 	require.False(t, IsDepositWitnessScriptShape(nil, pub))
 }
 
+// TestDeriveRgbSeal_vectors 每用户 RGB seal 派生规格 v1 的**固定字面量**。
+//
+// 期望值由独立实现算出（Python hashlib.sha256 + 手工展开 push/OP_DROP/OP_CHECKSIG），
+// 不是从本实现生成的：改坏实现后"顺手重生成期望值"会在这里被拦住。
+func TestDeriveRgbSeal_vectors(t *testing.T) {
+	const (
+		userID    = "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"
+		tssPubHex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" // privkey = 1
+		// push("rgb-seal:" + userID)：前缀 9 + 地址 34 = 43 字节（0x2b）。
+		witnessScript = "2b7267622d7365616c3a31416d525963555266444778426869614a4176454764526b766b6f4d377a746e317575" +
+			"210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"
+		program  = "48bdcf3399b18a71415998672e7d0034729b1dddd65c389f7f3f7483ac127a42"
+		pkScript = "0020" + program
+		// 同一 (userID, tssPub) 的 BTC 充值 program（冻结向量 v1）：域分隔后必须不同。
+		btcPkScript = "002078d9392c30b67443d288c548adde74e0eff45454048cf3e7cc2f82f43da70465"
+	)
+	pub, err := hex.DecodeString(tssPubHex)
+	require.NoError(t, err)
+
+	ws, err := DeriveRgbSealWitnessScript(userID, pub)
+	require.NoError(t, err)
+	require.Equal(t, witnessScript, hex.EncodeToString(ws))
+	require.Equal(t, byte(len(rgbSealDomainPrefix)+len(userID)), ws[0])
+
+	pks, err := DeriveRgbSealPkScript(userID, pub)
+	require.NoError(t, err)
+	require.Equal(t, pkScript, hex.EncodeToString(pks))
+	require.Len(t, pks, 34)
+
+	btcPks, err := DeriveDepositPkScript(userID, pub)
+	require.NoError(t, err)
+	require.Equal(t, btcPkScript, hex.EncodeToString(btcPks))
+	require.NotEqual(t, hex.EncodeToString(btcPks), hex.EncodeToString(pks),
+		"RGB seal script must be domain-separated from the BTC deposit script")
+
+	// Address is just the bech32 encoding of this program: decode it back and compare.
+	addr, err := DeriveRgbSealAddress(userID, pub, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	decoded, err := btcutil.DecodeAddress(addr, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	back, err := txscript.PayToAddrScript(decoded)
+	require.NoError(t, err)
+	require.Equal(t, pks, back)
+
+	// 1-byte userID keeps the canonical push encoding (0x01 0x05, never OP_5).
+	short := "\x05"
+	ws, err = DeriveRgbSealWitnessScript(short, pub)
+	require.NoError(t, err)
+	require.Equal(t, "0a7267622d7365616c3a0575210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac",
+		hex.EncodeToString(ws))
+	pks, err = DeriveRgbSealPkScript(short, pub)
+	require.NoError(t, err)
+	require.Equal(t, "0020f14c15ff09957599e49cdde740e8f6300b84ef164af707dd098a06cc4cbb6dcd", hex.EncodeToString(pks))
+}
+
+// TestDeriveRgbSeal_userIDLimit "rgb-seal:" 前缀计入最小 push 上限：userID 最多 66 字节。
+func TestDeriveRgbSeal_userIDLimit(t *testing.T) {
+	pub, err := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+	require.NoError(t, err)
+
+	require.Equal(t, 66, MaxRgbSealUserIDLen)
+	ws, err := DeriveRgbSealWitnessScript(strings.Repeat("m", MaxRgbSealUserIDLen), pub)
+	require.NoError(t, err)
+	require.Equal(t, byte(MaxDepositUserIDLen), ws[0], "66 字节 userID 加前缀后正好 75 字节，仍是 OP_PUSHBYTES_75")
+
+	_, err = DeriveRgbSealWitnessScript(strings.Repeat("m", MaxRgbSealUserIDLen+1), pub)
+	require.Equal(t, ErrInvalidDepositUserID, err)
+}
+
+// TestDeriveRgbSeal_rejectsInvalidInputs RGB seal 派生的 fail-closed 输入边界。
+func TestDeriveRgbSeal_rejectsInvalidInputs(t *testing.T) {
+	pub, err := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+	require.NoError(t, err)
+
+	_, err = DeriveRgbSealWitnessScript("", pub)
+	require.Equal(t, ErrInvalidDepositUserID, err)
+	_, err = DeriveRgbSealPkScript("addr", pub[:32])
+	require.Equal(t, ErrInvalidTssPubKey, err)
+	_, err = DeriveRgbSealWitnessScript("addr", append([]byte{0x04}, make([]byte, 32)...))
+	require.Equal(t, ErrInvalidTssPubKey, err)
+	_, err = DeriveRgbSealAddress("addr", pub, nil)
+	require.ErrorIs(t, err, ErrInvalidTssPubKey)
+
+	priv, _ := btcec.PrivKeyFromBytes([]byte{0x01})
+	_, err = DeriveRgbSealWitnessScript("addr", priv.PubKey().SerializeUncompressed())
+	require.Equal(t, ErrInvalidTssPubKey, err)
+}
+
 func vectorNames(doc p2wshVectorDoc) []string {
 	names := make([]string, 0, len(doc.Vectors))
 	for _, v := range doc.Vectors {

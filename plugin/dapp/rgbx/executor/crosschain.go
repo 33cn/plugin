@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -63,6 +64,9 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 			// 不再按符号字面量猜类别、也不再要求调用方手填精度。
 			AssetKind: commit.GetAssetKind(),
 			Precision: commit.GetPrecision(),
+			// RGB 资产身份（contractId / schemaId / seal 派生版本）是发行期事实：CommitDKG 时
+			// 合约可能还没发行，所以这里留零值（0 / empty），由桥核对出合约后经
+			// crossChainAssetMeta 一次性回填。回填前 RGB20 充值 fail-closed；BTC 分支不读它们。
 		}
 		receipt.KV = append(receipt.KV, &types.KeyValue{
 			Key:   formatCrossChainInfoKey(symbol),
@@ -116,7 +120,16 @@ func (r *rgbx) Exec_CrossChainMeta(meta *rtypes.CrossChainAssetMeta, tx *types.T
 			"submittedPrecision", meta.GetPrecision())
 		return nil, ErrCrossChainPrecisionAlreadySet
 	}
+	contractID, schemaID, sealVersion, err := mergeCrossChainMetaIdentity(info, meta)
+	if err != nil {
+		elog.Error("Exec_CrossChainMeta merge rgb asset identity", "txHash", txHash,
+			"symbol", meta.GetAssetSymbol(), "err", err)
+		return nil, err
+	}
 	info.Precision = meta.GetPrecision()
+	info.ContractId = contractID
+	info.SchemaId = schemaID
+	info.RgbSealScriptVersion = sealVersion
 	receipt.KV = append(receipt.KV, &types.KeyValue{
 		Key:   formatCrossChainInfoKey(info.GetAssetSymbol()),
 		Value: types.Encode(info),
@@ -129,6 +142,61 @@ func (r *rgbx) Exec_CrossChainMeta(meta *rtypes.CrossChainAssetMeta, tx *types.T
 	elog.Info("Exec_CrossChainMeta precision backfilled", "txHash", txHash,
 		"symbol", info.GetAssetSymbol(), "precision", info.GetPrecision())
 	return receipt, nil
+}
+
+// mergeCrossChainMetaIdentity applies the write-once semantics of the RGB asset identity
+// fields carried by crossChainAssetMeta. It is shared by CheckTx and Exec so both enforce the
+// same rules, and it never mutates info.
+//
+// Semantics per field:
+//   - the submit does not carry the field (empty / version 0) → keep the on-chain value;
+//   - the on-chain value is unset → record the submitted value;
+//   - the values are equal → idempotent repeat (several guardians submit the same meta);
+//   - they differ → ErrRgbAssetIdentityConflict (identity is immutable once recorded).
+//
+// An unknown seal version (> 1) is rejected rather than recorded: a future scheme must ship a
+// new executor that understands it, otherwise the chain would bless a derivation it cannot
+// verify and the RGB deposit path would accept scripts nobody can rebuild.
+func mergeCrossChainMetaIdentity(info *rtypes.CrossChainInfo, meta *rtypes.CrossChainAssetMeta) (contractID, schemaID []byte, sealVersion uint32, err error) {
+	contractID, err = mergeOnceBytes(info.GetContractId(), meta.GetContractId())
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	schemaID, err = mergeOnceBytes(info.GetSchemaId(), meta.GetSchemaId())
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	submittedVersion := meta.GetRgbSealScriptVersion()
+	if submittedVersion != 0 && submittedVersion != rtypes.RgbSealScriptVersionV1 {
+		return nil, nil, 0, ErrUnsupportedRgbSealScriptVersion
+	}
+	sealVersion, err = mergeOnceVersion(info.GetRgbSealScriptVersion(), submittedVersion)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return contractID, schemaID, sealVersion, nil
+}
+
+// mergeOnceBytes implements the write-once merge for one byte field.
+func mergeOnceBytes(current, submitted []byte) ([]byte, error) {
+	if len(submitted) == 0 {
+		return current, nil
+	}
+	if len(current) == 0 || bytes.Equal(current, submitted) {
+		return submitted, nil
+	}
+	return nil, ErrRgbAssetIdentityConflict
+}
+
+// mergeOnceVersion implements the write-once merge for the seal version (0 = unset).
+func mergeOnceVersion(current, submitted uint32) (uint32, error) {
+	if submitted == 0 {
+		return current, nil
+	}
+	if current == 0 || current == submitted {
+		return submitted, nil
+	}
+	return 0, ErrRgbAssetIdentityConflict
 }
 
 func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction, index int) (*types.Receipt, error) {
@@ -166,6 +234,19 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 	}
 	// RGB20 分支：防御性复验 thresholdSig（CheckTx 已验，这里防止绕过 CheckTx 直接 Exec）。
 	if rtypes.IsRgb20CrossChainAsset(info) {
+		// Fail closed until the asset identity is configured, and bind the beneficiary seal to
+		// this user's dedicated RGB seal script. Both checks are state-only and cheap, so they
+		// run before the signature verification.
+		if err := checkRgbAssetIdentity(hex.EncodeToString(txHash), info); err != nil {
+			elog.Error("Exec_Deposit rgb asset identity", "txHash", hex.EncodeToString(txHash),
+				"symbol", symbol, "err", err)
+			return nil, err
+		}
+		if err := r.checkRgbDepositSeal(hex.EncodeToString(txHash), deposit); err != nil {
+			elog.Error("Exec_Deposit rgb deposit seal", "txHash", hex.EncodeToString(txHash),
+				"symbol", symbol, "err", err)
+			return nil, err
+		}
 		if err := verifyThresholdSig(info.GetPubkey(), deposit); err != nil {
 			elog.Error("Exec_Deposit verifyThresholdSig", "txHash", hex.EncodeToString(txHash), "symbol", symbol, "err", err)
 			return nil, err

@@ -138,6 +138,69 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 	return r.checkBtcConfirmations("withdrawConfirm", txHash, confirm.GetBtcTxProof(), 0)
 }
 
+// checkRgbAssetIdentity requires the RGB asset identity recorded by crossChainAssetMeta:
+// contractId, schemaId and the seal derivation version. Any missing piece makes the RGB
+// deposit path fail closed; BTC-class assets never call this.
+func checkRgbAssetIdentity(txHash string, info *rtypes.CrossChainInfo) error {
+	if len(info.GetContractId()) == 0 || len(info.GetSchemaId()) == 0 ||
+		info.GetRgbSealScriptVersion() != rtypes.RgbSealScriptVersionV1 {
+		elog.Error("checkRgbAssetIdentity not configured", "txHash", txHash,
+			"symbol", info.GetAssetSymbol(), "contractIdLen", len(info.GetContractId()),
+			"schemaIdLen", len(info.GetSchemaId()),
+			"sealScriptVersion", info.GetRgbSealScriptVersion(),
+			"supportedVersion", rtypes.RgbSealScriptVersionV1)
+		return ErrRgbAssetIdentityNotSet
+	}
+	return nil
+}
+
+// checkRgbDepositSeal binds an RGB20 deposit to the beneficiary seal script from the validated
+// consignment: it must be non-empty and equal to the user's dedicated RGB seal program, derived
+// from (depositAddress, BTC TSS pubkey).
+//
+// Why the BTC record's pubkey: registration (Exec_RegisterDepositScript) derives the user's
+// scripts from the BTC CrossChainInfo, and the RGB seal is a Bitcoin P2WSH script controlled by
+// the same TSS group. Using one source for derivation and verification keeps the address that
+// Query_GetDepositAddress hands out exactly the script the chain accepts. If a deployment ever
+// gives the RGB20 symbol a different group key, registration and this check would both need to
+// move to that record together.
+//
+// The seal is covered by thresholdSig too, but this explicit check is what stops a group
+// signature over an empty/wrong seal from redirecting a mint: the chain must verify attribution
+// itself, not only trust the signer.
+func (r *rgbx) checkRgbDepositSeal(txHash string, deposit *rtypes.DepositAsset) error {
+	sealScript := deposit.GetSealScript()
+	if len(sealScript) == 0 {
+		elog.Error("checkRgbDepositSeal empty seal script", "txHash", txHash,
+			"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress())
+		return ErrInvalidDepositSealScript
+	}
+	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
+	if err != nil {
+		elog.Error("checkRgbDepositSeal get btc crossChainInfo", "txHash", txHash, "err", err)
+		return ErrGetCrossChainInfo
+	}
+	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
+	if err != nil {
+		elog.Error("checkRgbDepositSeal invalid btc tss pubkey", "txHash", txHash,
+			"pubkeyLen", len(info.GetPubkey()), "err", err)
+		return ErrInvalidCrossChainInfo
+	}
+	expect, err := rtypes.DeriveRgbSealPkScript(deposit.GetDepositAddress(), tssPub)
+	if err != nil {
+		elog.Error("checkRgbDepositSeal derive", "txHash", txHash,
+			"depositAddr", deposit.GetDepositAddress(), "err", err)
+		return ErrInvalidDepositSealScript
+	}
+	if !bytes.Equal(sealScript, expect) {
+		elog.Error("checkRgbDepositSeal mismatch", "txHash", txHash,
+			"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress(),
+			"sealScript", hex.EncodeToString(sealScript), "expectSeal", hex.EncodeToString(expect))
+		return ErrInvalidDepositSealScript
+	}
+	return nil
+}
+
 // deriveDepositPkScript 按冻结规格确定性重建"该用户在本 symbol 下的 P2WSH program"。
 //
 // 执行器侧不需要 bech32、不需要网络参数：只比 34 字节的 pkScript（少一层编解码歧义，

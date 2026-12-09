@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
+	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -54,6 +55,21 @@ func setCrossChainInfoForTest(t *testing.T, state kvSetter, symbol string,
 		Precision:     precision,
 	}
 	require.NoError(t, state.Set(formatCrossChainInfoKey(symbol), types.Encode(info)))
+}
+
+// setRgbAssetIdentityForTest records the issuance-time RGB identity (contract / schema /
+// seal version) on an already registered record, mirroring what crossChainAssetMeta writes.
+func setRgbAssetIdentityForTest(t *testing.T, state db.DB, symbol string, contractID, schemaID []byte, version uint32) {
+	t.Helper()
+	key := formatCrossChainInfoKey(symbol)
+	raw, err := state.Get(key)
+	require.NoError(t, err)
+	info := &rtypes.CrossChainInfo{}
+	require.NoError(t, types.Decode(raw, info))
+	info.ContractId = contractID
+	info.SchemaId = schemaID
+	info.RgbSealScriptVersion = version
+	require.NoError(t, state.Set(key, types.Encode(info)))
 }
 
 func applyLocalKV(t *testing.T, localDB kvSetOnly, kvs []*types.KeyValue) {

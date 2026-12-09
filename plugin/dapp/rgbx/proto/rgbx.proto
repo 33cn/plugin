@@ -38,6 +38,11 @@ message depositScriptItem {
     string spec     = 4;
     int64  height   = 5;
     int32  index    = 6;
+    // The dedicated RGB seal script, derived from the same (userID, tssPub) with the
+    // "rgb-seal:" domain prefix. It is stored next to the BTC deposit script so the bridge /
+    // front end can hand users one address per chain; the two scripts are never the same.
+    string rgbPkScript = 7; // hex of OP_0 <sha256(witnessScript)>
+    string rgbAddress  = 8;
 }
 
 message depositScriptList {
@@ -231,6 +236,12 @@ message depositAsset {
     int64      requestTimestamp    = 7;
     bytes      requestPubkey       = 8;
     bytes      requestSignature    = 9;
+    // sealScript is the beneficiary seal script (34-byte P2WSH program) taken from the
+    // validated RGB consignment. RGB20 deposits must set it, and it must equal
+    // DeriveRgbSealPkScript(depositAddress, BTC TSS pubkey); BTC-class deposits ignore it.
+    // It is covered by thresholdSig because the signature is computed over this message with
+    // thresholdSig cleared.
+    bytes      sealScript          = 10;
 }
 
 message withdrawAsset {
@@ -255,6 +266,15 @@ message crossChainInfo {
     // BTC 类由 CommitDKG 写死 8；RGB20 类在 CommitDKG 时是 types.PrecisionUnknown，
     // 由桥在核对出合约声明的精度后经 crossChainAssetMeta 回填（回填前读取方必须拒绝换算）。
     uint32 precision     = 7;
+    // RGB asset identity + seal derivation scheme version. They are issuance-time facts, so
+    // CommitDKG leaves them zero and the bridge writes them once through crossChainAssetMeta
+    // (the same one-time path as precision). RGB20 deposits fail closed while any of them is
+    // unset; BTC-class assets never read them.
+    bytes  contractId           = 8;
+    bytes  schemaId             = 9;
+    // 0 = unset, 1 = the "rgb-seal:" P2WSH derivation implemented by
+    // types.DeriveRgbSealPkScript. Unknown versions are rejected.
+    uint32 rgbSealScriptVersion = 10;
 }
 
 // crossChainAssetMeta 跨链资产元数据回填（发行后回填路径）。
@@ -269,6 +289,14 @@ message crossChainAssetMeta {
 
     string assetSymbol = 1;
     uint32 precision   = 2;
+    // RGB asset identity, written exactly once (empty/0 means "not provided in this submit";
+    // a later submit may fill it, but an existing non-empty value can only be repeated, never
+    // changed). contractId / schemaId are the ids declared by the validated RGB contract;
+    // rgbSealScriptVersion selects the seal derivation scheme (1 = "rgb-seal:" P2WSH).
+    // The RGB20 deposit path fails closed until contractId, schemaId and version 1 are all set.
+    bytes  contractId           = 3;
+    bytes  schemaId             = 4;
+    uint32 rgbSealScriptVersion = 5;
 }
 
 message pendingTx {

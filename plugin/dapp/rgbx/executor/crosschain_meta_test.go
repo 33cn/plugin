@@ -114,6 +114,106 @@ func Test_CrossChainMeta_rejections(t *testing.T) {
 		&rtypes.CrossChainAssetMeta{AssetSymbol: "rgb20_usdtſ", Precision: 6}))
 }
 
+// Test_CrossChainMeta_identityBackfill RGB 资产身份（contractId / schemaId / seal 版本）
+// 与精度共用同一条一次性回填路径：未设置可写、相同可幂等、不同值一律拒绝。
+func Test_CrossChainMeta_identityBackfill(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv) // guardian
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	r.SetAPI(mockGuardianAPI(t, testCommitAddr))
+	r.SetStateDB(state)
+
+	pub := newP2WSHDepositFixture(t, frozenVectorA).tssPub
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, pub)
+
+	readInfo := func() *rtypes.CrossChainInfo {
+		t.Helper()
+		info := &rtypes.CrossChainInfo{}
+		require.NoError(t, readDB(r.GetStateDB(), formatCrossChainInfoKey(rtypes.RGB20USDTSymbol), info))
+		return info
+	}
+	// Before the backfill the record carries no identity: RGB deposits fail closed.
+	info := readInfo()
+	require.Empty(t, info.GetContractId())
+	require.Empty(t, info.GetSchemaId())
+	require.Zero(t, info.GetRgbSealScriptVersion())
+
+	meta := &rtypes.CrossChainAssetMeta{
+		AssetSymbol:          rtypes.RGB20USDTSymbol,
+		Precision:            6,
+		ContractId:           []byte("rgb:contract-1"),
+		SchemaId:             []byte("rgb:rgb20-schema-1"),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1,
+	}
+	require.NoError(t, r.checkCrossChainMeta("tx", tx.From(), meta))
+	receipt, err := r.Exec_CrossChainMeta(meta, tx, 0)
+	require.NoError(t, err)
+	applyStateKV(t, state, receipt.KV)
+
+	info = readInfo()
+	require.Equal(t, uint32(6), info.GetPrecision())
+	require.Equal(t, meta.GetContractId(), info.GetContractId())
+	require.Equal(t, meta.GetSchemaId(), info.GetSchemaId())
+	require.Equal(t, rtypes.RgbSealScriptVersionV1, info.GetRgbSealScriptVersion())
+
+	// Idempotent repeat (several guardians submit the same values).
+	require.NoError(t, r.checkCrossChainMeta("tx2", tx.From(), meta))
+	receipt, err = r.Exec_CrossChainMeta(meta, tx, 1)
+	require.NoError(t, err)
+	applyStateKV(t, state, receipt.KV)
+
+	// Empty/zero fields mean "not provided" and never clear an existing identity.
+	withoutIdentity := &rtypes.CrossChainAssetMeta{AssetSymbol: rtypes.RGB20USDTSymbol, Precision: 6}
+	require.NoError(t, r.checkCrossChainMeta("tx3", tx.From(), withoutIdentity))
+	receipt, err = r.Exec_CrossChainMeta(withoutIdentity, tx, 2)
+	require.NoError(t, err)
+	applyStateKV(t, state, receipt.KV)
+	info = readInfo()
+	require.Equal(t, meta.GetContractId(), info.GetContractId())
+	require.Equal(t, meta.GetSchemaId(), info.GetSchemaId())
+	require.Equal(t, rtypes.RgbSealScriptVersionV1, info.GetRgbSealScriptVersion())
+
+	// A different value for an already-recorded identity is rejected (write-once).
+	conflict := &rtypes.CrossChainAssetMeta{
+		AssetSymbol:          rtypes.RGB20USDTSymbol,
+		Precision:            6,
+		ContractId:           []byte("rgb:another-contract"),
+		SchemaId:             meta.GetSchemaId(),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1,
+	}
+	require.Equal(t, ErrRgbAssetIdentityConflict, r.checkCrossChainMeta("tx4", tx.From(), conflict))
+	_, err = r.Exec_CrossChainMeta(conflict, tx, 3)
+	require.Equal(t, ErrRgbAssetIdentityConflict, err)
+
+	conflictSchema := &rtypes.CrossChainAssetMeta{
+		AssetSymbol:          rtypes.RGB20USDTSymbol,
+		Precision:            6,
+		ContractId:           meta.GetContractId(),
+		SchemaId:             []byte("rgb:another-schema"),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1,
+	}
+	require.Equal(t, ErrRgbAssetIdentityConflict, r.checkCrossChainMeta("tx5", tx.From(), conflictSchema))
+
+	// Unknown seal derivation versions are rejected rather than recorded.
+	badVersion := &rtypes.CrossChainAssetMeta{
+		AssetSymbol:          rtypes.RGB20USDTSymbol,
+		Precision:            6,
+		ContractId:           meta.GetContractId(),
+		SchemaId:             meta.GetSchemaId(),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1 + 1,
+	}
+	require.Equal(t, ErrUnsupportedRgbSealScriptVersion, r.checkCrossChainMeta("tx6", tx.From(), badVersion))
+	_, err = r.Exec_CrossChainMeta(badVersion, tx, 4)
+	require.Equal(t, ErrUnsupportedRgbSealScriptVersion, err)
+	// The rejected submits did not change consensus state.
+	info = readInfo()
+	require.Equal(t, meta.GetContractId(), info.GetContractId())
+	require.Equal(t, rtypes.RgbSealScriptVersionV1, info.GetRgbSealScriptVersion())
+}
+
 // Test_Exec_CommitDKG_registersKindAndPrecision CommitDKG 建记录时必须把类别与精度一起写进去 ——
 // 它们是前端 / CLI / 执行器判定分支与换算金额的唯一依据。
 func Test_Exec_CommitDKG_registersKindAndPrecision(t *testing.T) {
