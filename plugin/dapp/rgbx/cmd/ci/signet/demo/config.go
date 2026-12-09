@@ -1,0 +1,287 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/33cn/chain33/common/address"
+	_ "github.com/33cn/chain33/system/address/btc"
+	"github.com/btcsuite/btcd/btcec/v2"
+)
+
+// Config is the backend-only configuration. It may contain TEST-ONLY private keys and the
+// signet faucet WIF, so it is never served to the browser and config.json is gitignored.
+type Config struct {
+	Listen     string `json:"listen"`
+	ChainTitle string `json:"chainTitle"`
+
+	Chain33 struct {
+		RPC string `json:"rpc"`
+	} `json:"chain33"`
+	Gateway struct {
+		BaseURL string `json:"baseUrl"`
+	} `json:"gateway"`
+	Sidecar struct {
+		GRPC     string `json:"grpc"`
+		TestHTTP string `json:"testHttp"`
+		// DataDir is the host-side RGB sidecar data directory (the `data/sidecar` bind mount).
+		// When set, the demo waits for a freshly registered deposit script to appear in
+		// <dataDir>/user_scripts before paying it. Optional.
+		DataDir string `json:"dataDir"`
+	} `json:"sidecar"`
+
+	Assets struct {
+		BTC   AssetConfig `json:"btc"`
+		RGB20 AssetConfig `json:"rgb20"`
+	} `json:"assets"`
+
+	ExpectedSeal struct {
+		// "crosschain-pkScript" (default) compares the invoice beneficiary script with
+		// CrossChainInfo.pkScript (the TSS script). "per-user" is reserved: see seal.go.
+		Source string `json:"source"`
+	} `json:"expectedSeal"`
+
+	Users []UserConfig `json:"users"`
+
+	BTC BTCConfig `json:"btc"`
+
+	SimulatedPayment struct {
+		// Enabled turns on the test-only "simulate RGB invoice payment" helper. It runs
+		// `docker exec <paraContainer> curl` against the in-container sign-psbt endpoint,
+		// which exists only in the signet harness.
+		Enabled       bool   `json:"enabled"`
+		ParaContainer string `json:"paraContainer"`
+		SignPSBTURL   string `json:"signPsbtUrl"`
+	} `json:"simulatedPayment"`
+
+	LocalCompute struct {
+		// AllowSidecarFallback lets local-compute mode use the local sidecar parser when no
+		// browser WASM parser is loaded. The UI labels the fallback explicitly.
+		AllowSidecarFallback bool `json:"allowSidecarFallback"`
+	} `json:"localCompute"`
+}
+
+// AssetConfig identifies one bridged asset.
+type AssetConfig struct {
+	SourceSymbol  string `json:"sourceSymbol"`
+	MappedSymbol  string `json:"mappedSymbol"`
+	SidecarSymbol string `json:"sidecarSymbol"`
+	Precision     uint32 `json:"precision"`
+	// ContractID is the RGB contract id (rgb:...). It is not stored on chain today; the demo
+	// keeps a copy here and cross-checks it with the sidecar's ListAssets when both are present.
+	ContractID string `json:"contractId"`
+	Kind       string `json:"kind"`
+}
+
+// UserConfig is one demo user. PrivKey is a signet TEST key only.
+type UserConfig struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	PrivKey string `json:"privKey"`
+	Address string `json:"address"`
+}
+
+// BTCConfig is the external signet BTC node plus the faucet key used by the demo helper.
+type BTCConfig struct {
+	Network    string `json:"network"`
+	RPCHost    string `json:"rpcHost"`
+	RPCUser    string `json:"rpcUser"`
+	RPCPass    string `json:"rpcPass"`
+	RPCCert    string `json:"rpcCert"`
+	FundingWIF string `json:"fundingWif"`
+}
+
+func loadConfig(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = "127.0.0.1:8099"
+	}
+	if cfg.ChainTitle == "" {
+		return nil, fmt.Errorf("chainTitle is required (the gateway's --chain-title, e.g. user.p.rgbx.)")
+	}
+	if cfg.Chain33.RPC == "" {
+		return nil, fmt.Errorf("chain33.rpc is required")
+	}
+	if cfg.Gateway.BaseURL == "" {
+		return nil, fmt.Errorf("gateway.baseUrl is required")
+	}
+	if cfg.Sidecar.GRPC == "" {
+		return nil, fmt.Errorf("sidecar.grpc is required for invoice parsing")
+	}
+	if cfg.ExpectedSeal.Source == "" {
+		cfg.ExpectedSeal.Source = "crosschain-pkScript"
+	}
+	switch cfg.ExpectedSeal.Source {
+	case "crosschain-pkScript", "per-user":
+	default:
+		return nil, fmt.Errorf("expectedSeal.source must be crosschain-pkScript or per-user")
+	}
+	if cfg.Assets.BTC.SourceSymbol == "" {
+		cfg.Assets.BTC.SourceSymbol = "BTC"
+	}
+	if cfg.Assets.BTC.MappedSymbol == "" {
+		cfg.Assets.BTC.MappedSymbol = "X" + cfg.Assets.BTC.SourceSymbol
+	}
+	if cfg.Assets.BTC.Precision == 0 {
+		cfg.Assets.BTC.Precision = 8
+	}
+	if cfg.Assets.BTC.Kind == "" {
+		cfg.Assets.BTC.Kind = "BTC"
+	}
+	if cfg.Assets.RGB20.SourceSymbol == "" {
+		cfg.Assets.RGB20.SourceSymbol = "RGB20_USDT"
+	}
+	if cfg.Assets.RGB20.MappedSymbol == "" {
+		cfg.Assets.RGB20.MappedSymbol = "X" + cfg.Assets.RGB20.SourceSymbol
+	}
+	if cfg.Assets.RGB20.Kind == "" {
+		cfg.Assets.RGB20.Kind = "RGB20"
+	}
+	if len(cfg.Users) == 0 {
+		return nil, fmt.Errorf("at least one users[] entry is required")
+	}
+	seen := map[string]bool{}
+	for i := range cfg.Users {
+		u := &cfg.Users[i]
+		if u.ID == "" {
+			u.ID = fmt.Sprintf("user%d", i+1)
+		}
+		if seen[u.ID] {
+			return nil, fmt.Errorf("duplicate user id %q", u.ID)
+		}
+		seen[u.ID] = true
+		priv, addr, err := deriveUserKey(u.PrivKey)
+		if err != nil {
+			return nil, fmt.Errorf("user %q: %w", u.ID, err)
+		}
+		u.PrivKey = priv
+		if u.Address != "" && u.Address != addr {
+			return nil, fmt.Errorf("user %q: configured address %s does not match privKey address %s", u.ID, u.Address, addr)
+		}
+		u.Address = addr
+		if u.Label == "" {
+			u.Label = u.ID
+		}
+	}
+	return &cfg, nil
+}
+
+func deriveUserKey(privHex string) (priv, addr string, err error) {
+	raw := strings.TrimPrefix(strings.TrimSpace(privHex), "0x")
+	keyBytes, err := hex.DecodeString(raw)
+	if err != nil || len(keyBytes) != 32 {
+		return "", "", fmt.Errorf("privKey must be a 32-byte hex string")
+	}
+	privKey, _ := btcec.PrivKeyFromBytes(keyBytes)
+	pub := privKey.PubKey().SerializeCompressed()
+	return raw, address.PubKeyToAddr(-1, pub), nil
+}
+
+func (c *Config) user(id string) (*UserConfig, error) {
+	for i := range c.Users {
+		if c.Users[i].ID == id {
+			return &c.Users[i], nil
+		}
+	}
+	return nil, fmt.Errorf("unknown user %q", id)
+}
+
+func (c *Config) userByAddress(addr string) (*UserConfig, bool) {
+	for i := range c.Users {
+		if c.Users[i].Address == addr {
+			return &c.Users[i], true
+		}
+	}
+	return nil, false
+}
+
+// safeConfig is the subset returned to the browser. It never contains private keys, the
+// faucet WIF or the gateway token.
+type safeConfig struct {
+	Environment      string           `json:"environment"`
+	TestOnly         bool             `json:"testOnly"`
+	ChainTitle       string           `json:"chainTitle"`
+	Chain33RPC       string           `json:"chain33Rpc"`
+	GatewayURL       string           `json:"gatewayUrl"`
+	SidecarGRPC      string           `json:"sidecarGrpc"`
+	Assets           safeAssets       `json:"assets"`
+	Users            []safeUser       `json:"users"`
+	ExpectedSeal     string           `json:"expectedSealSource"`
+	SimulatedPayment bool             `json:"simulatedPayment"`
+	LocalCompute     safeLocalCompute `json:"localCompute"`
+	BTC              safeBTC          `json:"btc"`
+}
+
+type safeAssets struct {
+	BTC   safeAsset `json:"btc"`
+	RGB20 safeAsset `json:"rgb20"`
+}
+
+type safeAsset struct {
+	SourceSymbol  string `json:"sourceSymbol"`
+	MappedSymbol  string `json:"mappedSymbol"`
+	SidecarSymbol string `json:"sidecarSymbol"`
+	Precision     uint32 `json:"precision"`
+	ContractID    string `json:"contractId,omitempty"`
+	Kind          string `json:"kind"`
+}
+
+type safeUser struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Address string `json:"address"`
+}
+
+type safeLocalCompute struct {
+	AllowSidecarFallback bool `json:"allowSidecarFallback"`
+}
+
+type safeBTC struct {
+	Network        string `json:"network"`
+	FundingAddress string `json:"fundingAddress,omitempty"`
+}
+
+func (c *Config) safe() safeConfig {
+	out := safeConfig{
+		Environment:      "signet",
+		TestOnly:         true,
+		ChainTitle:       c.ChainTitle,
+		Chain33RPC:       c.Chain33.RPC,
+		GatewayURL:       c.Gateway.BaseURL,
+		SidecarGRPC:      c.Sidecar.GRPC,
+		ExpectedSeal:     c.ExpectedSeal.Source,
+		SimulatedPayment: c.SimulatedPayment.Enabled,
+		LocalCompute:     safeLocalCompute{AllowSidecarFallback: c.LocalCompute.AllowSidecarFallback},
+		BTC:              safeBTC{Network: c.BTC.Network},
+	}
+	out.Assets.BTC = c.Assets.BTC.toSafeAsset()
+	out.Assets.RGB20 = c.Assets.RGB20.toSafeAsset()
+	for _, u := range c.Users {
+		out.Users = append(out.Users, safeUser{ID: u.ID, Label: u.Label, Address: u.Address})
+	}
+	if addr, err := btcFundingAddress(c.BTC); err == nil {
+		out.BTC.FundingAddress = addr
+	}
+	return out
+}
+
+func (a AssetConfig) toSafeAsset() safeAsset {
+	return safeAsset{
+		SourceSymbol:  a.SourceSymbol,
+		MappedSymbol:  a.MappedSymbol,
+		SidecarSymbol: a.SidecarSymbol,
+		Precision:     a.Precision,
+		ContractID:    a.ContractID,
+		Kind:          a.Kind,
+	}
+}

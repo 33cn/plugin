@@ -1,0 +1,5 @@
+qrcode.min.js is the browser build of node-qrcode 1.5.1 (https://github.com/soldair/node-qrcode),
+released under the MIT license.
+
+It is vendored so the demo works without a CDN or a build step. The file is served as a static
+asset and is not modified.

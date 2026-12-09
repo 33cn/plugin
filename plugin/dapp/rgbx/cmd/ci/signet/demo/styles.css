@@ -1,0 +1,197 @@
+:root {
+  --bg: #0f1419;
+  --card: #182029;
+  --card2: #1f2a35;
+  --text: #e6edf3;
+  --muted: #9aa7b4;
+  --border: #2c3947;
+  --accent: #3d8bfd;
+  --ok: #2ea043;
+  --bad: #da3633;
+  --warn: #d29922;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 24px 8px;
+}
+
+h1 { margin: 0; font-size: 22px; }
+h2 { margin: 0 0 12px; font-size: 19px; }
+h3 { margin: 22px 0 8px; font-size: 15px; color: #c9d6e2; text-transform: uppercase; letter-spacing: .04em; }
+h4 { margin: 12px 0 8px; font-size: 14px; }
+
+.warn {
+  margin-top: 6px;
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(210, 153, 34, .15);
+  border: 1px solid rgba(210, 153, 34, .5);
+  color: #f0c674;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.env { color: var(--muted); font-size: 12px; text-align: right; }
+
+.status {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  padding: 12px 24px;
+}
+
+.status .item {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.status .item strong { display: block; margin-bottom: 2px; }
+.status .ok { color: var(--ok); }
+.status .bad { color: var(--bad); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin: 12px 24px;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 10px 0;
+}
+
+label { display: block; font-size: 13px; color: var(--muted); }
+label input, label select, label textarea,
+input, select, textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card2);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+}
+.row > label { flex: 1 1 160px; }
+.row > label input, .row > label select { width: 100%; }
+
+button {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #2f6fce;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+button:hover { filter: brightness(1.1); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.secondary { background: var(--card2); border-color: var(--border); color: var(--text); }
+
+.account-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.balance strong { color: var(--text); }
+
+code, .mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.hint { color: var(--muted); font-size: 12px; margin: 6px 0; }
+
+.result {
+  margin: 8px 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.result .ok { color: var(--ok); }
+.result .bad { color: var(--bad); }
+.result .warn { color: var(--warn); }
+
+.qr {
+  margin: 12px 0;
+  background: #fff;
+  display: inline-block;
+  padding: 8px;
+  border-radius: 8px;
+}
+.qr:empty { display: none; }
+
+.copy-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 8px 0;
+}
+.copy-row code, .copy-row textarea { flex: 1; }
+.copy-row textarea { margin-top: 0; }
+
+textarea { resize: vertical; }
+
+.verify {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card2);
+  padding: 10px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.verify:empty { display: none; }
+.verify .check { display: flex; gap: 8px; margin: 4px 0; align-items: flex-start; }
+.verify .check .mark { font-weight: 700; }
+.verify .check .ok { color: var(--ok); }
+.verify .check .bad { color: var(--bad); }
+.verify .check .actual { color: var(--muted); word-break: break-all; }
+
+.checkbox { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text); }
+.checkbox input { width: auto; margin: 0; }
+
+footer {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 12px 24px 32px;
+}
+
+@media (max-width: 520px) {
+  header, .status, .card { padding-left: 14px; padding-right: 14px; }
+  .card { margin-left: 10px; margin-right: 10px; }
+  .columns { grid-template-columns: 1fr; }
+}
