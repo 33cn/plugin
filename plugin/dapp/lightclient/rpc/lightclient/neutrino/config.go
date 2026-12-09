@@ -1,8 +1,10 @@
 package neutrino
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/33cn/chain33/types"
@@ -76,7 +78,24 @@ type config struct {
 
 	// MaxWatchedDepositScripts 用户充值脚本 watch 集上限：达到上限后**拒绝导入新登记**
 	// （明确失败优于静默变慢/静默漏认充值）。<=0 用默认值（defaultMaxWatchedDepositScripts）。
+	// It only bounds the wallet watch list, so it does not apply when DepositSource is "addrindex".
 	MaxWatchedDepositScripts int `json:"maxWatchedDepositScripts"`
+
+	// DepositSource selects how deposits to per-user P2WSH addresses are discovered:
+	//
+	//   - "watch" (default): import every registered script into the btcwallet watch set and
+	//     learn about deposits from wallet notifications. This is the historical path and is
+	//     bounded by maxWatchedDepositScripts.
+	//   - "addrindex": do not import user scripts into the wallet. Instead poll the btcd address
+	//     index (searchrawtransactions) for every registered script. This removes the wallet
+	//     watch-list bound and scales to tens of thousands of addresses, but the BTC node must
+	//     run with the address index enabled (btcd: addrindex=1; Bitcoin Core: -addressindex=1).
+	//
+	// Any other value is rejected at startup.
+	DepositSource string `json:"depositSource"`
+	// DepositPollInterval is the polling interval of the "addrindex" source, as a Go duration
+	// string (e.g. "30s"). Empty means 30s. It is ignored by the "watch" source.
+	DepositPollInterval string `json:"depositPollInterval"`
 
 	// UserDepositSweep 扫集配置（C4）：把散在用户 P2WSH 充值地址上的 BTC 闲时归集回主池。
 	UserDepositSweep userDepositSweepConfig `json:"userDepositSweep"`
@@ -262,6 +281,65 @@ func (c config) mainChainConfirmations() uint32 {
 	return c.MainChainConfirmations
 }
 
+// depositSourceMode returns the effective deposit discovery mode. Unknown values fall back to
+// "watch" here; validateDepositConfig rejects them at startup so this fallback is only reachable
+// from tests or from a config built without Init.
+func (c config) depositSourceMode() string {
+	if strings.TrimSpace(c.DepositSource) == depositSourceAddrIndex {
+		return depositSourceAddrIndex
+	}
+	return depositSourceWatch
+}
+
+// walletImportsDepositScripts reports whether registered scripts must be imported into btcwallet.
+// Only the "watch" source needs the wallet watch list; "addrindex" discovers deposits without it.
+func (c config) walletImportsDepositScripts() bool {
+	return c.depositSourceMode() == depositSourceWatch
+}
+
+// depositPollInterval returns the addrindex polling interval (default 30s). An invalid value is
+// rejected at startup by validateDepositConfig; this helper stays safe to call from tests.
+func (c config) depositPollInterval() time.Duration {
+	raw := strings.TrimSpace(c.DepositPollInterval)
+	if raw == "" {
+		return defaultDepositPollInterval
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return defaultDepositPollInterval
+	}
+	return d
+}
+
+// validateDepositConfig normalizes the deposit discovery configuration and rejects values that
+// would silently disable deposit discovery.
+func (c *config) validateDepositConfig() error {
+	switch strings.TrimSpace(c.DepositSource) {
+	case "", depositSourceWatch:
+		c.DepositSource = depositSourceWatch
+	case depositSourceAddrIndex:
+		c.DepositSource = depositSourceAddrIndex
+	default:
+		return fmt.Errorf("neutrino.depositSource %q is not supported: use %q (btcwallet watch set) "+
+			"or %q (btcd address index)", c.DepositSource, depositSourceWatch, depositSourceAddrIndex)
+	}
+	if raw := strings.TrimSpace(c.DepositPollInterval); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("neutrino.depositPollInterval %q is not a Go duration (e.g. \"30s\"): %w", raw, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("neutrino.depositPollInterval %q must be positive", raw)
+		}
+	}
+	// Only the official node runs the addrindex discovery worker; validator nodes accept the mode
+	// without an RPC client (they maintain the registry for signing, not for discovery).
+	if c.DepositSource == depositSourceAddrIndex && c.IsOfficialNode && strings.TrimSpace(c.BtcRPC.Host) == "" {
+		return fmt.Errorf("neutrino.depositSource=%q requires neutrino.btcRPC.host", depositSourceAddrIndex)
+	}
+	return nil
+}
+
 func (c config) getChainParams() chaincfg.Params {
 
 	params := ltypes.GetBtcChainParams(c.NetName)
@@ -269,6 +347,12 @@ func (c config) getChainParams() chaincfg.Params {
 }
 
 func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error {
+
+	// Validate before touching the database: an unsupported deposit source would otherwise let
+	// the bridge start while silently not discovering deposits.
+	if err := n.cfg.validateDepositConfig(); err != nil {
+		return err
+	}
 
 	if n.cfg.BlockCacheSize < 1024*1024 {
 		n.cfg.BlockCacheSize = defaultBlockCacheSize

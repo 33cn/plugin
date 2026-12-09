@@ -358,6 +358,11 @@ func (n *neutrinoClient) Start() {
 	go n.abandonWorker()
 	// 链上充值地址登记 → 钱包 watch 集（见 deposit_registry.go）。
 	go n.depositRegistryWorker()
+	// Address-index deposit discovery (depositSource=addrindex, see deposit_addrindex.go). In the
+	// default "watch" mode this is a no-op and the wallet notification path stays in charge.
+	if n.cfg.depositSourceMode() == depositSourceAddrIndex {
+		go n.depositAddrIndexWorker()
+	}
 	// 用户请求加价 → 桥重签替换交易（BTC 提现，见 bump_withdraw_fee.go）。
 	go n.bumpWithdrawFeeWorker()
 	// 充值地址发放 HTTP（每用户 P2WSH 脚本按需 import，见 deposit_http.go / deposit_address.go）。

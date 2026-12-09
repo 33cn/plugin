@@ -296,9 +296,15 @@ func (b *btcWallet) start() error {
 	}
 	// 从这里起钱包才真的在 watch：把"导入 + 订阅"装上，watch 集的载入/补齐（见 deposit_address.go）
 	// 会通过它把脚本真正导进钱包。非官方节点不装（它没有可 watch 的钱包）。
-	b.client.depositImporter = func(witnessScripts [][]byte) error {
-		_, err := b.importDepositWitnessScripts(witnessScripts)
-		return err
+	// The "addrindex" deposit source deliberately does not import user scripts into the wallet:
+	// discovery goes through the btcd address index instead (see deposit_addrindex.go). The
+	// registry is still loaded for signing (IsUserDepositScript); loadDepositScripts and
+	// mergeRemoteDepositScripts only import when depositImporter is set.
+	if b.client.cfg.walletImportsDepositScripts() {
+		b.client.depositImporter = func(witnessScripts [][]byte) error {
+			_, err := b.importDepositWitnessScripts(witnessScripts)
+			return err
+		}
 	}
 
 	// 启动交易监听

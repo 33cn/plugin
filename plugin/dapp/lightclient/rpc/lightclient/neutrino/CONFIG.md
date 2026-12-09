@@ -315,7 +315,8 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
   - 用户向链上提交 `RegisterDepositScript`（payload 空，userID = `tx.From()`）；执行器按
     `P2WSH(chain33 地址, TSS 公钥)` 派生地址并写入登记表，回执 `DepositScriptLog` 携带
     address / pkScript / spec / height。重复提交幂等。
-  - 官方节点的 `depositRegistryWorker` 轮询链上登记，把新脚本 import 进钱包 watch 集；
+  - 官方节点的 `depositRegistryWorker` 轮询链上登记，把新脚本 import 进钱包 watch 集
+    （`depositSource="addrindex"` 时只登记/落盘、**不导入钱包**，充值发现改由地址索引轮询完成，见下）；
     签名节点通过侧车并集补齐自己的 watch 集。
   - 地址查询：`GetDepositAddress`（参数为 chain33 地址；未登记返回 `ErrNotFound`，**不现场派生**）。
   - 桥不提供任何地址发放 HTTP 接口；地址本身是公开可算的，登记绑定的是提交人的 userID。
@@ -325,6 +326,24 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
   - 代价量级：每个脚本往 neutrino 的 watch 列表加一个 34 字节 program（内存 + 每块 filter 匹配的常数项，
     **不产生逐地址的 RPC**）；大头是**首次 import 触发的那次 rescan**（rescan 未在跑时会从钱包生日回扫），
     批量发放/集中 import 可以把多个用户并进同一次 rescan。
+  - 注意：这个上限只约束**钱包 watch 列表**，`depositSource="addrindex"` 下不生效（见下）。
+- `depositSource` (string)
+  - 含义：用户 P2WSH 充值地址的**发现来源**。取值：
+    - `"watch"`（默认）：把每条链上登记 import 进 btcwallet watch 集，靠钱包通知发现充值（历史路径，
+      受 `maxWatchedDepositScripts` 约束）；
+    - `"addrindex"`：**不**把用户脚本导入钱包，改为按登记集合轮询 btcd 的地址索引
+      （`searchrawtransactions`）。适用于数万级地址，且不受 `maxWatchedDepositScripts` 约束。
+  - 前提：`addrindex` 要求 BTC 节点开启地址索引（btcd：`addrindex=1`；Bitcoin Core：
+    `-addressindex=1`，同时需要 `txindex=1`）。未开启时 `searchrawtransactions` 直接报错，
+    充值发现会持续失败并打 WARN。
+  - 无关值：启动时直接报错拒绝（不会带着"静默不发现充值"的配置跑起来）。
+  - 两种来源的归属判据一致：都按**输出 scriptPubKey 字节**与已登记脚本比对，确认数门限、RGB 交易排除、
+    已处理 txid 去重与 `DepositAsset` 提交路径也相同。
+- `depositPollInterval` (string)
+  - 含义：`depositSource="addrindex"` 的轮询间隔，Go duration 字符串（如 `"30s"`、`"5m"`）。
+  - 默认行为：未设置时为 `"30s"`；`watch` 模式忽略该项。
+  - 说明：每个脚本有一个落盘的"已扫到高度"水位线；重启后从 `水位线 - 6` 个块重扫（重组重叠区，
+    重复处理由 txid 去重兜底）。水位线只在该脚本本轮所有候选交易都处理成功后才推进，失败项下一轮重试。
 - 运维要点
   - 换群公钥（re-DKG）会让**所有**已有充值地址作废：watch 集里对不上当前群公钥的条目在启动载入时
     会被跳过并告警（见 `deposit_address.go` 的 `loadDepositScripts`），旧地址上的 BTC 桥也花不了。
@@ -907,6 +926,8 @@ rpcpassword=<strong-password>
 # 交易与地址索引（txindex 必须开启）
 # 侧车校验 consignment 要用不带 blockhash 的 getrawtransaction，提现确认兜底也读交易；
 # 节点还必须保留全链交易数据，否则上述查询会失败。
+# addrindex=1 是 neutrino.depositSource="addrindex" 的前提：桥用
+# searchrawtransactions 按地址发现充值。watch 模式不需要它。
 txindex=1
 addrindex=1
 

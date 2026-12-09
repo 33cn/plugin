@@ -280,19 +280,27 @@ func (n *neutrinoClient) listDepositRegistrations(startHeight, startIndex, endHe
 
 // depositRegistryWorker 运行在官方节点（持有钱包、真正 watch 充值脚本的那个节点）上：
 // 每轮先把上一轮失败的重试一遍，再从持久游标增量拉取新登记并导入。
+//
+// In "addrindex" mode the registry is still the source of truth for userID <-> script, but the
+// script is only recorded (and persisted) — it is never imported into btcwallet. Discovery is
+// handled by depositAddrIndexWorker.
 func (n *neutrinoClient) depositRegistryWorker() {
 	if n == nil || n.bw == nil {
 		return
 	}
 	p := &depositRegistryProcessor{
 		query: n.listDepositRegistrations,
-		ensure: func(userID string) error {
+	}
+	if n.cfg.depositSourceMode() == depositSourceAddrIndex {
+		p.ensure = n.registerDepositScript
+	} else {
+		p.ensure = func(userID string) error {
 			_, err := n.bw.ensureUserDepositScript(userID)
 			return err
-		},
-		markFailed: func(userID string) error { return n.markDepositRegistryRetry(userID, true) },
-		markDone:   func(userID string) error { return n.markDepositRegistryRetry(userID, false) },
+		}
 	}
+	p.markFailed = func(userID string) error { return n.markDepositRegistryRetry(userID, true) }
+	p.markDone = func(userID string) error { return n.markDepositRegistryRetry(userID, false) }
 	p.nextHeight, p.nextIndex = n.loadDepositRegistryCursor()
 	p.seedRetries(n.loadDepositRegistryRetries())
 	log.Info("depositRegistryWorker start", "startHeight", p.nextHeight, "startIndex", p.nextIndex,
