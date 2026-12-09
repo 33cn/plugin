@@ -262,7 +262,42 @@ pub struct BuildTransferOutcome {
     /// vout of the change output, if any (always 2).
     pub change_vout: Option<u32>,
     pub change_amount: i64,
+    /// Outpoints of the pure-BTC fee inputs actually spent, in input order. For a withdrawal these
+    /// are the subset of the bridge-supplied candidates that were used; the bridge releases the
+    /// rest of its reservations.
+    pub used_fee_inputs: Vec<String>,
 }
+
+/// A main-pool (TSS script) BTC UTXO the bridge has reserved as a fee-input candidate for a
+/// withdrawal.
+///
+/// `script_pubkey` / `value` are authoritative: BIP143 commits to the prevout value, so the
+/// sidecar fills the PSBT from these instead of re-reading the wallet. The sidecar may spend
+/// these as pure-BTC fee inputs and **nothing else** — it never picks extra main-pool UTXOs on
+/// its own (see [`RgbEngine::build_withdrawal`]).
+#[derive(Clone, Debug)]
+pub struct FeeInputCandidate {
+    pub outpoint: OutPoint,
+    pub value: u64,
+    pub script_pubkey: ScriptBuf,
+}
+
+/// The bridge-supplied fee-input candidates (plus the RGB seal's own BTC) cannot cover the
+/// recipient dust output and miner fee.
+///
+/// The gRPC layer maps this to `RESOURCE_EXHAUSTED` (a stable, retryable code: the bridge can
+/// reserve more candidates). Crucially the sidecar does **not** fall back to selecting a
+/// main-pool UTXO itself: picking fee inputs is the bridge's job alone.
+#[derive(Debug)]
+pub struct FeeInputsInsufficient(pub String);
+
+impl std::fmt::Display for FeeInputsInsufficient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for FeeInputsInsufficient {}
 
 /// 一笔待签的扫集（未签 PSBT + 它的构成，供调用方判断/记账）。
 #[derive(Clone, Debug)]
@@ -2004,6 +2039,33 @@ impl RgbEngine {
         fee_rate: u64,
         recipient_btc: u64,
     ) -> Result<BuildTransferOutcome> {
+        // Test-sim / E2E user payments still fund themselves from the wallet. Withdrawals never
+        // take this path: `build_withdrawal` passes the bridge-reserved candidates explicitly
+        // (see `build_transfer_inner`).
+        self.build_transfer_inner(
+            symbol,
+            input_outpoints,
+            recipient_invoice,
+            change_script,
+            fee_rate,
+            recipient_btc,
+            None,
+        )
+    }
+
+    /// Build an unsigned transfer. `fee_candidates = Some(..)` restricts the extra BTC fee inputs
+    /// to exactly those outpoints (the withdrawal path, where the Go btcwallet is the only
+    /// selector); `None` keeps the legacy self-selection used by test-sim / E2E user payments.
+    fn build_transfer_inner(
+        &mut self,
+        symbol: &str,
+        input_outpoints: &[OutPoint],
+        recipient_invoice: &str,
+        change_script: &ScriptBuf,
+        fee_rate: u64,
+        recipient_btc: u64,
+        fee_candidates: Option<&[FeeInputCandidate]>,
+    ) -> Result<BuildTransferOutcome> {
         // 同步 TSS watch-only 钱包：否则 bdk list_unspent 看不到 TSS 地址的 BTC UTXO，
         // 构造 PSBT 时 BTC 输入为 0，报 "BTC inputs (0) cannot cover output+fee"。
         self.wallet.sync()?;
@@ -2103,9 +2165,17 @@ impl RgbEngine {
         // inputs. They carry no RGB state and are not part of the transition — they only fund
         // the carrier transaction, and their excess returns to the TSS change output.
         let seal_btc_total = input_btc.iter().sum::<u64>();
-        let mut extra_fee_inputs: Vec<(OutPoint, u64)> = Vec::new(); // (outpoint, btc value)
+        // (outpoint, btc value, script). The script comes from the candidate / wallet view so the
+        // PSBT can be filled without a second lookup.
+        let mut extra_fee_inputs: Vec<(OutPoint, u64, ScriptBuf)> = Vec::new();
         let mut total_btc = seal_btc_total;
         let mut n_inputs = input_outpoints.len();
+        // Largest candidate first, so the fewest inputs cover the gap.
+        let mut ordered_candidates: Vec<&FeeInputCandidate> = match fee_candidates {
+            Some(c) => c.iter().collect(),
+            None => Vec::new(),
+        };
+        ordered_candidates.sort_by(|a, b| b.value.cmp(&a.value));
         loop {
             // 与既有字节模型保持一致（3 输出上界，P2WPKH 输入 41+68 计费）。
             let est_vbytes = (10 + 41 * n_inputs + 31 * 3 + 68 * n_inputs) as u64;
@@ -2113,31 +2183,48 @@ impl RgbEngine {
             if total_btc >= recipient_btc + fee {
                 break;
             }
-            // 选一笔桥自有（TSS 脚本）、未作为 RGB seal / 已选费输入 的 BTC UTXO（取最大额优先）。
-            //
-            // 这里**只从主池取**，用户 P2WSH 的充值 UTXO 不参与费输入选择 —— 这是 C3 刻意的
-            // 边界，不是遗漏：签名节点核对输入归属时只认"主池脚本 或 **本节点已登记**的用户
-            // 充值脚本"，而 watch 集目前只在发放过地址的那个节点上存在（跨节点分发属 C4）。
-            // 现在就允许选它们，会让没有该地址的签名节点拒签（拒签理由正当：它无法核实归属）。
-            // 把扫集/选入做出来之后（C4），这里的过滤器与跨节点 watch 集要一起放开。
-            let next = wallet_utxos
-                .iter()
-                .filter(|u| u.script_pubkey == self.tss_script)
-                .filter(|u| !self.ledger.seals.contains_key(&u.outpoint.to_string()))
-                .filter(|u| !input_outpoints.contains(&u.outpoint))
-                .filter(|u| !extra_fee_inputs.iter().any(|(o, _)| o == &u.outpoint))
-                .max_by_key(|u| u.value)
-                .cloned();
+            let next: Option<(OutPoint, u64, ScriptBuf)> = match fee_candidates {
+                // 提现路径：**只能**从桥预留的候选里取。绝不回读钱包另挑主池 UTXO —— 选池、
+                // 锁池、排除 RGB seal 全部收敛在 Go 侧 btcwallet 一处（消除跨进程重复选择）。
+                Some(_) => ordered_candidates
+                    .iter()
+                    .copied()
+                    .filter(|c| !input_outpoints.contains(&c.outpoint))
+                    .filter(|c| !extra_fee_inputs.iter().any(|(o, _, _)| o == &c.outpoint))
+                    .next()
+                    .map(|c| (c.outpoint, c.value, c.script_pubkey.clone())),
+                // Test-sim / E2E 用户付款：模拟用户自己出费，保持既有的钱包自选行为。
+                None => wallet_utxos
+                    .iter()
+                    .filter(|u| u.script_pubkey == self.tss_script)
+                    .filter(|u| !self.ledger.seals.contains_key(&u.outpoint.to_string()))
+                    .filter(|u| !input_outpoints.contains(&u.outpoint))
+                    .filter(|u| !extra_fee_inputs.iter().any(|(o, _, _)| o == &u.outpoint))
+                    .max_by_key(|u| u.value)
+                    .map(|u| (u.outpoint, u.value, u.script_pubkey.clone())),
+            };
             match next {
-                Some(u) => {
-                    total_btc += u.value;
-                    extra_fee_inputs.push((u.outpoint, u.value));
+                Some((outpoint, value, script)) => {
+                    total_btc += value;
+                    extra_fee_inputs.push((outpoint, value, script));
                     n_inputs += 1;
                 }
                 None => {
-                    return Err(anyhow!(
-                        "BTC inputs ({total_btc}) cannot cover output+fee; no bridge-owned BTC fee UTXO available"
-                    ));
+                    let msg = format!(
+                        "BTC inputs ({total_btc}) cannot cover output+fee ({recipient_btc} + {fee}); {}",
+                        if fee_candidates.is_some() {
+                            "no remaining bridge-supplied fee-input candidate covers the gap \
+                             (the sidecar does not select main-pool UTXOs itself)"
+                        } else {
+                            "no bridge-owned BTC fee UTXO available"
+                        }
+                    );
+                    // 提现路径用独立、可识别的错误：桥据此补充候选后重试（gRPC RESOURCE_EXHAUSTED）。
+                    return if fee_candidates.is_some() {
+                        Err(FeeInputsInsufficient(msg).into())
+                    } else {
+                        Err(anyhow!(msg))
+                    };
                 }
             }
         }
@@ -2148,7 +2235,7 @@ impl RgbEngine {
         // 交易输入 = RGB seal 输入 + 桥自有费输入。
         let mut all_inputs: Vec<OutPoint> = input_outpoints.to_vec();
         let mut all_input_btc: Vec<u64> = input_btc.clone();
-        for (o, v) in &extra_fee_inputs {
+        for (o, v, _) in &extra_fee_inputs {
             all_inputs.push(*o);
             all_input_btc.push(*v);
         }
@@ -2185,10 +2272,24 @@ impl RgbEngine {
             tx.output.truncate(2);
         }
         let mut psbt = Psbt::from_unsigned_tx(tx)?;
+        // The wallet view resolves the RGB seal inputs (their script/value); the fee candidates
+        // carry their own script/value, so add any the wallet does not already know to the lookup
+        // used for PSBT filling. This is a read of the candidate data, never a selection.
+        let mut fill_utxos = wallet_utxos.clone();
+        for (outpoint, value, script) in &extra_fee_inputs {
+            if !fill_utxos.iter().any(|u| u.outpoint == *outpoint) {
+                fill_utxos.push(WalletUtxo {
+                    outpoint: *outpoint,
+                    value: *value,
+                    script_pubkey: script.clone(),
+                    height: None,
+                });
+            }
+        }
         fill_psbt_inputs(
             &mut psbt,
             &all_inputs,
-            &wallet_utxos,
+            &fill_utxos,
             &self.tss_script,
             &|script| self.wallet.witness_script_for(script),
         )?;
@@ -2229,6 +2330,10 @@ impl RgbEngine {
             recipient_vout: 1,
             change_vout: if change_amount > 0 { Some(2) } else { None },
             change_amount,
+            used_fee_inputs: extra_fee_inputs
+                .iter()
+                .map(|(o, _, _)| o.to_string())
+                .collect(),
         })
     }
 
@@ -2275,6 +2380,12 @@ impl RgbEngine {
     /// The caller is not trusted: each outpoint must actually carry `symbol`'s contract state in
     /// the Stock (the same check `build_transfer` performs per input, made explicit here so the
     /// failure names the seal).
+    ///
+    /// `fee_candidates` are the **only** source of extra BTC fee inputs. They come from the Go
+    /// btcwallet, which reserves and leases them and already excludes RGB seals; the sidecar must
+    /// never select a main-pool UTXO itself (that would race the BTC withdrawal path). If the seal
+    /// BTC plus these candidates cannot cover recipient dust + fee, the build fails with
+    /// [`FeeInputsInsufficient`].
     pub fn build_withdrawal(
         &mut self,
         symbol: &str,
@@ -2283,6 +2394,7 @@ impl RgbEngine {
         change_address: &str,
         fee_rate: u64,
         input_seals: &[String],
+        fee_candidates: &[FeeInputCandidate],
     ) -> Result<BuildTransferOutcome> {
         // 先从链上对账 seal 生命周期：上一笔提现的 change seal 只有在其锚定 tx 上链后
         // （PendingMint -> Minted，sync 依据 TSS UTXO 集合推导）才可花。否则紧接的下一笔
@@ -2322,13 +2434,14 @@ impl RgbEngine {
                 );
             }
         }
-        let outcome = self.build_transfer(
+        let outcome = self.build_transfer_inner(
             symbol,
             &input_outpoints,
             recipient_invoice,
             &change_script,
             fee_rate,
             546, // dust to the withdrawal recipient
+            Some(fee_candidates),
         )?;
         let asset_id = self
             .ledger
@@ -2440,6 +2553,17 @@ impl RgbEngine {
             .iter()
             .map(|s| OutPoint::from_str(s))
             .collect::<Result<Vec<_>, _>>()?;
+        // The recorded PSBT pins its own fee inputs; report the ones that are not RGB seal inputs
+        // so the bridge releases only the reservations this replay did not consume.
+        let seal_set: std::collections::HashSet<String> =
+            input_outpoints.iter().map(|o| o.to_string()).collect();
+        let used_fee_inputs: Vec<String> = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output.to_string())
+            .filter(|op| !seal_set.contains(op))
+            .collect();
         // Re-arm the in-memory pending entry: after a sidecar restart it is empty, and
         // `finalize_withdrawal` needs it to merge the transition. (When the first attempt already
         // finalized, the persisted `finalized_withdrawals` record short-circuits that instead.)
@@ -2475,6 +2599,7 @@ impl RgbEngine {
             recipient_vout: 1,
             change_vout: rec.change_vout,
             change_amount: rec.change_amount,
+            used_fee_inputs,
         })
     }
 

@@ -491,6 +491,12 @@ func (s *stubRgb20Bridge) IsUserDepositScript([]byte) (string, bool) { return ""
 func (s *stubRgb20Bridge) SignSweepPsbt(psbtBytes []byte) ([]byte, error) { return psbtBytes, nil }
 func (s *stubRgb20Bridge) BroadcastRawTx([]byte, string) error            { return nil }
 
+// ReserveWithdrawFeeInputs / ReleaseWithdrawFeeInputs：本用例不跑完整提现编排（只调校验），占位。
+func (s *stubRgb20Bridge) ReserveWithdrawFeeInputs(int64) ([]*rgb20.FeeInputCandidate, error) {
+	return nil, nil
+}
+func (s *stubRgb20Bridge) ReleaseWithdrawFeeInputs([]*rgb20.FeeInputCandidate) {}
+
 func (s *stubRgb20Bridge) TSSAddress() string { return "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh" }
 
 // testRgb20TssScript 与 rgb20 包单测同形的 P2WPKH 脚本（OP_0 <20B>）。

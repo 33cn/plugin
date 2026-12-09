@@ -161,6 +161,13 @@ func (m *MockSidecar) Sync(_ context.Context, _ *pb.SyncRequest) (*pb.SyncRespon
 	return &pb.SyncResponse{}, nil
 }
 
+// addSeal 把一条 seal 视图加入假侧车（ListSeals 会返回它）。
+func (m *MockSidecar) addSeal(info *pb.SealInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seals[info.Outpoint] = info
+}
+
 func (m *MockSidecar) ListSeals(_ context.Context, _ *pb.ListSealsRequest) (*pb.ListSealsResponse, error) {
 	if m.ListSealsErr != nil {
 		return nil, m.ListSealsErr

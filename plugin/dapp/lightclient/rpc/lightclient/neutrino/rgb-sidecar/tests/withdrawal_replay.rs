@@ -29,9 +29,9 @@ mod common;
 
 use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-use bitcoin::{Network, Psbt, ScriptBuf, Witness};
+use bitcoin::{Network, OutPoint, Psbt, ScriptBuf, Witness};
 use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
-use rgb_sidecar::engine::RgbEngine;
+use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgbstd::contract::IssuerWrapper;
 use schemata::InflatableFungibleAsset;
@@ -86,6 +86,15 @@ fn inputs_of(psbt: &Psbt) -> Vec<String> {
     psbt.unsigned_tx.input.iter().map(|i| i.previous_output.to_string()).collect()
 }
 
+/// The bridge-reserved fee-input candidate the withdrawal is allowed to spend.
+fn fee_candidate(outpoint: OutPoint, value: u64, script: &ScriptBuf) -> FeeInputCandidate {
+    FeeInputCandidate {
+        outpoint,
+        value,
+        script_pubkey: script.clone(),
+    }
+}
+
 /// (outpoint, status, amount) of every seal of the asset — `SealTxOut` has no `PartialEq`.
 fn seal_view(engine: &RgbEngine) -> Vec<(String, String, i64)> {
     let mut v: Vec<(String, String, i64)> = engine
@@ -133,7 +142,15 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let tss_addr = engine.tss_address().to_string();
 
     // ---- 1. first build + finalize ------------------------------------------------
-    let first = engine.build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[])?;
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+    )?;
     let first_inputs = inputs_of(&first.psbt);
     assert_eq!(
         first_inputs,
@@ -149,7 +166,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     // ---- 2. the accident: the tx lands on chain, the ledger advances, the bridge
     //         receives a new (larger) BTC UTXO --------------------------------
     let broadcast_tx = signed.clone().extract_tx()?;
-    let (new_deposit, _new_outpoint) = funding_tx(&tss_script, NEW_UTXO_BTC, 3);
+    let (new_deposit, new_outpoint) = funding_tx(&tss_script, NEW_UTXO_BTC, 3);
     {
         let mut chain = chain.lock().unwrap();
         chain.add_tx(broadcast_tx.clone());
@@ -165,7 +182,17 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     );
 
     // ---- 3. the hazard: a naive rebuild picks another seal (and another fee input)
-    let naive = engine.build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[])?;
+    // `_new_outpoint` is the only reserved candidate now (the first fee UTXO was spent), so the
+    // rebuild has to spend the change seal plus this new fee input.
+    let naive = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        &[fee_candidate(new_outpoint, NEW_UTXO_BTC, &tss_script)],
+    )?;
     assert_ne!(
         naive.txid.to_string(),
         first_txid,
@@ -186,6 +213,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         &tss_addr,
         FEE_RATE,
         &[seal_outpoint.to_string()], // what the bridge records as the sticky seals
+        &[],                          // replay re-issues the recorded PSBT; candidates are unused
     )?;
     assert_eq!(
         replay.txid.to_string(),
@@ -232,7 +260,15 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
 
     // ---- 7. the seals are verified, not trusted ----------------------------------
     let err = engine
-        .build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[fee_outpoint.to_string()])
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[fee_outpoint.to_string()],
+            &[],
+        )
         .expect_err("an outpoint carrying no RGB state must be rejected");
     assert!(
         format!("{err:#}").contains("has no rgb:"),
@@ -240,12 +276,28 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     );
     let unknown = "0202020202020202020202020202020202020202020202020202020202020202:0";
     let err = engine
-        .build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[unknown.to_string()])
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[unknown.to_string()],
+            &[],
+        )
         .expect_err("an unknown outpoint must be rejected");
     assert!(format!("{err:#}").contains("has no rgb:"), "unexpected error: {err:#}");
     // The replay list is only meaningful for the asset it was recorded for.
     let err = engine
-        .build_withdrawal("OTHER", WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[seal_outpoint.to_string()])
+        .build_withdrawal(
+            "OTHER",
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[seal_outpoint.to_string()],
+            &[],
+        )
         .expect_err("an unknown asset must be rejected");
     assert!(format!("{err:#}").contains("not issued"), "unexpected error: {err:#}");
 
@@ -261,7 +313,15 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         None,
     )?;
     let err = engine
-        .build_withdrawal(SYMBOL, WITHDRAW, &other_invoice, &tss_addr, FEE_RATE, &[seal_outpoint.to_string()])
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &other_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[seal_outpoint.to_string()],
+            &[],
+        )
         .expect_err("a recorded build must not be re-issued for a different recipient");
     assert!(
         format!("{err:#}").contains("differs from the request"),
@@ -288,6 +348,9 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             &tss_addr,
             FEE_RATE,
             &[seal_outpoint.to_string()],
+            // A fee candidate lets the rebuild get past fee funding, so it fails on the real
+            // hazard: the spent seal is no longer in the wallet's watch set (its value is unknown).
+            &[fee_candidate(new_outpoint, NEW_UTXO_BTC, &tss_script)],
         )
         .expect_err("without the record the retry must fail closed, not build a second payment");
     assert!(
@@ -340,7 +403,15 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     let archive_dir = dir.join("builds");
 
     // ---- 1. 构建：归档落盘，且**不是**在热账本里 ----
-    let first = engine.build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[])?;
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+    )?;
     let first_txid = first.txid.to_string();
     let seal_key = seal_outpoint.to_string();
     let files: Vec<_> = std::fs::read_dir(&archive_dir)?.map(|e| e.unwrap().path()).collect();
@@ -407,6 +478,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
             &tss_addr,
             FEE_RATE,
             &[seal_key],
+            &[],
         )
         .expect_err("a pruned build must fail loudly, never silently rebuild");
     let msg = format!("{err:#}");
@@ -418,7 +490,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
     engine.set_build_retain_confirmations(0);
     let err = engine
-        .build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[format!("{}", seal_outpoint)])
+        .build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[format!("{}", seal_outpoint)], &[])
         .expect_err("the tombstone must survive a restart");
     assert!(format!("{err:#}").contains("was pruned"), "unexpected: {err:#}");
 
@@ -434,7 +506,7 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
     let tss_pubkey = pubkey_hex(&TSS_SECRET);
     let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
     let (seal_funding, seal_outpoint) = funding_tx(&tss_script, SEAL_BTC, 21);
-    let (fee_funding, _fee_outpoint) = funding_tx(&tss_script, FEE_UTXO_BTC, 22);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, FEE_UTXO_BTC, 22);
     {
         let mut c = chain.lock().unwrap();
         c.add_tx(seal_funding);
@@ -453,7 +525,15 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
         None,
     )?;
     let tss_addr = engine.tss_address().to_string();
-    let first = engine.build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[])?;
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+    )?;
     let seal_key = seal_outpoint.to_string();
     drop(engine);
     // 模拟一台 **pre-O3** 的机器：还没有 `builds/`，构建存档躺在热账本里。
@@ -507,11 +587,66 @@ fn proto_carries_input_seals() -> Result<()> {
         change_address: "bcrt1qtest".into(),
         fee_rate: FEE_RATE as u32,
         input_seals: vec!["aa:0".into(), "bb:1".into()],
+        fee_input_candidates: vec![],
     };
     let bytes = prost::Message::encode_to_vec(&req);
     let back = <BuildWithdrawalRequest as prost::Message>::decode(&bytes[..])?;
-    assert_eq!(back.input_seals, vec!["aa:0".to_string(), "bb:1".to_string()]);
+    assert_eq!(
+        back.input_seals,
+        vec!["aa:0".to_string(), "bb:1".to_string()]
+    );
     // Field 7 on the wire, as declared in proto/rgb_sidecar.proto.
-    assert!(bytes.windows(2).any(|w| w == [0x3a, 0x04]), "tag for field 7 not found");
+    assert!(
+        bytes.windows(2).any(|w| w == [0x3a, 0x04]),
+        "tag for field 7 not found"
+    );
+    Ok(())
+}
+
+/// The fee-input candidate channel and the "used" echo are part of the shared wire contract:
+/// field 8 of the request carries the bridge-reserved main-pool UTXOs, field 4 of the response
+/// reports which of them were spent.
+#[test]
+fn proto_carries_fee_input_candidates() -> Result<()> {
+    use rgb_sidecar::pb::{BuildWithdrawalRequest, BuildWithdrawalResponse, FeeInputCandidate};
+    let req = BuildWithdrawalRequest {
+        asset_symbol: SYMBOL.into(),
+        asset_id: "rgb:test".into(),
+        amount: WITHDRAW,
+        recipient_invoice: "rgb:invoice".into(),
+        change_address: "bcrt1qtest".into(),
+        fee_rate: FEE_RATE as u32,
+        input_seals: vec![],
+        fee_input_candidates: vec![FeeInputCandidate {
+            outpoint: "aa:0".into(),
+            script_pub_key: vec![0x00, 0x14, 1, 2, 3],
+            amount: 12_345,
+        }],
+    };
+    let bytes = prost::Message::encode_to_vec(&req);
+    let back = <BuildWithdrawalRequest as prost::Message>::decode(&bytes[..])?;
+    assert_eq!(back.fee_input_candidates.len(), 1);
+    assert_eq!(back.fee_input_candidates[0].outpoint, "aa:0");
+    assert_eq!(back.fee_input_candidates[0].amount, 12_345);
+    // Field 8 in the request = tag byte 0x42.
+    assert!(
+        bytes.windows(1).any(|w| w == [0x42]),
+        "tag for field 8 not found"
+    );
+
+    let rsp = BuildWithdrawalResponse {
+        psbt: vec![],
+        input_amounts: vec![],
+        consignment: vec![],
+        used_fee_inputs: vec!["aa:0".into()],
+    };
+    let bytes = prost::Message::encode_to_vec(&rsp);
+    let back = <BuildWithdrawalResponse as prost::Message>::decode(&bytes[..])?;
+    assert_eq!(back.used_fee_inputs, vec!["aa:0".to_string()]);
+    // Field 4 in the response = tag byte 0x22.
+    assert!(
+        bytes.windows(1).any(|w| w == [0x22]),
+        "tag for field 4 not found"
+    );
     Ok(())
 }

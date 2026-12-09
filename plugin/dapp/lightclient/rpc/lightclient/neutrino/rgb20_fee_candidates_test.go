@@ -1,0 +1,289 @@
+package neutrino
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// 本文件覆盖 #102 的主池 UTXO 选择策略：金额降序、有界输入数、覆盖不了即 fail-closed。
+
+func testFeeUTXO(outpointIndex byte, vout uint32, amount int64) *UTXO {
+	var hash chainhash.Hash
+	hash[0] = outpointIndex
+	return &UTXO{
+		OutPoint: wire.OutPoint{Hash: hash, Index: vout},
+		Amount:   btcutil.Amount(amount),
+		PkScript: []byte{0x00, 0x14, 0x01},
+	}
+}
+
+func TestSelectFeeCandidateUTXOs_LargestFirstBounded(t *testing.T) {
+	utxos := []*UTXO{
+		testFeeUTXO(1, 0, 1_000),
+		testFeeUTXO(2, 0, 5_000),
+		testFeeUTXO(3, 0, 3_000),
+	}
+	selected, err := selectFeeCandidateUTXOs(utxos, 6_000, 2)
+	require.NoError(t, err)
+	require.Len(t, selected, 2, "must stop at the input bound")
+	require.Equal(t, btcutil.Amount(5_000), selected[0].Amount)
+	require.Equal(t, btcutil.Amount(3_000), selected[1].Amount)
+}
+
+func TestSelectFeeCandidateUTXOs_InsufficientFunds(t *testing.T) {
+	utxos := []*UTXO{testFeeUTXO(1, 0, 5_000), testFeeUTXO(2, 0, 3_000)}
+	selected, err := selectFeeCandidateUTXOs(utxos, 10_000, 4)
+	require.Error(t, err)
+	require.Nil(t, selected)
+	require.Contains(t, err.Error(), "insufficient main-pool BTC")
+}
+
+func TestSelectFeeCandidateUTXOs_InputBoundCannotBeExceeded(t *testing.T) {
+	// Enough total, but not within one input.
+	utxos := []*UTXO{testFeeUTXO(1, 0, 50), testFeeUTXO(2, 0, 50)}
+	selected, err := selectFeeCandidateUTXOs(utxos, 100, 1)
+	require.Error(t, err)
+	require.Nil(t, selected)
+}
+
+func TestSelectFeeCandidateUTXOs_ZeroTargetNeedsNothing(t *testing.T) {
+	selected, err := selectFeeCandidateUTXOs([]*UTXO{testFeeUTXO(1, 0, 100)}, 0, 4)
+	require.NoError(t, err)
+	require.Empty(t, selected)
+}
+
+func TestRGB20WithdrawFeeReserveTarget_ConservativeAndBounded(t *testing.T) {
+	// dust alone at zero fee rate.
+	require.EqualValues(t, rgb20WithdrawRecipientDust, int64(rgb20WithdrawFeeReserveTarget(0)))
+
+	// 用侧车同样的字节模型（10 + 41*n + 31*3 + 68*n，n = 有界输入数）计算最坏情况。
+	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
+	vbytes := int64(10) + 41*n + 31*3 + 68*n
+	require.EqualValues(t, rgb20WithdrawRecipientDust+vbytes*50, int64(rgb20WithdrawFeeReserveTarget(50)))
+	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(50)), int64(rgb20WithdrawFeeReserveTarget(10)))
+	// 负费率按 0 处理，不会算出负的预留额。
+	require.EqualValues(t, rgb20WithdrawRecipientDust, int64(rgb20WithdrawFeeReserveTarget(-5)))
+}
+
+// ---- 选择串行化 + lease 感知（BTC 提现 vs RGB20 费输入候选）----
+
+// fakeSelectionWallet 是本包内的"钱包替身"：提供 UTXO 列表、有效 lease 视图，并记录 lease。
+// 通过 btcWallet 的测试注入点接入，生产路径不经过这些函数。
+type fakeSelectionWallet struct {
+	mu     sync.Mutex
+	utxos  []*UTXO
+	leased map[wire.OutPoint]struct{}
+}
+
+func newFakeSelectionWallet(amounts ...int64) *fakeSelectionWallet {
+	f := &fakeSelectionWallet{leased: make(map[wire.OutPoint]struct{})}
+	for i, amount := range amounts {
+		f.utxos = append(f.utxos, testFeeUTXO(byte(i+1), 0, amount))
+	}
+	return f
+}
+
+func (f *fakeSelectionWallet) install(b *btcWallet) {
+	b.listUnspentFn = func() ([]*UTXO, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		out := make([]*UTXO, len(f.utxos))
+		copy(out, f.utxos)
+		return out, nil
+	}
+	b.leasedOutpointsFn = func() (map[wire.OutPoint]struct{}, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		out := make(map[wire.OutPoint]struct{}, len(f.leased))
+		for op := range f.leased {
+			out[op] = struct{}{}
+		}
+		return out, nil
+	}
+	b.leaseOutputFn = func(op wire.OutPoint) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.leased[op] = struct{}{}
+		return nil
+	}
+}
+
+func (f *fakeSelectionWallet) leaseCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.leased)
+}
+
+func outpointsOf(utxos []*UTXO) []wire.OutPoint {
+	out := make([]wire.OutPoint, 0, len(utxos))
+	for _, u := range utxos {
+		out = append(out, u.OutPoint)
+	}
+	return out
+}
+
+// a) 已被 lease 的 outpoint 不得再进入 BTC 提现选择。
+func TestSelectWithdrawInputs_ExcludesLeasedOutpoints(t *testing.T) {
+	f := newFakeSelectionWallet(1_000, 2_000)
+	alreadyLeased := f.utxos[0].OutPoint
+	f.leased[alreadyLeased] = struct{}{}
+
+	w := &btcWallet{}
+	f.install(w)
+
+	selected, _, err := w.selectWithdrawInputs(1_500, 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, selected, 1)
+	require.Equal(t, f.utxos[1].OutPoint, selected[0].OutPoint,
+		"the already-leased UTXO must be filtered out before selection")
+}
+
+// lease 视图读不出来时必须 fail-closed，不能忽略 lease 再选一遍。
+func TestSelectWithdrawInputs_FailsClosedWhenLeasesUnreadable(t *testing.T) {
+	w := &btcWallet{}
+	w.listUnspentFn = func() ([]*UTXO, error) {
+		return []*UTXO{testFeeUTXO(1, 0, 10_000)}, nil
+	}
+	w.leasedOutpointsFn = func() (map[wire.OutPoint]struct{}, error) {
+		return nil, errors.New("walletdb unavailable")
+	}
+	_, _, err := w.selectWithdrawInputs(1_000, 0, nil, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "read live utxo leases")
+}
+
+// b) BTC 提现与 RGB 预留互相排除：无论谁先，选出的 outpoint 集合都不重叠。
+func TestSelection_BTCAndRgbDoNotShareOutpoints(t *testing.T) {
+	for _, btcFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("btcFirst=%v", btcFirst), func(t *testing.T) {
+			f := newFakeSelectionWallet(100_000, 100_000)
+			w := &btcWallet{}
+			f.install(w)
+
+			var btcSel, rgbSel []*UTXO
+			if btcFirst {
+				var err error
+				btcSel, _, err = w.selectWithdrawInputs(100_000, 0, nil, nil)
+				require.NoError(t, err)
+				rgbSel, err = w.reserveMainPoolUTXOs(100_000, 1)
+				require.NoError(t, err)
+			} else {
+				var err error
+				rgbSel, err = w.reserveMainPoolUTXOs(100_000, 1)
+				require.NoError(t, err)
+				btcSel, _, err = w.selectWithdrawInputs(100_000, 0, nil, nil)
+				require.NoError(t, err)
+			}
+
+			require.Len(t, btcSel, 1)
+			require.Len(t, rgbSel, 1)
+			require.NotEqual(t, btcSel[0].OutPoint, rgbSel[0].OutPoint,
+				"the second path must not reuse the first path's leased UTXO")
+			require.Equal(t, 2, f.leaseCount())
+		})
+	}
+}
+
+// c) 并发选择（-race 下跑）不返回重叠集合。
+func TestSelection_ConcurrentBTCAndRgbDoNotOverlap(t *testing.T) {
+	f := newFakeSelectionWallet(100_000, 100_000)
+	w := &btcWallet{}
+	f.install(w)
+
+	type result struct {
+		kind      string
+		outpoints []wire.OutPoint
+		err       error
+	}
+	results := make(chan result, 2)
+	go func() {
+		sel, _, err := w.selectWithdrawInputs(100_000, 0, nil, nil)
+		results <- result{kind: "btc", outpoints: outpointsOf(sel), err: err}
+	}()
+	go func() {
+		sel, err := w.reserveMainPoolUTXOs(100_000, 1)
+		results <- result{kind: "rgb", outpoints: outpointsOf(sel), err: err}
+	}()
+
+	var btcOut, rgbOut []wire.OutPoint
+	for i := 0; i < 2; i++ {
+		r := <-results
+		require.NoError(t, r.err)
+		require.Len(t, r.outpoints, 1)
+		if r.kind == "btc" {
+			btcOut = r.outpoints
+		} else {
+			rgbOut = r.outpoints
+		}
+	}
+	require.Equal(t, 2, f.leaseCount(), "both selections must lease exactly one distinct UTXO")
+	require.NotEqual(t, btcOut[0], rgbOut[0], "concurrent selection must not return the same UTXO")
+}
+
+// 没有可用钱包（db/TxStore 为空）时 lease 过滤降级为"不过滤"，但不能 panic。
+func TestLeasedOutpoints_NilWalletFallsBackToNoFiltering(t *testing.T) {
+	w := &btcWallet{}
+	leased, err := w.leasedOutpoints()
+	require.NoError(t, err)
+	require.Empty(t, leased)
+}
+
+// a) + b)：加价替换必须能复用**上一版自己的**输入（它们仍由本笔提现 lease 着），但其它被
+// lease 的 outpoint 仍被排除。
+func TestBuildWithdrawReplacementTx_ReusesOnlyPreviousLeasedInputs(t *testing.T) {
+	f := newFakeSelectionWallet(60_000, 60_000, 100_000)
+	prevInput := f.utxos[0].OutPoint
+	stickyOutpoint := f.utxos[1].OutPoint
+	otherLeased := f.utxos[2].OutPoint
+	for _, op := range []wire.OutPoint{prevInput, stickyOutpoint, otherLeased} {
+		f.leased[op] = struct{}{}
+	}
+
+	w := &btcWallet{}
+	f.install(w)
+
+	prev := wire.NewMsgTx(wire.TxVersion)
+	prev.AddTxIn(wire.NewTxIn(&prevInput, nil, nil))
+	prev.AddTxIn(wire.NewTxIn(&stickyOutpoint, nil, nil))
+	prev.AddTxOut(wire.NewTxOut(100_000, []byte{0x51}))
+	prev.AddTxOut(wire.NewTxOut(19_999, []byte{0x51})) // prev fee = 1 sat
+
+	req := &withdrawRequest{
+		chain33WithdrawHash: []byte("bump-hash"),
+		amount:              100_000,
+		feeRate:             2,
+		stickyUTXO:          &UTXO{OutPoint: stickyOutpoint, Amount: 60_000},
+		bump: &withdrawBumpContext{
+			requestedFeeRate: 2,
+			appliedFeeRate:   1,
+			prevSignedTx:     prev,
+			prevInputAmounts: []int64{60_000, 60_000},
+		},
+	}
+	outputs := []*wire.TxOut{{Value: 100_000, PkScript: []byte{0x51}}}
+
+	_, _, selected, err := w.buildWithdrawReplacementTx(req, outputs)
+	require.NoError(t, err)
+	selectedOps := outpointsOf(selected)
+
+	require.Contains(t, selectedOps, prevInput,
+		"the previous version's leased input must be eligible again")
+	require.Contains(t, selectedOps, stickyOutpoint, "the sticky input is always reused")
+	require.NotContains(t, selectedOps, otherLeased,
+		"leased outpoints not belonging to the previous version stay excluded")
+
+	stickyCount := 0
+	for _, op := range selectedOps {
+		if op == stickyOutpoint {
+			stickyCount++
+		}
+	}
+	require.Equal(t, 1, stickyCount, "the sticky input must not be selected twice")
+}

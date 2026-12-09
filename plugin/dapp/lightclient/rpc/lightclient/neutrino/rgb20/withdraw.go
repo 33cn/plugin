@@ -265,7 +265,11 @@ func (a *Adapter) resolveUserDepositScript(pkScript []byte) (string, bool) {
 
 // Withdraw 提现编排：invoice → 侧车 BuildWithdrawal(PSBT) → 交叉核对 → TSS 签 → Finalize → txid↔pending → 广播。
 // 全程持 withdrawMu 串行，避免并发花同一 seal。
-func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (*WithdrawResult, error) {
+//
+// 主池（TSS 脚本）BTC UTXO 的选择与锁定**只由 Go 侧 btcwallet 负责**：构建前先刷新 seal 索引，
+// 再经 btcwallet 预留费输入候选下发给侧车；侧车只允许花这些候选。返回值用命名参数是为了让预留的
+// 候选在任意后续失败路径上被释放（成功广播则维持锁定，与既有 lease 生命周期一致）。
+func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *WithdrawResult, err error) {
 	a.withdrawMu.Lock()
 	defer a.withdrawMu.Unlock()
 
@@ -326,24 +330,69 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (*Withdraw
 		"fee_rate":        req.FeeRate,
 	})
 
+	// 主池费输入候选：先 fail-closed 刷新 seal 索引（侧车已知的 seal 不得被选作费输入），再让
+	// btcwallet 预留候选并下发。侧车只允许花返回的候选，绝不自己再挑主池 UTXO。
+	if a.bridge == nil {
+		return nil, fmt.Errorf("chain33 bridge not set")
+	}
+	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
+		return nil, fmt.Errorf("refresh seal index before selecting rgb20 fee inputs: %w", err)
+	}
+	candidates, err := a.bridge.ReserveWithdrawFeeInputs(req.FeeRate)
+	if err != nil {
+		return nil, fmt.Errorf("reserve rgb20 withdrawal fee inputs: %w", err)
+	}
+	// 构建成功后：未被侧车使用的候选立即释放；被使用的保留锁定，任意后续失败路径由这里的 defer
+	// 释放（成功广播则维持锁定，与 BTC 提现的 lease 生命周期一致）。
+	var keptCandidates []*FeeInputCandidate
+	defer func() {
+		if err != nil && len(keptCandidates) > 0 {
+			a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
+		}
+	}()
+	pbCandidates := make([]*pb.FeeInputCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		pbCandidates = append(pbCandidates, &pb.FeeInputCandidate{
+			Outpoint:     c.Outpoint,
+			ScriptPubKey: c.PkScript,
+			Amount:       uint64(c.Amount),
+		})
+	}
+
 	// E9-A：已有 sticky 记录时把它作为 input_seals 下发，侧车按这组 seal **重放**上一次的构建
 	// （同一份未签 PSBT、同一 txid）。没有它的话，重试会按当前账本（原 seal 已 consumed、找零 seal
 	// 已 minted）重新选 seal，产出另一笔独立有效的转移——用户得两份资产、链上只结算一次。
 	// 空记录（首次）⇒ 不下发，侧车走常规选 seal 路径。
 	rsp, err := a.sidecar.Load().BuildWithdrawal(ctx, &pb.BuildWithdrawalRequest{
-		AssetSymbol:      contract.sidecarAssetSymbol(),
-		AssetId:          contract.AssetID,
-		Amount:           req.Amount,
-		RecipientInvoice: req.RecipientInvoice,
-		ChangeAddress:    changeAddr,
-		FeeRate:          uint32(req.FeeRate),
-		InputSeals:       decodeStickySeals(a.GetStickySeal(req.Chain33TxHash)),
+		AssetSymbol:        contract.sidecarAssetSymbol(),
+		AssetId:            contract.AssetID,
+		Amount:             req.Amount,
+		RecipientInvoice:   req.RecipientInvoice,
+		ChangeAddress:      changeAddr,
+		FeeRate:            uint32(req.FeeRate),
+		InputSeals:         decodeStickySeals(a.GetStickySeal(req.Chain33TxHash)),
+		FeeInputCandidates: pbCandidates,
 	})
 	if err != nil {
-		// 分类在这一层做（而不是调用方）：只有这里看得到侧车的原始 gRPC 错误码。
-		// 可重试的失败原样返回；不可恢复的失败包成 UnrecoverableWithdrawError 供调用方停下。
+		// 构建失败：候选一个都没被采用，全部释放。分类在这一层做（而不是调用方）：只有这里看得到
+		// 侧车的原始 gRPC 错误码。可重试的失败原样返回；不可恢复的失败包成 UnrecoverableWithdrawError。
+		a.bridge.ReleaseWithdrawFeeInputs(candidates)
 		return nil, fmt.Errorf("sidecar BuildWithdrawal: %w", classifyWithdrawSidecarError(err))
 	}
+	// 释放未被使用的候选；被使用的继续锁定到 broadcast/放弃。
+	usedCandidate := make(map[string]struct{}, len(rsp.GetUsedFeeInputs()))
+	for _, op := range rsp.GetUsedFeeInputs() {
+		usedCandidate[op] = struct{}{}
+	}
+	var unusedCandidates []*FeeInputCandidate
+	for _, c := range candidates {
+		if _, ok := usedCandidate[c.Outpoint]; ok {
+			keptCandidates = append(keptCandidates, c)
+		} else {
+			unusedCandidates = append(unusedCandidates, c)
+		}
+	}
+	a.bridge.ReleaseWithdrawFeeInputs(unusedCandidates)
 
 	// 构造签名节点交叉核对所需参数，先由主节点做一遍相同校验。
 	// stickySeals 必须由**同一份已验证事实**推出（PSBT 输入 ∩ consignment 关闭的 seal）：
@@ -389,9 +438,6 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (*Withdraw
 	}
 
 	// TSS 签名（主节点下发 PSBT+consignment+提现上下文，签名节点独立核对后 signPsbt）。
-	if a.bridge == nil {
-		return nil, fmt.Errorf("chain33 bridge not set")
-	}
 	signedPsbt, err := a.bridge.SignPsbt(&WithdrawSignRequest{
 		WithdrawSignPayload: WithdrawSignPayload{
 			Chain33TxHash:    req.Chain33TxHash,
@@ -999,11 +1045,31 @@ func (a *Adapter) putKnownWithdrawTxid(txid string) error {
 // 复用，省掉一次 ListSeals 往返。视图可能不完整（某个资产符号读不到时按上面的 fail-closed
 // 降级跳过该符号），因此只可用于「本地报出的面额不超过 consignment 体现的总量」这类上界核对。
 func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
+	view, _ := a.syncSealStatuses(false)
+	return view
+}
+
+// refreshSealStatusesForFeeSelection 在挑选主池费输入之前刷新 seal 索引，**fail-closed**：
+//
+//   - 任一资产的 ListSeals 失败即返回错误（调用方不得继续构建）；
+//   - 侧车已经知道、但本地还没登记的 seal 也登记进本地索引（状态取侧车报告值）。
+//
+// 第二条是费池排除的关键：充值 seal 在被本节点"看见"并登记之前就已经在侧车的账本里。若只对齐
+// 已登记条目，这段窗口里它会被 btcwallet 当成普通主池 UTXO 选作提现费输入 —— 花掉它等于烧掉
+// 对应的 RGB 资产背书。登记之后 IsSealOutpoint 对它返回 true，listUnspent 自然把它排除。
+func (a *Adapter) refreshSealStatusesForFeeSelection() error {
+	_, err := a.syncSealStatuses(true)
+	return err
+}
+
+// syncSealStatuses 用侧车的 seal 视图对齐本地 SealIndex（可选登记侧车已知但本地未登记的 seal）。
+func (a *Adapter) syncSealStatuses(registerUnknown bool) (map[string]*pb.SealInfo, error) {
 	sc := a.sidecar.Load()
 	if sc == nil {
-		return nil
+		return nil, fmt.Errorf("sidecar not started")
 	}
 	view := make(map[string]*pb.SealInfo)
+	var errs []error
 	for _, symbol := range a.reg.Symbols() {
 		contract, ok := a.reg.Get(symbol)
 		if !ok {
@@ -1011,8 +1077,11 @@ func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
 		}
 		rsp, err := sc.ListSeals(a.ctx, &pb.ListSealsRequest{AssetSymbol: contract.sidecarAssetSymbol()})
 		if err != nil {
-			// 刻意 fail-closed 降级：侧车读不到时保持本地视图（既不提升也不退休），随后
-			// HR-5 的 pending-mint 检查会按本地状态拒绝，而不是拿一份可能过期的状态放行。
+			// 非严格调用方（ValidateWithdrawPsbt）一直在用"读不到就保持本地视图"的降级；严格
+			// 调用方（费输入选择）要求 fail-closed，由返回值里的错误决定是否继续。
+			if registerUnknown {
+				errs = append(errs, fmt.Errorf("ListSeals(%s): %w", symbol, err))
+			}
 			continue
 		}
 		for _, s := range rsp.GetSeals() {
@@ -1023,7 +1092,20 @@ func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
 			view[outpoint] = s
 			local, ok := a.seals.Get(outpoint)
 			if !ok {
-				continue // 侧车知道、本地未登记：由充值/提现路径登记，不在此处补建
+				if registerUnknown {
+					// 侧车是 seal 生命的权威：它知道的 outpoint 就是 RGB seal（含 pending-mint /
+					// consumed），登记进本地索引即可让 listUnspent 排除它（IsSealOutpoint 不看状态）。
+					_ = a.seals.Add(&Seal{
+						Outpoint:       outpoint,
+						AssetID:        s.GetAssetId(),
+						AssetSymbol:    contract.Symbol,
+						Amount:         s.GetAmount(),
+						BtcValue:       s.GetBtcValue(),
+						Status:         s.GetStatus(),
+						MaturityHeight: s.GetMaturityHeight(),
+					})
+				}
+				continue // 侧车知道、本地未登记：非严格调用方不在此处补建（由充值/提现路径登记）
 			}
 			switch s.GetStatus() {
 			case SealStatusMinted:
@@ -1037,5 +1119,5 @@ func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
 			}
 		}
 	}
-	return view
+	return view, errors.Join(errs...)
 }

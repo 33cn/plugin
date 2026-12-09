@@ -9,6 +9,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
@@ -31,6 +32,79 @@ func (n *neutrinoClient) TSSPkScript() []byte {
 		return nil
 	}
 	return n.tss.pkScript
+}
+
+const (
+	// rgb20WithdrawRecipientDust 与 rgb-sidecar 引擎给提现收款输出硬编码的 dust 一致（546 sat）。
+	rgb20WithdrawRecipientDust int64 = 546
+	// rgb20WithdrawMaxSealInputs 估算最坏交易时假定的 RGB seal 输入数上界。提现可能拼凑多个 seal
+	// （按面额），取偏大的上界只会让预留更保守，不影响正常构建。
+	rgb20WithdrawMaxSealInputs = 8
+	// rgb20WithdrawMaxFeeInputs 单笔 RGB20 提现最多预留（也允许侧车使用）的 BTC 费输入数量上界。
+	// 它同时界定预留数量与最坏情况的交易体积（见 rgb20WithdrawFeeReserveTarget）。
+	rgb20WithdrawMaxFeeInputs = 4
+)
+
+// rgb20WithdrawFeeReserveTarget 返回预留费输入时要覆盖的最坏情况金额（sat）：
+// 收款 dust + 按「seal 输入上界 + 费输入上界」估算的整笔交易矿工费（与侧车 engine 的字节模型
+// 一致：10 + 41*n + 31*3 + 68*n，P2WPKH 输入、3 个输出上界）。
+//
+// 假定 seal 自身 BTC 为 0 是保守的：实际 seal 只要带一点 BTC，就能少用候选。
+func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
+	if maxFeeRate < 0 {
+		maxFeeRate = 0
+	}
+	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
+	vbytes := int64(10) + 41*n + 31*3 + 68*n
+	return btcutil.Amount(rgb20WithdrawRecipientDust + vbytes*maxFeeRate)
+}
+
+// ReserveWithdrawFeeInputs 见 rgb20.Chain33Bridge：用 btcwallet 的主池 UTXO 预留 RGB20 提现的
+// BTC 费输入候选。费率取「链上最大费率」与本次提现费率的较大者，保证覆盖最坏情况。
+func (n *neutrinoClient) ReserveWithdrawFeeInputs(feeRate int64) ([]*rgb20.FeeInputCandidate, error) {
+	if n == nil || n.bw == nil || n.bw.Wallet == nil {
+		return nil, fmt.Errorf("btc wallet not started")
+	}
+	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
+	if feeRate > maxRate {
+		maxRate = feeRate
+	}
+	utxos, err := n.bw.reserveMainPoolUTXOs(rgb20WithdrawFeeReserveTarget(maxRate), rgb20WithdrawMaxFeeInputs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*rgb20.FeeInputCandidate, 0, len(utxos))
+	for _, u := range utxos {
+		out = append(out, &rgb20.FeeInputCandidate{
+			Outpoint: u.OutPoint.String(),
+			PkScript: append([]byte(nil), u.PkScript...),
+			Amount:   int64(u.Amount),
+		})
+	}
+	log.Debug("ReserveWithdrawFeeInputs", "count", len(out), "targetSat", int64(rgb20WithdrawFeeReserveTarget(maxRate)),
+		"maxFeeRate", maxRate)
+	return out, nil
+}
+
+// ReleaseWithdrawFeeInputs 见 rgb20.Chain33Bridge：释放预留的候选锁（幂等）。
+func (n *neutrinoClient) ReleaseWithdrawFeeInputs(candidates []*rgb20.FeeInputCandidate) {
+	if n == nil || n.bw == nil || len(candidates) == 0 {
+		return
+	}
+	utxos := make([]*UTXO, 0, len(candidates))
+	for _, c := range candidates {
+		if c == nil {
+			continue
+		}
+		op, err := wire.NewOutPointFromString(c.Outpoint)
+		if err != nil {
+			log.Error("ReleaseWithdrawFeeInputs bad outpoint", "outpoint", c.Outpoint, "err", err)
+			continue
+		}
+		utxos = append(utxos, &UTXO{OutPoint: *op, Amount: btcutil.Amount(c.Amount), PkScript: c.PkScript})
+	}
+	n.bw.releaseUTXOsExcept(utxos, nil)
+	log.Debug("ReleaseWithdrawFeeInputs", "count", len(utxos))
 }
 
 // IsUserDepositScript 判断某个输入脚本是否为桥已登记（发放过地址 + 在 watch 集里）的用户

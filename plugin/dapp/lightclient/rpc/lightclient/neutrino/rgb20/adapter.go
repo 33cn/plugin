@@ -112,6 +112,18 @@ func (c *Contract) sidecarAssetSymbol() string {
 	return ""
 }
 
+// FeeInputCandidate 是 btcwallet 为 RGB20 提现**预留并锁定**的一笔主池（TSS 脚本）BTC 费输入
+// 候选，由桥下发给侧车（BuildWithdrawalRequest.fee_input_candidates）。
+//
+// scriptPubKey / amount 是权威值：BIP143 的 sighash 把 prevout 面额算进被签消息，侧车据此填充
+// PSBT，不再回读钱包。侧车只允许从这些候选中补充额外 BTC 费输入 —— 主池 UTXO 的选择与锁定只由
+// Go 侧 btcwallet 负责一处，避免 BTC 提现与 RGB 提现各自选到同一笔 UTXO。
+type FeeInputCandidate struct {
+	Outpoint string // "txid:vout"
+	PkScript []byte // 该 UTXO 的 pkScript（主池 TSS P2WPKH）
+	Amount   int64  // sat
+}
+
 // Registry 合约注册表（按 symbol 索引）。
 type Registry struct {
 	mu        sync.RWMutex
@@ -204,6 +216,17 @@ type Chain33Bridge interface {
 	RgbxMinBtcConfirmations() (uint64, error)
 	// BroadcastTx 广播已签提现交易（由 neutrino 主包实现，走 btcwallet）。
 	BroadcastTx(psbtSigned []byte, txid string) error
+	// ReserveWithdrawFeeInputs 通过 btcwallet 为 RGB20 提现预留（LeaseOutput）主池费输入候选。
+	//
+	// 实现方（neutrino 主包）必须：
+	//   - 用 btcwallet 的 listUnspent（已排除 RGB seal）列出主池 UTXO；
+	//   - 按确定顺序选取并锁定**足够覆盖最坏情况**的 UTXO（链上最大费率 × 有界输入数）；
+	//   - 返回候选（含 outpoint / 脚本 / 面额），失败时释放已锁定的部分。
+	// 侧车只会从返回集合里取费输入；拿不到足够的候选时调用方必须自行失败，不能退回"自己挑"。
+	ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandidate, error)
+	// ReleaseWithdrawFeeInputs 释放 ReserveWithdrawFeeInputs 预留的候选锁（幂等）。
+	// 未被侧车使用的候选应立即释放；已使用的保留到 broadcast/放弃（与既有 lease 生命周期一致）。
+	ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate)
 	// WithdrawState 返回该笔提现落盘的本地状态（空 = 从未处理到广播；见 neutrino 的
 	// withdrawStateBucket）。RGB20 提现用它做与 BTC 侧同构的状态门：状态非空说明本笔已经走到过
 	// 广播，此时若 sticky seal 记录为空，重新选 seal 构建就是 E9 的双付形态，必须停下。

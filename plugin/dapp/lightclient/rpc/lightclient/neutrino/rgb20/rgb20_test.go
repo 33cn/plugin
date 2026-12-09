@@ -105,6 +105,12 @@ type fakeBridge struct {
 	withdrawState []byte
 	// depositScripts 已登记的用户 P2WSH 充值脚本（pkScript hex → userID，C3 输入归属核对用）。
 	depositScripts map[string]string
+	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
+	reserveFeeFn func(feeRate int64) ([]*FeeInputCandidate, error)
+	// reserveCalls 预留调用次数（断言"构建前先预留、失败即释放"）。
+	reserveCalls int
+	// releaseCalls 每次释放的候选集合（含空集合调用）。
+	releaseCalls [][]*FeeInputCandidate
 }
 
 // registerDepositScript 登记一个用户充值脚本（模拟桥发放地址时写 watch 集）。
@@ -336,6 +342,54 @@ func (f *fakeBridge) WithdrawState(_ []byte) []byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.withdrawState
+}
+
+// ReserveWithdrawFeeInputs 记录预留调用；reserveFeeFn 可注入候选或错误。
+func (f *fakeBridge) ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandidate, error) {
+	f.mu.Lock()
+	f.reserveCalls++
+	fn := f.reserveFeeFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(feeRate)
+	}
+	return nil, nil
+}
+
+// ReleaseWithdrawFeeInputs 记录释放调用（副本）。
+func (f *fakeBridge) ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make([]*FeeInputCandidate, len(candidates))
+	copy(cp, candidates)
+	f.releaseCalls = append(f.releaseCalls, cp)
+}
+
+// reserveCallCount 预留调用次数。
+func (f *fakeBridge) reserveCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reserveCalls
+}
+
+// releasedOutpoints 展平全部释放调用里的 outpoint（断言"未用即释放"）。
+func (f *fakeBridge) releasedOutpoints() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, call := range f.releaseCalls {
+		for _, c := range call {
+			out = append(out, c.Outpoint)
+		}
+	}
+	return out
+}
+
+// setReserveFeeFn 注入预留行为（驱动候选/失败路径）。
+func (f *fakeBridge) setReserveFeeFn(fn func(feeRate int64) ([]*FeeInputCandidate, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reserveFeeFn = fn
 }
 
 func (f *fakeBridge) TSSAddress() string {

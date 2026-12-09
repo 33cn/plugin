@@ -3,15 +3,18 @@
 //! All state mutations are serialised through a single `tokio::sync::Mutex<RgbEngine>`; the
 //! engine holds no private keys (TSS signs externally).
 
+use std::str::FromStr;
 use std::sync::Arc;
 
 use bitcoin::consensus::Decodable;
 use bitcoin::psbt::Psbt;
+use bitcoin::{OutPoint, ScriptBuf};
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 use crate::engine::{
-    ConsignmentInspection, ConsignmentRejected, NotForReceive, PermanentError, RgbEngine,
+    ConsignmentInspection, ConsignmentRejected, FeeInputCandidate, FeeInputsInsufficient,
+    NotForReceive, PermanentError, RgbEngine,
 };
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
@@ -38,6 +41,23 @@ fn err(e: anyhow::Error) -> Status {
     match e.downcast::<PermanentError>() {
         Ok(p) => Status::failed_precondition(p.0),
         Err(e) => Status::internal(format!("{e}")),
+    }
+}
+
+/// The status-code contract of `BuildWithdrawal`.
+///
+/// A stable mapping the Go bridge keys on:
+///   - `FAILED_PRECONDITION`: [`PermanentError`] — retrying can never succeed (asset gone, contract
+///     re-issued, ...). The bridge stops retrying the withdrawal.
+///   - `RESOURCE_EXHAUSTED`: [`FeeInputsInsufficient`] — the seal's BTC plus the bridge-supplied
+///     fee-input candidates cannot cover recipient dust + fee. **Retryable**: the bridge reserves
+///     more candidates and tries again. The sidecar never fills the gap by selecting a main-pool
+///     UTXO itself, so this is the only signal that the reservation was too small.
+///   - anything else: `INTERNAL` (infrastructure / unexpected), retryable.
+fn build_withdrawal_status(e: anyhow::Error) -> Status {
+    match e.downcast::<FeeInputsInsufficient>() {
+        Ok(p) => Status::resource_exhausted(p.0),
+        Err(e) => err(e),
     }
 }
 
@@ -293,6 +313,22 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<BuildWithdrawalRequest>,
     ) -> Result<Response<BuildWithdrawalResponse>, Status> {
         let req = request.into_inner();
+        // The candidate outpoint/script/value are authoritative (BIP143 commits to the prevout
+        // value). A malformed outpoint is a caller error, not an internal failure.
+        let mut fee_candidates = Vec::with_capacity(req.fee_input_candidates.len());
+        for c in &req.fee_input_candidates {
+            let outpoint = OutPoint::from_str(&c.outpoint).map_err(|e| {
+                Status::invalid_argument(format!(
+                    "bad fee-input candidate outpoint {:?}: {e}",
+                    c.outpoint
+                ))
+            })?;
+            fee_candidates.push(FeeInputCandidate {
+                outpoint,
+                value: c.amount,
+                script_pubkey: ScriptBuf::from_bytes(c.script_pub_key.clone()),
+            });
+        }
         let mut engine = self.engine.lock().await;
         let outcome = engine
             .build_withdrawal(
@@ -302,12 +338,14 @@ impl RgbSidecar for RgbSidecarService {
                 &req.change_address,
                 req.fee_rate as u64,
                 &req.input_seals,
+                &fee_candidates,
             )
-            .map_err(err)?;
+            .map_err(build_withdrawal_status)?;
         Ok(Response::new(BuildWithdrawalResponse {
             psbt: psbt_to_bytes(&outcome.psbt),
             input_amounts: outcome.input_amounts,
             consignment: outcome.consignment,
+            used_fee_inputs: outcome.used_fee_inputs,
         }))
     }
 
@@ -500,6 +538,31 @@ mod tests {
         // And the record's other fields still travel as usual.
         assert_eq!(info.asset_symbol, "USDT");
         assert_eq!(info.asset_id, "rgb:test-contract");
+    }
+
+    /// `BuildWithdrawal` keys its retry decision on the gRPC code (see `build_withdrawal_status`):
+    /// insufficient bridge-supplied fee inputs must stay retryable (`RESOURCE_EXHAUSTED`), never be
+    /// mistaken for the unrecoverable `FAILED_PRECONDITION` that stops the withdrawal for good.
+    #[test]
+    fn build_withdrawal_status_separates_retryable_fee_gap_from_permanent_errors() {
+        let insufficient: anyhow::Error = FeeInputsInsufficient("no candidates left".into()).into();
+        assert_eq!(
+            build_withdrawal_status(insufficient).code(),
+            tonic::Code::ResourceExhausted,
+            "a fee-input gap is retryable: the bridge can reserve more candidates"
+        );
+
+        let permanent: anyhow::Error = PermanentError("asset gone".into()).into();
+        assert_eq!(
+            build_withdrawal_status(permanent).code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let infrastructure: anyhow::Error = anyhow::anyhow!("btcd unavailable");
+        assert_eq!(
+            build_withdrawal_status(infrastructure).code(),
+            tonic::Code::Internal
+        );
     }
 
     /// `ProvideConsignment` separates the two business outcomes from infrastructure failures by

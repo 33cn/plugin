@@ -161,6 +161,17 @@ type btcWallet struct {
 	txVerboseFn func(*chainhash.Hash) (*btcjson.TxRawResult, error)
 	// selectInputsFn 可选：注入提现输入的选择与锁定（默认走钱包 listUnspent + LeaseOutput），仅测试用。
 	selectInputsFn func(target, feeRate btcutil.Amount, sticky *UTXO) ([]*UTXO, btcutil.Amount, error)
+	// selectMu 串行化**主池 UTXO 的选择与锁定**临界区（list → 过滤有效 lease → 选择 → lease）。
+	//
+	// BTC 提现（paymentMu）与 RGB20 费输入候选（rgb20 withdrawMu）持有不同的业务锁，彼此不排斥，
+	// 但都从这里挑主池 UTXO。若选择过程并发交错，两条路径会选中同一笔 UTXO（LeaseOutput 用同一个
+	// utxoLockID，不会拒绝重复租约）。因此在这里统一串行。
+	selectMu sync.Mutex
+	// 以下三个函数**仅测试注入**：主池 UTXO 列表、当前有效 lease 集合、单笔 lease。
+	// 生产默认分别走 listUnspent / wtxmgr.ListLockedOutputs / Wallet.LeaseOutput。
+	listUnspentFn     func() ([]*UTXO, error)
+	leasedOutpointsFn func() (map[wire.OutPoint]struct{}, error)
+	leaseOutputFn     func(wire.OutPoint) error
 	// sendRawTxFn 可选：注入 sendrawtransaction 实现（默认走 rpcClient / chainClient），仅测试用。
 	sendRawTxFn func(tx *wire.MsgTx) error
 	// walletBirthday is the wallet manager's birthday; walletFreshlyCreated is true when this
@@ -978,7 +989,7 @@ func (b *btcWallet) buildTransaction(outputs []*wire.TxOut, feeRate btcutil.Amou
 	if receiverPaysFee {
 		selectionFeeRate = 0
 	}
-	selectedUTXOs, inputTotal, err := b.selectWithdrawInputs(outputTotal, selectionFeeRate, stickyUTXO)
+	selectedUTXOs, inputTotal, err := b.selectWithdrawInputs(outputTotal, selectionFeeRate, stickyUTXO, nil)
 	if err != nil {
 		log.Error("buildTransaction select withdraw inputs failed", "hash", hashStr, "targetAmount", outputTotal, "err", err)
 		return nil, nil, nil, err
@@ -1091,7 +1102,12 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 
 	// 选择规则与首次提现完全一致（receiverPaysFee ⇒ 输入选择不预留手续费），sticky 会被追加为
 	// 最后一个输入；主池不够时再补其它 UTXO。
-	selected, inputTotal, err := b.selectWithdrawInputs(btcutil.Amount(req.amount), 0, req.stickyUTXO)
+	//
+	// 上一版已签名的输入仍处于本笔提现的 lease 中（同一个 utxoLockID），它们不是"别人在用"的
+	// UTXO：替换交易必须能把它们重新选回来（否则紧资金池下加价会失败、旧 lease 还会悬挂）。
+	// 这里只把**上一版自己的输入**放进 allow 白名单，其它 lease 仍一律排除。
+	allowLeased := previousWithdrawInputOutpoints(req.bump.prevSignedTx)
+	selected, inputTotal, err := b.selectWithdrawInputs(btcutil.Amount(req.amount), 0, req.stickyUTXO, allowLeased)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1280,16 +1296,142 @@ func (b *btcWallet) listUnspent() ([]*UTXO, error) {
 
 // selectWithdrawInputs lists, selects and leases the inputs of a withdrawal. Tests may
 // inject selectInputsFn when no wallet is available.
-func (b *btcWallet) selectWithdrawInputs(target, feeRate btcutil.Amount, sticky *UTXO) ([]*UTXO, btcutil.Amount, error) {
+func (b *btcWallet) selectWithdrawInputs(target, feeRate btcutil.Amount, sticky *UTXO,
+	allowLeased map[wire.OutPoint]struct{}) ([]*UTXO, btcutil.Amount, error) {
+	// 整个「列出 → 过滤有效 lease → 选择 → 锁定」必须与 RGB20 费输入预留互斥，否则两条路径会
+	// 选中同一笔主池 UTXO（见 selectMu 注释）。
+	b.selectMu.Lock()
+	defer b.selectMu.Unlock()
 	if b.selectInputsFn != nil {
 		return b.selectInputsFn(target, feeRate, sticky)
 	}
-	utxos, err := b.listUnspent()
+	utxos, err := b.selectableUnspent(allowLeased)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list unspent failed: %w", err)
 	}
+	// sticky 会由 selectAndLockUTXOs 作为独立输入追加并计入金额：若它仍留在候选列表里，会被
+	// 重复选中/重复计额，产出含重复输入的无效交易。先从候选里移除。
+	if sticky != nil {
+		utxos = removeOutpoint(utxos, sticky.OutPoint)
+	}
 	// 选择并锁定UTXO（防止并发双花）
 	return b.selectAndLockUTXOs(utxos, target, feeRate, sticky)
+}
+
+// selectableUnspent 返回可用于选择的 UTXO 列表，并排除当前仍有效的 lease（allowLeased 中的
+// outpoint 例外，仅供加价替换复用上一版自己的输入）。
+//
+// btcwallet 的 ListUnspent **不读** wtxmgr 的持久 lease（它只过滤内存里的 Wallet.LockedOutpoint），
+// 而提现/候选预留用的是 LeaseOutput（落在 wtxmgr）。所以必须显式减去有效 lease，否则上一次
+// (或另一条路径) 已锁定但还没花的 UTXO 会被重复选中。
+func (b *btcWallet) selectableUnspent(allowLeased map[wire.OutPoint]struct{}) ([]*UTXO, error) {
+	var utxos []*UTXO
+	var err error
+	if b.listUnspentFn != nil {
+		utxos, err = b.listUnspentFn()
+	} else {
+		utxos, err = b.listUnspent()
+	}
+	if err != nil {
+		return nil, err
+	}
+	leased, err := b.leasedOutpoints()
+	if err != nil {
+		// 读不到 lease 就不能安全选择：fail-closed，绝不忽略 lease 再选一遍。
+		return nil, fmt.Errorf("read live utxo leases: %w", err)
+	}
+	return excludeLeasedOutpoints(utxos, leased, allowLeased), nil
+}
+
+// excludeLeasedOutpoints 返回 utxos 中"未被 lease"或"在 allowLeased 白名单里"的子集（新切片）。
+//
+// allowLeased 只供加价替换使用：上一版已签名的输入是同一笔提现在上一次构建时锁定的，必须允许
+// 复用（RBF 替换要在它们之上加价）。其它任何 lease 一律排除。
+func excludeLeasedOutpoints(utxos []*UTXO, leased, allowLeased map[wire.OutPoint]struct{}) []*UTXO {
+	if len(leased) == 0 {
+		return utxos
+	}
+	out := make([]*UTXO, 0, len(utxos))
+	for _, utxo := range utxos {
+		if _, ok := leased[utxo.OutPoint]; ok {
+			if _, allowed := allowLeased[utxo.OutPoint]; !allowed {
+				continue
+			}
+		}
+		out = append(out, utxo)
+	}
+	return out
+}
+
+// removeOutpoint 返回去掉指定 outpoint 的 UTXO 列表（新切片）。
+func removeOutpoint(utxos []*UTXO, op wire.OutPoint) []*UTXO {
+	out := make([]*UTXO, 0, len(utxos))
+	for _, utxo := range utxos {
+		if utxo.OutPoint == op {
+			continue
+		}
+		out = append(out, utxo)
+	}
+	return out
+}
+
+// previousWithdrawInputOutpoints 返回上一版已签名提现交易的输入 outpoint 集合（加价替换的
+// lease 白名单）。tx 为空时返回 nil（调用方随后仍会按缺 bump 上下文拒绝）。
+func previousWithdrawInputOutpoints(tx *wire.MsgTx) map[wire.OutPoint]struct{} {
+	if tx == nil || len(tx.TxIn) == 0 {
+		return nil
+	}
+	out := make(map[wire.OutPoint]struct{}, len(tx.TxIn))
+	for _, in := range tx.TxIn {
+		out[in.PreviousOutPoint] = struct{}{}
+	}
+	return out
+}
+
+// wtxmgrNamespaceKey 是 btcwallet 里 wtxmgr 的顶层桶名。
+//
+// btcwallet 的 wallet.wtxmgrNamespaceKey 未导出、无法直接引用，这里按字面对齐
+// （其定义就是 []byte("wtxmgr")）。**升级 btcwallet 时必须核对该桶名是否变化**，否则 lease
+// 过滤会静默失效、退回到"只看列表面"的错误行为。
+var wtxmgrNamespaceKey = []byte("wtxmgr")
+
+// leasedOutpoints 返回 wtxmgr 中当前仍有效的 lease outpoint 集合（已过期的由 ListLockedOutputs 跳过）。
+//
+// b.db / b.Wallet / b.TxStore 为空（手写或测试钱包）时降级为不过滤（返回空集合）。
+func (b *btcWallet) leasedOutpoints() (map[wire.OutPoint]struct{}, error) {
+	if b.leasedOutpointsFn != nil {
+		return b.leasedOutpointsFn()
+	}
+	if b.db == nil || b.Wallet == nil || b.TxStore == nil {
+		return nil, nil
+	}
+	leased := make(map[wire.OutPoint]struct{})
+	err := walletdb.View(b.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(wtxmgrNamespaceKey)
+		if ns == nil {
+			return nil
+		}
+		outputs, err := b.TxStore.ListLockedOutputs(ns)
+		if err != nil {
+			return err
+		}
+		for _, o := range outputs {
+			leased[o.Outpoint] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return leased, nil
+}
+
+// leaseOutput 锁定单笔主池 UTXO（默认 Wallet.LeaseOutput，测试可注入）。
+func (b *btcWallet) leaseOutput(op wire.OutPoint) (time.Time, error) {
+	if b.leaseOutputFn != nil {
+		return time.Time{}, b.leaseOutputFn(op)
+	}
+	return b.Wallet.LeaseOutput(utxoLockID, op, utxoLeaseDuration)
 }
 
 // selectUTXOs 找到最少数量的UTXO组合
@@ -1395,8 +1537,8 @@ func (b *btcWallet) selectAndLockUTXOs(utxos []*UTXO, targetAmount, feeRate btcu
 	// 锁定选中的UTXO
 	lockedUTXOs := make([]*UTXO, 0, len(selected))
 	for _, utxo := range selected {
-		// 使用wallet.LeaseOutput锁定UTXO
-		expiry, err := b.Wallet.LeaseOutput(utxoLockID, utxo.OutPoint, utxoLeaseDuration)
+		// 锁定选中的 UTXO（生产走 wallet.LeaseOutput，测试可注入）。
+		expiry, err := b.leaseOutput(utxo.OutPoint)
 		if err != nil {
 			log.Error("selectAndLockUTXOs lease output failed", "outpoint", utxo.OutPoint.String(), "err", err)
 			// 锁定失败，释放已锁定的UTXO
@@ -1412,6 +1554,70 @@ func (b *btcWallet) selectAndLockUTXOs(utxos []*UTXO, targetAmount, feeRate btcu
 		"totalAmount", total, "targetAmount", targetAmount, "feeRate", feeRate)
 
 	return lockedUTXOs, total, nil
+}
+
+// selectFeeCandidateUTXOs 从已列出的主池 UTXO 里按金额降序选取，直到覆盖 target，最多 maxInputs 笔。
+//
+// 覆盖不了（金额不足，或在 maxInputs 笔内凑不够）就返回错误（fail-closed）：调用方据此在构建
+// 提现之前失败，而不是让侧车自己去挑 UTXO。maxInputs 是有界的输入数上界（见 rgb20withdraw.go），
+// 它同时限制预留数量与最坏情况的交易体积。
+func selectFeeCandidateUTXOs(utxos []*UTXO, target btcutil.Amount, maxInputs int) ([]*UTXO, error) {
+	if target <= 0 {
+		return nil, nil
+	}
+	if maxInputs <= 0 {
+		return nil, fmt.Errorf("fee candidate input bound must be positive, got %d", maxInputs)
+	}
+	sorted := make([]*UTXO, len(utxos))
+	copy(sorted, utxos)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Amount > sorted[j].Amount })
+
+	selected := make([]*UTXO, 0, maxInputs)
+	var total btcutil.Amount
+	for _, utxo := range sorted {
+		if len(selected) >= maxInputs {
+			break
+		}
+		selected = append(selected, utxo)
+		total += utxo.Amount
+		if total >= target {
+			return selected, nil
+		}
+	}
+	return nil, fmt.Errorf(
+		"insufficient main-pool BTC to reserve rgb20 fee inputs: need %d sat within %d inputs, have %d sat",
+		target, maxInputs, total)
+}
+
+// reserveMainPoolUTXOs 列出主池（listUnspent 已排除 RGB seal）、排除当前有效 lease、按确定规则
+// 选出覆盖 target 的有界 UTXO 集合，并用 LeaseOutput 逐笔锁定。任何一步失败都会释放已锁定的部分。
+//
+// 整个临界区与 BTC 提现的选择共用 selectMu（见其注释），且同样减去有效 lease，因此 BTC 提现与
+// RGB20 费输入候选不会选中同一笔主池 UTXO。
+//
+// 这是 RGB20 提现费输入的唯一选池入口：选池、锁池、seal 排除都收敛在这里，侧车不再自行挑选。
+func (b *btcWallet) reserveMainPoolUTXOs(target btcutil.Amount, maxInputs int) ([]*UTXO, error) {
+	b.selectMu.Lock()
+	defer b.selectMu.Unlock()
+	utxos, err := b.selectableUnspent(nil)
+	if err != nil {
+		return nil, fmt.Errorf("list unspent for fee candidates: %w", err)
+	}
+	selected, err := selectFeeCandidateUTXOs(utxos, target, maxInputs)
+	if err != nil {
+		return nil, err
+	}
+	locked := make([]*UTXO, 0, len(selected))
+	for _, utxo := range selected {
+		if _, err := b.leaseOutput(utxo.OutPoint); err != nil {
+			log.Error("reserveMainPoolUTXOs lease output failed",
+				"outpoint", utxo.OutPoint.String(), "err", err)
+			b.releaseUTXOsExcept(locked, nil)
+			return nil, fmt.Errorf("lease fee-input candidate %s: %w", utxo.OutPoint.String(), err)
+		}
+		locked = append(locked, utxo)
+	}
+	return locked, nil
 }
 
 // releaseUTXOsExcept 释放UTXO锁定，可选保留指定输入不释放

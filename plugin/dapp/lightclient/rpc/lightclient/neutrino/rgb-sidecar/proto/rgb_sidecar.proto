@@ -184,6 +184,18 @@ message AdoptContractResponse {
 
 // ================= 提现 =================
 
+// FeeInputCandidate 是桥（btcwallet）为本次提现**预留并锁定**的一笔主池（TSS 脚本）BTC UTXO。
+//
+// 它是侧车唯一允许使用的额外 BTC 费输入来源：侧车**绝不自己**从钱包里再挑 UTXO。选池、锁池、
+// 排除 RGB seal 全部收敛到 Go 侧一处，避免 btcwallet（BTC 提现）与侧车（RGB 提现费输入）各自
+// 选到同一笔主池 UTXO 的跨进程竞争。script_pub_key / amount 是权威值：BIP143 的 sighash 把
+// prevout 面额算进被签消息，侧车不再回读钱包去猜。
+message FeeInputCandidate {
+  string outpoint = 1;                 // "txid:vout"
+  bytes script_pub_key = 2;            // 该 UTXO 的 pkScript（主池 TSS P2WPKH）
+  uint64 amount = 3;                   // sat
+}
+
 message BuildWithdrawalRequest {
   string asset_symbol = 1;
   string asset_id = 2;
@@ -198,11 +210,19 @@ message BuildWithdrawalRequest {
   // 同一笔交易（同一 txid），使重试退化为幂等重放。
   // 侧车不盲信：仍逐个校验这些 outpoint 确实承载该资产的状态，否则拒绝构建。
   repeated string input_seals = 7;
+  // 桥预留的主池 BTC 费输入候选（可含未用到的，侧车按需取用、超出部分用完即弃）。
+  // 侧车只从**这里**补充额外的 BTC 费输入；seal 的 BTC 仍按钱包视图解析（仅用于 PSBT 填充）。
+  // 两者都不能覆盖收款 dust + 矿工费时，侧车返回 RESOURCE_EXHAUSTED（见 service.rs），
+  // 由桥补充候选后重试 —— 侧车不会自己再挑一笔主池 UTXO。
+  repeated FeeInputCandidate fee_input_candidates = 8;
 }
 message BuildWithdrawalResponse {
   bytes psbt = 1;                      // 未签 PSBT（TSS 将签名）
   repeated int64 input_amounts = 2;    // 各输入 prevout 值，顺序同 PSBT 输入
   bytes consignment = 3;               // 该笔转移的 consignment（记录用）
+  // 本次构建**实际使用**的费输入 outpoint（fee_input_candidates 的子集，可能为空）。
+  // 桥据此释放未被使用的候选锁，保留已使用的直到 broadcast/放弃。
+  repeated string used_fee_inputs = 4;
 }
 
 message FinalizeWithdrawalRequest {
