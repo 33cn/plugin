@@ -20,7 +20,7 @@ It is deliberately isolated from the regtest CI harness one directory up:
 signet/
   docker-compose.yml  compose stack (no btcd); all values via env
   Dockerfile          chain33 node image (built from ./bin)
-  run.sh              entry point: up / phase0..3 / all / status / down / reset
+  run.sh              entry point: up / phase0..4 / all / status / down / reset
   wait_block.sh       wait-until-height+N with success / timeout / invalidation exits
   .env.example        every knob, no real values
   .gitignore          bin/, data/, backups/, generated configs, RUNLOG.md
@@ -67,6 +67,10 @@ Phases (the runner stops at the first failure):
 * `phase2` — RGB (USDT) deposit + withdrawal.
 * `phase3` — combined production-shaped flow: BTC deposit → RGB deposit → BTC withdraw →
   RGB withdraw.
+* `phase4` — on-chain bridge governance: apply a `BridgeConfig` change, approve it through
+  autonomy, and verify the effective-config query; asymmetric timelock (a loosening is
+  scheduled, a tightening applies immediately and cancels the pending loosening); pause and
+  per-tx limit enforcement; RGB20 fixed withdrawal fee and the shared fee-rate cap.
 
 Useful subcommands: `./run.sh status`, `./run.sh down`, `./run.sh reset` (reset also removes
 volumes; the next `up` runs a new DKG, which changes the TSS address and requires re-issuing
@@ -74,6 +78,46 @@ the asset).
 
 Everything that happens is appended to `RUNLOG.md` (untracked) with the exact commands,
 txids, asset ids and balances.
+
+## Governance (phase 4)
+
+`rgbx` runs on the **main chain** (`[fork.sub.rgbx] Enable=-1` on the para nodes); the neutrino
+bridge on the para nodes reads the bridge config from main over `mainChainGrpc`. Governance
+therefore runs on main: `render_configs` sets `[exec.sub.manage] autonomyExec="autonomy"` and a
+signet-only `[mver.autonomy]` block, which `BridgeConfigApprove` needs to query an approved
+`(itemId, applyId)` pair. The main config deliberately adds **no** `[fork.sub.*]` table: chain33
+treats their presence as an allow-list and would reset `AllowUserExec` to only those dapps,
+rejecting rgbx and autonomy themselves.
+
+Phase 4 bootstraps a one-member autonomy board from the genesis account `USER_MAIN_ADDR`. The
+main chain runs `solo` (no genesis tickets), so the board's public vote needs ticket power: the
+phase deposits into the ticket executor account, opens one `TicketOpen` ticket, funds the
+total-vote account with coins, and funds the autonomy exec account (proposal fees are frozen
+there, not from the base account). It then for each change: `bridge-config-apply`
+→ autonomy `proposalItem` → `voteItem` → `bridge-config-approve`. It asserts:
+
+* the approved config is visible through `GetEffectiveBridgeConfig` and the raw `GetBridgeConfig`;
+* an increase of `maxPerTx` is **scheduled** (`pendingActivationHeight > 0`, old value still
+  in force) while a decrease applies immediately and cancels the pending loosening;
+* `limitsEnabled` plus a tight `maxPerTx` rejects an over-limit withdrawal at CheckTx
+  (`bridge withdraw limit exceeded`); the global record's `limitsEnabled=false` master switch
+  then vetoes the asset limits, and the same withdrawal reaches the destination check instead;
+* `rgb20WithdrawFee` is reflected by `withdrawFeeMinUnits`, and the global
+  `withdrawMaxFeeRateSatPerVbyte` cap is merged into the asset's effective config;
+* `pauseDeposit=true` rejects a deposit at CheckTx (`bridge deposit paused`), and the unpause is
+  **scheduled** (`pendingActivationHeight > 0`) with the paused value still in force.
+
+Prerequisites: phases 1–2 must have run (BTC and `RGB20_USDT` registered; the RGB20 asset needs
+the sidecar issuance from phase 1). Phase 4 is idempotent for apply/approve and board setup, and
+can be run on its own with `./run.sh phase4`.
+
+**Timelock caveat:** the asymmetric timelock (`bridgeConfigTimelockBlocks`, 14400 blocks) is a
+consensus constant. Phase 4 therefore *asserts* the scheduled unpause rather than waiting for
+it; the deposit pause stays in force until that height (do not run phase 4 before a phase that
+deposits). The limit cleanup is immediate because it uses the global master switch, which is a
+first-time record in this phase. The RGB20 withdrawal fee also stays set (reducing it is a
+loosening and is timelocked too): a later RGB20 withdrawal must subtract
+`withdrawFeeMinUnits` from its invoice.
 
 ## Asset issuance and the TSS key
 

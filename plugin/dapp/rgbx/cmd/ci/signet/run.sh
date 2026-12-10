@@ -12,7 +12,9 @@
 #   phase1   fund the TSS address, issue the RGB asset, minimal BTC deposit + BTC withdrawal
 #   phase2   RGB (USDT) deposit + withdrawal
 #   phase3   the combined cross-chain flow (BTC deposit -> RGB deposit -> BTC withdraw -> RGB withdraw)
-#   all      up + phase0 + phase1 + phase2 + phase3
+#   phase4   on-chain bridge governance: apply/approve through autonomy (main chain), asymmetric
+#            timelock, pause/limits enforcement, RGB20 withdrawal fee + fee-rate cap
+#   all      up + phase0 + phase1 + phase2 + phase3 + phase4
 #   status | down | reset
 #
 # Usage:
@@ -80,6 +82,13 @@ SIGNET_HEADER_SYNC_TIMEOUT_SEC="${SIGNET_HEADER_SYNC_TIMEOUT_SEC:-14400}"
 SIGNET_DKG_TIMEOUT_SEC="${SIGNET_DKG_TIMEOUT_SEC:-900}"
 SIGNET_BRIDGE_READY_TIMEOUT_SEC="${SIGNET_BRIDGE_READY_TIMEOUT_SEC:-420}"
 SIGNET_BALANCE_TIMEOUT_SEC="${SIGNET_BALANCE_TIMEOUT_SEC:-2700}"
+# Governance phase (phase4). rgbx runs on the main chain (the para nodes run the neutrino bridge
+# and read the bridge config from main), so the autonomy board and config live on main.
+SIGNET_GOVERNANCE_ASSET="${SIGNET_GOVERNANCE_ASSET:-XBTC}"
+SIGNET_GOVERNANCE_RGB20_SYMBOL="${SIGNET_GOVERNANCE_RGB20_SYMBOL:-$SIGNET_RGB20_SYMBOL}"
+SIGNET_GOVERNANCE_MAX_PER_TX="${SIGNET_GOVERNANCE_MAX_PER_TX:-500000}"
+SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE="${SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE:-1000}"
+SIGNET_GOVERNANCE_FEE_RATE_CAP="${SIGNET_GOVERNANCE_FEE_RATE_CAP:-100}"
 set +a
 
 # Local chain33 test fixtures (public constants of the local test chain, not deployment secrets).
@@ -99,6 +108,16 @@ USER_B_ADDR="$AUTH_ADDR2"
 USER_B_KEY="$AUTH_KEY2"
 WALLET_PASS="1314fuzamei"
 WALLET_MNEMONIC="tortoise main civil member grace happy century convince father cage beach hip maid merry rib"
+# Autonomy total-vote account (chain33 default `[exec.sub.autonomy] total`). It must hold coins
+# before a board proposal starts so getTotalVotes() is non-zero; USER_MAIN_ADDR supplies the
+# public vote through a freshly opened ticket (the main chain runs solo).
+AUTONOMY_TOTAL_ADDR="16htvcBNSEA7fZhAdLJphDwQRQJaHpyHTp"
+# A syntactically invalid BTC destination: with limits on, CheckTx must stop at the limit; with
+# limits off, it must reach (and fail) the destination check instead. This proves the limit layer
+# without needing a spendable balance or broadcasting a withdrawal.
+GOV_BAD_BTC_DEST="not-a-btc-address"
+# Tightened per-tx limit from the timelock step; the enforcement checks use it.
+GOV_TIGHT_MAX=0
 
 RUNLOG="$ENV_DIR/RUNLOG.md"
 RUNTIME_ENV="$ENV_DIR/runtime.env"
@@ -259,6 +278,17 @@ render_configs() {
     # At the stock test rate (100000 per tx-size unit) that is ~80+ coins per relay node, which
     # the 100-coin CI grant does not cover. This is a disposable local test chain, so fees are 0.
     perl -i -pe 's/^minTxFeeRate=.*/minTxFeeRate=0/' "$main_cfg"
+    # rgbx (and therefore BridgeConfigApply/Approve) runs on the main chain: its fork is disabled
+    # on the para nodes ([fork.sub.rgbx] Enable=-1) and neutrino reads the bridge config from main
+    # via mainChainGrpc. The bridge approval flow reads the autonomy executor name from
+    # [exec.sub.manage] autonomyExec, so the main chain must run autonomy and expose it there.
+    if grep -q '^autonomyExec=' "$main_cfg"; then
+        perl -i -pe 's/^autonomyExec=.*/autonomyExec="autonomy"/' "$main_cfg"
+    else
+        perl -i -0pe 's/\[exec\.sub\.manage\]\n/[exec.sub.manage]\nautonomyExec="autonomy"\n/' "$main_cfg"
+    fi
+    grep -q '^autonomyExec="autonomy"' "$main_cfg" ||
+        fail "chain33.test.toml: could not set [exec.sub.manage] autonomyExec=autonomy"
     cat >>"$main_cfg" <<EOF
 
 [exec.sub.lightclient]
@@ -272,6 +302,53 @@ crossChainAssetPrefix="X"
 guardianParachainTitle="${PARA_TITLE}"
 minBtcConfirmations=1
 EOF
+
+    # Governance phase parameters (signet-only test values, not production defaults). The
+    # autonomy board is bootstrapped from the genesis account: it opens one ticket for the public
+    # vote (step 1) and the total-vote account is funded with 2 votes. The deliberately low public
+    # ratios let that single vote pass. The default item/board approve ratio of 50% lets the same
+    # account pass an item as the only board member.
+    # Do NOT add any [fork.sub.*] table to the main config: chain33 treats their presence as an
+    # allow-list and resets types.AllowUserExec to only those dapps, which would reject rgbx,
+    # autonomy and every other user exec. The stock chain33.test.toml has none, so all registered
+    # dapps are allowed; the [mver.autonomy] table below does not trigger that reset.
+    cat >>"$main_cfg" <<'EOF'
+
+[mver.autonomy]
+minBoards=1
+maxBoards=100
+publicPeriod=10
+# Same price as the consensus ticket: the one opened ticket freezes 10,000 coins and is worth
+# one vote, keeping chain33's int32 `votes*100` comparisons far from overflow.
+ticketPrice=10000
+largeProjectAmount=1
+proposalAmount=1
+boardApproveRatio=50
+pubAttendRatio=1
+pubApproveRatio=1
+pubOpposeRatio=1
+startEndBlockPeriod=1
+propEndBlockPeriod=1000000
+minPublicPeriod=1
+maxPublicPeriod=1000000
+minProposalAmount=1
+maxProposalAmount=1000
+minLargeProjectAmount=1
+maxLargeProjectAmount=100000000
+minBoardApproveRatio=50
+maxBoardApproveRatio=66
+minPubAttendRatio=1
+maxPubAttendRatio=80
+minPubApproveRatio=1
+maxPubApproveRatio=80
+minPubOpposeRatio=1
+maxPubOpposeRatio=50
+itemWaitBlockNumber=1
+maxBoardPeriodAmount=100000000000
+boardPeriod=10000
+EOF
+    grep -q '^\[mver\.autonomy\]' "$main_cfg" ||
+        fail "chain33.test.toml: [mver.autonomy] block missing after render"
 
     local i file rank official auth_addr
     for i in 1 2 3 4; do
@@ -685,6 +762,24 @@ send_main_rgbx_action() {
     sent="$(main_cli wallet send -d "$signed")"
     sent="$(echo "$sent" | tr -d '\r' | tail -1)"
     [ "${#sent}" -eq 66 ] || fail "${action}: wallet send returned no 0x hash: $sent"
+    echo "$sent"
+}
+
+# send_main_exec_action <execer> <action> <payload-json> <key>: the same CreateTransaction path
+# for actions the CLI does not expose (phase4 uses it for the ticket executor's `Topen`).
+send_main_exec_action() {
+    local execer="$1" action="$2" payload="$3" key="$4"
+    local created raw signed sent
+    created="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_MAIN_JRPC_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.CreateTransaction\",\"params\":[{\"execer\":\"${execer}\",\"actionName\":\"${action}\",\"payload\":${payload}}]}")"
+    raw="$(echo "$created" | jq -r '.result // empty')"
+    [ -n "$raw" ] || fail "CreateTransaction ${execer}/${action} failed: $(echo "$created" | head -c 400)"
+    signed="$(main_cli wallet sign -d "$raw" -k "$key")"
+    signed="$(echo "$signed" | tr -d '\r' | tail -1)"
+    sent="$(main_cli wallet send -d "$signed")"
+    sent="$(echo "$sent" | tr -d '\r' | tail -1)"
+    [ "${#sent}" -eq 66 ] || fail "${execer}/${action}: wallet send returned no 0x hash: $sent"
     echo "$sent"
 }
 
@@ -1292,6 +1387,429 @@ cmd_phase3_withdraw() {
     rl "**Phase 3 withdrawals PASS**"
 }
 
+# =====================================================================
+# phase 4: on-chain bridge governance (main chain)
+# =====================================================================
+# rgbx runs on the main chain, so BridgeConfigApply/Approve and the autonomy approval run there
+# (the para nodes only run the neutrino bridge and read the bridge config from main). The flow
+# is chain33's two-step governance mirror:
+#   1. bridge-config-apply stores a pending snapshot keyed by the apply tx hash;
+#   2. an autonomy board item referencing that hash is proposed and approved;
+#   3. bridge-config-approve asks autonomy whether (itemId, applyId) was approved and only then
+#      promotes the snapshot: immediately when it tightens, after bridgeConfigTimelockBlocks when
+#      it loosens.
+
+main_height() { main_cli block last_header | jq -r '.height'; }
+
+wait_main_height() {
+    local target="$1" timeout="${2:-300}" deadline h
+    deadline=$(( $(date +%s) + timeout ))
+    while :; do
+        container_running signet-main || fail "signet-main disappeared while waiting for height $target"
+        h="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+        [[ "$h" =~ ^[0-9]+$ ]] || h=0
+        if [ "$h" -ge "$target" ]; then
+            echo "$h"
+            return 0
+        fi
+        [ "$(date +%s)" -le "$deadline" ] ||
+            fail "main height did not reach $target within ${timeout}s (current $h)"
+        sleep 1
+    done
+}
+
+# Base (coins) account balance in minimum units. `account balance` spans every execer; the
+# autonomy total-vote account is read from the base account.
+query_base_coins_raw() {
+    curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_MAIN_JRPC_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.GetBalance\",\"params\":[{\"addresses\":[\"$1\"],\"execer\":\"\"}]}" |
+        jq -r '.result[0].balance // "0"'
+}
+
+# Exec-account frozen balance in minimum units (used for the ticket vote power).
+query_exec_frozen_raw() {
+    curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_MAIN_JRPC_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.GetBalance\",\"params\":[{\"addresses\":[\"$1\"],\"execer\":\"$2\"}]}" |
+        jq -r '.result[0].frozen // "0"'
+}
+
+# Exec-account spendable balance in minimum units.
+query_exec_balance_raw() {
+    curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_MAIN_JRPC_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Chain33.GetBalance\",\"params\":[{\"addresses\":[\"$1\"],\"execer\":\"$2\"}]}" |
+        jq -r '.result[0].balance // "0"'
+}
+
+wait_main_tx_ok() {
+    local bare="$1" height receipt ty
+    height="$(wait_main_tx_committed "$bare")"
+    receipt="$(main_cli tx query -s "$bare" 2>/dev/null || true)"
+    ty="$(echo "$receipt" | jq -r '.receipt.ty // empty' 2>/dev/null || true)"
+    [ "$ty" = "2" ] ||
+        fail "tx $bare executed with failure at height $height: $(echo "$receipt" | head -c 600)"
+    echo "$height"
+}
+
+# send_and_wait_ok <label> <cli...>: run a one-step `send`, require a 66-char hash, wait for the
+# receipt and require ExecOk. Prints the hash and never logs to stdout (callers capture it).
+send_and_wait_ok() {
+    local label="$1" out hash
+    shift
+    if ! out="$("$@" 2>&1)"; then
+        fail "$label: send failed: $(echo "$out" | tail -6)"
+    fi
+    hash="$(echo "$out" | tr -d '\r' | tail -1)"
+    [ "${#hash}" -eq 66 ] || fail "$label: unexpected tx hash '$hash'"
+    wait_main_tx_ok "$(normalize_tx_hash "$hash")" >/dev/null
+    echo "$hash"
+}
+
+# expect_send_failure <label> <pattern> <cli...>: assert the transaction is rejected and the
+# rejection mentions <pattern>.
+expect_send_failure() {
+    local label="$1" pattern="$2" out
+    shift 2
+    if out="$("$@" 2>&1)"; then
+        fail "$label: expected rejection matching '$pattern', but the tx was accepted: $(echo "$out" | tail -3)"
+    fi
+    echo "$out" | grep -qi -- "$pattern" ||
+        fail "$label: rejected, but the error does not mention '$pattern': $(echo "$out" | tail -6)"
+    log "$label: rejected as expected ('$pattern')"
+}
+
+query_effective_config() {
+    local symbol="$1" out
+    out="$(rgbx_query GetEffectiveBridgeConfig "{\"data\":\"${symbol}\"}")"
+    echo "$out" | jq -e '(.result // null) != null' >/dev/null 2>&1 ||
+        fail "GetEffectiveBridgeConfig($symbol) failed: $(echo "$out" | head -c 400)"
+    echo "$out" | jq -c '.result'
+}
+
+# apply_bridge_config <asset> <fields> <label> [flags...]: apply and wait for ExecOk, then print
+# the canonical (bare, lower-case) apply id the autonomy item must reference.
+apply_bridge_config() {
+    local asset="$1" fields="$2" label="$3" hash
+    shift 3
+    local -a args=(main_cli send rgbx bridge-config-apply)
+    [ -n "$asset" ] && args+=(--asset-symbol "$asset")
+    args+=(--fields "$fields")
+    args+=("$@")
+    args+=(-k "$USER_MAIN_KEY")
+    hash="$(send_and_wait_ok "bridge-config-apply($label)" "${args[@]}")"
+    echo "$(normalize_tx_hash "$hash")"
+}
+
+# approve_bridge_config <apply-id-bare> <label>: propose an autonomy item that references the
+# apply, get it board-approved (one vote terminates it when the ratio is met), then land the
+# approve tx.
+approve_bridge_config() {
+    local apply_id="$1" label="$2" h start end item_hash item_id item_json status pass approve_hash
+    h="$(main_height)"
+    start=$((h + 20))
+    end=$((start + 300))
+    item_hash="$(send_and_wait_ok "autonomy proposalItem($label)" \
+        main_cli send autonomy proposalItem -i "$apply_id" -p "phase4: $label" \
+        -s "$start" -e "$end" -k "$USER_MAIN_KEY")"
+    # Autonomy keys proposals as "0x" + lower-case hex; normalize so the vote/query/approve all
+    # address the same record even if a CLI version prints the hash differently.
+    item_id="0x$(normalize_tx_hash "$item_hash")"
+    rl "governance item ($label): itemId=\`$item_id\`, applyId=\`$apply_id\`, vote window [$start,$end]"
+    wait_main_height "$start" 600 >/dev/null
+    send_and_wait_ok "autonomy voteItem($label)" \
+        main_cli send autonomy voteItem -p "$item_id" -r 1 -k "$USER_MAIN_KEY" >/dev/null
+    item_json="$(main_cli autonomy showItem -p "$item_id" -y 0 2>/dev/null || true)"
+    status="$(echo "$item_json" | jq -r '.propItems[0].status // empty' 2>/dev/null || true)"
+    pass="$(echo "$item_json" | jq -r '.propItems[0].boardVoteRes.pass // false' 2>/dev/null || true)"
+    [ "$status" = "4" ] ||
+        fail "autonomy item $item_id status=$status (want 4/TmintPropItem): $(echo "$item_json" | head -c 500)"
+    [ "$pass" = "true" ] ||
+        fail "autonomy item $item_id did not pass (boardVoteRes.pass=$pass)"
+    approve_hash="$(send_and_wait_ok "bridge-config-approve($label)" \
+        main_cli send rgbx bridge-config-approve --apply-id "$apply_id" --item-id "$item_id" \
+        -k "$USER_MAIN_KEY")"
+    log "governance change approved ($label): apply=$apply_id item=$item_id tx=$approve_hash"
+    rl "governance change approved ($label): applyTx=\`$apply_id\`, item=\`$item_id\`, approveTx=\`$approve_hash\`"
+}
+
+# Autonomy freezes each proposal's ProposalAmount from the proposer's *autonomy exec account*,
+# not from the base account. Keep a few proposals' worth of balance there.
+ensure_autonomy_exec_funds() {
+    local bal
+    bal="$(query_exec_balance_raw "$USER_MAIN_ADDR" "autonomy")"
+    if ! awk -v b="${bal:-0}" 'BEGIN{exit !(b+0 >= 5000000000)}'; then
+        log "fund the autonomy exec account for proposal fees (100 coins)"
+        send_and_wait_ok "fund autonomy exec account" \
+            main_cli send coins send_exec -e autonomy -a 100 -k "$USER_MAIN_KEY" >/dev/null
+    fi
+}
+
+# The signet main chain runs solo, whose genesis has no tickets. Autonomy board proposals are
+# voted by ticket holders, so give USER_MAIN_ADDR one ticket: deposit into the ticket exec
+# account, then open a ticket (TicketOpen freezes TicketPrice from that account). One ticket =
+# one vote at ticketPrice=10000 in [mver.autonomy].
+ensure_ticket_vote_power() {
+    local ticket_exec payload tx_hash frozen
+    ticket_exec="$(main_cli exec addr -e ticket 2>/dev/null | tr -d '\r' | tail -1)"
+    [ -n "$ticket_exec" ] || fail "cannot resolve the ticket exec address"
+    send_and_wait_ok "deposit to the ticket exec account" \
+        main_cli send coins send_exec -e ticket -a 10100 -k "$USER_MAIN_KEY" >/dev/null
+    # pubHashes is repeated bytes, so the JSON payload uses base64 (32 zero bytes).
+    payload="$(printf '{"minerAddress":"%s","count":1,"returnAddress":"%s","randSeed":1,"pubHashes":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]}' \
+        "$USER_MAIN_ADDR" "$USER_MAIN_ADDR")"
+    tx_hash="$(send_main_exec_action "ticket" "Topen" "$payload" "$USER_MAIN_KEY")"
+    wait_main_tx_ok "$(normalize_tx_hash "$tx_hash")" >/dev/null
+    frozen="$(query_exec_frozen_raw "$USER_MAIN_ADDR" "ticket")"
+    awk -v f="${frozen:-0}" 'BEGIN{exit !(f+0 >= 1000000000000)}' ||
+        fail "ticket open did not freeze vote power (frozen=$frozen min units, want >= 1e12)"
+    rl "autonomy vote power: opened 1 ticket (tx \`$(normalize_tx_hash "$tx_hash")\`, frozen=$frozen min units)"
+}
+
+# Idempotently make USER_MAIN_ADDR the active autonomy board. Board proposals are voted by
+# ticket holders, item proposals by the board, so bootstrapping gives the genesis account one
+# ticket (see ensure_ticket_vote_power) and funds the total-vote account with coins.
+ensure_autonomy_board() {
+    local board="$USER_MAIN_ADDR" active boards total_bal h start end prop_hash prop_id
+    active="$(main_cli autonomy showActiveBoard 2>/dev/null || true)"
+    boards="$(echo "$active" | jq -r '[.boards[]?] | join(",")' 2>/dev/null || true)"
+    if [ "$boards" = "$board" ]; then
+        log "autonomy board already active: [$board]"
+        return 0
+    fi
+    log "bootstrap autonomy board [$board] (public ticket-holder vote)"
+    ensure_ticket_vote_power
+    total_bal="$(query_base_coins_raw "$AUTONOMY_TOTAL_ADDR")"
+    # ticketPrice=10000 coins, so 20000 coins = 2 total votes and the one opened ticket gives
+    # the voter 1 vote; the 1% ratios in [mver.autonomy] make that a pass. Fund before start.
+    if ! awk -v a="${total_bal:-0}" 'BEGIN{exit !(a+0 >= 2000000000000)}'; then
+        log "fund autonomy total-vote account $AUTONOMY_TOTAL_ADDR (20000 coins = 2 votes)"
+        send_and_wait_ok "fund autonomy total vote account" \
+            main_cli send coins transfer -t "$AUTONOMY_TOTAL_ADDR" -a 20000 -k "$USER_MAIN_KEY" >/dev/null
+    fi
+    h="$(main_height)"
+    start=$((h + 20))
+    end=$((start + 300))
+    prop_hash="$(send_and_wait_ok "autonomy proposalBoard" \
+        main_cli send autonomy proposalBoard -u 3 -b "$board" -s "$start" -e "$end" \
+        -k "$USER_MAIN_KEY")"
+    prop_id="0x$(normalize_tx_hash "$prop_hash")"
+    log "board proposal $prop_id; waiting for vote window start $start"
+    wait_main_height "$start" 600 >/dev/null
+    send_and_wait_ok "autonomy voteBoard" \
+        main_cli send autonomy voteBoard -p "$prop_id" -r 1 -k "$USER_MAIN_KEY" >/dev/null
+    active="$(main_cli autonomy showActiveBoard 2>/dev/null || true)"
+    boards="$(echo "$active" | jq -r '[.boards[]?] | join(",")' 2>/dev/null || true)"
+    [ "$boards" = "$board" ] ||
+        fail "autonomy board not active after the vote (active='${boards:-none}')"
+    rl "autonomy board bootstrapped: [$board] (proposal \`$prop_id\`)"
+}
+
+# Copy the rendered main config into a container built before governance was added, then restart
+# main so it loads autonomyExec. The normal `up` path never needs this.
+ensure_main_governance_config() {
+    local cid="$1"
+    if docker exec "$cid" grep -q '^autonomyExec="autonomy"' /root/chain33.test.toml 2>/dev/null; then
+        return 0
+    fi
+    grep -q '^autonomyExec="autonomy"' "$ENV_DIR/chain33.test.toml" 2>/dev/null ||
+        fail "main config has no autonomyExec; run ./run.sh render and ./run.sh up first"
+    log "main container predates the governance config; copying chain33.test.toml and restarting main"
+    docker cp "$ENV_DIR/chain33.test.toml" "$cid:/root/chain33.test.toml"
+    compose restart main
+    wait_container signet-main 120
+    wait_cli_ready main_cli signet-main
+}
+
+require_cross_chain_asset() {
+    local symbol="$1" info
+    info="$(main_cli rgbx getCrossChainInfo -s "$symbol" 2>/dev/null || true)"
+    [ -n "$(echo "$info" | jq -r '.assetSymbol // empty' 2>/dev/null || true)" ] ||
+        fail "cross-chain asset '$symbol' is not registered; run phase1/phase2 first"
+}
+
+governance_limits_timelock() {
+    local asset="$SIGNET_GOVERNANCE_ASSET" eff cur_max apply_id pending h loose tight
+    eff="$(query_effective_config "$asset")"
+    cur_max="$(echo "$eff" | jq -r '.config.maxPerTx // 0')"
+    [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+    if [ "$cur_max" -le 0 ]; then
+        log "limits: bootstrap $asset limitsEnabled=true maxPerTx=$SIGNET_GOVERNANCE_MAX_PER_TX (first config applies immediately)"
+        apply_id="$(apply_bridge_config "$asset" "limitsEnabled,maxPerTx" "bootstrap limits" \
+            --limits-enabled=true --max-per-tx="$SIGNET_GOVERNANCE_MAX_PER_TX")"
+        approve_bridge_config "$apply_id" "bootstrap limits"
+        eff="$(query_effective_config "$asset")"
+        cur_max="$(echo "$eff" | jq -r '.config.maxPerTx // 0')"
+        [ "$cur_max" = "$SIGNET_GOVERNANCE_MAX_PER_TX" ] ||
+            fail "limits bootstrap not effective: maxPerTx=$cur_max want=$SIGNET_GOVERNANCE_MAX_PER_TX"
+        pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
+        [ "${pending:-0}" = "0" ] || fail "limits bootstrap was scheduled (pending=$pending); expected immediate"
+        rl "governance bootstrap: $asset limitsEnabled=true maxPerTx=$cur_max (immediate)"
+    fi
+
+    # Loosening (raise the limit): scheduled; the old value stays in force.
+    loose=$((cur_max * 2))
+    apply_id="$(apply_bridge_config "$asset" "maxPerTx" "raise limit (loosening)" --max-per-tx="$loose")"
+    approve_bridge_config "$apply_id" "raise limit (loosening)"
+    eff="$(query_effective_config "$asset")"
+    h="$(main_height)"
+    pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
+    [ "${pending:-0}" -gt "$h" ] ||
+        fail "raised limit was not scheduled: pending=$pending height=$h"
+    [ "$(echo "$eff" | jq -r '.config.maxPerTx // 0')" = "$cur_max" ] ||
+        fail "raised limit took effect before the timelock: maxPerTx=$(echo "$eff" | jq -r '.config.maxPerTx // 0') want old $cur_max"
+    rl "timelock (loosening): maxPerTx $cur_max -> $loose scheduled at height $pending; old value remains effective"
+
+    # Tightening (lower the limit): applies now and cancels the pending loosening.
+    tight=$((cur_max - 1))
+    [ "$tight" -ge 1 ] || tight=1
+    apply_id="$(apply_bridge_config "$asset" "maxPerTx" "lower limit (tightening)" --max-per-tx="$tight")"
+    approve_bridge_config "$apply_id" "lower limit (tightening)"
+    eff="$(query_effective_config "$asset")"
+    [ "$(echo "$eff" | jq -r '.config.maxPerTx // 0')" = "$tight" ] ||
+        fail "tightened limit not effective: maxPerTx=$(echo "$eff" | jq -r '.config.maxPerTx // 0') want=$tight"
+    pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
+    [ "${pending:-0}" = "0" ] ||
+        fail "tightening did not cancel the pending loosening (pending=$pending)"
+    rl "timelock (tightening): maxPerTx $cur_max -> $tight applied immediately and cancelled the pending loosening"
+    GOV_TIGHT_MAX="$tight"
+}
+
+governance_limits_rejection() {
+    local amount=$((GOV_TIGHT_MAX + 1)) amt
+    [ "$amount" -ge 546 ] || amount=546
+    amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
+    expect_send_failure "over-limit BTC withdraw" "bridge withdraw limit exceeded" \
+        main_cli send rgbx withdraw -a "$amt" -f 1 -d "$GOV_BAD_BTC_DEST" -s BTC -k "$USER_MAIN_KEY"
+    rl "limits enforcement: BTC withdraw of $amount sats rejected at CheckTx (maxPerTx=$GOV_TIGHT_MAX)"
+}
+
+governance_global_cleanup_and_cap() {
+    local apply_id eff got
+    # First-time global record: bootstrap so it applies immediately. limitsEnabled=false is the
+    # master veto over per-asset limits, so the bridge is unlimited again without touching the
+    # asset record. The fee-rate cap is shared by the BTC and RGB20 payout channels and the bridge
+    # reads it from this global record.
+    apply_id="$(apply_bridge_config "" "limitsEnabled,withdrawMaxFeeRateSatPerVbyte" \
+        "global master off + fee cap" --limits-enabled=false \
+        --withdraw-max-fee-rate-sat-per-vbyte="$SIGNET_GOVERNANCE_FEE_RATE_CAP")"
+    approve_bridge_config "$apply_id" "global master off + fee cap"
+    eff="$(query_effective_config "")"
+    got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
+    [ "$got" = "false" ] || fail "global limitsEnabled=$got (want false)"
+    got="$(echo "$eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')"
+    [ "$got" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
+        fail "global fee-rate cap=$got want=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+    eff="$(query_effective_config "$SIGNET_GOVERNANCE_ASSET")"
+    got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
+    [ "$got" = "false" ] ||
+        fail "asset limits still enabled after the global master switch (limitsEnabled=$got)"
+    rl "limits cleanup: global limitsEnabled=false vetoes the asset limits; withdrawMaxFeeRateSatPerVbyte=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+}
+
+governance_limit_off_check() {
+    local amount=$((GOV_TIGHT_MAX + 1)) amt
+    [ "$amount" -ge 546 ] || amount=546
+    amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
+    # The same amount that the limit rejected must now pass the limit check and stop at the
+    # (deliberately invalid) destination instead. No balance is spent.
+    expect_send_failure "post-cleanup BTC withdraw reaches the destination check" "invalid withdraw destination" \
+        main_cli send rgbx withdraw -a "$amt" -f 1 -d "$GOV_BAD_BTC_DEST" -s BTC -k "$USER_MAIN_KEY"
+    rl "limits cleanup verified: the same over-limit withdraw is no longer stopped by the limit"
+}
+
+governance_rgb20_fee() {
+    local symbol="$SIGNET_GOVERNANCE_RGB20_SYMBOL" apply_id eff got
+    apply_id="$(apply_bridge_config "$symbol" "rgb20WithdrawFee" "rgb20 withdraw fee" \
+        --rgb20-withdraw-fee "${symbol}=${SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE}")"
+    approve_bridge_config "$apply_id" "rgb20 withdraw fee"
+    eff="$(query_effective_config "$symbol")"
+    got="$(echo "$eff" | jq -r '.withdrawFeeMinUnits // 0')"
+    [ "$got" = "$SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE" ] ||
+        fail "withdrawFeeMinUnits=$got want=$SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE"
+    got="$(echo "$eff" | jq -r --arg s "$symbol" \
+        '[.config.rgb20WithdrawFee[]? | select((.symbol | ascii_upcase) == ($s | ascii_upcase)) | .feeMinUnits] | first // empty')"
+    [ "$got" = "$SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE" ] ||
+        fail "effective rgb20WithdrawFee[$symbol]=$got want=$SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE"
+    got="$(echo "$eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')"
+    [ "$got" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
+        fail "effective fee-rate cap=$got want=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+    rl "fee change: $symbol rgb20WithdrawFee=$SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE (withdrawFeeMinUnits), withdrawMaxFeeRateSatPerVbyte=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+}
+
+governance_pause() {
+    local asset="$SIGNET_GOVERNANCE_ASSET" apply_id eff got pending h
+    apply_id="$(apply_bridge_config "$asset" "pauseDeposit" "pause deposits" --pause-deposit=true)"
+    approve_bridge_config "$apply_id" "pause deposits"
+    eff="$(query_effective_config "$asset")"
+    got="$(echo "$eff" | jq -r '.config.pauseDeposit // false')"
+    [ "$got" = "true" ] || fail "pauseDeposit not effective after approval (got $got)"
+    expect_send_failure "paused deposit" "bridge deposit paused" \
+        main_cli send rgbx deposit -a 1000 -d "$USER_MAIN_ADDR" -s BTC \
+        --blockHeight 1 --txIndex 0 --blockHash 00 --txData 00 -k "$USER_MAIN_KEY"
+    rl "pause: $asset deposits paused (tightening applies immediately); deposit rejected at CheckTx"
+
+    # Unpause is a loosening: it is scheduled, not applied. The paused value stays in force until
+    # the activation height -- the asymmetric timelock, by design.
+    apply_id="$(apply_bridge_config "$asset" "pauseDeposit" "unpause deposits (timelocked)" --pause-deposit=false)"
+    approve_bridge_config "$apply_id" "unpause deposits (timelocked)"
+    eff="$(query_effective_config "$asset")"
+    h="$(main_height)"
+    pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
+    [ "${pending:-0}" -gt "$h" ] || fail "unpause was not scheduled (pending=$pending height=$h)"
+    got="$(echo "$eff" | jq -r '.config.pauseDeposit // false')"
+    [ "$got" = "true" ] ||
+        fail "unpause took effect before the timelock (pauseDeposit=$got); the asymmetric timelock is broken"
+    rl "pause: unpause scheduled at height $pending (bridgeConfigTimelockBlocks); paused value remains in force until then"
+    log "NOTE: the deposit pause stays in force until the timelock height $pending; immediate unpause is not allowed by design"
+}
+
+cmd_phase4() {
+    rl ""
+    rl "## Phase 4 — on-chain bridge governance (main chain: apply/approve, asymmetric timelock, pause/limits, RGB20 fee)"
+    preflight
+    local cid g_eff g_configured g_limits eff
+    cid="$(compose ps -q main | head -1)"
+    [ -n "$cid" ] || fail "phase4: main container is not running (run ./run.sh up)"
+    ensure_main_governance_config "$cid"
+    prepare_accounts
+    require_cross_chain_asset "BTC"
+    require_cross_chain_asset "$SIGNET_GOVERNANCE_RGB20_SYMBOL"
+    ensure_autonomy_exec_funds
+    ensure_autonomy_board
+
+    # apply -> autonomy item -> approve; the effective config must reflect the change.
+    governance_limits_timelock
+    eff="$(query_effective_config "$SIGNET_GOVERNANCE_ASSET")"
+    [ "$(echo "$eff" | jq -r '.configured // false')" = "true" ] ||
+        fail "$SIGNET_GOVERNANCE_ASSET effective config is not configured after approval"
+    rl "apply/approve: $SIGNET_GOVERNANCE_ASSET configured=$(echo "$eff" | jq -r '.configured'), maxPerTx=$(echo "$eff" | jq -r '.config.maxPerTx')"
+
+    # Limit enforcement. On a re-run the global master already vetoes limits (see the cleanup
+    # step), so a fresh tightening would not be enforced; skip with a log instead of failing.
+    g_eff="$(query_effective_config "")"
+    g_configured="$(echo "$g_eff" | jq -r '.configured // false')"
+    g_limits="$(echo "$g_eff" | jq -r '.config.limitsEnabled // false')"
+    if [ "$g_configured" = "true" ] && [ "$g_limits" = "false" ]; then
+        log "limit enforcement: global master already disables limits (previous run); skipping the rejection check"
+    else
+        governance_limits_rejection
+    fi
+
+    # Global master off (limits cleanup) + the shared withdraw fee-rate cap.
+    governance_global_cleanup_and_cap
+    governance_limit_off_check
+
+    # RGB20 fixed withdrawal fee + effective query.
+    governance_rgb20_fee
+
+    # Pause / unpause (unpause is timelocked by design).
+    governance_pause
+
+    rl "**Phase 4 PASS** (governance: apply/approve, asymmetric timelock, limits/pause, RGB20 fee)"
+}
+
 cmd_status() {
     compose ps
     echo "--- runtime ---"
@@ -1313,6 +1831,7 @@ all)
     cmd_phase1
     cmd_phase2
     cmd_phase3
+    cmd_phase4
     ;;
 up) cmd_up ;;
 render) preflight; save_runtime; render_configs ;;
@@ -1322,8 +1841,9 @@ phase1) cmd_phase1 ;;
 phase2) cmd_phase2 ;;
 phase3) cmd_phase3 ;;
 phase3-withdraw) cmd_phase3_withdraw ;;
+phase4) cmd_phase4 ;;
 status) cmd_status ;;
 down) cmd_down ;;
 reset) cmd_reset ;;
-*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|all|status|down|reset)" ;;
+*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset)" ;;
 esac
