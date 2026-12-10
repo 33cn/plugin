@@ -1980,6 +1980,56 @@ impl RgbEngine {
             status: SealStatus::PendingMint,
             secret_seal_hex: None,
         });
+        // Other opened outputs that pay a **bridge-controlled** script are ours too. The common
+        // case is the payer's change (e.g. back to the TSS script): the transition closes the old
+        // seal that carried it, so unless the new outpoint is recorded here its value vanishes from
+        // the ledger and later cycles report "0 minted seals". A real user's change pays their own
+        // wallet script and must not be tracked.
+        //
+        // The predicate matches the deposit inspection: the TSS script, the shared seal script, or
+        // a registered per-user RGB seal. Skip the recipient (just recorded), non-positive amounts,
+        // outpoints already in the ledger, and any output we cannot resolve from its witness tx.
+        let mut additional_seals = Vec::new();
+        for opened in &inspection.opened_seals {
+            if opened.outpoint == recipient_outpoint || opened.amount <= 0 {
+                continue;
+            }
+            if self.ledger.seals.contains_key(&opened.outpoint) {
+                continue;
+            }
+            let Ok((wtxid, vout)) = split_outpoint(&opened.outpoint) else {
+                continue;
+            };
+            let Ok(wtxid) = Txid::from_str(&wtxid) else {
+                continue;
+            };
+            let Some(tx) = self.witness_tx(&wtxid) else {
+                continue;
+            };
+            let Some(output) = tx.output.get(vout as usize) else {
+                continue;
+            };
+            let script = &output.script_pubkey;
+            let bridge_controlled = script == &self.tss_script
+                || script == &self.shared_seal_script
+                || self.is_registered_rgb_seal(script);
+            if !bridge_controlled {
+                continue;
+            }
+            additional_seals.push(SealTxOut {
+                outpoint: opened.outpoint.clone(),
+                asset_id: opened.asset_id.clone(),
+                asset_symbol: rec.asset_symbol.clone(),
+                amount: opened.amount,
+                btc_value: output.value.to_sat() as i64,
+                maturity_height: 0,
+                status: SealStatus::PendingMint,
+                secret_seal_hex: None,
+            });
+        }
+        for seal in additional_seals {
+            self.ledger.upsert_seal(seal);
+        }
         for closed in &inspection.closed_seals {
             if let Some(s) = self.ledger.seals.get_mut(closed) {
                 s.status = SealStatus::Consumed;

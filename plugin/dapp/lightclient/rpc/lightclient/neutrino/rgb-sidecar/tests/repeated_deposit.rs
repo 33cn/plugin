@@ -22,6 +22,7 @@ use bitcoin::{OutPoint, ScriptBuf, Txid};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
 use rgb_sidecar::engine::{ConsignmentRejected, NotForReceive, RgbEngine};
 use rgb_sidecar::invoice::consignment_from_bytes;
+use rgb_sidecar::SealStatus;
 use rgbstd::containers::ConsignmentExt;
 
 const TSS_SECRET: [u8; 32] = [0x11; 32];
@@ -47,6 +48,11 @@ fn harness(name: &str) -> Result<Harness> {
     let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
     let (genesis_funding, genesis) = funding_tx(&tss_script, GENESIS_BTC, 1);
     chain.lock().unwrap().add_tx(genesis_funding);
+    // A pure-BTC TSS UTXO for carrier fees. The RGB seals (including each deposit's change) are
+    // recorded in the ledger and therefore excluded from fee-input selection; without a separate
+    // funding UTXO a follow-up deposit funded only by a small recipient seal could not pay fees.
+    let (fee_funding, _fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    chain.lock().unwrap().add_tx(fee_funding);
 
     let mut engine = open_engine(&data_dir(name), &rpc, &tss_pubkey)?;
     engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
@@ -88,6 +94,29 @@ impl Harness {
         assert_eq!(rec.settled_amount, amount, "settled amount");
         assert_eq!(rec.txid, pay.txid.to_string(), "settled anchor txid");
         assert_eq!(rec.vout, pay.recipient_vout, "settled vout");
+
+        // The payer's change output pays the TSS script, so it is a bridge-controlled seal and must
+        // be recorded: the transition closed the input seal that carried this value. Missing it is
+        // how a bridge-funded payment loses the supply and later cycles see "0 minted seals".
+        let change_vout = pay
+            .change_vout
+            .expect("a deposit from a larger input leaves change");
+        let change = OutPoint {
+            txid: pay.txid,
+            vout: change_vout,
+        };
+        let change_seal = self
+            .engine
+            .list_seals(SYMBOL)
+            .into_iter()
+            .find(|s| s.outpoint == change.to_string())
+            .expect("the payer's TSS change outpoint must be recorded as a seal");
+        assert_eq!(change_seal.amount, pay.change_amount, "change seal amount");
+        assert_eq!(
+            change_seal.status,
+            SealStatus::PendingMint,
+            "change seal starts as pending-mint"
+        );
         Ok((recipient, pay.txid))
     }
 }
@@ -241,6 +270,49 @@ fn consignment_for_another_receive_is_a_typed_skip_not_a_rejection() -> Result<(
     assert!(
         err.downcast_ref::<ConsignmentRejected>().is_some(),
         "expected ConsignmentRejected, got: {err}"
+    );
+    Ok(())
+}
+
+/// Only bridge-controlled scripts are tracked. A payer's change back to their own wallet script (the
+/// normal consumer shape) is not a bridge seal and must stay out of the ledger.
+#[test]
+fn payer_change_to_a_user_script_is_not_tracked() -> Result<()> {
+    let mut h = harness("user-change")?;
+    // A script the bridge does not know: neither the TSS script nor a registered RGB seal.
+    let (_user_addr, user_script) = p2wpkh(&[0x22; 32]);
+
+    let created = h.engine.create_receive(SYMBOL, 1_000_000, None, None)?;
+    let pay = h.engine.build_transfer(
+        SYMBOL,
+        &[h.genesis],
+        &created.invoice,
+        &user_script,
+        FEE_RATE,
+        RECIPIENT_BTC,
+    )?;
+    h.chain.lock().unwrap().add_tx(pay.psbt.unsigned_tx.clone());
+
+    let recipient = OutPoint {
+        txid: pay.txid,
+        vout: pay.recipient_vout,
+    };
+    let change = OutPoint {
+        txid: pay.txid,
+        vout: pay.change_vout.expect("deposit leaves change"),
+    };
+    h.engine
+        .provide_consignment(&pay.consignment, Some(&created.receive_id))?;
+
+    let seals = h.engine.list_seals(SYMBOL);
+    assert!(
+        seals.iter().any(|s| s.outpoint == recipient.to_string()),
+        "the recipient seal must still be recorded"
+    );
+    assert!(
+        seals.iter().all(|s| s.outpoint != change.to_string()),
+        "a user-owned change output must not be tracked as a bridge seal: {:?}",
+        seals.iter().map(|s| s.outpoint.clone()).collect::<Vec<_>>()
     );
     Ok(())
 }

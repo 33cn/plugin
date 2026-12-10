@@ -210,9 +210,11 @@ fn n_seals_become_one_and_the_amount_is_conserved() -> Result<()> {
 
 #[test]
 fn below_the_threshold_is_a_no_op() -> Result<()> {
+    // Three deposits yield three recipient seals plus the last change seal (now ledger-tracked),
+    // i.e. four minted seals. Ask for one more than that.
     let (mut h, _seals) = three_seals("consolidate-threshold")?;
-    let built = h.engine.build_consolidation(SYMBOL, 4, 8, 0, 2, &[])?;
-    assert!(built.is_none(), "four seals required, only three exist");
+    let built = h.engine.build_consolidation(SYMBOL, 5, 8, 0, 2, &[])?;
+    assert!(built.is_none(), "five seals required, only four exist");
     Ok(())
 }
 
