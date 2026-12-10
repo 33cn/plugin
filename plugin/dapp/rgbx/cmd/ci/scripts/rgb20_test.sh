@@ -936,9 +936,10 @@ function scenario_rgb20_withdraw_fee_mismatch() {
     log_step "scenario: a withdrawal whose invoice does not deduct the fee must be refused (E-fee negative case)"
 
     # The fee is the on-chain governance value (rgb20WithdrawFee), not a bridge-local knob.
-    # This harness does not run the autonomy proposal/vote flow yet, so unless the fee was
-    # seeded by other means the chain value is 0 and the bridge deliberately skips the exact
-    # payout check. Skip instead of failing on an unseeded precondition.
+    # governance_test.sh (run after run_rgb20_all) approves it, so on a fresh chain the value
+    # is still 0 while this scenario runs; the bridge then deliberately skips the exact payout
+    # check. On an in-place rerun the previous run already put the fee on chain, and this
+    # scenario exercises the guard. Skip instead of failing when it is not seeded yet.
     local onchain_fee
     onchain_fee=$(rgbx_query "GetBridgeConfig" "{\"data\":\"${RGB20_SYMBOL}\"}" |
         jq -r '[.result.rgb20WithdrawFee[]? | select((.symbol | ascii_upcase) == "'"${RGB20_SYMBOL}"'") | .feeMinUnits] | first // 0' 2>/dev/null)

@@ -161,8 +161,10 @@ RGB20_WITHDRAW_AMOUNT="${RGB20_WITHDRAW_AMOUNT:-500000}"  # 0.5 USDT
 # 见 CONFIG.md §4.4.5）。本地配置会让每个签名节点各有一份，漏配/配错就给出不同结论。
 #
 # 这个变量表示本 harness **期望**链上生效的值，rgb20_test.sh 用它构造"发票扣手续费"的金额。
-# 当前 harness 没有配置 autonomy 治理流程，该值不会自动上链；跑依赖手续费的场景前，需要先由治理
-# 提案把它设到链上（否则链上值为 0 = 不收取、也不做金额精确比对）。
+# 治理流程由 scripts/governance_test.sh 跑通（apply -> autonomy 董事会表决 -> approve），把该值
+# （连同限额与 BTC 费率上限）写到主链；见 testcase.sh 的接入位置。
+# 注意它是在当轮 RGB20 场景**之后**才落地：首次运行（干净链）跑 RGB20 提现时链上仍是 0
+# （不收取、也不做金额精确比对），rerun 时链上已是该值并会精确校验。两条路径都要能过。
 #
 # CI 用非零值（0 会让本场景失去判别力：0 = 不校验，退回"只判上界"的旧行为），但要远小于各场景的
 # 提现额（最小的一笔是 RGB20_TRUNCATION_WITHDRAW_AMOUNT），否则手续费会把应发金额算成 0 而被拒。
@@ -244,6 +246,71 @@ function config_main() {
     perl -i -pe 's/^grpcBindAddr=.*/grpcBindAddr="0.0.0.0:8802"/' "${main_cfg}"
     perl -i -pe 's/^whitelist=.*/whitelist=["*"]/' "${main_cfg}"
     perl -i -pe 's/^isLevelFee=.*/isLevelFee=false/' "${main_cfg}"
+
+    # ===== 桥配置治理（autonomy）=====
+    # bridge-config-approve 会向 [exec.sub.manage] autonomyExec 指定的执行器查询
+    # IsAutonomyApprovedItem，只有 (itemId, applyId) 已由董事会表决通过才让配置生效。
+    # chain33.test.toml（build.sh 从 chain33 模块拷来）缺这个键，也缺 [mver.autonomy]
+    # 参数段（ticketPrice=0 会让投票权重换算除零），这里按 CI 需要补齐。
+    # 只改 build/ 下渲染出来的 chain33.test.toml，**不动仓库根模板**。
+    #
+    # 为什么治理在主链：rgbx 执行器与全部 deposit/withdraw/confirm 都在主链执行；平行链上
+    # [fork.sub.rgbx] Enable=-1（执行器关闭），桥（para1 的 lightclient）也是从 mainChainGrpc
+    # 读 GetBridgeConfig。治理记录放平行链既不生效也没人读。
+    #
+    # 注意**不要**给主链配置加任何 [fork.sub.*] 表：chain33 把它的存在当成 allow-list，
+    # 会把 types.AllowUserExec 重置成仅这些 dapp，rgbx/autonomy 都会被拒。stock
+    # chain33.test.toml 没有 fork 表，[mver.autonomy] 不触发这个重置。
+    if ! grep -q '^autonomyExec=' "${main_cfg}" 2>/dev/null; then
+        # 注意用 [ \t]* 而不是 \s*：\s 会连行尾换行一起吃掉，替换结果会和下一行粘在一起。
+        perl -i -pe 's/^\[exec\.sub\.manage\][ \t]*$/[exec.sub.manage]\nautonomyExec="autonomy"/' "${main_cfg}"
+    fi
+    grep -q '^autonomyExec="autonomy"' "${main_cfg}" ||
+        fail "chain33.test.toml: could not set [exec.sub.manage] autonomyExec=autonomy"
+    if ! grep -q '^\[mver\.autonomy\]' "${main_cfg}" 2>/dev/null; then
+        cat >>"${main_cfg}" <<'EOF'
+
+# CI 专用：bridge-config 治理的提案/表决参数（只进 build/ 下的渲染配置，不是主网模板）。
+# 主链是 solo，创世没有票；governance_test.sh 给提案地址开一张票（ticketPrice=10000 coin
+# 对应 1 票），并把 total 地址充成 2 票。公开表决比例取 1%，一张票即可通过；item 提案由
+# 董事会表决，boardApproveRatio=50，唯一成员一票即通过。
+# proposalAmount / largeProjectAmount 单位是 coin；ticketPrice 参与表决权重换算；高度类参数
+# 直接是块高。startEndBlockPeriod=1、propEndBlockPeriod 取大值，让脚本能在几块内完成
+# "提案 -> 投票"而不必等满默认的 720 块窗口。
+[mver.autonomy]
+minBoards=1
+maxBoards=100
+publicPeriod=10
+ticketPrice=10000
+largeProjectAmount=1
+proposalAmount=1
+boardApproveRatio=50
+pubAttendRatio=1
+pubApproveRatio=1
+pubOpposeRatio=1
+startEndBlockPeriod=1
+propEndBlockPeriod=1000000
+minPublicPeriod=1
+maxPublicPeriod=1000000
+minProposalAmount=1
+maxProposalAmount=1000
+minLargeProjectAmount=1
+maxLargeProjectAmount=100000000
+minBoardApproveRatio=50
+maxBoardApproveRatio=66
+minPubAttendRatio=1
+maxPubAttendRatio=80
+minPubApproveRatio=1
+maxPubApproveRatio=80
+minPubOpposeRatio=1
+maxPubOpposeRatio=50
+itemWaitBlockNumber=1
+maxBoardPeriodAmount=100000000000
+boardPeriod=10000
+EOF
+    fi
+    grep -q '^\[mver\.autonomy\]' "${main_cfg}" ||
+        fail "chain33.test.toml: [mver.autonomy] block missing after render"
 
     # 合约身份（#58）：这里**故意没有** rgb20 contracts 块 —— main 只跑 lightclient **执行器**
     # （上面的 [exec.sub.lightclient]）与 rgbx 执行器，不跑 [rpc.sub.light] 光客户端/桥

@@ -3,13 +3,15 @@
 #
 # 分工：
 #   - 环境初始化（chain33 主链 + 4 para TSS + btcd + DKG）由 docker-compose.sh do_up_only / run_tests 完成；
-#   - 本入口负责：RGB20 全部（env/充值/提现/sidecar smoke）+ P2WSH 充值（C1/C2）+ 屏蔽旧 BTC 功能用例。
+#   - 本入口负责：RGB20 全部（env/充值/提现/sidecar smoke）+ 桥配置治理（apply -> autonomy ->
+#     approve，scripts/governance_test.sh）+ P2WSH 充值（C1/C2）+ 屏蔽旧 BTC 功能用例。
 #
 # 说明：脚本通过 source 引入（同一进程），可复用 docker-compose.sh 定义的辅助
 # （MAIN_CLI/PARA1_CLI/compose_cmd/assert_*/log_step/wait_* 等）。
 
 source "${ROOT_DIR}/scripts/btc_test.sh"
 source "${ROOT_DIR}/scripts/rgb20_test.sh"
+source "${ROOT_DIR}/scripts/governance_test.sh"
 source "${ROOT_DIR}/scripts/backup_test.sh"
 
 function testcase_entry() {
@@ -20,6 +22,12 @@ function testcase_entry() {
 
     # ---- RGB20 全部：env + 充值 + 提现 + sidecar smoke ----
     run_rgb20_all
+
+    # ---- 桥配置治理（bridge config autonomy）：apply -> 董事会提案/表决 -> approve -> 生效配置 ----
+    # 放在 RGB20 之后：此时 RGB20_USDT 已在主链登记（手续费/限额提案要求资产已登记）。
+    # 放在备份演练之前：暂停场景只落在 BTC 的 pauseWithdraw 记录上，后续 RGB20 场景不受影响；
+    # 解暂停属放松方向要等 14400 块，脚本断言它被调度而不等待生效（见脚本头注释）。
+    run_governance_all
 
     # ---- E6(b)：BTC 头查询的共识权威校验必须"武装 + 在活跃路径上服务" ----
     # 放在 RGB20 之后：本场景直接查主链头链（lightcli btc last/header），要求头链已提交。
