@@ -1,2 +1,4 @@
 config.json
 /demo
+assets/rgb-invoice-parser.wasm
+assets/rgb-invoice-parser.glue.js

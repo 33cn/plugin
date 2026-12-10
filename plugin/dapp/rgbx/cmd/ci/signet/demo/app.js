@@ -743,7 +743,8 @@ async function verifyWithdrawInvoice() {
 async function submitRGBWithdraw() {
   const u = currentUser();
   const amount = Number($('rgb-withdraw-amount').value);
-  const feeRate = Number($('rgb-withdraw-feerate').value) || 1;
+  // RGB20 提现不接受用户费率：链上只接受 0，矿工费率由桥选择。
+  const feeRate = 0;
   const invoice = $('rgb-withdraw-invoice').value.trim();
   if (!u || !state.withdraw.verified || !(amount > 0) || !invoice) {
     setResult('rgb-withdraw-status', 'verify the invoice and enter an amount first', 'bad');

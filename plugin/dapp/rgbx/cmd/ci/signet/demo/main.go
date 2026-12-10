@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-//go:embed index.html styles.css app.js assets/qrcode.min.js
+//go:embed index.html styles.css app.js assets
 var webFS embed.FS
 
 func main() {

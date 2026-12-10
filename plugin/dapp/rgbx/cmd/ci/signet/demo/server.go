@@ -310,7 +310,10 @@ func (a *app) handleWithdraw(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("destination is required"))
 		return
 	}
-	if in.FeeRate <= 0 {
+	if strings.EqualFold(asset.Kind, "RGB20") {
+		// RGB20 提现不接受用户费率：链上只接受 0，矿工费率由桥选择。
+		in.FeeRate = 0
+	} else if in.FeeRate <= 0 {
 		in.FeeRate = 1
 	}
 	payload := &rtypes.WithdrawAsset{

@@ -1,0 +1,1 @@
+rgb:AQEBAQEB-AQEBAQE-BAQEBAQ-EBAQEBA-QEBAQEB-AQEBAQE/AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI/fk/bcrt:wvout:BAkJCQkJ-CQkJCQk-JCQkJCQ-kJCQkJC-QkJCQkJ-CQkJCQk-JP6ur7Q?assignment_name=assetOwner&endpoints=rpcs://gw.example.com/0.2/json-rpc

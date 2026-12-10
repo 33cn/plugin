@@ -118,7 +118,7 @@
       <h3>Withdraw</h3>
       <div class="row">
         <label>Amount (min units) <input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
-        <label>Fee rate (sat/vB) <input id="rgb-withdraw-feerate" type="number" min="1" value="1"></label>
+        <span class="hint">Miner fee rate: selected by the bridge (RGB20 withdrawals do not take a user fee rate).</span>
       </div>
       <div class="result" id="rgb-fee-info">reading withdrawal fee…</div>
       <label>Recipient invoice (payout amount must equal amount − fee)
@@ -359,5 +359,6 @@
 
 <script src="/assets/qrcode.min.js"></script>
 <script src="/app.js"></script>
+<script src="/assets/rgb-invoice-parser.loader.js"></script>
 </body>
 </html>
