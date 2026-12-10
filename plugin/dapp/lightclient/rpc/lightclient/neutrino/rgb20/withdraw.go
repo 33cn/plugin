@@ -722,11 +722,13 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	baseSize := int64(p.UnsignedTx.SerializeSize())
 	inputs := int64(len(p.UnsignedTx.TxIn))
 	// 两个估算口径不同，不能混用：
-	//   - 侧车按「基础体积 + 每输入 68 字节」的字节模型算费（见 rgb20WithdrawFeeReserveTarget），
-	//     所以费率下限用它做基准。用更大的上界口径会误拒侧车按 1 sat/vB 构建的合法交易；
-	//   - 上界沿用既有口径（SerializeSize + 108/输入，比侧车的计费基准更大），只对费率上限
-	//     做保守约束，不误拒侧车会产生的合法矿工费。
-	feeLowerBound := baseSize + inputs*68
+	//   - 侧车按固定字节模型 `10 + 41*n + 31*3 + 68*n` 计费（见 rgb-sidecar engine.rs
+	//     build_transfer_to_script），费率下限必须用**同一个模型**：侧车按桥选费率收的费恰好
+	//     等于 `模型 × 费率`，改用实际序列化体积会因输出字节数差异（如 OP_RETURN 承诺长度）
+	//     在 1 sat/vB 时把侧车自己的合法交易误判为低于下限；
+	//   - 上界沿用实际序列化体积 + 108/输入的更大口径，只对费率上限做保守约束，不误拒侧车
+	//     会产生的合法矿工费。
+	feeLowerBound := 10 + 41*inputs + 31*3 + 68*inputs
 	feeUpperBasis := baseSize + inputs*108
 	expectedFee := feeUpperBasis * req.FeeRate
 	if req.FeeRate > 0 {

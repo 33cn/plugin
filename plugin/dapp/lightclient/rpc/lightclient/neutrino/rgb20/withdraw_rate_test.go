@@ -1,10 +1,13 @@
 package rgb20
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
+	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -97,4 +100,60 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 	err = validate(t, 4454, 20, 5)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "effective fee rate above governance cap")
+}
+
+// Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel 回归：1 sat/vB 下限必须用侧车
+// 构费时的同一个字节模型（10 + 41n + 31*3 + 68n），不能用实际序列化体积。
+//
+// 提现拼了 2 个输入时（seal 输入 + 桥预留的费输入），侧车按 1 sat/vB 收的费 = 模型值 321；
+// 旧下限 `SerializeSize + 68n` 比它更大（OP_RETURN 承诺等输出字节不计入侧车模型），会把侧车
+// 自己按合法费率构建的交易判成"低于 1 sat/vB"，提现永久重试。
+func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
+	tss := (&fakeBridge{}).TSSPkScript()
+	sealOp, err := wire.NewOutPointFromString(coverageSealOutpoint)
+	require.NoError(t, err)
+	feeOp, err := wire.NewOutPointFromString(strings.Repeat("22", 32) + ":0")
+	require.NoError(t, err)
+
+	// 侧车模型：10 + 41*2 + 31*3 + 68*2 = 321 sat @ 1 sat/vB。
+	const sidecarModelFee = int64(321)
+	build := func(fee int64) []byte {
+		tx := wire.NewMsgTx(wire.TxVersion)
+		tx.AddTxIn(wire.NewTxIn(sealOp, nil, nil))
+		tx.AddTxIn(wire.NewTxIn(feeOp, nil, nil))
+		opReturn := append([]byte{txscript.OP_RETURN, 0x1e}, make([]byte, 30)...)
+		tx.AddTxOut(wire.NewTxOut(0, opReturn))
+		tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))
+		tx.AddTxOut(wire.NewTxOut(2*5000-546-fee, tss))
+		p, err := psbt.NewFromUnsignedTx(tx)
+		require.NoError(t, err)
+		for i := range p.Inputs {
+			p.Inputs[i].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: tss}
+		}
+		var buf bytes.Buffer
+		require.NoError(t, p.Serialize(&buf))
+		return buf.Bytes()
+	}
+	validate := func(fee int64) error {
+		psbtBytes := build(fee)
+		mock := NewMockSidecar()
+		mock.ValidateResp = []*pb.ConsignmentValidation{
+			anchoredConsignment(t, psbtBytes, 200000, []string{coverageSealOutpoint},
+				anchoredSeal{vout: 1, amount: 1000},
+				anchoredSeal{vout: 2, amount: 200000}),
+		}
+		adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+		defer cleanup()
+		return adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
+			Psbt:            psbtBytes,
+			Consignment:     []byte("consignment"),
+			ExpectedAmount:  1000,
+			MinSyncedHeight: 100,
+			FeeRate:         1,
+			MaxFeeRate:      50,
+		})
+	}
+
+	require.NoError(t, validate(sidecarModelFee), "sidecar's own 1 sat/vB fee must not be rejected")
+	require.ErrorContains(t, validate(sidecarModelFee-1), "effective fee rate below 1 sat/vB")
 }
