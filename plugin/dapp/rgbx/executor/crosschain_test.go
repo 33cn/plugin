@@ -81,6 +81,49 @@ func applyLocalKV(t *testing.T, localDB kvSetOnly, kvs []*types.KeyValue) {
 	}
 }
 
+// TestExecWithdraw_Rgb20RejectsUserFeeRate 防「出块者绕过 mempool」：直接走 Exec_Withdraw
+// （不经过 CheckTx）时，RGB20 提现的非零 feeRate 同样必须在执行期拒绝。否则这笔提现会被打包，
+// 而签名节点按「链上 feeRate 必须为 0」拒签，锁定金额就没有放款路径。
+func TestExecWithdraw_Rgb20RejectsUserFeeRate(t *testing.T) {
+	r := newRgbx()
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(testCfg)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	userAddr, userPriv := util.Genaddress()
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, nil)
+	acc, err := r.(*rgbx).newAccount(ensureCrossChainSymbol(rtypes.RGB20USDTSymbol))
+	require.NoError(t, err)
+	_, err = acc.Mint(userAddr, 1000)
+	require.NoError(t, err)
+
+	execWithdraw := func(feeRate int64) (*types.Receipt, error) {
+		withdraw := &rtypes.WithdrawAsset{
+			Amount:          10,
+			FeeRate:         feeRate,
+			DestinationAddr: "rgb:invoice",
+			AssetSymbol:     rtypes.RGB20USDTSymbol,
+		}
+		tx, err := r.GetExecutorType().CreateTransaction(rtypes.NameWithdrawAssetAction, withdraw)
+		require.NoError(t, err)
+		tx.Sign(types.SECP256K1, userPriv)
+		// 直接调用 Exec，不经过 CheckTx。
+		return r.Exec(tx, 0)
+	}
+
+	_, err = execWithdraw(10)
+	require.ErrorIs(t, err, ErrRgb20WithdrawFeeRateNotAllowed)
+
+	// 0 费率的同形态提现正常执行，证明上面的拒绝只来自费率规则。
+	receipt, err := execWithdraw(0)
+	require.NoError(t, err)
+	applyStateKV(t, state, receipt.KV)
+}
+
 func TestCrossChainDepositWithdrawConfirmExec(t *testing.T) {
 	r := newRgbx()
 	dir, state, local := util.CreateTestDB()

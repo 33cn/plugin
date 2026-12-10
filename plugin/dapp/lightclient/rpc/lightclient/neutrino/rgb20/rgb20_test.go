@@ -113,6 +113,10 @@ type fakeBridge struct {
 	reserveCalls int
 	// releaseCalls 每次释放的候选集合（含空集合调用）。
 	releaseCalls [][]*FeeInputCandidate
+	// withdrawFeeRate/withdrawMaxFeeRate 桥选提现费率与治理上限（sat/vB）。
+	// 未设置时费率默认 1，上限 0 表示跳过上限检查。
+	withdrawFeeRate    int64
+	withdrawMaxFeeRate int64
 }
 
 // registerDepositScript 登记一个用户充值脚本（模拟桥发放地址时写 watch 集）。
@@ -406,6 +410,23 @@ func (f *fakeBridge) WithdrawState(_ []byte) []byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.withdrawState
+}
+
+// Rgb20WithdrawFeeRate 桥选提现费率（默认 1；测试可显式设置）。
+func (f *fakeBridge) Rgb20WithdrawFeeRate() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.withdrawFeeRate > 0 {
+		return f.withdrawFeeRate
+	}
+	return 1
+}
+
+// Rgb20WithdrawMaxFeeRate 治理上限（默认 0 = 跳过上限检查；测试可显式设置）。
+func (f *fakeBridge) Rgb20WithdrawMaxFeeRate() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.withdrawMaxFeeRate
 }
 
 // ReserveWithdrawFeeInputs 记录预留调用；reserveFeeFn 可注入候选或错误。

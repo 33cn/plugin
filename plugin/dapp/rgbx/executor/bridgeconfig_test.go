@@ -75,7 +75,7 @@ func newWithdrawConfigFixture(t *testing.T, cfg *types.Chain33Config) (*rgbx, db
 func rgb20Withdraw(amount int64) *rtypes.WithdrawAsset {
 	return &rtypes.WithdrawAsset{
 		Amount:          amount,
-		FeeRate:         10,
+		FeeRate:         0, // RGB20 提现不接受用户费率，矿工费率由桥选择
 		DestinationAddr: "rgb:utxob-test-invoice",
 		AssetSymbol:     "usdt",
 	}
@@ -830,7 +830,7 @@ func TestBridgeConfig_CheckWithdrawAlternateSpellingSharesCounter(t *testing.T) 
 	withdraw := func(symbol string, amount int64) *rtypes.WithdrawAsset {
 		return &rtypes.WithdrawAsset{
 			Amount:          amount,
-			FeeRate:         10,
+			FeeRate:         0, // RGB20 提现不接受用户费率
 			DestinationAddr: "rgb:utxob-test-invoice",
 			AssetSymbol:     symbol,
 		}

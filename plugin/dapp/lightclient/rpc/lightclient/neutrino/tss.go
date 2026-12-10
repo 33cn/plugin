@@ -2103,8 +2103,13 @@ func parseRgb20WithdrawNotify(notify *ltypes.TssSignNotify) (*rgb20.WithdrawSign
 // 任一环节失败都返回错误 ⇒ 拒签。
 func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayload, psbtBytes, consignment []byte,
 	pendingTx *rtypes.PendingTx) ([]string, error) {
+	// 签名节点用自己的链上治理视图取费率上限；不采信协调者的任何声称值。
+	maxFeeRate := int64(0)
+	if t.client != nil {
+		maxFeeRate = int64(t.client.withdrawMaxFeeRateSatPerVbyte())
+	}
 	// 信任边界：payload 只是协调者的声称值，必须与链上 pending（真值）逐项一致才继续。
-	if err := checkWithdrawClaims(payload, pendingTx); err != nil {
+	if err := checkWithdrawClaims(payload, pendingTx, maxFeeRate); err != nil {
 		return nil, err
 	}
 	// 提现手续费的应发金额：与协调者同一口径，但用**本节点自己**的配置算
@@ -2132,7 +2137,10 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 		ExpectedAmount:  pendingTx.GetAmount(),
 		ExpectedPayout:  expectedPayout,
 		MinSyncedHeight: uint64(pendingTx.GetTxBlockHeight()),
-		FeeRate:         pendingTx.GetFeeRate(),
+		// 费率来自协调者声称值（payload），但已在 checkWithdrawClaims 里核对落在 [1, 治理上限]；
+		// 链上 pending 的 feeRate 恒为 0（RGB20 不接受用户费率），不能再用它做核对。
+		FeeRate:    payload.FeeRate,
+		MaxFeeRate: maxFeeRate,
 		// sticky seal 核对（E9-B）：一笔 chain33 burn 只能绑定一组 RGB seal。核对失败
 		// （含"算不出绑定的 seal"）会作为本次校验的错误上抛 ⇒ 拒签 + 回执。
 		CheckSpentSeals: func(seals []string) error {
@@ -2148,12 +2156,22 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 
 // checkWithdrawClaims 核对协调者声称的提现上下文与链上 pending（真值）是否一致。
 // 任何一项不一致都拒签：签名节点签的是"链上这笔提现"，而它只能通过自己的链上视图确认这一点。
-func checkWithdrawClaims(payload *rgb20.WithdrawSignPayload, pendingTx *rtypes.PendingTx) error {
+// 费率一项是例外：链上 pending 只记录"未设置用户费率"（必须为 0），实际使用的是桥选费率，
+// 只需落在 [1, maxFeeRate]（maxFeeRate 由调用方从本节点链上治理配置读取）。
+func checkWithdrawClaims(payload *rgb20.WithdrawSignPayload, pendingTx *rtypes.PendingTx,
+	maxFeeRate int64) error {
+
 	if payload.Amount != pendingTx.GetAmount() {
 		return fmt.Errorf("withdraw amount mismatch: claim=%d chain=%d", payload.Amount, pendingTx.GetAmount())
 	}
-	if payload.FeeRate != pendingTx.GetFeeRate() {
-		return fmt.Errorf("withdraw fee rate mismatch: claim=%d chain=%d", payload.FeeRate, pendingTx.GetFeeRate())
+	// RGB20 提现不接受用户费率：链上 pending 的 feeRate 必须为 0，协调者声称的是桥选值，
+	// 只需落在 [1, 治理上限]。不要求与签名节点自己的估算相等（estimatesmartfee 是本地读数，
+	// 各节点可能不同），只要求它落在双方共用的治理区间内。
+	if pendingTx.GetFeeRate() != 0 {
+		return fmt.Errorf("rgb20 withdraw carries a non-zero chain fee rate: chain=%d", pendingTx.GetFeeRate())
+	}
+	if payload.FeeRate < 1 || (maxFeeRate > 0 && payload.FeeRate > maxFeeRate) {
+		return fmt.Errorf("withdraw fee rate out of range: claim=%d cap=%d", payload.FeeRate, maxFeeRate)
 	}
 	if payload.TxBlockHeight != pendingTx.GetTxBlockHeight() {
 		return fmt.Errorf("withdraw block height mismatch: claim=%d chain=%d",

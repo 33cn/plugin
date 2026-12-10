@@ -700,7 +700,7 @@ function rgb20_withdraw_once() {
     #    核对过的合约精度回填在那，见 resolveWithdrawDecimals）。这里 amt 按 1e8 口径反算，正说明
     #    链上那份精度就是 8（若链上回填错，这里会因金额超精度而失败，而不是静默换一个金额）。
     amt=$(awk "BEGIN{printf \"%.8f\", ${amount}/100000000}")
-    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amt}" -f 20 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
+    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amt}" -f 0 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
     assert_length "${withdraw_hash}" 66 "rgb20 withdraw tx hash (${label})"
     # 供调用方在 PASS 行里引用（本函数只打日志、不返回 txid）。
     # shellcheck disable=SC2034  # read by backup_test.sh (single-node restore PASS line)
@@ -880,7 +880,7 @@ function scenario_rgb20_truncation_withdraw() {
     # 2. chain33 发起提现（-a 口径 = min units / 1e8；旧实现下 ${RGB20_TRUNCATION_WITHDRAW_AMOUNT} 会少 1）
     #    没有 -p：精度从链上读（见 resolveWithdrawDecimals）。
     amt=$(awk "BEGIN{printf \"%.8f\", ${RGB20_TRUNCATION_WITHDRAW_AMOUNT}/100000000}")
-    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amt}" -f 20 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
+    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amt}" -f 0 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
     assert_length "${withdraw_hash}" 66 "rgb20 truncation withdraw tx hash"
 
     # 3. 断言 burn 额（链上 pending）== invoice 额 + 手续费。invoice 是 burn 扣掉手续费后的应发额，
@@ -974,7 +974,7 @@ function scenario_rgb20_withdraw_fee_mismatch() {
     # 读不到账本就无从比对"没新增 seal"（两边都空会让下面那条断言变成空转），故先判非空。
     assert_non_empty "${seals_before}" "rgb20 ledger has no seals before the fee-mismatch case (cannot tell 'no new seal' apart from 'cannot read the ledger')"
     started_at=$(date +%s)
-    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 20 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
+    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 0 -d "${user_invoice}" -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
     assert_length "${withdraw_hash}" 66 "rgb20 fee-mismatch withdraw tx hash"
     want_hash=$(echo "${withdraw_hash}" | tr 'A-Z' 'a-z')
 
@@ -1128,7 +1128,7 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     # 4. Submit the withdraw paying the A1 invoice.
     local started_at withdraw_hash burn_hash burn_amount
     started_at=$(date +%s)
-    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 20 -d "${user_invoice}" \
+    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 0 -d "${user_invoice}" \
         -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
     assert_length "${withdraw_hash}" 66 "rgb20 unlock withdraw tx hash"
     # The CLI prints "0x"-prefixed hashes; the node logs (hex.EncodeToString) and the query payload
@@ -1791,7 +1791,7 @@ function scenario_rgbx_manual_abandon_withdraw() {
 
     # ---- 2. 链上提现（金额进入锁定地址）----
     local withdraw_hash burn_hash burn_amount
-    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 20 -d "${user_invoice}" \
+    withdraw_hash=$(${MAIN_CLI} send rgbx withdraw -a "${amount_decimal}" -f 0 -d "${user_invoice}" \
         -s "${RGB20_SYMBOL}" -k "${GENESIS_KEY}")
     assert_length "${withdraw_hash}" 66 "abandon case: withdraw tx hash"
     burn_hash=$(normalize_tx_hash "${withdraw_hash}")

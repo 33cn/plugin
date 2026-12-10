@@ -706,10 +706,11 @@ func (n *neutrinoClient) isRgb20Asset(symbol string) bool {
 // processRgb20Withdraw 将 RGB20 提现 pending 交易路由到 rgb20 适配器（Phase 4 接线）。
 // 提现全程由 Adapter.Withdraw 内部 mutex 串行；失败返回 error 由调用方加入重试列表。
 func (n *neutrinoClient) processRgb20Withdraw(pending *rtypes.PendingTx) error {
+	// 费率不在 pending 里（RGB20 提现的链上 feeRate 恒为 0）：由适配器通过
+	// Chain33Bridge.Rgb20WithdrawFeeRate 在构建时向桥取一个费率并贯穿签名轮次。
 	req := &rgb20.WithdrawRequest{
 		Chain33TxHash:    pending.GetTxHash(),
 		Amount:           pending.GetAmount(),
-		FeeRate:          pending.GetFeeRate(),
 		RecipientInvoice: pending.GetTargetAddress(),
 		AssetSymbol:      pending.GetAssetSymbol(),
 		TxBlockHeight:    pending.GetTxBlockHeight(),

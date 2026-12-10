@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"math"
 
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
@@ -32,6 +33,48 @@ func (n *neutrinoClient) TSSPkScript() []byte {
 		return nil
 	}
 	return n.tss.pkScript
+}
+
+// Rgb20WithdrawFeeRate 见 rgb20.Chain33Bridge：RGB20 提现的桥选矿工费率（sat/vB）。
+//
+// 与扫集共用同一份动态估算（estimatesmartfee，6 个确认目标）：估算失败 / 节点无估算
+// （regtest 常态）/ 结果为 0 时回退到下限 1 sat/vB；估算值向上取整后夹到
+// [1, withdrawMaxFeeRateSatPerVbyte]（链上治理值，未设置时用内置默认上限）。
+//
+// 与 sweepFeeRate 的差别只在"超上限"的处理：扫集只是 UTXO 整理，超上限可以跳过本轮；
+// 提现不能跳过，所以夹到上限继续，而不是放弃这笔提现。
+func (n *neutrinoClient) Rgb20WithdrawFeeRate() int64 {
+	rate := int64(1)
+	res, err := sweepFeeRateEstimateFn(n)
+	switch {
+	case err != nil:
+		log.Info("Rgb20WithdrawFeeRate fee estimation failed, use the 1 sat/vB floor", "err", err)
+	case res == nil || res.FeeRate == nil || *res.FeeRate <= 0:
+		log.Debug("Rgb20WithdrawFeeRate no fee estimate available, use the 1 sat/vB floor")
+	default:
+		rate = int64(math.Ceil(*res.FeeRate * 1e5))
+	}
+	if rate < 1 {
+		rate = 1
+	}
+	if maxRate := n.Rgb20WithdrawMaxFeeRate(); rate > maxRate {
+		log.Info("Rgb20WithdrawFeeRate estimated fee rate exceeds the governance cap, clamp it",
+			"estimatedFeeRate", rate, "maxFeeRate", maxRate)
+		rate = maxRate
+	}
+	log.Debug("Rgb20WithdrawFeeRate", "feeRate", rate)
+	return rate
+}
+
+// Rgb20WithdrawMaxFeeRate 见 rgb20.Chain33Bridge：本机视图下的提现费率上限（sat/vB）。
+// 读链上全局治理配置 withdrawMaxFeeRateSatPerVbyte；未设置/查询失败时回退到内置默认值。
+// 至少返回 1，保证调用方拿到的区间 [1, cap] 非空。
+func (n *neutrinoClient) Rgb20WithdrawMaxFeeRate() int64 {
+	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
+	if maxRate < 1 {
+		return 1
+	}
+	return maxRate
 }
 
 const (

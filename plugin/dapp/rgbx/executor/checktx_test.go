@@ -642,6 +642,41 @@ func Test_checkWithdraw(t *testing.T) {
 	testCheck(t, r, tx, action, ErrGetCrossChainInfo, len(tcArr))
 }
 
+// Test_checkWithdraw_rgb20RejectsUserFeeRate RGB20 提现的矿工费率由桥选择，链上只接受 0；
+// 任何非零（含负值）都在 CheckTx 阶段拒绝。BTC 分支的 1..maxBtcFeeRate 口径不受影响
+// （见 Test_checkWithdraw）。
+func Test_checkWithdraw_rgb20RejectsUserFeeRate(t *testing.T) {
+	r := newRgbx()
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(testCfg)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	userAddr, _ := util.Genaddress()
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+	acc, err := r.(*rgbx).newAccount(ensureCrossChainSymbol(rtypes.RGB20USDTSymbol))
+	require.NoError(t, err)
+	_, err = acc.Mint(userAddr, 1000)
+	require.NoError(t, err)
+
+	withdraw := func(feeRate int64) *rtypes.WithdrawAsset {
+		return &rtypes.WithdrawAsset{
+			AssetSymbol:     rtypes.RGB20USDTSymbol,
+			Amount:          10,
+			DestinationAddr: "rgb:invoice",
+			FeeRate:         feeRate,
+		}
+	}
+	require.NoError(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(0)))
+	require.ErrorIs(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(1)),
+		ErrRgb20WithdrawFeeRateNotAllowed)
+	require.ErrorIs(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(-1)),
+		ErrRgb20WithdrawFeeRateNotAllowed)
+}
+
 // Test_checkWithdraw_depositScriptGuard E15-a：**只拒"提现目标 = 发起人自己的充值脚本"**，
 // 不拒一般的 P2WSH / P2TR 目标（交易所、多签钱包、闪电通道大量使用这两类地址）。
 func Test_checkWithdraw_depositScriptGuard(t *testing.T) {

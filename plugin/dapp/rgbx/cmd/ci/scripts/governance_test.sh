@@ -355,7 +355,7 @@ function gov_normal_withdraw() {
 
     decimal=$(awk "BEGIN{printf \"%.8f\", ${amount}/100000000}")
     gov_require_ok "governance: normal RGB20 withdraw ($((amount)) min units)" \
-        ${MAIN_CLI} send rgbx withdraw -a "${decimal}" -f 20 -d "${invoice}" \
+        ${MAIN_CLI} send rgbx withdraw -a "${decimal}" -f 0 -d "${invoice}" \
         -s "${GOV_ASSET_SYMBOL}" -k "${GOV_BOARD_KEY}" >/dev/null
     log_step "governance: normal withdrawal of ${amount} min units executed (bridge config gate allows it)"
 }
@@ -413,7 +413,7 @@ function run_governance_all() {
     local over_decimal
     over_decimal=$(awk "BEGIN{printf \"%.8f\", ${GOV_OVER_LIMIT_WITHDRAW_UNITS}/100000000}")
     gov_require_rejected "rgb20 over-limit withdraw" "bridge withdraw limit exceeded" \
-        ${MAIN_CLI} send rgbx withdraw -a "${over_decimal}" -f 20 \
+        ${MAIN_CLI} send rgbx withdraw -a "${over_decimal}" -f 0 \
         -d "rgb:utxob-ci-governance-overlimit" -s "${GOV_ASSET_SYMBOL}" -k "${GOV_BOARD_KEY}"
 
     # ---- 5. 暂停（BTC 的 pauseWithdraw，避开后续场景使用的资产）----

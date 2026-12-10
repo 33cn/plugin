@@ -26,8 +26,9 @@ func Test_validateRgb20WithdrawSign_FeeCheck(t *testing.T) {
 		expected = amount - fee
 	)
 	pending := &rtypes.PendingTx{
-		Amount:        amount,
-		FeeRate:       1,
+		Amount: amount,
+		// RGB20 提现的链上 feeRate 恒为 0；实际费率由桥选择后放在 claim 里。
+		FeeRate:       0,
 		TxBlockHeight: 100,
 		TargetAddress: "rgb:invoice",
 		// 手续费按**链上资产符号**查（PendingTx.AssetSymbol 由 Exec_Withdraw 写入，注册表也按它索引）。
@@ -93,7 +94,7 @@ func Test_validateRgb20WithdrawSign_FeeCheck(t *testing.T) {
 		// 一笔"提现额连手续费都不够"的 pending（proto 消息带锁，不能按值拷贝，另起一份）。
 		small := &rtypes.PendingTx{
 			Amount:        fee,
-			FeeRate:       1,
+			FeeRate:       0,
 			TxBlockHeight: 100,
 			TargetAddress: "rgb:invoice",
 			AssetSymbol:   "RGB20_USDT",

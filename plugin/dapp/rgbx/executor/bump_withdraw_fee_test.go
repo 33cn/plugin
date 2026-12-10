@@ -38,6 +38,10 @@ func newBumpWithdrawFeeFixture(t *testing.T) *bumpWithdrawFeeFixture {
 		withdraw: &rtypes.WithdrawAsset{AssetSymbol: "usdt", Amount: 100, FeeRate: 10},
 	}
 	require.NoError(t, state.Set(formatPayloadKey(f.burnHash), types.Encode(f.withdraw)))
+	// The bump path resolves the asset kind to reject RGB20 withdrawals, so a BTC-class
+	// registration must exist (production writes it via CommitDKG).
+	setCrossChainInfoForTest(t, state, f.withdraw.GetAssetSymbol(), rtypes.CrossChainAssetBtc,
+		rtypes.BTCChainPrecision, nil)
 	symbol := ensureCrossChainSymbol(f.withdraw.GetAssetSymbol())
 	opID, err := rtypes.BurnOperationID(symbol, f.burnHash)
 	require.NoError(t, err)
@@ -208,6 +212,21 @@ func TestBumpWithdrawFee_ExecDispatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, receipt.GetLogs(), 1)
 	require.Equal(t, int32(rtypes.TyBumpWithdrawFeeLog), receipt.GetLogs()[0].GetTy())
+}
+
+// TestBumpWithdrawFee_Rgb20Rejected RGB20 提现没有可加价的用户费率（链上要求它为 0、费率由桥
+// 选择），所以 bump 请求在链上直接拒绝，CheckTx 与 Exec 两条路径口径一致。
+func TestBumpWithdrawFee_Rgb20Rejected(t *testing.T) {
+	f := newBumpWithdrawFeeFixture(t)
+	// 同一笔 burn 的资产类别改成 RGB20：bump 的含义（提高用户费率）不再成立。
+	setCrossChainInfoForTest(t, f.state, f.withdraw.GetAssetSymbol(), rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, nil)
+
+	require.ErrorIs(t, f.r.checkBumpWithdrawFee(f.owner, "tx", f.request(11)),
+		ErrBumpWithdrawFeeNotSupported)
+	f.r.SetEnv(3, 0, 0)
+	_, err := f.r.Exec_BumpWithdrawFee(f.request(11), signedTestTx("bump-rgb20"), 0)
+	require.ErrorIs(t, err, ErrBumpWithdrawFeeNotSupported)
 }
 
 func TestBumpWithdrawFee_QueryUsesRegisteredName(t *testing.T) {

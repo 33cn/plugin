@@ -1287,11 +1287,12 @@ withdraw_rgb() {
         -d "{\"asset_symbol\":\"${SIGNET_SIDECAR_SYMBOL}\",\"amount\":${amount}}" | jq -r '.invoice // empty')"
     assert_non_empty "$invoice" "user invoice empty"
     amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
-    tx_hash="$(main_cli send rgbx withdraw -a "$amt" -f "$SIGNET_BTC_WITHDRAW_FEE_RATE" \
+    # RGB20 提现不接受用户费率：-f 必须为 0，矿工费率由桥选择。
+    tx_hash="$(main_cli send rgbx withdraw -a "$amt" -f 0 \
         -d "$invoice" -s "$SIGNET_RGB20_SYMBOL" -k "$GENESIS_KEY")"
     [ "${#tx_hash}" -eq 66 ] || fail "RGB withdraw tx hash bad: $tx_hash"
     log "RGB20 withdraw chain33 tx=$tx_hash; waiting for burn + payout"
-    rl "RGB withdraw ($label): chain33 tx \`$tx_hash\` amount=${amount} units feeRate=${SIGNET_BTC_WITHDRAW_FEE_RATE}"
+    rl "RGB withdraw ($label): chain33 tx \`$tx_hash\` amount=${amount} units feeRate=0(bridge-selected)"
     want=$(( ${before:-0} - amount ))
     after="$before"
     local state=""

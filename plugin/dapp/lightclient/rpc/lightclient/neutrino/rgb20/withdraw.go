@@ -31,9 +31,11 @@ const knownRgbWithdrawTxid = "withdraw"
 
 // WithdrawRequest RGB20 提现请求（对应 rgbx Withdraw 的 pending tx）。
 type WithdrawRequest struct {
-	Chain33TxHash    []byte // Chain33 提现交易哈希
-	Amount           int64  // 资产金额（最小单位）
-	FeeRate          int64  // sat/vB
+	Chain33TxHash []byte // Chain33 提现交易哈希
+	Amount        int64  // 资产金额（最小单位）
+	// FeeRate 已废弃、不再使用：RGB20 提现不接受用户费率（链上要求为 0），矿工费率由桥
+	// 选择（见 Chain33Bridge.Rgb20WithdrawFeeRate）。保留字段只为兼容既有调用方。
+	FeeRate          int64
 	RecipientInvoice string // 用户 RGB 钱包 invoice
 	AssetSymbol      string // RGB20_USDT
 	TxBlockHeight    int64  // Chain33 提现交易高度（同步高度门槛基准）
@@ -57,7 +59,7 @@ type WithdrawResult struct {
 type WithdrawSignPayload struct {
 	Chain33TxHash    []byte `json:"chain33TxHash"`    // chain33 提现交易哈希
 	Amount           int64  `json:"amount"`           // 资产金额（最小单位）
-	FeeRate          int64  `json:"feeRate"`          // sat/vB
+	FeeRate          int64  `json:"feeRate"`          // 桥选矿工费率（sat/vB，非用户输入）
 	TxBlockHeight    int64  `json:"txBlockHeight"`    // chain33 提现交易高度（同步高度门槛基准）
 	RecipientInvoice string `json:"recipientInvoice"` // 用户 RGB 钱包 invoice
 }
@@ -90,8 +92,12 @@ type ValidateWithdrawRequest struct {
 	ExpectedRecipientSeal string
 	ExpectedClosedSeals   []string
 	MinSyncedHeight       uint64
-	// FeeRate sat/vB：签名节点据此核对提现交易手续费在合理范围（防桥自有费输入被超收）。
+	// FeeRate sat/vB：协调者在签名轮次里声称的、本笔构建使用的桥选费率。签名节点据此核对
+	// 提现交易手续费在合理范围（防桥自有费输入被超收），并结合 MaxFeeRate 核对实际生效费率。
 	FeeRate int64
+	// MaxFeeRate sat/vB：本机视图下的治理费率上限（签名节点用自己的链上治理配置填充，
+	// 不采信协调者）。>0 时要求 PSBT 的实际生效费率 ≤ 该值；0 = 跳过该上界检查。
+	MaxFeeRate int64
 	// ExpectedPayout 本笔提现**应当发给用户的精确资产金额** = 链上 pending 金额 − 该资产配置的
 	// 提现手续费（见 Adapter.WithdrawFeeFor / Adapter.ExpectedWithdrawPayout）。
 	//
@@ -297,6 +303,16 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if changeAddr == "" {
 		return nil, fmt.Errorf("change address not configured (set rgb20.changeAddress or wait for TSS address)")
 	}
+	if a.bridge == nil {
+		return nil, fmt.Errorf("chain33 bridge not set")
+	}
+	// 桥选费率：RGB20 提现不接受用户自带费率（链上要求为 0）。同一份值贯穿费输入预留、
+	// 侧车构建、交叉核对与签名载荷，协调者与签名节点核对的就是这一个数。
+	feeRate := a.bridge.Rgb20WithdrawFeeRate()
+	if feeRate < 1 {
+		feeRate = 1
+	}
+	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate()
 	// 与 BTC 侧同构的状态门（bitcoin.go 的 withdrawReqChan 分支：state 非空且 stickyUTXO 为空
 	// 则跳过重试）：状态非空 = 本笔已经走到过广播（见 neutrino.BroadcastTx 落盘 withdrawStatusSent），
 	// 而 sticky 记录为空 = 我们已经无法重建"上一次到底花了哪组 seal"（记录丢失/存储被清）——此时
@@ -327,18 +343,15 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		"amount":          req.Amount,
 		"fee":             withdrawFee,
 		"expected_payout": expectedPayout,
-		"fee_rate":        req.FeeRate,
+		"fee_rate":        feeRate,
 	})
 
 	// 主池费输入候选：先 fail-closed 刷新 seal 索引（侧车已知的 seal 不得被选作费输入），再让
 	// btcwallet 预留候选并下发。侧车只允许花返回的候选，绝不自己再挑主池 UTXO。
-	if a.bridge == nil {
-		return nil, fmt.Errorf("chain33 bridge not set")
-	}
 	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
 		return nil, fmt.Errorf("refresh seal index before selecting rgb20 fee inputs: %w", err)
 	}
-	candidates, err := a.bridge.ReserveWithdrawFeeInputs(req.FeeRate)
+	candidates, err := a.bridge.ReserveWithdrawFeeInputs(feeRate)
 	if err != nil {
 		return nil, fmt.Errorf("reserve rgb20 withdrawal fee inputs: %w", err)
 	}
@@ -369,7 +382,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		Amount:             req.Amount,
 		RecipientInvoice:   req.RecipientInvoice,
 		ChangeAddress:      changeAddr,
-		FeeRate:            uint32(req.FeeRate),
+		FeeRate:            uint32(feeRate),
 		InputSeals:         decodeStickySeals(a.GetStickySeal(req.Chain33TxHash)),
 		FeeInputCandidates: pbCandidates,
 	})
@@ -405,7 +418,8 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		ExpectedAmount:  req.Amount,
 		ExpectedPayout:  expectedPayout,
 		MinSyncedHeight: uint64(req.TxBlockHeight),
-		FeeRate:         req.FeeRate,
+		FeeRate:         feeRate,
+		MaxFeeRate:      maxFeeRate,
 		CheckSpentSeals: func(spentSeals []string) error {
 			stickySeals = spentSeals
 			return nil
@@ -442,7 +456,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		WithdrawSignPayload: WithdrawSignPayload{
 			Chain33TxHash:    req.Chain33TxHash,
 			Amount:           req.Amount,
-			FeeRate:          req.FeeRate,
+			FeeRate:          feeRate,
 			TxBlockHeight:    req.TxBlockHeight,
 			RecipientInvoice: req.RecipientInvoice,
 		},
@@ -508,7 +522,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		"amount":          req.Amount,
 		"fee":             withdrawFee,
 		"expected_payout": expectedPayout,
-		"fee_rate":        req.FeeRate,
+		"fee_rate":        feeRate,
 		"btc_txid":        fin.Txid,
 		"recipient_seal":  fin.RecipientSealOutpoint,
 		"change_seal":     fin.ChangeSealOutpoint,
@@ -705,9 +719,30 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		totalOutput += out.Value
 	}
 	fee := totalInput - totalOutput
-	expectedFee := (int64(p.UnsignedTx.SerializeSize()) + int64(len(p.UnsignedTx.TxIn))*108) * req.FeeRate
-	if req.FeeRate > 0 && (fee < 0 || fee > 2*expectedFee+1000) {
-		return fmt.Errorf("invalid fee: fee=%d cap=%d", fee, 2*expectedFee+1000)
+	baseSize := int64(p.UnsignedTx.SerializeSize())
+	inputs := int64(len(p.UnsignedTx.TxIn))
+	// 两个估算口径不同，不能混用：
+	//   - 侧车按「基础体积 + 每输入 68 字节」的字节模型算费（见 rgb20WithdrawFeeReserveTarget），
+	//     所以费率下限用它做基准。用更大的上界口径会误拒侧车按 1 sat/vB 构建的合法交易；
+	//   - 上界沿用既有口径（SerializeSize + 108/输入，比侧车的计费基准更大），只对费率上限
+	//     做保守约束，不误拒侧车会产生的合法矿工费。
+	feeLowerBound := baseSize + inputs*68
+	feeUpperBasis := baseSize + inputs*108
+	expectedFee := feeUpperBasis * req.FeeRate
+	if req.FeeRate > 0 {
+		if fee < 0 || fee > 2*expectedFee+1000 {
+			return fmt.Errorf("invalid fee: fee=%d cap=%d", fee, 2*expectedFee+1000)
+		}
+		// 实际生效费率必须落在 [1, 治理上限]：低于 1 说明声称费率与交易实际不符（或交易几乎不付
+		// 矿工费），高于上限说明签名节点在为超收的矿工费背书。MaxFeeRate 由签名节点用自己的
+		// 链上治理配置填充，不采信协调者的声称值。
+		if fee < feeLowerBound {
+			return fmt.Errorf("effective fee rate below 1 sat/vB: fee=%d floor=%d", fee, feeLowerBound)
+		}
+		if req.MaxFeeRate > 0 && fee > feeUpperBasis*req.MaxFeeRate {
+			return fmt.Errorf("effective fee rate above governance cap: fee=%d basis=%d cap=%d",
+				fee, feeUpperBasis, req.MaxFeeRate)
+		}
 	}
 
 	// ---- 可支配额覆盖（S1/A2）----

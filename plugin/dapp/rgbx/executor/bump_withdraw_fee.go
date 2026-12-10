@@ -73,6 +73,22 @@ func (r *rgbx) validateBumpWithdrawFee(fromAddr, txHash string,
 		return 0, ErrWithdrawNotExist
 	}
 
+	// Only BTC-class withdrawals can be bumped. An RGB20 withdrawal has no user fee rate to raise
+	// (the chain requires it to be zero and the bridge picks the miner rate at signing time), so a
+	// bump request would describe a rate that neither the chain nor the bridge can apply.
+	info, err := r.getCrossChainInfo(withdraw.GetAssetSymbol())
+	if err != nil {
+		elog.Error("checkBumpWithdrawFee getCrossChainInfo", "txHash", txHash,
+			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash),
+			"symbol", withdraw.GetAssetSymbol(), "err", err)
+		return 0, ErrGetCrossChainInfo
+	}
+	if rtypes.IsRgb20CrossChainAsset(info) {
+		elog.Error("checkBumpWithdrawFee rgb20 not supported", "txHash", txHash,
+			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash), "symbol", withdraw.GetAssetSymbol())
+		return 0, ErrBumpWithdrawFeeNotSupported
+	}
+
 	// Terminal state guard: settled (paid out) or released (refunded) leaves nothing to bump.
 	// A read error other than ErrNotFound is fail-closed.
 	if _, err := r.GetStateDB().Get(formatWithdrawFinalKey(withdrawalTxHash)); err == nil {

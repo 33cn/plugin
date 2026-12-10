@@ -344,6 +344,20 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 			"symbol", withdraw.GetAssetSymbol(), "err", err)
 		return nil, err
 	}
+	// CheckTx guards only the mempool. Re-check the RGB20 fee-rate rule at execution time so a
+	// block producer that bypasses CheckTx cannot land a withdrawal the bridge will refuse to
+	// sign (non-zero fee rate on an RGB20 withdrawal leaves the amount locked with no payout).
+	info, err := r.getCrossChainInfo(canonical)
+	if err != nil {
+		elog.Error("Exec_Withdraw getCrossChainInfo", "txHash", hex.EncodeToString(txHash),
+			"symbol", canonical, "err", err)
+		return nil, ErrGetCrossChainInfo
+	}
+	if rtypes.IsRgb20CrossChainAsset(info) && withdraw.GetFeeRate() != 0 {
+		elog.Error("Exec_Withdraw rgb20 feeRate must be zero", "txHash", hex.EncodeToString(txHash),
+			"symbol", canonical, "feeRate", withdraw.GetFeeRate())
+		return nil, ErrRgb20WithdrawFeeRateNotAllowed
+	}
 	symbol := ensureCrossChainSymbol(canonical)
 	accDB, err := r.newAccount(symbol)
 	if err != nil {

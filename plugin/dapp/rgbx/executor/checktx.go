@@ -73,8 +73,11 @@ var (
 	ErrRgbAssetIdentityConflict = errors.New("rgb asset identity already recorded with another value")
 	// ErrUnsupportedRgbSealScriptVersion an unknown seal derivation version was submitted.
 	// Only 0 (unset) and 1 (this derivation) are defined.
-	ErrUnsupportedRgbSealScriptVersion  = errors.New("unsupported rgb seal script version")
-	ErrInvalidWithdrawFeeRate           = errors.New("invalid withdraw fee rate")
+	ErrUnsupportedRgbSealScriptVersion = errors.New("unsupported rgb seal script version")
+	ErrInvalidWithdrawFeeRate          = errors.New("invalid withdraw fee rate")
+	// ErrRgb20WithdrawFeeRateNotAllowed RGB20 提现不接受用户自带的矿工费率：费率由桥
+	// 按 estimatesmartfee 估算并夹到治理上限后决定，链上这个字段只允许是 0。
+	ErrRgb20WithdrawFeeRateNotAllowed   = errors.New("rgb20 withdraw must not set a fee rate")
 	ErrInvalidAssetSymbol               = errors.New("invalid asset symbol")
 	ErrInvalidBtcTxProof                = errors.New("invalid btc tx proof")
 	ErrWithdrawConfirmTimeoutNotAllowed = errors.New("withdraw confirm timeout not allowed")
@@ -173,6 +176,10 @@ var (
 	ErrInvalidDepositScriptRequest = errors.New("invalid deposit script registration")
 	// ErrInvalidBumpWithdrawFeeRequest the fee-bump request names no withdrawal.
 	ErrInvalidBumpWithdrawFeeRequest = errors.New("invalid bump withdraw fee request")
+	// ErrBumpWithdrawFeeNotSupported only BTC-class withdrawals can be bumped. RGB20 withdrawals
+	// never carry a fee rate (the bridge selects it and the chain rejects any non-zero value at
+	// withdraw time), so there is no rate for a bump request to raise.
+	ErrBumpWithdrawFeeNotSupported = errors.New("bump withdraw fee not supported for this asset")
 	// ErrBumpWithdrawFeeNotOwner the submitter is not the withdrawal's original sender.
 	// Only that sender may ask the bridge to re-sign the withdrawal with a higher fee.
 	ErrBumpWithdrawFeeNotOwner = errors.New("bump withdraw fee not owner")
@@ -557,9 +564,12 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 			elog.Error("checkWithdraw rgb20 empty invoice", "txHash", txHash)
 			return ErrInvalidWithdrawDestination
 		}
-		if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > maxBtcFeeRate {
-			elog.Error("checkWithdraw rgb20 feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate())
-			return ErrInvalidWithdrawFeeRate
+		// 费率由桥决定（estimatesmartfee 估算后夹到治理上限），链上不接受用户自带费率：
+		// 这个字段在 RGB20 提现里不参与任何判定，写一个非零值只会留下一个看似有效的记录。
+		if withdraw.GetFeeRate() != 0 {
+			elog.Error("checkWithdraw rgb20 feeRate must be zero", "txHash", txHash,
+				"feeRate", withdraw.GetFeeRate())
+			return ErrRgb20WithdrawFeeRateNotAllowed
 		}
 		accDB, err := r.newAccount(symbol)
 		if err != nil {

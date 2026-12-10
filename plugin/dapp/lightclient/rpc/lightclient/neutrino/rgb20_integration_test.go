@@ -356,9 +356,11 @@ func Test_handleTestSignNotify_RequiresOptIn(t *testing.T) {
 // Test_checkWithdrawClaims 签名节点对协调者声称值的核对（信任边界）：金额/费率/高度/收款
 // invoice 任一项与链上 pending（真值）不一致即拒签。
 func Test_checkWithdrawClaims(t *testing.T) {
+	const cap = int64(50)
 	pending := &rtypes.PendingTx{
-		Amount:        500000,
-		FeeRate:       2,
+		Amount: 500000,
+		// RGB20 提现的链上 feeRate 恒为 0；实际费率由桥选择后放在 claim 里。
+		FeeRate:       0,
 		TxBlockHeight: 120,
 		TargetAddress: "rgb:invoice",
 	}
@@ -369,7 +371,7 @@ func Test_checkWithdrawClaims(t *testing.T) {
 		TxBlockHeight:    120,
 		RecipientInvoice: "rgb:invoice",
 	}
-	require.NoError(t, checkWithdrawClaims(claim, pending))
+	require.NoError(t, checkWithdrawClaims(claim, pending, cap))
 
 	cases := []struct {
 		name    string
@@ -377,7 +379,8 @@ func Test_checkWithdrawClaims(t *testing.T) {
 		wantErr string
 	}{
 		{"amount", func(p *rgb20.WithdrawSignPayload) { p.Amount = 499999 }, "amount mismatch"},
-		{"fee rate", func(p *rgb20.WithdrawSignPayload) { p.FeeRate = 3 }, "fee rate mismatch"},
+		{"fee rate below 1", func(p *rgb20.WithdrawSignPayload) { p.FeeRate = 0 }, "fee rate out of range"},
+		{"fee rate above cap", func(p *rgb20.WithdrawSignPayload) { p.FeeRate = cap + 1 }, "fee rate out of range"},
 		{"block height", func(p *rgb20.WithdrawSignPayload) { p.TxBlockHeight = 121 }, "block height mismatch"},
 		{"recipient invoice", func(p *rgb20.WithdrawSignPayload) { p.RecipientInvoice = "rgb:other" }, "recipient invoice mismatch"},
 	}
@@ -385,11 +388,22 @@ func Test_checkWithdrawClaims(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := *claim
 			tc.mutate(&c)
-			err := checkWithdrawClaims(&c, pending)
+			err := checkWithdrawClaims(&c, pending, cap)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+
+	// 链上 pending 带有用户费率（旧状态/构造错误）一律拒：RGB20 只允许 0。
+	badPending := &rtypes.PendingTx{
+		Amount:        pending.GetAmount(),
+		FeeRate:       2,
+		TxBlockHeight: pending.GetTxBlockHeight(),
+		TargetAddress: pending.GetTargetAddress(),
+	}
+	err := checkWithdrawClaims(claim, badPending, cap)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "non-zero chain fee rate")
 }
 
 // Test_SignRejectionRelay 拒签回执的回传与采纳：
@@ -580,8 +594,9 @@ func newTestSignerService(t *testing.T) (*tssService, *rgb20.MockSidecar, *rgb20
 func Test_validateRgb20WithdrawSign(t *testing.T) {
 	chain33Hash := []byte("chain33-withdraw-hash")
 	pending := &rtypes.PendingTx{
-		Amount:        500000,
-		FeeRate:       1,
+		Amount: 500000,
+		// RGB20 提现的链上 feeRate 恒为 0（不接受用户费率），实际费率由桥选择后放在 claim 里。
+		FeeRate:       0,
 		TxBlockHeight: 100,
 		TargetAddress: "rgb:invoice",
 	}
@@ -620,6 +635,34 @@ func Test_validateRgb20WithdrawSign(t *testing.T) {
 		// 判定阶段**不得**落盘 sticky 记录：记录必须等签名成功之后才写，否则一次签名失败
 		// （GG18 超时、广播失败前的任何一步）就会把该笔提现的合法重试永久锁死。
 		require.Empty(t, adapter.GetStickySeal(chain33Hash), "校验阶段不得写 sticky 记录")
+	})
+
+	t.Run("fee rate outside [1, governance cap] is refused", func(t *testing.T) {
+		for _, rate := range []int64{0, defaultSweepMaxFeeRate + 1} {
+			ts, mock, _ := newTestSignerService(t)
+			mock.ValidateResp = []*rgb20pb.ConsignmentValidation{
+				rgb20Consignment(t, psbtBytes, testRgb20SealOutpoint, 500000),
+			}
+			bad := *claim
+			bad.FeeRate = rate
+			_, err := ts.validateRgb20WithdrawSign(&bad, psbtBytes, consignment, pending)
+			require.Error(t, err, "feeRate=%d", rate)
+			require.Contains(t, err.Error(), "fee rate out of range")
+			require.Len(t, mock.ValidateResp, 1, "费率越界时不得去问侧车")
+		}
+	})
+
+	t.Run("non-zero chain fee rate is refused", func(t *testing.T) {
+		ts, _, _ := newTestSignerService(t)
+		badPending := &rtypes.PendingTx{
+			Amount:        pending.GetAmount(),
+			FeeRate:       1,
+			TxBlockHeight: pending.GetTxBlockHeight(),
+			TargetAddress: pending.GetTargetAddress(),
+		}
+		_, err := ts.validateRgb20WithdrawSign(claim, psbtBytes, consignment, badPending)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "non-zero chain fee rate")
 	})
 
 	t.Run("sticky seal switched by a retry is refused (E9)", func(t *testing.T) {

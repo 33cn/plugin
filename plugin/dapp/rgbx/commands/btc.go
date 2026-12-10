@@ -695,7 +695,8 @@ func withdrawAssetFlags(cmd *cobra.Command) {
 	// amount 用字符串接收并按十进制精确换算：float64 无法精确表示 0.0006 这类小数，
 	// 相乘再截断会少 1 个最小单位（详见 parseDecimalAmount）。
 	cmd.Flags().StringP("amount", "a", "0", "withdraw amount")
-	cmd.Flags().Int64P("feeRate", "f", 1, "btc fee rate (sat/vbyte)")
+	cmd.Flags().Int64P("feeRate", "f", 1,
+		"btc fee rate (sat/vbyte); BTC only, must be 0 for RGB20 (the bridge selects it)")
 	cmd.Flags().StringP("destinationAddr", "d", "", "btc destination address")
 	cmd.Flags().StringP("assetSymbol", "s", rtypes.BTCSymbol, "cross-chain asset symbol")
 	// 注意这里**没有** -p/--precision：-a 的十进制口径一律从链上读（跨链资产读 crossChainInfo、

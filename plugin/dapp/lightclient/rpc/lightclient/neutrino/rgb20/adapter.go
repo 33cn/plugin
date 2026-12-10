@@ -216,6 +216,18 @@ type Chain33Bridge interface {
 	RgbxMinBtcConfirmations() (uint64, error)
 	// BroadcastTx 广播已签提现交易（由 neutrino 主包实现，走 btcwallet）。
 	BroadcastTx(psbtSigned []byte, txid string) error
+	// Rgb20WithdrawFeeRate 返回本笔 RGB20 提现使用的 BTC 矿工费率（sat/vB）。
+	//
+	// RGB20 提现不接受用户自带费率：链上该字段必须为 0，由桥在这里选一个费率并下发给
+	// 侧车构建、签名轮次。实现方按 estimatesmartfee（6 个确认目标）估算，再夹到
+	// [1, Rgb20WithdrawMaxFeeRate()]（治理上限；未设置时用内置默认上限），因此协调者
+	// 构建时使用的费率是确定的。签名节点不要求与自己的估算相等（估算是本地读数），
+	// 只核对声称费率与实际生效费率都落在同一区间。
+	Rgb20WithdrawFeeRate() int64
+	// Rgb20WithdrawMaxFeeRate 返回本机视图下的提现费率上限（sat/vB），即链上治理配置的
+	// withdrawMaxFeeRateSatPerVbyte（未设置时用内置默认值，见实现方）。
+	// 用于协调者自检与签名节点核对"实际生效费率 ≤ 治理上限"。
+	Rgb20WithdrawMaxFeeRate() int64
 	// ReserveWithdrawFeeInputs 通过 btcwallet 为 RGB20 提现预留（LeaseOutput）主池费输入候选。
 	//
 	// 实现方（neutrino 主包）必须：
