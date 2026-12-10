@@ -107,7 +107,8 @@ func rgb20ConsolidationFeeReserveTarget(maxFeeRate int64, maxInputs uint32) btcu
 
 // rgb20WithdrawFeeReserveTarget 返回预留费输入时要覆盖的最坏情况金额（sat）：
 // 收款 dust + 按「seal 输入上界 + 费输入上界」估算的整笔交易矿工费（与侧车 engine 的字节模型
-// 一致：10 + 41*n + 31*3 + 68*n，P2WPKH 输入、3 个输出上界）。
+// 一致：10 + 41*n + 31*3 + 68*n，P2WPKH 输入。模型只计 3 个输出；提现实际还会多一个明文找零
+// 输出，多出的 31 字节在 1 sat/vB 下可接受，签名节点也用同一模型核对费率下限）。
 //
 // 假定 seal 自身 BTC 为 0 是保守的：实际 seal 只要带一点 BTC，就能少用候选。
 func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
@@ -120,16 +121,21 @@ func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
 }
 
 // ReserveWithdrawFeeInputs 见 rgb20.Chain33Bridge：用 btcwallet 的主池 UTXO 预留 RGB20 提现的
-// BTC 费输入候选。费率取「链上最大费率」与本次提现费率的较大者，保证覆盖最坏情况。
+// BTC 费输入候选。
+//
+// 预留目标按**本次提现实际使用的费率**计算（下限 1 sat/vB）：侧车就是这个费率构建交易的。
+// 治理上限只在签名阶段核对，**不参与预留** —— 用 max(费率, 上限) 乘字节模型会多锁定
+// 「上限/实际费率」倍的主池 BTC，把费池过早锁死（并发或后续提现拿不到候选），而侧车构建
+// 实际只花掉按本次费率算出的那部分。
 func (n *neutrinoClient) ReserveWithdrawFeeInputs(feeRate int64) ([]*rgb20.FeeInputCandidate, error) {
 	if n == nil || n.bw == nil || n.bw.Wallet == nil {
 		return nil, fmt.Errorf("btc wallet not started")
 	}
-	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
-	if feeRate > maxRate {
-		maxRate = feeRate
+	if feeRate < 1 {
+		feeRate = 1
 	}
-	utxos, err := n.bw.reserveMainPoolUTXOs(rgb20WithdrawFeeReserveTarget(maxRate), rgb20WithdrawMaxFeeInputs)
+	target := rgb20WithdrawFeeReserveTarget(feeRate)
+	utxos, err := n.bw.reserveMainPoolUTXOs(target, rgb20WithdrawMaxFeeInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -141,8 +147,8 @@ func (n *neutrinoClient) ReserveWithdrawFeeInputs(feeRate int64) ([]*rgb20.FeeIn
 			Amount:   int64(u.Amount),
 		})
 	}
-	log.Debug("ReserveWithdrawFeeInputs", "count", len(out), "targetSat", int64(rgb20WithdrawFeeReserveTarget(maxRate)),
-		"maxFeeRate", maxRate)
+	log.Debug("ReserveWithdrawFeeInputs", "count", len(out), "targetSat", int64(target),
+		"feeRate", feeRate)
 	return out, nil
 }
 

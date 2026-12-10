@@ -28,7 +28,10 @@ use rgbstd::stl::{BridgeLocation, EvmAddress, EvmContract};
 
 const TSS_SECRET: [u8; 32] = [0x11; 32];
 const COINBASE_MATURITY_CONFS: i64 = 101; // regtest coinbase spendable after 100 blocks on top
-const FUND_AMOUNT_SAT: u64 = 1_000_000_000; // 10.0 BTC to the TSS address
+const FUND_AMOUNT_SAT: u64 = 1_000_000_000; // 10.0 BTC to the TSS address (the genesis seal)
+/// Plain-BTC UTXO (not an RGB seal) funded to the TSS address so the bridge can pay carrier fees
+/// without melting its RGB change seals. Override with `BTC_FEE_UTXO_SAT`.
+const BTC_FEE_UTXO_SAT_DEFAULT: u64 = 200_000;
 const FUND_FEE_SAT: u64 = 2_000;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -103,13 +106,18 @@ fn fund_tss_address(
         }
     }
     let txs = rpc.search_txs_for_script(&miner_script)?;
+    let fee_utxo_sat = env_u64("BTC_FEE_UTXO_SAT", BTC_FEE_UTXO_SAT_DEFAULT)?;
+    let fund_total = FUND_AMOUNT_SAT
+        .checked_add(fee_utxo_sat)
+        .and_then(|v| v.checked_add(FUND_FEE_SAT))
+        .ok_or_else(|| anyhow!("BTC_FEE_UTXO_SAT={fee_utxo_sat} overflows the funding total"))?;
     let mut chosen: Option<(OutPoint, u64)> = None;
     'outer: for t in &txs {
         if t.confirmations < COINBASE_MATURITY_CONFS {
             continue;
         }
         for (vout, o) in &t.outputs {
-            if o.value > FUND_AMOUNT_SAT + FUND_FEE_SAT {
+            if o.value > fund_total {
                 let outpoint = OutPoint { txid: t.txid, vout: *vout };
                 // Skip already-spent coinbases (a previous run may have used them).
                 if rpc.get_txout(&outpoint)?.is_some() {
@@ -125,7 +133,9 @@ fn fund_tss_address(
         )
     })?;
 
-    // Build 1-in/2-out funding tx: coinbase -> TSS + change back to the miner.
+    // Build 1-in/3-out funding tx: coinbase -> genesis seal (largest, picked by issuance) + a
+    // plain-BTC fee UTXO for the bridge's carrier fees + change back to the miner. The fee UTXO
+    // must stay smaller than the genesis seal: `pick_genesis_utxo` takes the largest TSS UTXO.
     let unsigned = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -141,7 +151,13 @@ fn fund_tss_address(
                 script_pubkey: dest_script.clone(),
             },
             TxOut {
-                value: bitcoin::Amount::from_sat(prev_value - FUND_AMOUNT_SAT - FUND_FEE_SAT),
+                value: bitcoin::Amount::from_sat(fee_utxo_sat),
+                script_pubkey: dest_script.clone(),
+            },
+            TxOut {
+                value: bitcoin::Amount::from_sat(
+                    prev_value - FUND_AMOUNT_SAT - fee_utxo_sat - FUND_FEE_SAT,
+                ),
                 script_pubkey: miner_script.clone(),
             },
         ],

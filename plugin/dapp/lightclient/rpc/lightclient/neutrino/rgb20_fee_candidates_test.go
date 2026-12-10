@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,6 +71,40 @@ func TestRGB20WithdrawFeeReserveTarget_ConservativeAndBounded(t *testing.T) {
 	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(50)), int64(rgb20WithdrawFeeReserveTarget(10)))
 	// 负费率按 0 处理，不会算出负的预留额。
 	require.EqualValues(t, rgb20WithdrawRecipientDust, int64(rgb20WithdrawFeeReserveTarget(-5)))
+}
+
+// ReserveWithdrawFeeInputs 必须按**本次提现实际使用的费率**预留，而不是治理上限：上限只约束
+// 签名，按上限预留会把锁放大约 50 倍，侧车构建时又把多余 BTC 并进 RGB change seal，主池被抽干。
+func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
+	f := newFakeSelectionWallet(60_000)
+	w := &btcWallet{Wallet: &wallet.Wallet{}}
+	f.install(w)
+	// No bridgeConfig ⇒ the cap falls back to defaultSweepMaxFeeRate (50 sat/vB).
+	n := &neutrinoClient{bw: w}
+
+	cands, err := n.ReserveWithdrawFeeInputs(1)
+	require.NoError(t, err, "1 sat/vB target (~dust + model) fits in the single 60k UTXO")
+	require.Len(t, cands, 1)
+	require.EqualValues(t, 60_000, cands[0].Amount)
+	require.Equal(t, 1, f.leaseCount())
+
+	// The target is exactly dust + the shared byte model at the chosen rate (not the cap's 50).
+	nInputs := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
+	vbytes := int64(10) + 41*nInputs + 31*3 + 68*nInputs
+	require.EqualValues(t, rgb20WithdrawRecipientDust+vbytes, int64(rgb20WithdrawFeeReserveTarget(1)))
+
+	// The old cap-based target would not fit: this is what made the reservation ~50x too large.
+	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(defaultSweepMaxFeeRate)), int64(60_000))
+	require.LessOrEqual(t, int64(rgb20WithdrawFeeReserveTarget(1)), int64(60_000))
+
+	t.Run("zero rate floors at 1 sat/vB", func(t *testing.T) {
+		f0 := newFakeSelectionWallet(60_000)
+		w0 := &btcWallet{Wallet: &wallet.Wallet{}}
+		f0.install(w0)
+		cands, err := (&neutrinoClient{bw: w0}).ReserveWithdrawFeeInputs(0)
+		require.NoError(t, err)
+		require.Len(t, cands, 1)
+	})
 }
 
 // ---- 选择串行化 + lease 感知（BTC 提现 vs RGB20 费输入候选）----

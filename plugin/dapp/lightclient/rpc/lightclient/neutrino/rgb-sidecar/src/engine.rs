@@ -2441,16 +2441,35 @@ impl RgbEngine {
                     value: bitcoin::Amount::from_sat(recipient_btc),
                     script_pubkey: recipient_script.clone(),
                 },
-                TxOut {
-                    value: bitcoin::Amount::from_sat(change_btc),
-                    script_pubkey: change_script.clone(),
-                },
             ],
         };
-        // 无 RGB change、也无 BTC 找零时才去掉 change 输出；只要有多余 BTC（来自费输入）
-        // 就必须保留找零输出回到 TSS，避免把费输入的币烧成手续费。
-        if change_amount == 0 && change_btc == 0 {
-            tx.output.truncate(2);
+        if change_amount > 0 {
+            // The RGB change seal (always vout 2, the outpoint the transition commits to) carries
+            // only dust. The rest of the BTC change goes to a **separate plain** output (vout 3) on
+            // the same script: merging it into the RGB seal would convert the entire fee input into
+            // an RGB seal and drain the bridge's plain pool, so the next withdrawal could not pay
+            // its carrier fee.
+            if change_btc <= recipient_btc {
+                return Err(anyhow!(
+                    "BTC change {change_btc} cannot fund the {recipient_btc}-sat RGB change seal \
+                     without leaving a sub-dust plain change"
+                ));
+            }
+            tx.output.push(TxOut {
+                value: bitcoin::Amount::from_sat(recipient_btc),
+                script_pubkey: change_script.clone(),
+            });
+            tx.output.push(TxOut {
+                value: bitcoin::Amount::from_sat(change_btc - recipient_btc),
+                script_pubkey: change_script.clone(),
+            });
+        } else if change_btc > 0 {
+            // No RGB change (send-all / consolidation): the leftover fee-input BTC is plain change
+            // back to the pool, as before.
+            tx.output.push(TxOut {
+                value: bitcoin::Amount::from_sat(change_btc),
+                script_pubkey: change_script.clone(),
+            });
         }
         let mut psbt = Psbt::from_unsigned_tx(tx)?;
         // The wallet view resolves the RGB seal inputs (their script/value); the fee candidates

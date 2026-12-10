@@ -157,6 +157,48 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         vec![seal_outpoint.to_string(), fee_outpoint.to_string()],
         "the fresh build must spend the RGB seal plus the bridge-owned fee UTXO"
     );
+    // The RGB change seal stays at vout 2 (the outpoint the transition commits to) and carries
+    // only dust; the rest of the BTC change returns to the plain pool at vout 3. Both pay the
+    // change script. Merging the remainder into vout 2 would turn the fee input into an RGB seal
+    // and drain the bridge's plain fee pool.
+    let tx = &first.psbt.unsigned_tx;
+    assert_eq!(
+        tx.output.len(),
+        4,
+        "opreturn + recipient + RGB change seal + plain change"
+    );
+    assert_eq!(first.change_vout, Some(2));
+    assert_eq!(
+        tx.output[2].value.to_sat(),
+        546,
+        "the RGB change seal is dust"
+    );
+    assert_eq!(tx.output[2].script_pubkey, tss_script);
+    assert_eq!(
+        tx.output[3].script_pubkey, tss_script,
+        "plain change pays the change script"
+    );
+    let total_in: u64 = first
+        .psbt
+        .inputs
+        .iter()
+        .map(|i| {
+            i.witness_utxo
+                .as_ref()
+                .expect("witness_utxo")
+                .value
+                .to_sat()
+        })
+        .sum();
+    let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    let fee = total_in - total_out;
+    assert_eq!(
+        fee,
+        (10 + 41 * 2 + 31 * 3 + 68 * 2) * FEE_RATE,
+        "the carrier fee keeps the shared byte model"
+    );
+    assert_eq!(tx.output[3].value.to_sat(), total_in - 546 - 546 - fee);
+    assert_eq!(total_in, total_out + fee, "inputs == outputs + fee exactly");
     let first_txid = first.txid.to_string();
     let signed = sign_psbt(&first.psbt, &TSS_SECRET)?;
     let (txid, _recipient, change_outpoint) = engine.finalize_withdrawal(&signed)?;
