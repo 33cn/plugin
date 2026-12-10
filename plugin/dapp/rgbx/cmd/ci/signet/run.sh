@@ -76,6 +76,12 @@ SIGNET_TSS_FUND_OUTPUTS="${SIGNET_TSS_FUND_OUTPUTS:-10000,10000}"
 SIGNET_RGB_DEPOSIT_UNITS="${SIGNET_RGB_DEPOSIT_UNITS:-100000}"
 SIGNET_RGB_WITHDRAW_UNITS="${SIGNET_RGB_WITHDRAW_UNITS:-50000}"
 SIGNET_WAIT_BLOCK_TIMEOUT_SEC="${SIGNET_WAIT_BLOCK_TIMEOUT_SEC:-900}"
+# Deposit discovery on signet uses the btcd address index instead of the neutrino wallet notify
+# stream: the notify stream can stall (upstream neutrino issue) and then miss deposits forever,
+# while the address index scan is an independent poll. The sidecar keeps watching the scripts for
+# sweeps either way.
+SIGNET_DEPOSIT_SOURCE="${SIGNET_DEPOSIT_SOURCE:-addrindex}"
+SIGNET_DEPOSIT_POLL_INTERVAL="${SIGNET_DEPOSIT_POLL_INTERVAL:-10s}"
 # A flapping SSH tunnel reconnects in seconds; abort only after this much continuous downtime.
 SIGNET_RPC_OUTAGE_GRACE_SEC="${SIGNET_RPC_OUTAGE_GRACE_SEC:-180}"
 SIGNET_HEADER_SYNC_TIMEOUT_SEC="${SIGNET_HEADER_SYNC_TIMEOUT_SEC:-14400}"
@@ -412,6 +418,8 @@ connectPeers=["${SIGNET_BTC_P2P_HOST}"]
 btcBlockInterval=2
 blockConfirmations=1
 mainChainConfirmations=1
+depositSource="${SIGNET_DEPOSIT_SOURCE}"
+depositPollInterval="${SIGNET_DEPOSIT_POLL_INTERVAL}"
 maxUtxoRescanTime=60${abandon_block}${sweep_block}
 
 [rpc.sub.light.neutrino.btcRPC]
