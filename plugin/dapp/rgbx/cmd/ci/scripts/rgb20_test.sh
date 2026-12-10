@@ -770,6 +770,13 @@ function query_rgb20_ledger_spendable() {
     rgb20_ledger_json | jq -r '[.seals[]? | select((.status | ascii_downcase) != "consumed") | .amount] | add // 0'
 }
 
+# 侧车账本里已消费 seal 的面额之和。一笔提现关闭的 seal 集合 = 该笔之后与之前这个和的差
+# （change seal 以 PendingMint 新增，不计入），据此可以精确算出本笔的找零，而不必假设
+# "提现花掉了账本里全部可花 seal"。
+function rgb20_ledger_consumed_units() {
+    rgb20_ledger_json | jq -r '[.seals[]? | select((.status | ascii_downcase) == "consumed") | .amount] | add // 0'
+}
+
 # BTC 交易所在高度（未确认返回 0）。
 function btc_tx_block_height() {
     local txid="$1"
@@ -818,6 +825,8 @@ function scenario_rgb20_two_withdrawals() {
     seals_before=$(rgb20_ledger_seal_outpoints)
 
     # ---- 第一笔提现：产生 change seal ----
+    local consumed_before
+    consumed_before=$(rgb20_ledger_consumed_units)
     rgb20_withdraw_once "${RGB20_TWO_WITHDRAW_AMOUNT}" "two-withdrawals #1"
 
     local seals_after1 change_seal
@@ -826,10 +835,14 @@ function scenario_rgb20_two_withdrawals() {
     assert_non_empty "${change_seal}" "first withdrawal produced no change seal in sidecar ledger"
     assert_eq "$(comm -13 <(echo "${seals_before}") <(echo "${seals_after1}") | wc -l | tr -d ' ')" "1" \
         "expected exactly one new seal after the first withdrawal"
-    # change seal 金额 = 提现前侧车持仓 - **应发额**（RGB 状态守恒：被花 seal 的面额 = 应发额 + 找零）。
-    # 注意不是减提现额：提现额是链上 burn 掉的数，而真正离开桥的是发票金额 `提现额 − 手续费`，
+    # change seal 金额 = 本笔关闭的 seal 面额合计 − **应发额**（RGB 状态守恒：被花 seal 的面额 =
+    # 应发额 + 找零）。用账本里已消费面额的前后差求"本笔关闭了哪些 seal"，不假设提现会花光
+    # 账本里全部可花 seal（修复桥找零入账后,账本里还持有大额 seal,选择器只按需取子集）。
+    # 注意不是减提现额：提现额是链上 burn 掉的数，真正离开桥的是发票金额 `提现额 − 手续费`，
     # 差额（手续费）作为找零留在桥手里 —— 找到这里正的差额就是"桥把手续费留下了"的直接证据。
-    local expect_change_min_unit=$((sidecar_before - (RGB20_TWO_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE)))
+    local spent_min_unit expect_change_min_unit
+    spent_min_unit=$(( $(rgb20_ledger_consumed_units) - consumed_before ))
+    expect_change_min_unit=$((spent_min_unit - (RGB20_TWO_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE)))
     assert_eq "$(rgb20_ledger_seal_field "${change_seal}" amount)" "${expect_change_min_unit}" \
         "change seal amount mismatch"
     log_step "  change seal of withdrawal #1: ${change_seal} (amount=${expect_change_min_unit})"
