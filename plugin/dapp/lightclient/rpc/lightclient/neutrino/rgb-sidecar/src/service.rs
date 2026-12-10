@@ -18,6 +18,7 @@ use crate::engine::{
 };
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
+use crate::validator::ValidatorEngine;
 
 pub struct RgbSidecarService {
     engine: Arc<Mutex<RgbEngine>>,
@@ -179,6 +180,60 @@ fn psbt_from_bytes(bytes: &[u8]) -> Result<Psbt, Status> {
         .map_err(|e| Status::invalid_argument(format!("bad PSBT: {e}")))
 }
 
+/// The wire form of a parsed invoice. Stateless, shared by both sidecar profiles.
+fn parsed_invoice_response(invoice: &str) -> Result<ParsedInvoiceResponse, Status> {
+    let parsed = crate::invoice::parse_invoice(invoice)
+        .map_err(|e| Status::invalid_argument(format!("{e}")))?;
+    Ok(ParsedInvoiceResponse {
+        contract_id: parsed
+            .contract_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        schema_id: parsed
+            .schema_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        amount: parsed.amount.map(|a| a.value() as i64).unwrap_or_default(),
+        witness_script: parsed
+            .witness_script
+            .map(|script| script.to_bytes())
+            .unwrap_or_default(),
+        secret_seal: parsed
+            .secret_seal
+            .map(|seal| seal.to_string())
+            .unwrap_or_default(),
+        transports: parsed.transports,
+        expiry: parsed.expiry.unwrap_or_default(),
+        assignment_name: parsed.assignment_name.unwrap_or_default(),
+        recipient_id: crate::invoice::recipient_id(invoice)
+            .map_err(|e| Status::invalid_argument(format!("{e}")))?,
+    })
+}
+
+/// The wire form of a consignment inspection. Shared by both sidecar profiles so the two cannot
+/// diverge in what they report.
+fn validation_response(insp: ConsignmentInspection, synced_height: u64) -> ConsignmentValidation {
+    ConsignmentValidation {
+        valid: insp.valid,
+        error_message: insp.error.unwrap_or_default(),
+        amount: insp.recipient_amount,
+        asset_id: insp.asset_id,
+        closed_seals: insp.closed_seals,
+        opened_seals: insp
+            .opened_seals
+            .into_iter()
+            .map(|o| OpenedSeal {
+                outpoint: o.outpoint,
+                amount: o.amount,
+                asset_id: o.asset_id,
+            })
+            .collect(),
+        recipient_seal: insp.recipient_seal.unwrap_or_default(),
+        synced_height,
+        recipient_seal_script: insp.recipient_seal_script.unwrap_or_default(),
+    }
+}
+
 #[tonic::async_trait]
 impl RgbSidecar for RgbSidecarService {
     async fn create_receive(
@@ -278,26 +333,7 @@ impl RgbSidecar for RgbSidecarService {
             .validate_consignment(&req.consignment, expected_amount)
             .map_err(err)?;
         let synced_height = engine.synced_height();
-        let resp = ConsignmentValidation {
-            valid: insp.valid,
-            error_message: insp.error.unwrap_or_default(),
-            amount: insp.recipient_amount,
-            asset_id: insp.asset_id,
-            closed_seals: insp.closed_seals,
-            opened_seals: insp
-                .opened_seals
-                .into_iter()
-                .map(|o| OpenedSeal {
-                    outpoint: o.outpoint,
-                    amount: o.amount,
-                    asset_id: o.asset_id,
-                })
-                .collect(),
-            recipient_seal: insp.recipient_seal.unwrap_or_default(),
-            synced_height,
-            recipient_seal_script: insp.recipient_seal_script.unwrap_or_default(),
-        };
-        Ok(Response::new(resp))
+        Ok(Response::new(validation_response(insp, synced_height)))
     }
 
     async fn sync(&self, request: Request<SyncRequest>) -> Result<Response<SyncResponse>, Status> {
@@ -581,23 +617,202 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<ParseInvoiceRequest>,
     ) -> Result<Response<ParsedInvoiceResponse>, Status> {
         let req = request.into_inner();
-        let parsed = crate::invoice::parse_invoice(&req.invoice)
-            .map_err(|e| Status::invalid_argument(format!("{e}")))?;
-        Ok(Response::new(ParsedInvoiceResponse {
-            contract_id: parsed.contract_id.map(|id| id.to_string()).unwrap_or_default(),
-            schema_id: parsed.schema_id.map(|id| id.to_string()).unwrap_or_default(),
-            amount: parsed.amount.map(|a| a.value() as i64).unwrap_or_default(),
-            witness_script: parsed
-                .witness_script
-                .map(|script| script.to_bytes())
-                .unwrap_or_default(),
-            secret_seal: parsed.secret_seal.map(|seal| seal.to_string()).unwrap_or_default(),
-            transports: parsed.transports,
-            expiry: parsed.expiry.unwrap_or_default(),
-            assignment_name: parsed.assignment_name.unwrap_or_default(),
-            recipient_id: crate::invoice::recipient_id(&req.invoice)
-                .map_err(|e| Status::invalid_argument(format!("{e}")))?,
-        }))
+        Ok(Response::new(parsed_invoice_response(&req.invoice)?))
+    }
+}
+
+/// Validator-mode gRPC service.
+///
+/// Serves only the stateless validation surface — `ParseInvoice`, `ListAssets` (from the declared
+/// contracts described at startup) and `ValidateConsignment` — and reports `UNIMPLEMENTED` for
+/// everything that needs the wallet/ledger. It deliberately does not answer a ledger-free-looking
+/// call with an empty success: an empty `ListSeals`/`GetBalance` would be indistinguishable from
+/// "this sidecar holds nothing", which is exactly the trust mistake this profile avoids.
+pub struct ValidatorSidecarService {
+    engine: Arc<Mutex<ValidatorEngine>>,
+}
+
+impl ValidatorSidecarService {
+    pub fn new(engine: ValidatorEngine) -> Self {
+        Self {
+            engine: Arc::new(Mutex::new(engine)),
+        }
+    }
+
+    /// Shared validator engine handle (tests).
+    pub fn engine_handle(&self) -> Arc<Mutex<ValidatorEngine>> {
+        self.engine.clone()
+    }
+}
+
+/// Why a validator-only sidecar refuses an RPC: the ledger/wallet were never opened.
+const NO_LEDGER: &str = "validator mode does not open the wallet or ledger (no receive, seal, \
+                         transfer or balance state), so this RPC has nothing to answer from";
+
+/// Why a validator-only sidecar refuses to build or finalize transactions.
+const NO_PSBT: &str = "validator mode never builds or finalizes PSBTs or transactions (it holds \
+                       no wallet/ledger and never sweeps, withdraws or consolidates)";
+
+fn unimplemented_rpc(method: &str, reason: &str) -> Status {
+    Status::unimplemented(format!(
+        "{method} is unavailable in validator mode: {reason}"
+    ))
+}
+
+#[tonic::async_trait]
+impl RgbSidecar for ValidatorSidecarService {
+    async fn create_receive(
+        &self,
+        _request: Request<CreateReceiveRequest>,
+    ) -> Result<Response<ReceiveData>, Status> {
+        Err(unimplemented_rpc("CreateReceive", NO_LEDGER))
+    }
+
+    async fn provide_consignment(
+        &self,
+        _request: Request<ProvideConsignmentRequest>,
+    ) -> Result<Response<TransferState>, Status> {
+        Err(unimplemented_rpc("ProvideConsignment", NO_LEDGER))
+    }
+
+    async fn list_transfers(
+        &self,
+        _request: Request<ListTransfersRequest>,
+    ) -> Result<Response<ListTransfersResponse>, Status> {
+        Err(unimplemented_rpc("ListTransfers", NO_LEDGER))
+    }
+
+    async fn validate_consignment(
+        &self,
+        request: Request<ValidateConsignmentRequest>,
+    ) -> Result<Response<ConsignmentValidation>, Status> {
+        let req = request.into_inner();
+        // 0 means "not provided" on the wire, matching the full service.
+        let expected_amount = (req.expected_amount > 0).then_some(req.expected_amount);
+        let expected_seal_script = (!req.expected_recipient_seal.is_empty())
+            .then(|| ScriptBuf::from_bytes(req.expected_recipient_seal));
+        let engine = self.engine.lock().await;
+        let insp = engine
+            .validate_consignment(
+                &req.consignment,
+                expected_amount,
+                expected_seal_script.as_ref(),
+            )
+            .map_err(err)?;
+        let synced_height = engine.synced_height();
+        Ok(Response::new(validation_response(insp, synced_height)))
+    }
+
+    async fn sync(&self, _request: Request<SyncRequest>) -> Result<Response<SyncResponse>, Status> {
+        Err(unimplemented_rpc("Sync", NO_LEDGER))
+    }
+
+    async fn list_seals(
+        &self,
+        _request: Request<ListSealsRequest>,
+    ) -> Result<Response<ListSealsResponse>, Status> {
+        // Seals live in the application ledger (lifecycle state updated by sync/withdrawals), not
+        // in the stock. Answering with an empty list would claim "no seals" rather than "unknown".
+        Err(unimplemented_rpc(
+            "ListSeals",
+            "seal lifecycle is ledger state, which validator mode does not open",
+        ))
+    }
+
+    async fn get_balance(
+        &self,
+        _request: Request<GetBalanceRequest>,
+    ) -> Result<Response<Balance>, Status> {
+        Err(unimplemented_rpc("GetBalance", NO_LEDGER))
+    }
+
+    async fn list_assets(
+        &self,
+        _request: Request<ListAssetsRequest>,
+    ) -> Result<Response<ListAssetsResponse>, Status> {
+        let engine = self.engine.lock().await;
+        let assets = engine.list_assets().into_iter().map(asset_info).collect();
+        Ok(Response::new(ListAssetsResponse { assets }))
+    }
+
+    async fn adopt_contract(
+        &self,
+        _request: Request<AdoptContractRequest>,
+    ) -> Result<Response<AdoptContractResponse>, Status> {
+        Err(unimplemented_rpc(
+            "AdoptContract",
+            "adoption writes the RGB stock and the ledger; validator mode does neither",
+        ))
+    }
+
+    async fn build_withdrawal(
+        &self,
+        _request: Request<BuildWithdrawalRequest>,
+    ) -> Result<Response<BuildWithdrawalResponse>, Status> {
+        Err(unimplemented_rpc("BuildWithdrawal", NO_PSBT))
+    }
+
+    async fn finalize_withdrawal(
+        &self,
+        _request: Request<FinalizeWithdrawalRequest>,
+    ) -> Result<Response<FinalizeWithdrawalResponse>, Status> {
+        Err(unimplemented_rpc("FinalizeWithdrawal", NO_PSBT))
+    }
+
+    async fn build_consolidation(
+        &self,
+        _request: Request<BuildConsolidationRequest>,
+    ) -> Result<Response<BuildConsolidationResponse>, Status> {
+        Err(unimplemented_rpc("BuildConsolidation", NO_PSBT))
+    }
+
+    async fn finalize_consolidation(
+        &self,
+        _request: Request<FinalizeConsolidationRequest>,
+    ) -> Result<Response<FinalizeConsolidationResponse>, Status> {
+        Err(unimplemented_rpc("FinalizeConsolidation", NO_PSBT))
+    }
+
+    async fn register_deposit_scripts(
+        &self,
+        _request: Request<RegisterDepositScriptsRequest>,
+    ) -> Result<Response<RegisterDepositScriptsResponse>, Status> {
+        Err(unimplemented_rpc(
+            "RegisterDepositScripts",
+            "the deposit-script watch set belongs to the wallet, which validator mode does not open",
+        ))
+    }
+
+    async fn build_sweep(
+        &self,
+        _request: Request<BuildSweepRequest>,
+    ) -> Result<Response<BuildSweepResponse>, Status> {
+        Err(unimplemented_rpc("BuildSweep", NO_PSBT))
+    }
+
+    async fn finalize_sweep(
+        &self,
+        _request: Request<FinalizeSweepRequest>,
+    ) -> Result<Response<FinalizeSweepResponse>, Status> {
+        Err(unimplemented_rpc("FinalizeSweep", NO_PSBT))
+    }
+
+    async fn parse_btc_tx(
+        &self,
+        _request: Request<ParseBtcTxRequest>,
+    ) -> Result<Response<ParseBtcTxResponse>, Status> {
+        Err(unimplemented_rpc(
+            "ParseBtcTx",
+            "not part of the validator surface (it is a full-node transaction helper)",
+        ))
+    }
+
+    async fn parse_invoice(
+        &self,
+        request: Request<ParseInvoiceRequest>,
+    ) -> Result<Response<ParsedInvoiceResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(parsed_invoice_response(&req.invoice)?))
     }
 }
 

@@ -354,9 +354,9 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
     故每个节点都把自己那份下发给**本地侧车**、并接收侧车回带的**并集**（proto 的
     `RegisterDepositScripts`；启动、发放新地址后立即各一次，另每 30s 兜一次）。侧车不采信下发内容：
     逐条按自己的 `tssPub` 重新派生核对，对不上整批拒（桥与侧车的群公钥必须一致）。
-    **侧车部署形态待定**（每签名节点一个 vs 全组共用一个，见交付评审与 `02-1` §4 待拍板）：
-    共用一个侧车时这条通道是全局并集；每节点各带一个互不相通的侧车时退化为"各管各的"。两种形态对
-    watch 集、备份范围与单点风险的影响见 `02-1-部署与配置.md` §4。
+    **侧车部署形态**有两种：全组共用一个 `full` 侧车，或每个签名节点再各带一个 `validator` 侧车
+    （只读校验面，见 §4.4.11）。共用一个侧车时这条通道是全局并集；每节点各带一个互不相通的侧车时
+    退化为"各管各的"。两种形态对 watch 集、备份范围与单点风险的影响见 `02-1-部署与配置.md` §4。
 
 #### 4.1.4 扫集：把用户 P2WSH 上的充值归集回主池
 
@@ -938,6 +938,64 @@ BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发
 
 启动成功会打印 `EVM claim resolver enabled from <path>`；配置错误（端点不足、重复、非 HTTP(S)、
 超时非正、地址不可解析等）会让侧车启动失败。
+
+#### 4.4.11 侧车运行模式：`full` / `validator`
+
+侧车进程有两种形态，由环境变量 **`RGB_SIDECAR_MODE`** 选择：
+
+- `full`（默认，未设置或空）：原有形态。打开钱包与账本，提供全部 RPC，是唯一**变更状态**的侧车
+  （创建 receive、结算 consignment、扫集、提现、合并）。
+- `validator`：签名节点形态。加载 RGB stock 与内置 schema 规则（只安装 schema，不写入合约/账本
+  状态）、只读 btcd 解析 witness，**不打开钱包、不打开账本**，只提供无状态的校验面。用于让每个
+  签名节点独立重跑确定性校验，而不是采信官方节点那一个 full 侧车的结论。
+
+开关在**启动时**读取一次，改动后需重启侧车。
+
+**validator 模式必配项**
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `RGB_SIDECAR_DATA_DIR` | stock 与 schema 的存放目录（该形态不产生钱包/账本文件）。建议用独立目录：validator 只需要 schema，独立副本才谈得上独立验证 |
+| `RGB_BITCOIND_RPC` / `RGB_BITCOIND_USER` / `RGB_BITCOIND_PASS` / `RGB_BITCOIND_CERT` | 只读 witness 解析（`getrawtransaction`、`getblockcount`）；BTC 节点需开 `txindex` |
+| `RGB_SIDECAR_NETWORK` | 链网络，必须与合约/genesis 一致 |
+| `RGB_SIDECAR_TSS_PUBKEY` | TSS 群公钥，用于识别遗留的共享 TSS 脚本；必须与桥一致 |
+| `RGB_SIDECAR_CONTRACTS` | 合约声明文件。validator 用它从 genesis **描述**合约（`ListAssets` 的 `precision` / `schemaId`）；`assetId` 必须与 genesis 一致，否则拒绝启动 |
+| `RGB_SIDECAR_EVM_CLAIM_RESOLVER` | 可选；BFA mint 的 EVM claim 校验，语义同 §4.4.10 |
+
+未声明合约时 `ListAssets` 返回空：validator 本身仍能校验 consignment（校验只用内置 schema 规则），
+但桥的 `ContractPrecisions` 自检会因"侧车不认识该合约"拒绝启动。需要服务某资产时必须声明它的 genesis。
+
+**RPC 面**
+
+| RPC | validator |
+| --- | --- |
+| `ParseInvoice` | 支持（无状态） |
+| `ListAssets` | 支持，返回声明合约的描述（不读账本） |
+| `ValidateConsignment` | 支持，与 full 走同一条确定性校验路径 |
+| `ListSeals` | **UNIMPLEMENTED**：seal 生命周期是账本状态，validator 不打开账本 |
+| `CreateReceive` / `ProvideConsignment` / `ListTransfers` / `GetBalance` / `Sync` / `AdoptContract` / `RegisterDepositScripts` | **UNIMPLEMENTED**：依赖钱包或账本 |
+| `BuildWithdrawal` / `FinalizeWithdrawal` / `BuildConsolidation` / `FinalizeConsolidation` / `BuildSweep` / `FinalizeSweep` | **UNIMPLEMENTED**：不构建/定稿 PSBT，不扫集、不提现、不合并 |
+| `ParseBtcTx` | **UNIMPLEMENTED**：不属于验证面 |
+
+返回的是明确的 `UNIMPLEMENTED` 错误，**不是空成功**：空 `ListSeals`/`GetBalance` 会被误读成
+"侧车没有 seal/余额"，与"validator 不知道"无法区分。`RGB_SIDECAR_TEST_LISTEN` 在 validator 模式下忽略。
+
+**fail-closed 语义**
+
+- stock 打不开或损坏 → **拒绝启动**，绝不替换成空 stock；
+- 内置 schema 安装失败 → **拒绝启动**；
+- 声明的 genesis 校验失败、`assetId` 与字节不符、或它引用的 schema 未安装 → **拒绝启动**；
+- 校验请求里的 consignment 引用未安装的 schema → 返回 `valid=false` 与明确错误，不会按空规则放行；
+- 全新的数据目录视为合法首次启动（与 full 相同），只有**打不开**的库才拒绝。
+
+**验证边界（残余依赖）**
+
+validator 的 `ValidateConsignment` 返回的 `recipient_seal_script` 来自"本笔转移实际交付的输出脚本"，
+签名节点会用自己的 `(DepositAddress, TSS 公钥)` 派生值逐字节比对后才签名，所以 validator 不需要
+watch 集也能独立验证充值。`closed_seals` 依赖 stock 中**已接受的**合约状态；validator 不接收转移，
+因此只有在部署方给它一份**已同步的 stock 副本**（只读）时该字段才有值，否则为空。`ListSeals` 是账本
+视图，validator 上始终 `UNIMPLEMENTED`；提现签名核对里的 sealed 覆盖度与 `ListSeals` 仍需要账本，
+目前仍由官方节点的 full 侧车提供（或将来的 validator 自有只读账本）。
 
 ## 5. Bitcoin 节点关键配置项
 

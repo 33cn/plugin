@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use rgb_sidecar::config::Config;
+use rgb_sidecar::config::{Config, SidecarMode};
 use rgb_sidecar::engine::RgbEngine;
 use rgb_sidecar::evm_claim::{EvmClaimConfig, EvmClaimResolver, CONFIG_ENV};
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecarServer;
-use rgb_sidecar::service::RgbSidecarService;
+use rgb_sidecar::service::{RgbSidecarService, ValidatorSidecarService};
+use rgb_sidecar::validator::ValidatorEngine;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -23,8 +24,30 @@ fn parse_network(s: &str) -> Network {
     }
 }
 
+type ClaimResolver = Box<dyn rgbstd::containers::ResolveClaim + Send + Sync>;
+
+/// The optional BFA claim resolver (`RGB_SIDECAR_EVM_CLAIM_RESOLVER`).
+///
+/// BFA mints push an external `Claim::Lock`; without a resolver both profiles refuse them. The
+/// resolver is opt-in via a JSON config file so the chain/contract details never live in the
+/// sidecar's `Config` (an operator can mount and rotate the file independently).
+fn evm_claim_resolver() -> Result<Option<ClaimResolver>, Box<dyn std::error::Error>> {
+    let Ok(path) = std::env::var(CONFIG_ENV) else {
+        return Ok(None);
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let config = EvmClaimConfig::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let resolver = EvmClaimResolver::from_config(config).map_err(|e| e.to_string())?;
+    println!("EVM claim resolver enabled from {path}");
+    Ok(Some(Box::new(resolver)))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mode = SidecarMode::from_env()?;
     let data_dir = PathBuf::from(env_or("RGB_SIDECAR_DATA_DIR", "./sidecar-data"));
     // btcd JSON-RPC endpoint (host:port). TLS is used when RGB_BITCOIND_CERT is set
     // (btcd self-signed cert path), mirroring the chain33 CLI disableTLS=false+rpcCertFile shape.
@@ -65,33 +88,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         grpc_listen: grpc_listen.clone(),
         contracts,
     };
-    let mut engine = RgbEngine::open(cfg)?;
-    // BFA mints push an external `Claim::Lock`; without a resolver the engine refuses them. The
-    // resolver is opt-in via a JSON config file so the chain/contract details never live in the
-    // sidecar's own `Config` (an operator can mount and rotate the file independently).
-    if let Ok(path) = std::env::var(CONFIG_ENV) {
-        let path = path.trim();
-        if !path.is_empty() {
-            let config = EvmClaimConfig::from_file(Path::new(path)).map_err(|e| e.to_string())?;
-            let resolver = EvmClaimResolver::from_config(config).map_err(|e| e.to_string())?;
-            engine.set_claim_resolver(Box::new(resolver));
-            println!("EVM claim resolver enabled from {path}");
+    match mode {
+        SidecarMode::Full => {
+            let mut engine = RgbEngine::open(cfg)?;
+            if let Some(resolver) = evm_claim_resolver()? {
+                engine.set_claim_resolver(resolver);
+            }
+            let service = RgbSidecarService::new(engine);
+
+            // Test-only simulation HTTP server (E2E driver), disabled unless
+            // RGB_SIDECAR_TEST_LISTEN is set. Full mode only: validator mode mutates nothing.
+            let test_listen = env_or("RGB_SIDECAR_TEST_LISTEN", "");
+            if !test_listen.is_empty() {
+                let sim_engine = service.engine_handle();
+                rgb_sidecar::test_sim::spawn(sim_engine, &test_listen)?;
+                println!("RGB test-sim HTTP enabled on {test_listen}");
+            }
+
+            println!("RGB sidecar listening on gRPC {grpc_listen} (full mode)");
+            tonic::transport::Server::builder()
+                .add_service(RgbSidecarServer::new(service))
+                .serve(grpc_listen.parse()?)
+                .await?;
+        }
+        SidecarMode::Validator => {
+            let mut engine = ValidatorEngine::open(cfg)?;
+            // Same external claim view as full mode: a BFA mint is only accepted once its lock is
+            // confirmed, and a validator that cannot confirm it must refuse the consignment.
+            if let Some(resolver) = evm_claim_resolver()? {
+                engine.set_claim_resolver(resolver);
+            }
+            println!(
+                "RGB sidecar listening on gRPC {grpc_listen} (validator mode: read-only validation \
+                 surface; wallet/ledger not opened)"
+            );
+            tonic::transport::Server::builder()
+                .add_service(RgbSidecarServer::new(ValidatorSidecarService::new(engine)))
+                .serve(grpc_listen.parse()?)
+                .await?;
         }
     }
-    let service = RgbSidecarService::new(engine);
-
-    // Test-only simulation HTTP server (E2E driver), disabled unless RGB_SIDECAR_TEST_LISTEN is set.
-    let test_listen = env_or("RGB_SIDECAR_TEST_LISTEN", "");
-    if !test_listen.is_empty() {
-        let sim_engine = service.engine_handle();
-        rgb_sidecar::test_sim::spawn(sim_engine, &test_listen)?;
-        println!("RGB test-sim HTTP enabled on {test_listen}");
-    }
-
-    println!("RGB sidecar listening on gRPC {grpc_listen}");
-    tonic::transport::Server::builder()
-        .add_service(RgbSidecarServer::new(service))
-        .serve(grpc_listen.parse()?)
-        .await?;
     Ok(())
 }

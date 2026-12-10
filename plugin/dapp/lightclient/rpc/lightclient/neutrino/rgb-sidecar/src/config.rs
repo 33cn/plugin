@@ -7,6 +7,41 @@ use bitcoin::hex::FromHex;
 use bitcoin::Network;
 use serde::Deserialize;
 
+/// Which profile this sidecar process runs.
+///
+/// `Full` is the original sidecar: it owns the wallet, the ledger, and the receive/seal/withdraw
+/// state and serves every RPC. `Validator` is a signing-node profile: it opens the RGB stock and
+/// installs the trusted schema rules, resolves witnesses through btcd, and serves only the
+/// stateless validation surface. It never opens the wallet or ledger, so it cannot build
+/// transactions or answer ledger-derived queries (see `crate::service::ValidatorSidecarService`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidecarMode {
+    Full,
+    Validator,
+}
+
+/// Environment variable selecting [`SidecarMode`].
+pub const MODE_ENV: &str = "RGB_SIDECAR_MODE";
+
+impl SidecarMode {
+    /// Parse a mode name. Unset/empty is [`SidecarMode::Full`], preserving the previous behaviour
+    /// for every existing deployment.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "full" => Ok(Self::Full),
+            "validator" | "validator-only" => Ok(Self::Validator),
+            other => Err(anyhow!(
+                "{MODE_ENV}={other:?} is not a sidecar mode (expected \"full\" or \"validator\")"
+            )),
+        }
+    }
+
+    /// The mode this process was started in.
+    pub fn from_env() -> Result<Self> {
+        Self::parse(&std::env::var(MODE_ENV).unwrap_or_default())
+    }
+}
+
 /// Runtime configuration of the RGB sidecar.
 ///
 /// The TSS group's *bare compressed* secp256k1 pubkey is the single descriptor key
@@ -166,6 +201,29 @@ mod test {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn sidecar_mode_defaults_to_full_and_refuses_typos() {
+        for full in ["", "full", " FULL ", "Full"] {
+            assert_eq!(
+                SidecarMode::parse(full).unwrap(),
+                SidecarMode::Full,
+                "{full:?}"
+            );
+        }
+        for validator in ["validator", "VALIDATOR", "validator-only"] {
+            assert_eq!(
+                SidecarMode::parse(validator).unwrap(),
+                SidecarMode::Validator,
+                "{validator:?}"
+            );
+        }
+        let err = SidecarMode::parse("validat0r").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("RGB_SIDECAR_MODE"),
+            "got: {err:#}"
+        );
     }
 
     #[test]

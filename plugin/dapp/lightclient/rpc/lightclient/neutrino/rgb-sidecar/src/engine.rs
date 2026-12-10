@@ -59,10 +59,22 @@ use crate::wallet::{BtcWallet, WalletUtxo};
 /// to agree before the tx is sent), so the anchor is not yet on btcd. Such anchors are resolved
 /// from `local_anchors` — a shared cache of the txs this engine just built — before falling back
 /// to the node. Deposit/user-pay anchors are broadcast & mined first, so they resolve from btcd.
-struct BtcdResolver {
-    rpc: Arc<BtcdRpc>,
-    chain_net: ChainNet,
-    local_anchors: Arc<Mutex<HashMap<Txid, Transaction>>>,
+pub(crate) struct BtcdResolver {
+    pub(crate) rpc: Arc<BtcdRpc>,
+    pub(crate) chain_net: ChainNet,
+    pub(crate) local_anchors: Arc<Mutex<HashMap<Txid, Transaction>>>,
+}
+
+impl BtcdResolver {
+    /// A resolver with no locally built anchors: every witness is answered from the node. The
+    /// validator-only engine never builds transactions, so it has nothing to cache locally.
+    pub(crate) fn new(rpc: Arc<BtcdRpc>, chain_net: ChainNet) -> Self {
+        Self {
+            rpc,
+            chain_net,
+            local_anchors: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl ResolveWitness for BtcdResolver {
@@ -108,13 +120,13 @@ impl WitnessOrdProvider for BtcdResolver {
 /// each returned transaction's id against the requested id, so an embedded transaction can only
 /// answer for its own txid. Historical bundles without an embedded transaction still go to the
 /// chain, and a tx neither embedded nor on chain stays `Unresolved` — never a fabricated proof.
-struct OffchainResolver<'a, R: ResolveWitness> {
+pub(crate) struct OffchainResolver<'a, R: ResolveWitness> {
     embedded: HashMap<Txid, Transaction>,
     fallback: &'a R,
 }
 
 impl<'a, R: ResolveWitness> OffchainResolver<'a, R> {
-    fn for_consignment<const TRANSFER: bool>(
+    pub(crate) fn for_consignment<const TRANSFER: bool>(
         consignment: &Consignment<TRANSFER>,
         fallback: &'a R,
     ) -> Self {
@@ -493,7 +505,7 @@ pub struct RgbEngine {
 /// definitions here is what makes that source "the schemas this deployment supports", and it is
 /// why an unknown schema is still rejected. Importing is idempotent, so a restart performs it
 /// harmlessly.
-fn install_builtin_schemas(stock: &mut SqliteStock) -> Result<()> {
+pub(crate) fn install_builtin_schemas(stock: &mut SqliteStock) -> Result<()> {
     for definition in [
         InflatableFungibleAsset::schema_definition(),
         BridgedFungibleAsset::schema_definition(),
@@ -1142,20 +1154,6 @@ impl RgbEngine {
         Ok(described)
     }
 
-    /// The verified rules for a schema this sidecar supports, or an error naming the schema.
-    ///
-    /// The rules come from the store, which only holds definitions installed at startup
-    /// ([`install_builtin_schemas`]) — so a consignment naming a schema outside that set is
-    /// rejected instead of being validated against rules it supplied itself.
-    fn schema_rules_for(&self, schema_id: SchemaId) -> Result<SchemaRules> {
-        self.stock.schema_rules(schema_id).map_err(|e| {
-            anyhow!(
-                "schema {schema_id} is not one this sidecar supports (its definition is not \
-                 imported): {e:?}"
-            )
-        })
-    }
-
     /// Whether the Stock holds this contract (its genesis/state), i.e. whether anything can be
     /// spent or received for it. The ledger's `assets` and the Stock are two files that a restore
     /// can separate, which is what the two callers of this check are about.
@@ -1201,20 +1199,6 @@ impl RgbEngine {
         Ok(())
     }
 
-    /// The RGB validation context.
-    ///
-    /// The trusted type system now travels with the [`SchemaRules`] passed to
-    /// `Consignment::validate`, not inside this config (rgb-ops 0.11.2 removed
-    /// `trusted_typesystem`). The trust boundary is unchanged: the rules always come from
-    /// [`Self::schema_rules_for`], i.e. from definitions installed at startup — never from the
-    /// consignment being validated.
-    fn validation_config(&self) -> ValidationConfig {
-        ValidationConfig {
-            chain_net: self.chain_net,
-            ..Default::default()
-        }
-    }
-
     /// Configure the external bridge view used to confirm RGB `Claim`s.
     ///
     /// Only BFA `mint` transitions push one. Without this, a consignment carrying mint history is
@@ -1242,44 +1226,13 @@ impl RgbEngine {
         witness_resolver: &impl ResolveWitness,
         claim_resolver: Option<&(dyn ResolveClaim + Send + Sync)>,
     ) -> Result<ValidConsignment<TRANSFER>> {
-        // Typed wrappers let `provide_consignment` separate a consignment the sidecar can never
-        // accept from failures of the local infrastructure (btcd/electrum, the claim RPC). The
-        // witness/claim resolvers talk to external services, so their errors stay plain (the gRPC
-        // layer maps those to `INTERNAL` and the bridge retries); the schema and deterministic
-        // checks are decided from bytes alone and are therefore explicit verdicts.
-        let rules = self
-            .schema_rules_for(consignment.schema_id())
-            .map_err(|e| NotForReceive(format!("this sidecar cannot validate the schema: {e}")))?;
-        let config = self.validation_config();
-        let mut pending = consignment
-            .validate_deterministic(&rules, &config)
-            .map_err(|e| ConsignmentRejected(format!("consignment invalid: {e}")))?;
-        pending
-            .pending()
-            .resolve_all(witness_resolver)
-            .map_err(|e| anyhow!("consignment witness resolution: {e}"))?;
-
-        let unresolved = pending.pending().unresolved_claims().count();
-        if unresolved > 0 {
-            let location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
-                .map_err(|e| {
-                    anyhow!(
-                        "consignment requires {unresolved} external bridge claim(s), but its \
-                         schema does not declare a BFA `bridgeLocation`: {e}"
-                    )
-                })?;
-            let resolver = claim_resolver.ok_or_else(|| {
-                anyhow!(
-                    "consignment requires {unresolved} external bridge claim(s) (a BFA `mint`); \
-                     no claim resolver is configured for this deployment, refusing to accept it \
-                     unverified"
-                )
-            })?;
-            pending
-                .resolve_all_claims(location, &DynClaimResolver(resolver))
-                .map_err(|e| anyhow!("consignment claim confirmation: {e}"))?;
-        }
-        Ok(pending.finalize())
+        validate_consignment_with(
+            &self.stock,
+            self.chain_net,
+            consignment,
+            witness_resolver,
+            claim_resolver,
+        )
     }
 
     /// The opouts spent by a transfer consignment's **terminal** transition.
@@ -2045,22 +1998,13 @@ impl RgbEngine {
         expected_amount: Option<i64>,
         expected_seal_script: Option<&ScriptBuf>,
     ) -> ConsignmentInspection {
-        let asset_id = consignment.contract_id().to_string();
-        let schema_id = consignment.schema_id().to_string();
-        let closed_seals = self.resolve_closed_seals(consignment);
-        let (opened, recipient, recipient_script, recipient_amount) =
-            self.inspect_opened_seals(consignment, expected_amount, expected_seal_script);
-        ConsignmentInspection {
-            asset_id,
-            schema_id,
-            valid: false,
-            error: None,
-            closed_seals,
-            opened_seals: opened,
-            recipient_seal: recipient,
-            recipient_seal_script: recipient_script,
-            recipient_amount,
-        }
+        inspect_consignment(
+            self,
+            &self.stock,
+            consignment,
+            expected_amount,
+            expected_seal_script,
+        )
     }
 
     /// Update seal lifecycles from the wallet's UTXO set (main pool + every watched user script
@@ -3198,36 +3142,6 @@ impl RgbEngine {
     // Helpers
     // ===================================================================
 
-    /// Resolve the Bitcoin outpoints closed by a consignment's transition inputs, using the
-    /// Stock's assignment state (opout -> seal).
-    fn resolve_closed_seals(&self, consignment: &Consignment<true>) -> Vec<String> {
-        let contract_id = consignment.contract_id();
-        let Ok(state) = self.stock.contract_state(contract_id) else {
-            return vec![];
-        };
-        let mut opout_to_seal: HashMap<Opout, OutPoint> = HashMap::new();
-        for a in state.fungible_all(None).filter_map(Result::ok) {
-            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-        }
-        for a in state.data_all(None).filter_map(Result::ok) {
-            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-        }
-        for a in state.rights_all(None).filter_map(Result::ok) {
-            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-        }
-        let mut out = Vec::new();
-        for bundle in consignment.bundled_witnesses() {
-            for kt in bundle.bundle().known_transitions.iter() {
-                for opout in kt.transition.inputs().into_iter() {
-                    if let Some(o) = opout_to_seal.get(&opout) {
-                        out.push(o.to_string());
-                    }
-                }
-            }
-        }
-        out
-    }
-
     /// The witness transaction behind `wtxid`: this engine's own un-broadcast anchor first (see
     /// `local_anchors`), then the node.
     ///
@@ -3244,154 +3158,302 @@ impl RgbEngine {
         }
         self.rpc.get_transaction(wtxid).ok().flatten()
     }
+}
 
-    /// Inspect opened seals and identify the recipient: the opened seal at the TSS script that
-    /// belongs to the transition this consignment **delivers**.
-    ///
-    /// A transfer consignment carries the whole ancestry of its transition back to genesis, so a
-    /// second deposit into the same contract also carries the first deposit's transition — whose
-    /// recipient output pays the very same TSS script. Scanning *all* bundles and taking the first
-    /// match therefore picked the history: the first deposit's amount was reported as the second
-    /// deposit's amount, and `provide_consignment` rejected the second delivery (#77).
-    ///
-    /// The delivered transition can only be in the **last bundle**:
-    ///
-    /// * `Consignment::validate` (§ single-use-seal pass) consumes every transition input from the
-    ///   state built by the transitions processed before it, and fails with `NoPrevState` if the
-    ///   input is not there yet (`rgb-consensus` 0.11.2-rc.2, `validation/validator.rs`,
-    ///   `validate_bundles`/`validate_transition`). A valid consignment's bundle order is therefore
-    ///   topological: ancestors strictly before descendants.
-    /// * The consigning side builds a transfer with `Stock::transfer_from_fascia`, whose
-    ///   `consign_bundles` collects exactly the ancestors of the requested transition and then
-    ///   sorts them topologically (`sort_bundles`). That transition is the DAG's only maximal
-    ///   element, so it lands in the last bundle. This is also what the sidecar's own payer-side
-    ///   builder (`build_transfer`) produces.
-    ///
-    /// When `expected_amount` is known (a hinted receive, or the bridge's own expected amount), an
-    /// opened seal carrying exactly that amount is preferred, so history can never answer for the
-    /// delivery even if a consignment were to end in a bundle unrelated to it. If no seal in the
-    /// last bundle carries that amount, the first TSS-script seal there is reported instead: on a
-    /// **withdrawal** consignment the TSS output is the change output (`input - withdrawn`), which
-    /// can never equal the expected withdrawal amount, and the bridge reads this amount as "the
-    /// consignment covers the withdrawal" (`rgb20/sidecar_live_test.go`).
-    ///
-    /// Without `expected_amount`, only the last bundle is considered; a consignment that opens no
-    /// seal there is reported as having no recipient rather than silently falling back to a
-    /// historical one.
-    fn inspect_opened_seals(
-        &self,
-        consignment: &Consignment<true>,
-        expected_amount: Option<i64>,
-        expected_seal_script: Option<&ScriptBuf>,
-    ) -> (Vec<OpenedSealInfo>, Option<String>, Option<Vec<u8>>, i64) {
-        let asset_id = consignment.contract_id().to_string();
-        let mut opened = Vec::new();
-        // Reporting covers the whole consignment (history included): the bridge cross-checks these
-        // outpoints against its own anchor tx and the withdrawal coverage computation filters them
-        // by txid, so dropping historical entries would hide spend evidence it relies on.
-        let bundles = consignment.bundled_witnesses().collect::<Vec<_>>();
-        for bundle in &bundles {
-            let wtxid = bundle.witness_id();
-            for kt in bundle.bundle().known_transitions.iter() {
-                for assigns in kt.transition.assignments.values() {
-                    for a in assigns.as_fungible() {
-                        if let Some((seal, state)) = a.as_revealed() {
-                            let vout = seal.vout();
-                            let amount: Amount = (*state).into();
-                            opened.push(OpenedSealInfo {
-                                outpoint: format!("{wtxid}:{vout}"),
-                                amount: amount.value() as i64,
-                                asset_id: asset_id.clone(),
-                            });
-                        }
-                    }
+/// The script/witness view the structural consignment inspection needs.
+///
+/// The full engine knows the bridge's watch set (which scripts are registered per-user RGB seal
+/// scripts) and can therefore decide which opened output is the bridge's recipient. A
+/// validator-only engine has no watch set, so it may accept any opened output script and leaves
+/// the ownership binding to the signing node (which re-derives the expected seal script from the
+/// deposit address and compares it against the reported one).
+pub(crate) trait SealScriptView {
+    fn is_registered_rgb_seal(&self, script: &ScriptBuf) -> bool;
+    fn tss_script(&self) -> &ScriptBuf;
+    /// `true` = an opened output script need not be one this sidecar knows. Only the validator
+    /// profile answers `true`; the full engine keeps the original "ours only" selection.
+    fn accepts_unknown_recipient_scripts(&self) -> bool;
+    fn witness_tx(&self, wtxid: &Txid) -> Option<Transaction>;
+}
+
+impl SealScriptView for RgbEngine {
+    fn is_registered_rgb_seal(&self, script: &ScriptBuf) -> bool {
+        self.wallet.is_rgb_seal_script(script)
+    }
+    fn tss_script(&self) -> &ScriptBuf {
+        &self.tss_script
+    }
+    fn accepts_unknown_recipient_scripts(&self) -> bool {
+        false
+    }
+    fn witness_tx(&self, wtxid: &Txid) -> Option<Transaction> {
+        RgbEngine::witness_tx(self, wtxid)
+    }
+}
+
+/// The trusted schema rules for a schema this deployment supports.
+///
+/// The rules come from the store, which only holds definitions installed at startup
+/// ([`install_builtin_schemas`]) — so a consignment naming a schema outside that set is rejected
+/// instead of being validated against rules it supplied itself.
+pub(crate) fn schema_rules_for(stock: &SqliteStock, schema_id: SchemaId) -> Result<SchemaRules> {
+    stock.schema_rules(schema_id).map_err(|e| {
+        anyhow!(
+            "schema {schema_id} is not one this sidecar supports (its definition is not \
+             imported): {e:?}"
+        )
+    })
+}
+
+/// The RGB validation context for a chain network.
+pub(crate) fn validation_config(chain_net: ChainNet) -> ValidationConfig {
+    ValidationConfig {
+        chain_net,
+        ..Default::default()
+    }
+}
+
+/// Validate a consignment (genesis or transfer) against this sidecar's trusted schema rules and
+/// external claim resolver. Shared by the full and validator profiles so both take exactly the
+/// same validation path.
+///
+/// Typed wrappers let callers separate a consignment the sidecar can never accept from failures
+/// of the local infrastructure (btcd, the claim RPC). The witness/claim resolvers talk to external
+/// services, so their errors stay plain (the gRPC layer maps those to `INTERNAL` and the bridge
+/// retries); the schema and deterministic checks are decided from bytes alone and are therefore
+/// explicit verdicts.
+pub(crate) fn validate_consignment_with<const TRANSFER: bool>(
+    stock: &SqliteStock,
+    chain_net: ChainNet,
+    consignment: Consignment<TRANSFER>,
+    witness_resolver: &impl ResolveWitness,
+    claim_resolver: Option<&(dyn ResolveClaim + Send + Sync)>,
+) -> Result<ValidConsignment<TRANSFER>> {
+    let rules = schema_rules_for(stock, consignment.schema_id())
+        .map_err(|e| NotForReceive(format!("this sidecar cannot validate the schema: {e}")))?;
+    let config = validation_config(chain_net);
+    let mut pending = consignment
+        .validate_deterministic(&rules, &config)
+        .map_err(|e| ConsignmentRejected(format!("consignment invalid: {e}")))?;
+    pending
+        .pending()
+        .resolve_all(witness_resolver)
+        .map_err(|e| anyhow!("consignment witness resolution: {e}"))?;
+
+    let unresolved = pending.pending().unresolved_claims().count();
+    if unresolved > 0 {
+        let location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
+            .map_err(|e| {
+                anyhow!(
+                    "consignment requires {unresolved} external bridge claim(s), but its \
+                     schema does not declare a BFA `bridgeLocation`: {e}"
+                )
+            })?;
+        let resolver = claim_resolver.ok_or_else(|| {
+            anyhow!(
+                "consignment requires {unresolved} external bridge claim(s) (a BFA `mint`); \
+                 no claim resolver is configured for this deployment, refusing to accept it \
+                 unverified"
+            )
+        })?;
+        pending
+            .resolve_all_claims(location, &DynClaimResolver(resolver))
+            .map_err(|e| anyhow!("consignment claim confirmation: {e}"))?;
+    }
+    Ok(pending.finalize())
+}
+
+/// Extract the structural inspection of a consignment (no consensus check).
+pub(crate) fn inspect_consignment<V: SealScriptView + ?Sized>(
+    view: &V,
+    stock: &SqliteStock,
+    consignment: &Consignment<true>,
+    expected_amount: Option<i64>,
+    expected_seal_script: Option<&ScriptBuf>,
+) -> ConsignmentInspection {
+    let asset_id = consignment.contract_id().to_string();
+    let schema_id = consignment.schema_id().to_string();
+    let closed_seals = resolve_closed_seals(stock, consignment);
+    let (opened, recipient, recipient_script, recipient_amount) =
+        inspect_opened_seals(view, consignment, expected_amount, expected_seal_script);
+    ConsignmentInspection {
+        asset_id,
+        schema_id,
+        valid: false,
+        error: None,
+        closed_seals,
+        opened_seals: opened,
+        recipient_seal: recipient,
+        recipient_seal_script: recipient_script,
+        recipient_amount,
+    }
+}
+
+/// Resolve the Bitcoin outpoints closed by a consignment's transition inputs, using the Stock's
+/// assignment state (opout -> seal).
+pub(crate) fn resolve_closed_seals(
+    stock: &SqliteStock,
+    consignment: &Consignment<true>,
+) -> Vec<String> {
+    let contract_id = consignment.contract_id();
+    let Ok(state) = stock.contract_state(contract_id) else {
+        return vec![];
+    };
+    let mut opout_to_seal: HashMap<Opout, OutPoint> = HashMap::new();
+    for a in state.fungible_all(None).filter_map(Result::ok) {
+        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+    }
+    for a in state.data_all(None).filter_map(Result::ok) {
+        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+    }
+    for a in state.rights_all(None).filter_map(Result::ok) {
+        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+    }
+    let mut out = Vec::new();
+    for bundle in consignment.bundled_witnesses() {
+        for kt in bundle.bundle().known_transitions.iter() {
+            for opout in kt.transition.inputs().into_iter() {
+                if let Some(o) = opout_to_seal.get(&opout) {
+                    out.push(o.to_string());
                 }
             }
         }
-
-        let mut recipient: Option<String> = None;
-        let mut recipient_script: Option<Vec<u8>> = None;
-        let mut recipient_amount = 0i64;
-        if let Some(bundle) = bundles.last() {
-            let delivery = expected_amount
-                .and_then(|expected| {
-                    self.receipt_in_bundle(
-                        bundle,
-                        |amount| amount == expected,
-                        expected_seal_script,
-                    )
-                })
-                .or_else(|| self.receipt_in_bundle(bundle, |_| true, expected_seal_script));
-            if let Some((outpoint, amount, script)) = delivery {
-                recipient = Some(outpoint);
-                recipient_amount = amount;
-                recipient_script = Some(script.to_bytes());
-            }
-        }
-        (opened, recipient, recipient_script, recipient_amount)
     }
+    out
+}
 
-    /// The first opened assignment in `bundle` that pays one of **our** scripts (a registered
-    /// per-user RGB seal script, or the legacy shared TSS script) and whose fungible amount
-    /// satisfies `accept`, as `(outpoint, amount, script_pubkey)`.
-    ///
-    /// When `expected_seal_script` is given (the receive's own invoice script), only that script
-    /// matches. Otherwise a registered RGB seal script is preferred over the TSS script: for an
-    /// RGB20 deposit the delivery pays the user's seal, while the TSS script may still appear as
-    /// the bridge's change output.
-    ///
-    /// The witness transaction is resolved through the local anchor cache as well: for a withdrawal
-    /// the anchor is still unbroadcast here, and resolving it only from btcd left
-    /// `recipient_amount` at 0 — the bridge then rejected the withdrawal with
-    /// "consignment=0 expected=…" whenever the bridge holds nothing but the genesis seal (no
-    /// earlier mined anchor).
-    fn receipt_in_bundle(
-        &self,
-        bundle: &WitnessBundle,
-        accept: impl Fn(i64) -> bool,
-        expected_seal_script: Option<&ScriptBuf>,
-    ) -> Option<(String, i64, ScriptBuf)> {
+/// Inspect opened seals and identify the recipient: the opened seal of the transition this
+/// consignment **delivers**.
+///
+/// The delivered transition can only be in the **last bundle**: validation consumes every
+/// transition input from the state built by earlier bundles (so bundle order is topological), and
+/// the consigning side sorts ancestors before the requested transition, which is the DAG's only
+/// maximal element. Scanning all bundles would report a historical deposit (same contract, same
+/// TSS script) as this delivery's amount.
+///
+/// When `expected_amount` is known, an opened seal carrying exactly that amount is preferred, so
+/// history cannot answer for the delivery. If none in the last bundle carries it, the first
+/// accepted seal there is reported instead: on a withdrawal the TSS output is the change output
+/// (`input - withdrawn`), which the bridge reads as "the consignment covers the withdrawal".
+///
+/// Without `expected_amount`, only the last bundle is considered; a consignment that opens no seal
+/// there is reported as having no recipient rather than silently falling back to a historical one.
+fn inspect_opened_seals<V: SealScriptView + ?Sized>(
+    view: &V,
+    consignment: &Consignment<true>,
+    expected_amount: Option<i64>,
+    expected_seal_script: Option<&ScriptBuf>,
+) -> (Vec<OpenedSealInfo>, Option<String>, Option<Vec<u8>>, i64) {
+    let asset_id = consignment.contract_id().to_string();
+    let mut opened = Vec::new();
+    // Reporting covers the whole consignment (history included): the bridge cross-checks these
+    // outpoints against its own anchor tx and the withdrawal coverage computation filters them
+    // by txid, so dropping historical entries would hide spend evidence it relies on.
+    let bundles = consignment.bundled_witnesses().collect::<Vec<_>>();
+    for bundle in &bundles {
         let wtxid = bundle.witness_id();
-        let tx = self.witness_tx(&wtxid)?;
-        let mut best: Option<(String, i64, ScriptBuf, bool)> = None;
         for kt in bundle.bundle().known_transitions.iter() {
             for assigns in kt.transition.assignments.values() {
                 for a in assigns.as_fungible() {
-                    let Some((seal, state)) = a.as_revealed() else {
-                        continue;
-                    };
-                    let amount: Amount = (*state).into();
-                    let amount = amount.value() as i64;
-                    if !accept(amount) {
-                        continue;
-                    }
-                    let vout = seal.vout();
-                    let Some(output) = tx.output.get(vout.to_u32() as usize) else {
-                        continue;
-                    };
-                    let script = output.script_pubkey.clone();
-                    let is_rgb_seal = self.wallet.is_rgb_seal_script(&script);
-                    let is_tss = script == self.tss_script;
-                    match expected_seal_script {
-                        Some(expected) if &script != expected => continue,
-                        Some(_) => {}
-                        None if !is_rgb_seal && !is_tss => continue,
-                        None => {}
-                    }
-                    // Prefer a registered RGB seal over the shared TSS script unless the caller
-                    // named an exact expected script.
-                    let replace = match &best {
-                        None => true,
-                        Some((_, _, _, best_is_rgb)) => is_rgb_seal && !best_is_rgb,
-                    };
-                    if replace {
-                        best = Some((format!("{wtxid}:{vout}"), amount, script, is_rgb_seal));
+                    if let Some((seal, state)) = a.as_revealed() {
+                        let vout = seal.vout();
+                        let amount: Amount = (*state).into();
+                        opened.push(OpenedSealInfo {
+                            outpoint: format!("{wtxid}:{vout}"),
+                            amount: amount.value() as i64,
+                            asset_id: asset_id.clone(),
+                        });
                     }
                 }
             }
         }
-        best.map(|(outpoint, amount, script, _)| (outpoint, amount, script))
     }
+
+    let mut recipient: Option<String> = None;
+    let mut recipient_script: Option<Vec<u8>> = None;
+    let mut recipient_amount = 0i64;
+    if let Some(bundle) = bundles.last() {
+        let delivery = expected_amount
+            .and_then(|expected| {
+                receipt_in_bundle(
+                    view,
+                    bundle,
+                    |amount| amount == expected,
+                    expected_seal_script,
+                )
+            })
+            .or_else(|| receipt_in_bundle(view, bundle, |_| true, expected_seal_script));
+        if let Some((outpoint, amount, script)) = delivery {
+            recipient = Some(outpoint);
+            recipient_amount = amount;
+            recipient_script = Some(script.to_bytes());
+        }
+    }
+    (opened, recipient, recipient_script, recipient_amount)
+}
+
+/// The first opened assignment in `bundle` whose fungible amount satisfies `accept`, as
+/// `(outpoint, amount, script_pubkey)`.
+///
+/// When `expected_seal_script` is given (the receive's own invoice script, or a withdrawal's
+/// recipient invoice script) only that script matches. Otherwise an implementation that knows its
+/// own scripts (`SealScriptView::accepts_unknown_recipient_scripts() == false`) requires a
+/// registered RGB seal script (preferred) or the legacy shared TSS script; the validator profile
+/// accepts any script, and the signing node binds the reported script to its own derivation.
+///
+/// The witness transaction is resolved through the view: for the full engine that includes the
+/// local anchor cache (an unbroadcast withdrawal anchor); for the validator it is the node only.
+fn receipt_in_bundle<V: SealScriptView + ?Sized>(
+    view: &V,
+    bundle: &WitnessBundle,
+    accept: impl Fn(i64) -> bool,
+    expected_seal_script: Option<&ScriptBuf>,
+) -> Option<(String, i64, ScriptBuf)> {
+    let wtxid = bundle.witness_id();
+    let tx = view.witness_tx(&wtxid)?;
+    let mut best: Option<(String, i64, ScriptBuf, bool)> = None;
+    for kt in bundle.bundle().known_transitions.iter() {
+        for assigns in kt.transition.assignments.values() {
+            for a in assigns.as_fungible() {
+                let Some((seal, state)) = a.as_revealed() else {
+                    continue;
+                };
+                let amount: Amount = (*state).into();
+                let amount = amount.value() as i64;
+                if !accept(amount) {
+                    continue;
+                }
+                let vout = seal.vout();
+                let Some(output) = tx.output.get(vout.to_u32() as usize) else {
+                    continue;
+                };
+                let script = output.script_pubkey.clone();
+                let is_rgb_seal = view.is_registered_rgb_seal(&script);
+                let is_tss = &script == view.tss_script();
+                match expected_seal_script {
+                    Some(expected) if &script != expected => continue,
+                    Some(_) => {}
+                    None if !view.accepts_unknown_recipient_scripts()
+                        && !is_rgb_seal
+                        && !is_tss =>
+                    {
+                        continue
+                    }
+                    None => {}
+                }
+                // Prefer a registered RGB seal over the shared TSS script unless the caller
+                // named an exact expected script.
+                let replace = match &best {
+                    None => true,
+                    Some((_, _, _, best_is_rgb)) => is_rgb_seal && !best_is_rgb,
+                };
+                if replace {
+                    best = Some((format!("{wtxid}:{vout}"), amount, script, is_rgb_seal));
+                }
+            }
+        }
+    }
+    best.map(|(outpoint, amount, script, _)| (outpoint, amount, script))
 }
 
 /// A receive's seal script must be a native v0 P2WSH program:
@@ -3476,11 +3538,11 @@ impl ResolveClaim for ExactClaimResolver {
 }
 
 /// What a contract says about itself, read off its own genesis state (see [`describe_contract`]).
-struct ContractSelfDescription {
+pub(crate) struct ContractSelfDescription {
     /// The schema's own name, e.g. `InflatableFungibleAsset`.
-    schema: String,
+    pub(crate) schema: String,
     /// The schema id (`rgb:sch:...`). The RGB20 deposit path requires it on chain.
-    schema_id: String,
+    pub(crate) schema_id: String,
     /// The contract's own precision, or `None` when it does not declare one.
     ///
     /// **`None` is not `0`.** `0` is a real precision (an indivisible asset); `None` means the
@@ -3488,8 +3550,8 @@ struct ContractSelfDescription {
     /// how its amounts are scaled. Collapsing the two (as this code used to, via `unwrap_or(0)`) makes
     /// "we don't know" indistinguishable from "the issuer told us it is indivisible" — and the
     /// bridge then scales a user's decimal input by a number nobody ever stated.
-    precision: Option<u8>,
-    issued_supply: i64,
+    pub(crate) precision: Option<u8>,
+    pub(crate) issued_supply: i64,
 }
 
 /// Read a contract's self-description from its genesis state.
@@ -3502,7 +3564,9 @@ struct ContractSelfDescription {
 /// [`RgbEngine::adopt_contract`] warns about it, and it is reported over the wire as
 /// [`crate::service::PRECISION_UNKNOWN`] so the bridge can refuse to serve the asset rather than
 /// guess its scale (see `CONFIG.md` §4.4.3).
-fn describe_contract<S: ContractStateRead>(data: &ContractData<S>) -> ContractSelfDescription {
+pub(crate) fn describe_contract<S: ContractStateRead>(
+    data: &ContractData<S>,
+) -> ContractSelfDescription {
     // Dispatch on the schema id, never on the presence of a field name. The two schemas say the
     // same thing in different places, and reading a field that merely *looks* right would let an
     // outside schema be described by whichever name we happened to try.
@@ -3638,7 +3702,7 @@ fn fill_psbt_inputs(
     Ok(())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bitcoin::hex::DisplayHex::to_hex_string(bytes, bitcoin::hex::Case::Lower)
 }
 
