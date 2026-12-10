@@ -941,6 +941,17 @@ wait_wallet_sync() {
 issue_asset() {
     if [ -n "${SIGNET_RGB20_ASSET_ID:-}" ]; then
         log "asset id already configured: ${SIGNET_RGB20_ASSET_ID}; skip issuance"
+        # The sidecar is stopped before issuance (phase0 also stops it for exclusive DB
+        # access), so a rerun that skips issuance must still bring it back up.
+        compose up -d rgb-sidecar
+        wait_container signet-rgb-sidecar 60
+        local i grpc_out=""
+        for i in $(seq 1 60); do
+            if grpc_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -timeout 5s 2>&1)"; then break; fi
+            container_running signet-rgb-sidecar || fail "sidecar disappeared while restarting after skipped issuance"
+            sleep 1
+        done
+        echo "$grpc_out" | grep -q "ListAssets OK" || fail "sidecar gRPC unhealthy after skipped issuance: $grpc_out"
         return 0
     fi
     local tss_pub tss_addr
