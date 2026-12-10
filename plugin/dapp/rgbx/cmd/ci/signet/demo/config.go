@@ -54,9 +54,12 @@ type Config struct {
 	} `json:"assets"`
 
 	ExpectedSeal struct {
-		// "crosschain-pkScript" (default) compares the invoice beneficiary script with
-		// CrossChainInfo.pkScript (the TSS script). "per-user" is reserved: see seal.go.
-		Source string `json:"source"`
+		// "per-user-rgb-seal" (default) compares the invoice beneficiary with the user's
+		// registered rgbPkScript and independently re-derives it from the on-chain TSS pubkey.
+		// "crosschain-pkScript" is the legacy shared-TSS fallback and is disabled unless
+		// AllowLegacyFallback is explicitly true.
+		Source              string `json:"source"`
+		AllowLegacyFallback bool   `json:"allowLegacyFallback"`
 	} `json:"expectedSeal"`
 
 	Users []UserConfig `json:"users"`
@@ -141,15 +144,19 @@ func loadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("sidecar.grpc is required for invoice parsing")
 	}
 	if cfg.ExpectedSeal.Source == "" {
-		cfg.ExpectedSeal.Source = "crosschain-pkScript"
+		cfg.ExpectedSeal.Source = "per-user-rgb-seal"
 	}
 	if cfg.Ops.MaxEvents <= 0 {
 		cfg.Ops.MaxEvents = 5000
 	}
 	switch cfg.ExpectedSeal.Source {
-	case "crosschain-pkScript", "per-user":
+	case "per-user-rgb-seal", "per-user":
+		cfg.ExpectedSeal.Source = "per-user-rgb-seal"
+	case "crosschain-pkScript":
+		// Legacy fallback only; expectedRGBSeal still fails closed unless
+		// AllowLegacyFallback is true and the chain has no per-user field.
 	default:
-		return nil, fmt.Errorf("expectedSeal.source must be crosschain-pkScript or per-user")
+		return nil, fmt.Errorf("expectedSeal.source must be per-user-rgb-seal or crosschain-pkScript")
 	}
 	if cfg.Assets.BTC.SourceSymbol == "" {
 		cfg.Assets.BTC.SourceSymbol = "BTC"
@@ -242,6 +249,7 @@ type safeConfig struct {
 	Assets           safeAssets       `json:"assets"`
 	Users            []safeUser       `json:"users"`
 	ExpectedSeal     string           `json:"expectedSealSource"`
+	SealLegacy       bool             `json:"sealLegacyFallback"`
 	SimulatedPayment bool             `json:"simulatedPayment"`
 	LocalCompute     safeLocalCompute `json:"localCompute"`
 	BTC              safeBTC          `json:"btc"`
@@ -292,6 +300,7 @@ func (c *Config) safe() safeConfig {
 		GatewayURL:       c.Gateway.BaseURL,
 		SidecarGRPC:      c.Sidecar.GRPC,
 		ExpectedSeal:     c.ExpectedSeal.Source,
+		SealLegacy:       c.ExpectedSeal.AllowLegacyFallback,
 		SimulatedPayment: c.SimulatedPayment.Enabled,
 		LocalCompute:     safeLocalCompute{AllowSidecarFallback: c.LocalCompute.AllowSidecarFallback},
 		BTC:              safeBTC{Network: c.BTC.Network},

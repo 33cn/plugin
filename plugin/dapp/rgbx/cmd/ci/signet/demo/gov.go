@@ -104,13 +104,25 @@ func (a *app) handleGovSeal(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					out["derivationError"] = err.Error()
 				} else {
-					out["derived"] = map[string]any{
+					derived := map[string]any{
 						"userID":        userID,
 						"address":       addr,
 						"pkScript":      hex.EncodeToString(pkScript),
 						"witnessScript": hex.EncodeToString(witness),
 						"spec":          rtypes.P2WSHDepositSpecV1,
 					}
+					if rgbPk, err := rtypes.DeriveRgbSealPkScript(userID, info.GetPubkey()); err == nil {
+						derived["rgbSealPkScript"] = hex.EncodeToString(rgbPk)
+					} else {
+						derived["rgbSealError"] = err.Error()
+					}
+					if rgbWitness, err := rtypes.DeriveRgbSealWitnessScript(userID, info.GetPubkey()); err == nil {
+						derived["rgbSealWitnessScript"] = hex.EncodeToString(rgbWitness)
+					}
+					if rgbAddr, err := rtypes.DeriveRgbSealAddress(userID, info.GetPubkey(), params); err == nil {
+						derived["rgbSealAddress"] = rgbAddr
+					}
+					out["derived"] = derived
 				}
 			}
 		}

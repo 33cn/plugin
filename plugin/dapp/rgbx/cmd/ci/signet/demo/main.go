@@ -58,7 +58,6 @@ func main() {
 		gateway: gateway,
 		sidecar: sidecar,
 		btc:     btc,
-		seal:    newExpectedSeal(cfg.ExpectedSeal.Source, chain),
 	}
 
 	mux := http.NewServeMux()

@@ -27,7 +27,6 @@ type app struct {
 	gateway *Gateway
 	sidecar *Sidecar
 	btc     *btcNode
-	seal    expectedSeal
 	ledger  ledgerStore
 	fees    feeCache
 }
@@ -211,14 +210,16 @@ func (a *app) handleBTCDepositAddress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"registered": true,
-		"user":       user.ID,
-		"chain33":    user.Address,
-		"address":    item.GetAddress(),
-		"pkScript":   item.GetPkScript(),
-		"spec":       item.GetSpec(),
-		"height":     item.GetHeight(),
-		"index":      item.GetIndex(),
+		"registered":  true,
+		"user":        user.ID,
+		"chain33":     user.Address,
+		"address":     item.GetAddress(),
+		"pkScript":    item.GetPkScript(),
+		"spec":        item.GetSpec(),
+		"height":      item.GetHeight(),
+		"index":       item.GetIndex(),
+		"rgbPkScript": item.GetRgbPkScript(),
+		"rgbAddress":  item.GetRgbAddress(),
 	})
 }
 

@@ -175,7 +175,8 @@ async function verifyInvoice(invoice, amount, mode, checkSeal) {
       ok: !!actual && actual === String(expected.scriptHex).toLowerCase(),
       expected: expected.scriptHex,
       actual: actual || '(blinded seal or missing — cannot verify)',
-      note: 'source: ' + expected.sealSource + (expected.sealError ? ' · ' + expected.sealError : ''),
+      note: 'source: ' + expected.sealSource + (expected.legacyFallback ? ' (LEGACY FALLBACK — shared TSS script)' : '') +
+        (expected.sealError ? ' · ' + expected.sealError : ''),
     });
   } else {
     checks.push({
@@ -280,8 +281,20 @@ function showBitcoinAddress(item) {
   state.btcAddress = item;
   $('btc-address-box').hidden = false;
   $('btc-address').textContent = item.address;
-  $('btc-address-meta').textContent = 'registered at height ' + item.height +
-    ' · pkScript ' + item.pkScript + '\nchain33 user: ' + item.chain33;
+  const meta = $('btc-address-meta');
+  meta.innerHTML = '';
+  const table = document.createElement('div');
+  table.className = 'table-wrap';
+  renderTable(table, ['role', 'address', 'pkScript'], [
+    ['BTC deposit address (P2WSH — pay BTC here)', item.address, item.pkScript],
+    ['RGB seal script (RGB invoice beneficiary — do NOT send BTC here)', item.rgbAddress || '(missing)', item.rgbPkScript || '(missing)'],
+  ]);
+  meta.appendChild(table);
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.textContent = 'registered at height ' + item.height + ' · chain33 user ' + item.chain33 +
+    '. Both scripts come from the same RegisterDepositScript registration. If the RGB seal fields are missing, re-register on a chain with #104; RGB invoices will be refused.';
+  meta.appendChild(note);
   renderQR($('btc-qr'), 'bitcoin:' + item.address);
 }
 
@@ -1242,13 +1255,22 @@ async function loadGovSeal() {
       ['precision', r.precision],
     ]);
     if (r.derived) {
-      appendTableSection(el, 'Derived per-user P2WSH deposit address', ['field', 'value'], [
+      appendTableSection(el, 'Derived per-user scripts (from the on-chain TSS pubkey)', ['field', 'value'], [
         ['userID', r.derived.userID],
-        ['address', r.derived.address],
-        ['pkScript', r.derived.pkScript],
-        ['witnessScript', r.derived.witnessScript],
+        ['BTC deposit address (P2WSH)', r.derived.address],
+        ['BTC deposit pkScript', r.derived.pkScript],
+        ['BTC deposit witnessScript', r.derived.witnessScript],
+        ['RGB seal address', r.derived.rgbSealAddress || ''],
+        ['RGB seal pkScript', r.derived.rgbSealPkScript || ''],
+        ['RGB seal witnessScript', r.derived.rgbSealWitnessScript || ''],
         ['spec', r.derived.spec],
       ]);
+      if (r.derived.rgbSealError) {
+        const p = document.createElement('p');
+        p.className = 'result bad';
+        p.textContent = 'RGB seal derivation error: ' + r.derived.rgbSealError;
+        el.appendChild(p);
+      }
     }
     if (r.derivationError) {
       const p = document.createElement('p');

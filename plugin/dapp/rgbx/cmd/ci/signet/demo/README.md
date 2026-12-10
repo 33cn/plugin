@@ -31,6 +31,7 @@ demo/
   gov.go               BridgeConfig read/apply/approve + TSS/seal derivation
   dev.go               allowlisted API explorer + deposit-request SSE proxy
   userhistory.go       on-chain operations + pending + user-related events
+  seal_test.go         unit tests for the per-user RGB seal match / fail-closed logic
   server.go            HTTP handlers (see the API table below)
   index.html/app.js/styles.css   static single-page UI (five role tabs, no build step)
   assets/qrcode.min.js           vendored node-qrcode 1.5.1 (MIT)
@@ -82,7 +83,8 @@ uses different users.
 | `simulatedPayment.enabled` | enable the test-only RGB payment helper | set `true` only on the signet harness |
 | `simulatedPayment.paraContainer` | official node container | `signet-para1` |
 | `simulatedPayment.signPsbtUrl` | in-container test sign-psbt endpoint | `http://127.0.0.1:17000/rgbx/v1/sign-psbt` |
-| `expectedSeal.source` | `crosschain-pkScript` (default) or `per-user` (reserved) | see below |
+| `expectedSeal.source` | `per-user-rgb-seal` (default) or `crosschain-pkScript` (legacy; requires the next flag) | see below |
+| `expectedSeal.allowLegacyFallback` | allow the old shared TSS script **only** when the chain has no per-user RGB seal field; default `false` (fail closed) | set `true` only for an old chain, together with `source=crosschain-pkScript` |
 | `localCompute.allowSidecarFallback` | let local-compute mode use the sidecar parser when no browser WASM parser is loaded | default `true` in the example |
 
 No harness change is required: the demo uses ports the stack already publishes. The sign-psbt
@@ -127,7 +129,7 @@ GET  /api/user/history?user=
 
 | Tab | Scope | Read-only vs submits |
 | --- | --- | --- |
-| **User** | The original flows: bind/register the BTC deposit address, BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
+| **User** | The original flows: bind/register the BTC deposit address (shows both the BTC deposit script and the per-user RGB seal script from the same registration), BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory per-user RGB seal verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
 | **Ops** | Main/para chain33 heights, sidecar/gateway/BTC health, gateway `/metrics`, bridge snapshots, breaker and outbox, sweep summary, main-pool/TSS BTC balance, seal dust, fee-reserve estimate, event ledger with type/contains filters. | Read-only. |
 | **Governance** | Effective global + per-asset `BridgeConfig`, raw records, timelocked activation heights, `BridgeConfigApply` form, `BridgeConfigApprove` form, tx receipt check, TSS pubkey / pkScript and per-user P2WSH seal derivation. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
 | **Finance** | Withdrawal fee revenue (settled only; refunded excluded), sweep miner fees, withdrawal/RGB anchor miner fees derived from BTC txs, coverage per asset, treasury balances. | Read-only; derived values are labelled and unavailable inputs are shown as unavailable. |
@@ -168,10 +170,20 @@ otherwise they show `ok:false` with the command error.
 
 The UI refuses to display an invoice until all of these hold in `app.js`:
 
-1. **Recipient seal / beneficiary script** equals the expected script. Today the expected script
-   is `CrossChainInfo.pkScript` — the TSS script the bridge publishes. The backend models this as
-   an `expectedSeal` interface (`invoice.go`); `expectedSeal.source = "per-user"` is the reserved
-   switch point for a future per-user seal, and currently fails closed.
+1. **Recipient seal / beneficiary script** equals the user's **per-user RGB seal script**. After
+   #104 `GetDepositAddress` returns `rgbPkScript` (34-byte P2WSH hex) and `rgbAddress` from the
+   same registration as the BTC deposit script. The backend:
+   - requires both fields (either missing => fail closed);
+   - reads the on-chain TSS pubkey from `CrossChainInfo(BTC).pubkey` (and fails closed if the
+     RGB20 record carries a different non-empty pubkey) and independently derives
+     `DeriveRgbSealPkScript(userID, tssPub)` (and `DeriveRgbSealAddress` for the address);
+   - requires the registered `rgbPkScript`/`rgbAddress` to equal the derived values.
+
+   The old shared `CrossChainInfo.pkScript` is **not** used for RGB deposits by default. It is
+   available only as a legacy fallback when the chain has no per-user field, and only with
+   `expectedSeal.source = "crosschain-pkScript"` **and**
+   `expectedSeal.allowLegacyFallback = true`. Without both, an old registration fails closed and
+   the UI tells the user to re-register on the current chain.
 2. **Contract / asset** equals the expected RGB contract id. The chain does not store the RGB
    contract id, so the demo uses `assets.rgb20.contractId` and cross-checks it with the sidecar's
    `ListAssets`; a mismatch is an error.
@@ -237,7 +249,10 @@ pay the verified invoice instead.
 The signet stack was **not running** while this console was built, so no flow was exercised
 against a live chain, gateway, sidecar or BTC node. What was verified locally:
 
-- `gofmt`, `go vet`, `go build` and `node --check` on the demo package;
+- `gofmt`, `go vet`, `go build`, `go test` and `node --check` on the demo package;
+- a unit test (`seal_test.go`) checks that a registered per-user RGB seal matches
+  `DeriveRgbSealPkScript`/`DeriveRgbSealAddress`, and that a missing/wrong script, wrong address
+  or another user's registration fails closed;
 - the server starts with a config, serves the five-tab `index.html` / `app.js` / `styles.css` /
   QR asset, and `/api/config` contains no keys or tokens;
 - every new endpoint was called with chain33/gateway/sidecar/BTC down: ops, governance, finance,
@@ -245,15 +260,21 @@ against a live chain, gateway, sidecar or BTC node. What was verified locally:
   `available:false` instead of crashing or inventing numbers; para queries report the real
   `docker exec` error; the SSE endpoint emits a `stream-error` event.
 
-Still to verify live: registration + deposit address derivation, faucet BTC deposit and mint,
-BTC withdraw settlement, gateway invoice issue and verification, simulated RGB payment and mint,
-RGB withdraw settlement, gateway metrics/ledger snapshots, para heights via Docker, apply/approve
-against autonomy, and the derived finance numbers against real events.
+Still to verify live: registration + dual script/address derivation (#104), the per-user RGB
+seal match between `GetDepositAddress` and `DeriveRgbSealPkScript`, faucet BTC deposit and mint,
+BTC withdraw settlement, gateway invoice issue and per-user seal verification, simulated RGB
+payment and mint, RGB withdraw settlement, gateway metrics/ledger snapshots, para heights via
+Docker, apply/approve against autonomy, and the derived finance numbers against real events.
 
 ## Known limits / gaps
 
 - Browser-local invoice parsing is not implemented (see above); the sidecar fallback is labeled.
 - The RGB contract id is not on chain; it comes from config or the sidecar and is cross-checked.
+- Registrations created before #104 have no `rgbPkScript`/`rgbAddress`; the console refuses their
+  RGB invoices (fail closed). Re-register on the current chain. The legacy shared-TSS fallback is
+  disabled unless both `expectedSeal.source=crosschain-pkScript` and
+  `expectedSeal.allowLegacyFallback=true` are set, and even then it is only used when the per-user
+  fields are absent.
 - The simulated payment path depends on the harness' test endpoints and `docker exec`; it is not
   a wallet and does not work outside the signet harness. It mirrors `run.sh`'s `vout = 1`
   assumption for `consignment.post`.
