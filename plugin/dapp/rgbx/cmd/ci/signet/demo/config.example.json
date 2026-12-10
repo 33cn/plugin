@@ -6,7 +6,19 @@
     "rpc": "http://127.0.0.1:28801"
   },
   "gateway": {
-    "baseUrl": "http://127.0.0.1:28080"
+    "baseUrl": "http://127.0.0.1:28080",
+    "eventsToken": "",
+    "bridgeToken": "",
+    "metricsUrl": ""
+  },
+  "ops": {
+    "paraNodes": [
+      { "name": "para1", "container": "signet-para1", "conf": "chain33.para1.toml" },
+      { "name": "para2", "container": "signet-para2", "conf": "chain33.para2.toml" },
+      { "name": "para3", "container": "signet-para3", "conf": "chain33.para3.toml" },
+      { "name": "para4", "container": "signet-para4", "conf": "chain33.para4.toml" }
+    ],
+    "maxEvents": 5000
   },
   "sidecar": {
     "grpc": "127.0.0.1:28061",

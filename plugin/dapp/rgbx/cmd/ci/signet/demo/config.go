@@ -23,7 +23,22 @@ type Config struct {
 	} `json:"chain33"`
 	Gateway struct {
 		BaseURL string `json:"baseUrl"`
+		// EventsToken is an optional read-only token for GET /bridge/events*. When empty the
+		// demo falls back to BridgeToken for reads.
+		EventsToken string `json:"eventsToken"`
+		// BridgeToken is the gateway's --bridge-token. It is used for the deposit-request SSE
+		// stream and, when EventsToken is empty, for read-only ledger/metrics calls.
+		BridgeToken string `json:"bridgeToken"`
+		// MetricsURL overrides <baseUrl>/metrics (useful behind a reverse proxy).
+		MetricsURL string `json:"metricsUrl"`
 	} `json:"gateway"`
+	Ops struct {
+		// ParaNodes lists parallel-chain nodes queried with `docker exec ... chain33-cli`.
+		// The signet compose file publishes no para RPC ports, so this is the read-only path.
+		ParaNodes []ParaNode `json:"paraNodes"`
+		// MaxEvents bounds how many ledger events the console loads (default 5000).
+		MaxEvents int `json:"maxEvents"`
+	} `json:"ops"`
 	Sidecar struct {
 		GRPC     string `json:"grpc"`
 		TestHTTP string `json:"testHttp"`
@@ -84,6 +99,13 @@ type UserConfig struct {
 	Address string `json:"address"`
 }
 
+// ParaNode is one parallel-chain node reachable through `docker exec`.
+type ParaNode struct {
+	Name      string `json:"name"`
+	Container string `json:"container"`
+	Conf      string `json:"conf"`
+}
+
 // BTCConfig is the external signet BTC node plus the faucet key used by the demo helper.
 type BTCConfig struct {
 	Network    string `json:"network"`
@@ -120,6 +142,9 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if cfg.ExpectedSeal.Source == "" {
 		cfg.ExpectedSeal.Source = "crosschain-pkScript"
+	}
+	if cfg.Ops.MaxEvents <= 0 {
+		cfg.Ops.MaxEvents = 5000
 	}
 	switch cfg.ExpectedSeal.Source {
 	case "crosschain-pkScript", "per-user":
@@ -220,6 +245,13 @@ type safeConfig struct {
 	SimulatedPayment bool             `json:"simulatedPayment"`
 	LocalCompute     safeLocalCompute `json:"localCompute"`
 	BTC              safeBTC          `json:"btc"`
+	Capabilities     safeCapabilities `json:"capabilities"`
+}
+
+type safeCapabilities struct {
+	EventLedger     bool `json:"eventLedger"`
+	DepositSSE      bool `json:"depositSse"`
+	BridgeSnapshots bool `json:"bridgeSnapshots"`
 }
 
 type safeAssets struct {
@@ -271,6 +303,11 @@ func (c *Config) safe() safeConfig {
 	}
 	if addr, err := btcFundingAddress(c.BTC); err == nil {
 		out.BTC.FundingAddress = addr
+	}
+	out.Capabilities = safeCapabilities{
+		EventLedger:     c.Gateway.EventsToken != "" || c.Gateway.BridgeToken != "",
+		DepositSSE:      c.Gateway.BridgeToken != "",
+		BridgeSnapshots: c.Gateway.EventsToken != "" || c.Gateway.BridgeToken != "",
 	}
 	return out
 }

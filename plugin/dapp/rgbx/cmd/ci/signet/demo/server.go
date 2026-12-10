@@ -28,6 +28,8 @@ type app struct {
 	sidecar *Sidecar
 	btc     *btcNode
 	seal    expectedSeal
+	ledger  ledgerStore
+	fees    feeCache
 }
 
 func (a *app) routes(mux *http.ServeMux) {
@@ -55,6 +57,30 @@ func (a *app) routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /api/rgb/pay-test", a.handleRGBPayTest)
 	mux.HandleFunc("POST /api/rgb/user-invoice", a.handleRGBUserInvoice)
+
+	// User history / status.
+	mux.HandleFunc("GET /api/user/history", a.handleUserHistory)
+
+	// Ops (read-only).
+	mux.HandleFunc("GET /api/ops/overview", a.handleOpsOverview)
+	mux.HandleFunc("GET /api/ops/metrics", a.handleOpsMetrics)
+	mux.HandleFunc("GET /api/ops/bridge", a.handleOpsBridge)
+	mux.HandleFunc("GET /api/ops/events", a.handleOpsEvents)
+	mux.HandleFunc("GET /api/ops/sweep", a.handleOpsSweep)
+	mux.HandleFunc("GET /api/ops/treasury", a.handleOpsTreasury)
+
+	// Governance (submits real transactions).
+	mux.HandleFunc("GET /api/gov/overview", a.handleGovOverview)
+	mux.HandleFunc("GET /api/gov/seal", a.handleGovSeal)
+	mux.HandleFunc("POST /api/gov/apply", a.handleGovApply)
+	mux.HandleFunc("POST /api/gov/approve", a.handleGovApprove)
+
+	// Finance (read-only, derived from the ledger / BTC txs).
+	mux.HandleFunc("GET /api/finance/summary", a.handleFinanceSummary)
+
+	// Developer / integration.
+	mux.HandleFunc("POST /api/dev/query", a.handleDevQuery)
+	mux.HandleFunc("GET /api/dev/stream", a.handleDevStream)
 }
 
 func (a *app) assetConfig(symbol string) *AssetConfig {

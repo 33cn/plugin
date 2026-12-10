@@ -1,15 +1,17 @@
-# RGB / BTC bridge signet demo
+# RGB / BTC bridge signet console
 
-A test-only click-through UI for the signet end-to-end environment at
+A test-only, role-based console for the signet end-to-end environment at
 `plugin/dapp/rgbx/cmd/ci/signet/`. It exercises the real APIs: chain33 transactions, the RGB
-consignment gateway, the RGB sidecar, and the external BTC node.
+consignment gateway, the RGB sidecar, and the external BTC node. The UI has five tabs: **User**,
+**Ops** (read-only), **Governance** (submits apply/approve), **Finance** (derived, read-only) and
+**Developer / Integration**.
 
-**This is not production software.** The backend holds signet test private keys and the faucet
-WIF in a local `config.json`; they are never sent to the browser. Bind the demo to loopback and
-never put real keys or production endpoints in it.
+**This is not production software.** The backend holds signet test private keys, the faucet WIF,
+and optional gateway tokens in a local `config.json`; they are never sent to the browser. Bind
+the console to loopback and never put real keys, production tokens or production endpoints in it.
 
-The demo does **not** start, stop or reset the harness. Start the signet stack first with
-`./run.sh all` (or `./run.sh up` plus the phases you need), then run the demo against it.
+The console does **not** start, stop or reset the harness. Start the signet stack first with
+`./run.sh all` (or `./run.sh up` plus the phases you need), then run it against that stack.
 
 ## Layout
 
@@ -18,12 +20,19 @@ demo/
   main.go              embed static files, start the HTTP server
   config.go            backend config + safe browser config
   chain33.go           JSON-RPC: CreateTransaction / SignRawTx / SendTransaction / Query / GetBalance
-  gateway.go           deposit requests, status view, consignment.post
-  sidecar.go           gRPC ParseInvoice / ListAssets / Sync + test-sim HTTP endpoints
+  gateway.go           deposit requests, status view, consignment.post, events, metrics, SSE
+  sidecar.go           gRPC ParseInvoice / ListAssets / ListSeals / GetBalance / Sync + test-sim HTTP
   invoice.go           expected seal / contract / amount lookup, invoice parsing
   btc.go               signet BTC node: faucet send, PSBT broadcast, received total
+  ledger.go            append-only event ledger cache, filters, withdraw lifecycle pairing
+  ops.go               ops health / para heights / metrics / snapshots / events / sweep
+  treasury.go          main-pool balance, seal dust, fee-reserve estimate, BTC tx fee derivation
+  finance.go           fee revenue, bridge costs, coverage (derived, labelled estimates)
+  gov.go               BridgeConfig read/apply/approve + TSS/seal derivation
+  dev.go               allowlisted API explorer + deposit-request SSE proxy
+  userhistory.go       on-chain operations + pending + user-related events
   server.go            HTTP handlers (see the API table below)
-  index.html/app.js/styles.css   static single-page UI
+  index.html/app.js/styles.css   static single-page UI (five role tabs, no build step)
   assets/qrcode.min.js           vendored node-qrcode 1.5.1 (MIT)
   assets/rgb-invoice-parser.example.js   contract for a future browser WASM parser
   config.example.json  template; copy to config.json (gitignored)
@@ -55,6 +64,11 @@ uses different users.
 | `chainTitle` | gateway `--chain-title`; must equal the bridge's `guardianParachainTitle` | `user.p.rgbx.` in the signet config |
 | `chain33.rpc` | main-chain JSON-RPC | `SIGNET_MAIN_JRPC_PORT` (28801) |
 | `gateway.baseUrl` | consignment gateway HTTP | `SIGNET_GATEWAY_PORT` (28080) |
+| `gateway.eventsToken` | read-only gateway token for `GET /bridge/events*` and `/bridge/metrics/latest` | optional `--events-token` on the gateway; when empty the bridge token is used for reads |
+| `gateway.bridgeToken` | gateway `--bridge-token`; needed for the deposit-request SSE stream (and used as the read token when no events token is set) | `SIGNET_GATEWAY_TOKEN` |
+| `gateway.metricsUrl` | override for the unauthenticated `/metrics` URL | empty = `<baseUrl>/metrics` |
+| `ops.paraNodes` | para nodes queried with `docker exec … chain33-cli` | `signet-para1..4` + their `chain33.paraN.toml` |
+| `ops.maxEvents` | maximum ledger events loaded by the console | default 5000 |
 | `sidecar.grpc` | sidecar gRPC (ParseInvoice / ListAssets / Sync) | `SIGNET_SIDECAR_GRPC_PORT` (28061) |
 | `sidecar.testHttp` | sidecar test-sim HTTP (test-only) | `SIGNET_SIDECAR_TEST_PORT` (28064) |
 | `sidecar.dataDir` | host path of the sidecar `data` bind mount; used to wait for a new deposit script to be imported | `SIGNET_SIDECAR_DATA_DIR` |
@@ -106,7 +120,49 @@ POST /api/invoice/parse
 GET  /api/sidecar/assets
 POST /api/rgb/pay-test
 POST /api/rgb/user-invoice
+GET  /api/user/history?user=
 ```
+
+## Role tabs
+
+| Tab | Scope | Read-only vs submits |
+| --- | --- | --- |
+| **User** | The original flows: bind/register the BTC deposit address, BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
+| **Ops** | Main/para chain33 heights, sidecar/gateway/BTC health, gateway `/metrics`, bridge snapshots, breaker and outbox, sweep summary, main-pool/TSS BTC balance, seal dust, fee-reserve estimate, event ledger with type/contains filters. | Read-only. |
+| **Governance** | Effective global + per-asset `BridgeConfig`, raw records, timelocked activation heights, `BridgeConfigApply` form, `BridgeConfigApprove` form, tx receipt check, TSS pubkey / pkScript and per-user P2WSH seal derivation. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
+| **Finance** | Withdrawal fee revenue (settled only; refunded excluded), sweep miner fees, withdrawal/RGB anchor miner fees derived from BTC txs, coverage per asset, treasury balances. | Read-only; derived values are labelled and unavailable inputs are shown as unavailable. |
+| **Developer / Integration** | Invoice parse/verify playground (sidecar parser + expected on-chain values; both modes), allowlisted API explorer for chain33/sidecar/gateway/BTC, gateway deposit-request SSE viewer. | Read-only except the playground's parsing (no transactions). |
+
+Additional endpoints added for the role tabs:
+
+```
+# Ops (read-only)
+GET  /api/ops/overview              # chain33 + para heights, sidecar/gateway/BTC health, bridge summary
+GET  /api/ops/metrics               # gateway /metrics (raw + parsed rgbx_/rgb_gateway_ series)
+GET  /api/ops/bridge                # /bridge/metrics/latest snapshots, breaker, outbox
+GET  /api/ops/events?type=&contains=&limit=   # recent ledger events (server-side cache, filters)
+GET  /api/ops/sweep                 # sweep.completed totals + recent events
+GET  /api/ops/treasury              # main pool/TSS BTC, seal dust, RGB balance, fee-reserve estimate
+
+# Governance (apply/approve submit transactions)
+GET  /api/gov/overview?asset=       # effective global + asset, raw records, pending heights, cross-chain info
+GET  /api/gov/seal?symbol=&user=    # TSS pubkey/pkScript + derived per-user P2WSH address
+POST /api/gov/apply                 # BridgeConfigApply (returns applyConfigId = tx hash)
+POST /api/gov/approve               # BridgeConfigApprove (applyConfigId + autonomyItemId)
+
+# Finance (read-only, derived)
+GET  /api/finance/summary           # revenue, costs, coverage, treasury, ledger status
+
+# Developer / Integration
+POST /api/dev/query                 # allowlisted {target,name,params}; never a browser-supplied URL
+GET  /api/dev/stream                # SSE proxy of /bridge/deposit/requests/stream (bridge token)
+```
+
+`gateway.eventsToken` / `gateway.bridgeToken` are backend-only. They are never returned by
+`/api/config`; the browser only sees capability booleans. The event ledger and bridge snapshots
+show `available:false` with the real error when no token is configured or the gateway is down.
+Parallel-chain heights need `ops.paraNodes` and a reachable Docker daemon (`docker exec`);
+otherwise they show `ok:false` with the command error.
 
 ## Invoice verification (mandatory)
 
@@ -178,17 +234,21 @@ pay the verified invoice instead.
 
 ## What was tested
 
-The signet stack was **not running** while this demo was built, so no flow was exercised against
-a live chain, gateway, sidecar or BTC node. What was verified locally:
+The signet stack was **not running** while this console was built, so no flow was exercised
+against a live chain, gateway, sidecar or BTC node. What was verified locally:
 
-- `gofmt`, `go vet` and `go build` on the demo package;
-- the server starts with a config, serves `index.html` / `app.js` / `styles.css` / the QR asset;
-- `/api/config`, `/api/status` and the error paths behave correctly when chain33, the gateway,
-  the sidecar and BTC RPC are unreachable (clear per-component errors, no crash).
+- `gofmt`, `go vet`, `go build` and `node --check` on the demo package;
+- the server starts with a config, serves the five-tab `index.html` / `app.js` / `styles.css` /
+  QR asset, and `/api/config` contains no keys or tokens;
+- every new endpoint was called with chain33/gateway/sidecar/BTC down: ops, governance, finance,
+  user history, developer explorer and the SSE proxy return per-component errors or
+  `available:false` instead of crashing or inventing numbers; para queries report the real
+  `docker exec` error; the SSE endpoint emits a `stream-error` event.
 
 Still to verify live: registration + deposit address derivation, faucet BTC deposit and mint,
 BTC withdraw settlement, gateway invoice issue and verification, simulated RGB payment and mint,
-and RGB withdraw settlement.
+RGB withdraw settlement, gateway metrics/ledger snapshots, para heights via Docker, apply/approve
+against autonomy, and the derived finance numbers against real events.
 
 ## Known limits / gaps
 
@@ -201,4 +261,16 @@ and RGB withdraw settlement.
   requirement as the harness' `_btc` helper.
 - Minting is driven by external signet blocks (~10 minutes each), so a deposit can stay in
   "waiting" for a while; the UI keeps polling and never marks it failed on time alone.
-- The demo has no authentication. Keep it on loopback.
+- **Governance pending applies cannot be enumerated**: the chain has no query for pending
+  `BridgeConfigApply` records. The console shows the timelocked activation height and the
+  receipt/exec result of applies submitted in this session; it does not list other pending
+  applies. `BridgeConfigApprove` only succeeds if the autonomy item is approved; an
+  absent/unapproved item is surfaced as `ExecErr` (receipt check), not a success message.
+- **Finance is event-ledger based**: revenue/cost numbers cover at most `ops.maxEvents` ledger
+  events and the gateway's retention (default 90 days). Withdrawal/anchor miner fees are derived
+  from `withdraw.broadcast` BTC txs (inputs − outputs), capped at 50 txs, and require BTC
+  `txindex`; unavailable derivations are labelled instead of guessed.
+- **Ops requires tokens/agents**: event ledger and bridge snapshots need
+  `gateway.eventsToken` or `gateway.bridgeToken`; para heights need `ops.paraNodes` and a
+  reachable Docker daemon. Without them the tab shows the real error.
+- The demo has no authentication and holds test keys. Keep it on loopback.

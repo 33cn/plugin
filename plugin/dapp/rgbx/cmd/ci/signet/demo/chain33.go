@@ -250,17 +250,82 @@ func (c *Chain33) txDetail(txHash string) (map[string]any, error) {
 		return nil, err
 	}
 	var out struct {
-		Height int64  `json:"height"`
-		Index  int32  `json:"index"`
-		Hash   string `json:"hash"`
+		Height     int64  `json:"height"`
+		Index      int64  `json:"index"`
+		Hash       string `json:"fullHash"`
+		ActionName string `json:"actionName"`
+		Receipt    *struct {
+			Ty     int32             `json:"ty"`
+			TyName string            `json:"tyName"`
+			Logs   []json.RawMessage `json:"logs"`
+		} `json:"receipt"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	detail := map[string]any{
 		"hash":      out.Hash,
 		"height":    out.Height,
 		"index":     out.Index,
 		"committed": out.Height > 0,
-	}, nil
+		"action":    out.ActionName,
+	}
+	if out.Receipt != nil {
+		detail["receiptTy"] = out.Receipt.Ty
+		detail["receiptTyName"] = out.Receipt.TyName
+		detail["execOk"] = out.Receipt.Ty == int32(types.ExecOk)
+		detail["execErr"] = out.Receipt.Ty == int32(types.ExecErr)
+		detail["logs"] = out.Receipt.Logs
+	}
+	return detail, nil
+}
+
+// queryRaw calls Chain33.Query and returns the PB-JSON reply without decoding it.
+func (c *Chain33) queryRaw(funcName string, payload types.Message) (json.RawMessage, error) {
+	payloadJSON, err := types.PBToJSON(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s query payload: %w", funcName, err)
+	}
+	return c.call("Chain33.Query", map[string]any{
+		"execer":   rtypes.RgbxX,
+		"funcName": funcName,
+		"payload":  json.RawMessage(payloadJSON),
+	})
+}
+
+func (c *Chain33) bridgeConfigRaw(symbol string) (*rtypes.BridgeConfigApply, error) {
+	out := &rtypes.BridgeConfigApply{}
+	if err := c.query("GetBridgeConfig", &types.ReqString{Data: symbol}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Chain33) listPendingByFrom(addr string) (*rtypes.PendingTxs, error) {
+	out := &rtypes.PendingTxs{}
+	if err := c.query("ListPendingTxByFrom", &types.ReqString{Data: addr}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Chain33) listOperations(symbol string, kind int32, start int64, count int32) (*rtypes.OperationRecords, error) {
+	out := &rtypes.OperationRecords{}
+	if err := c.query("ListOperations", &rtypes.ReqListOperations{
+		AssetSymbol: symbol,
+		Kind:        kind,
+		Start:       start,
+		Count:       count,
+	}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Chain33) asset(symbol string) (*rtypes.RgbxAsset, error) {
+	out := &rtypes.RgbxAsset{}
+	if err := c.query("GetAsset", &types.ReqString{Data: symbol}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

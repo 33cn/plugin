@@ -162,3 +162,122 @@ func (g *Gateway) postConsignment(ctx context.Context, recipientID, txid string,
 	}
 	return out.Result, nil
 }
+
+// metricsURL returns the gateway's Prometheus endpoint.
+func (g *Gateway) metricsURL(override string) string {
+	if strings.TrimSpace(override) != "" {
+		return override
+	}
+	return g.url("/metrics")
+}
+
+// metrics fetches the unauthenticated Prometheus exposition.
+func (g *Gateway) metrics(ctx context.Context, override string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.metricsURL(override), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode/100 != 2 {
+		return "", fmt.Errorf("gateway metrics: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+	}
+	return string(raw), nil
+}
+
+type ledgerEvent struct {
+	Seq        int64          `json:"seq"`
+	ID         string         `json:"id"`
+	Type       string         `json:"type"`
+	OccurredAt int64          `json:"occurred_at"`
+	Payload    map[string]any `json:"payload"`
+}
+
+type eventPage struct {
+	Events     []ledgerEvent `json:"events"`
+	NextCursor int64         `json:"next_cursor"`
+	HasMore    bool          `json:"has_more"`
+}
+
+// events reads one page of the gateway's append-only bridge event ledger.
+func (g *Gateway) events(ctx context.Context, token string, cursor int64, limit int) (*eventPage, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("gateway events token is not configured")
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	path := fmt.Sprintf("/bridge/events?cursor=%d&limit=%d", cursor, limit)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url(path), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("gateway events: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+	}
+	var page eventPage
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&page); err != nil {
+		return nil, fmt.Errorf("gateway events: decode: %w", err)
+	}
+	return &page, nil
+}
+
+// bridgeSnapshots returns the latest runtime snapshot per bridge node.
+func (g *Gateway) bridgeSnapshots(ctx context.Context, token string) (map[string]any, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("gateway token is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url("/bridge/metrics/latest"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("gateway bridge metrics: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+	}
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("gateway bridge metrics: decode: %w", err)
+	}
+	return out, nil
+}
+
+// openDepositStream subscribes to the gateway's deposit-request SSE stream. The caller must
+// close the response body.
+func (g *Gateway) openDepositStream(ctx context.Context, token string) (*http.Response, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("gateway bridge token is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url("/bridge/deposit/requests/stream"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "text/event-stream")
+	client := &http.Client{} // no timeout: the stream is long-lived
+	return client.Do(req)
+}

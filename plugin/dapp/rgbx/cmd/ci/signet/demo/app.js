@@ -778,6 +778,659 @@ async function submitRGBWithdraw() {
   }
 }
 
+
+// ---------- role-based console: shared rendering ----------
+
+function b64ToHex(s) {
+  if (!s) return '';
+  try {
+    const bin = atob(s);
+    return Array.from(bin).map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    return String(s);
+  }
+}
+
+function fmtTime(unix) {
+  const n = Number(unix);
+  if (!n) return '';
+  return new Date(n * 1000).toLocaleString();
+}
+
+function renderTable(container, headers, rows) {
+  if (typeof container === 'string') container = $(container);
+  container.innerHTML = '';
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const htr = document.createElement('tr');
+  for (const h of headers) {
+    const th = document.createElement('th');
+    th.textContent = h;
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  if (!rows || rows.length === 0) rows = [['—'].concat(new Array(Math.max(0, headers.length - 1)).fill(''))];
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    for (const c of row) {
+      const td = document.createElement('td');
+      if (c && typeof c === 'object' && 'text' in c) {
+        td.textContent = c.text == null ? '' : String(c.text);
+        if (c.cls) td.className = c.cls;
+      } else {
+        td.textContent = c == null ? '' : String(c);
+      }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  container.appendChild(table);
+}
+
+function appendTableSection(el, title, headers, rows, note) {
+  const h = document.createElement('h4');
+  h.textContent = title;
+  el.appendChild(h);
+  if (note) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = note;
+    el.appendChild(p);
+  }
+  if (!rows || rows.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'none';
+    el.appendChild(p);
+    return;
+  }
+  const div = document.createElement('div');
+  div.className = 'table-wrap';
+  renderTable(div, headers, rows);
+  el.appendChild(div);
+}
+
+function renderPre(el, value) {
+  if (typeof el === 'string') el = $(el);
+  if (typeof value === 'string') el.textContent = value;
+  else el.textContent = JSON.stringify(value, null, 2);
+}
+
+function shortHex(s, n) {
+  s = String(s || '');
+  n = n || 10;
+  if (s.length <= n * 2 + 1) return s;
+  return s.slice(0, n) + '…' + s.slice(-n);
+}
+
+function setTabStatus(id, message, kind) {
+  setResult(id, message, kind);
+}
+
+// ---------- User history ----------
+
+async function loadUserHistory() {
+  const u = currentUser();
+  if (!u) return;
+  const el = $('user-history');
+  el.textContent = 'loading…';
+  try {
+    const h = await api('/api/user/history?user=' + encodeURIComponent(u.id));
+    renderUserHistory(el, h);
+  } catch (e) {
+    el.textContent = 'history error: ' + e.message;
+  }
+}
+
+function renderUserHistory(el, h) {
+  el.innerHTML = '';
+  const ops = (h.operations || []).slice().sort((a, b) => (b.height || 0) - (a.height || 0));
+  appendTableSection(el, 'On-chain operations (this node, last 200 per symbol/kind)', ['kind', 'symbol', 'amount', 'owner', 'height', 'settled', 'chain33 tx'], ops.map((o) => [
+    o.kind === 1 ? 'mint' : o.kind === 2 ? 'burn' : String(o.kind),
+    o.symbol, o.amount, o.owner, o.height, o.settled ? 'yes' : 'no', shortHex(b64ToHex(o.chain33TxHash), 12),
+  ]));
+  if (h.operationErrors && h.operationErrors.length) {
+    appendTableSection(el, 'Operation query errors', ['error'], h.operationErrors.map((e) => [e]));
+  }
+
+  const p = h.pending || {};
+  if (p.available) {
+    appendTableSection(el, 'Pending withdrawals (local node index)', ['amount', 'feeRate', 'asset', 'target', 'tx'], (p.items || []).map((x) => [
+      x.amount, x.feeRate, x.assetSymbol, x.targetAddress, shortHex(b64ToHex(x.txHash), 12),
+    ]));
+  } else {
+    appendTableSection(el, 'Pending withdrawals', ['error'], p.error ? [[p.error]] : []);
+  }
+
+  const ev = h.events || {};
+  if (ev.available) {
+    appendTableSection(el, 'Gateway events tied to this user', ['seq', 'time', 'type', 'id', 'payload'], (ev.items || []).map((e) => [
+      e.seq, fmtTime(e.occurred_at), e.type, shortHex(e.id, 10), JSON.stringify(e.payload).slice(0, 300),
+    ]), 'total matching: ' + ev.total);
+  } else {
+    appendTableSection(el, 'Gateway events', ['error'], ev.error ? [[ev.error]] : []);
+  }
+}
+
+// ---------- Ops ----------
+
+async function loadOps() {
+  $('ops-overview').textContent = 'loading…';
+  try {
+    renderOpsOverview(await api('/api/ops/overview'));
+  } catch (e) {
+    $('ops-overview').textContent = 'overview error: ' + e.message;
+  }
+  try {
+    renderTreasury('ops-treasury', await api('/api/ops/treasury'));
+  } catch (e) {
+    $('ops-treasury').textContent = 'treasury error: ' + e.message;
+  }
+  try {
+    renderSweep(await api('/api/ops/sweep'));
+  } catch (e) {
+    $('ops-sweep').textContent = 'sweep error: ' + e.message;
+  }
+  try {
+    renderBridge(await api('/api/ops/bridge'));
+  } catch (e) {
+    $('ops-bridge').textContent = 'bridge error: ' + e.message;
+  }
+  await loadOpsMetrics();
+  await loadOpsEvents();
+}
+
+function renderOpsOverview(ov) {
+  const el = $('ops-overview');
+  const rows = [];
+  for (const key of ['chain33', 'sidecar', 'gateway', 'btc']) {
+    const v = ov[key] || {};
+    rows.push([key, v.ok ? 'online' : 'offline', v.height == null ? '' : v.height, v.assets == null ? '' : v.assets + ' asset(s)', v.error || '']);
+  }
+  for (const p of (ov.paras || [])) {
+    rows.push(['para:' + p.name, p.ok ? 'online' : 'offline', p.height == null ? '' : p.height, '', p.error || '']);
+  }
+  renderTable(el, ['component', 'state', 'height', 'detail', 'error'], rows);
+  if (ov.parasNote) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = ov.parasNote;
+    el.appendChild(p);
+  }
+  const b = ov.bridge || {};
+  const bp = document.createElement('p');
+  bp.className = 'hint';
+  bp.textContent = b.available
+    ? 'bridge snapshots: ' + b.summary.nodes + ' node(s), breaker=' + (b.summary.breakerTripped ? 'TRIPPED ' + b.summary.breakerReason : 'closed') + ', outbox pending=' + b.summary.outboxPending
+    : 'bridge snapshots unavailable: ' + (b.error || '');
+  el.appendChild(bp);
+}
+
+function renderTreasury(elId, t) {
+  const el = typeof elId === 'string' ? $(elId) : elId;
+  el.innerHTML = '';
+  const rows = [];
+  const mp = t.mainPool || {};
+  rows.push(['main pool / TSS address', mp.address || 'unavailable', mp.available ? mp.balanceSats + ' sats (' + mp.utxos + ' utxos)' : 'unavailable', mp.error || '']);
+  const seals = t.seals || {};
+  rows.push(['RGB seal dust', seals.available ? seals.count + ' seal(s)' : 'unavailable', seals.available ? seals.btcSats + ' sats · ' + seals.assetMinUnits + ' asset min units' : '', seals.error || '']);
+  const rgb = t.rgb || {};
+  rows.push(['RGB treasury', rgb.available ? rgb.symbol : 'unavailable', rgb.available ? 'settled=' + rgb.settled + ' pending=' + rgb.pending : '', rgb.error || '']);
+  const fr = t.feeReserve || {};
+  rows.push(['fee reserve (estimate)', fr.available ? 'estimated' : 'unavailable', fr.available ? (fr.estimateSats == null ? 'n/a' : fr.estimateSats + ' sats') : '', fr.error || '']);
+  rows.push(['pending BTC payout demand (estimate)', fr.available ? 'from ledger' : 'unavailable', fr.available ? (fr.pendingBtcPayoutSats || 0) + ' sats' : '', '']);
+  renderTable(el, ['item', 'source', 'value', 'error'], rows);
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.textContent = 'fee reserve = confirmed main-pool sats − estimated pending BTC payouts from withdraw.locked events. It is an estimate, not an accounting reserve. Main-pool UTXOs come from the BTC address index (searchrawtransactions, capped at 200 txs).';
+  el.appendChild(note);
+  if (t.errors && t.errors.length) appendTableSection(el, 'Unavailable inputs', ['error'], t.errors.map((e) => [e]));
+}
+
+function renderSweep(sw) {
+  const el = $('ops-sweep');
+  el.innerHTML = '';
+  if (!sw.available) {
+    el.textContent = 'unavailable: ' + (sw.error || '');
+    return;
+  }
+  renderTable(el, ['metric', 'value'], [
+    ['sweep.completed count', sw.count],
+    ['total fee (sats)', sw.feeSats],
+    ['total input value (sats)', sw.inputSats],
+  ]);
+  appendTableSection(el, 'Recent sweeps', ['seq', 'time', 'sweep txid', 'inputs', 'input sats', 'fee sats', 'fee rate'], (sw.events || []).map((e) => [
+    e.seq, fmtTime(e.occurred_at), e.payload.sweep_txid, e.payload.input_count, e.payload.input_value, e.payload.fee, e.payload.fee_rate,
+  ]));
+  const p = document.createElement('p');
+  p.className = 'hint';
+  p.textContent = sw.note || '';
+  el.appendChild(p);
+}
+
+function renderBridge(br) {
+  const el = $('ops-bridge');
+  el.innerHTML = '';
+  if (!br.available) {
+    el.textContent = 'unavailable: ' + (br.error || '');
+    return;
+  }
+  renderTable(el, ['metric', 'value'], [
+    ['nodes', br.summary.nodes],
+    ['breaker tripped', br.summary.breakerTripped ? 'YES' : 'no'],
+    ['breaker reason', br.summary.breakerReason || ''],
+    ['outbox pending', br.summary.outboxPending],
+  ]);
+  const det = document.createElement('details');
+  const sum = document.createElement('summary');
+  sum.textContent = 'Raw bridge snapshots';
+  det.appendChild(sum);
+  const pre = document.createElement('pre');
+  pre.className = 'result-pre';
+  pre.textContent = JSON.stringify(br.snapshots, null, 2);
+  det.appendChild(pre);
+  el.appendChild(det);
+}
+
+async function loadOpsMetrics() {
+  const el = $('ops-metrics-summary');
+  el.textContent = 'loading /metrics…';
+  try {
+    const m = await api('/api/ops/metrics');
+    renderTable(el, ['series', 'labels', 'value'], (m.series || []).slice(0, 300).map((s) => [s.name, JSON.stringify(s.labels || {}), s.value]));
+    $('ops-metrics-raw').textContent = m.raw || '';
+  } catch (e) {
+    el.textContent = 'metrics error: ' + e.message;
+  }
+}
+
+async function loadOpsEvents() {
+  const el = $('ops-events-table');
+  const meta = $('ops-events-meta');
+  meta.textContent = 'loading…';
+  const type = encodeURIComponent($('ops-events-type').value.trim());
+  const contains = encodeURIComponent($('ops-events-contains').value.trim());
+  const limit = Number($('ops-events-limit').value) || 100;
+  try {
+    const r = await api('/api/ops/events?type=' + type + '&contains=' + contains + '&limit=' + limit);
+    if (!r.available) {
+      meta.textContent = 'unavailable: ' + (r.error || '');
+      el.innerHTML = '';
+      return;
+    }
+    meta.textContent = 'loaded ' + r.total + ' event(s); ' + r.matched + ' matched the filter; showing the latest ' + Math.min(limit, r.matched) + '. last cursor=' + r.last_cursor;
+    renderTable(el, ['seq', 'time', 'type', 'id', 'payload'], (r.events || []).map((e) => [
+      e.seq, fmtTime(e.occurred_at), e.type, shortHex(e.id, 12), JSON.stringify(e.payload).slice(0, 400),
+    ]));
+    const types = document.createElement('p');
+    types.className = 'hint';
+    types.textContent = 'event types: ' + Object.entries(r.types || {}).map(([k, v]) => k + '=' + v).join(', ');
+    meta.appendChild(types);
+  } catch (e) {
+    meta.textContent = 'events error: ' + e.message;
+    el.innerHTML = '';
+  }
+}
+
+// ---------- Governance ----------
+
+function flattenEffective(eff) {
+  const out = {};
+  if (!eff) return out;
+  if (eff.error) {
+    out.error = eff.error;
+    return out;
+  }
+  out.configured = eff.configured;
+  out.pendingActivationHeight = eff.pendingActivationHeight;
+  out.withdrawFeeMinUnits = eff.withdrawFeeMinUnits;
+  const c = eff.config || {};
+  for (const k of ['limitsEnabled', 'pauseDeposit', 'pauseWithdraw', 'maxPerTx', 'maxPerWindow1h', 'maxPerWindow24h', 'maxMintPerWindow', 'largeDepositThreshold', 'largeDepositExtraConfirmations', 'withdrawMaxFeeRateSatPerVbyte', 'rgb20WithdrawFeeLockVbytes']) {
+    out[k] = c[k];
+  }
+  out.rgb20WithdrawFee = (c.rgb20WithdrawFee || []).map((f) => f.symbol + '=' + f.feeMinUnits).join(', ');
+  return out;
+}
+
+async function loadGov() {
+  const asset = $('gov-asset').value;
+  $('gov-status').textContent = 'loading…';
+  try {
+    const ov = await api('/api/gov/overview?asset=' + encodeURIComponent(asset));
+    const pending = (ov.pending || []).map((p) => p.scope + ': activation height ' + p.pendingActivationHeight).join('; ');
+    $('gov-status').textContent = (ov.note || '') + (pending ? ' | pending: ' + pending : '');
+    const g = flattenEffective(ov.effectiveGlobal);
+    const a = flattenEffective(ov.effectiveAsset);
+    const keys = Array.from(new Set(Object.keys(g).concat(Object.keys(a))));
+    renderTable('gov-effective', ['field', 'global (empty symbol)', a.error ? asset + ' (error)' : asset], keys.map((k) => [k, g[k], a[k]]));
+    renderPre('gov-raw', { global: ov.rawGlobal, asset: ov.rawAsset });
+    const cross = ov.crossChain || {};
+    const rows = [];
+    for (const [name, info] of Object.entries(cross)) {
+      if (info && info.error) rows.push([name, 'error', '', '', '', '', info.error]);
+      else rows.push([name, info.assetSymbol, info.tssAddress, shortHex(info.pubkeyHex, 12), shortHex(info.pkScriptHex, 12), info.assetKind, info.precision]);
+    }
+    renderTable('gov-crosschain', ['asset', 'symbol', 'TSS address', 'pubkey', 'pkScript', 'kind', 'precision'], rows);
+    $('gov-apply-asset').value = asset;
+  } catch (e) {
+    $('gov-status').textContent = 'governance error: ' + e.message;
+  }
+}
+
+function parseFeeList(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(',')) {
+    const s = part.trim();
+    if (!s) continue;
+    const eq = s.indexOf('=');
+    if (eq <= 0) continue;
+    out.push({ symbol: s.slice(0, eq).trim(), feeMinUnits: Number(s.slice(eq + 1).trim()) });
+  }
+  return out;
+}
+
+function watchTx(txHash, elId) {
+  if (typeof elId !== 'undefined') {
+    setResult(elId, 'tx ' + txHash + ' submitted; waiting for a block…');
+  }
+  let tries = 0;
+  startPoll('tx-' + elId, async () => {
+    tries++;
+    try {
+      const d = await api('/api/tx?hash=' + encodeURIComponent(txHash));
+      let msg = 'tx ' + txHash + (d.committed ? '\ncommitted at height ' + d.height : '\nnot committed yet (mempool)');
+      if (d.committed) {
+        if (d.execOk) msg += '\nexecution: OK (' + d.receiptTyName + ')';
+        else if (d.execErr) msg += '\nEXECUTION FAILED (' + d.receiptTyName + ') — the change was NOT applied';
+        else msg += '\nexecution: ' + (d.receiptTyName || 'unknown');
+        if (d.logs) msg += '\nreceipt logs: ' + JSON.stringify(d.logs).slice(0, 600);
+      }
+      if (elId) setResult(elId, msg, d.execErr ? 'bad' : d.execOk ? 'ok' : '');
+      if (d.committed) return true;
+    } catch (e) {
+      if (elId) setResult(elId, 'tx check error: ' + e.message, 'bad');
+    }
+    if (tries > 40) {
+      if (elId) setResult(elId, 'tx ' + txHash + ' still not committed after ~2 minutes; check the node.', 'warn');
+      return true;
+    }
+    return false;
+  }, 3000);
+}
+
+async function submitGovApply() {
+  const body = {
+    user: $('gov-apply-user').value,
+    assetSymbol: $('gov-apply-asset').value.trim(),
+    fields: $('gov-apply-fields').value.split(',').map((s) => s.trim()).filter(Boolean),
+    limitsEnabled: $('gov-apply-limits').checked,
+    pauseDeposit: $('gov-apply-pause-deposit').checked,
+    pauseWithdraw: $('gov-apply-pause-withdraw').checked,
+    maxPerTx: Number($('gov-apply-max-per-tx').value) || 0,
+    maxPerWindow1h: Number($('gov-apply-max-1h').value) || 0,
+    maxPerWindow24h: Number($('gov-apply-max-24h').value) || 0,
+    maxMintPerWindow: Number($('gov-apply-max-mint').value) || 0,
+    largeDepositThreshold: Number($('gov-apply-large-threshold').value) || 0,
+    largeDepositExtraConfirmations: Number($('gov-apply-large-extra').value) || 0,
+    withdrawMaxFeeRateSatPerVbyte: Number($('gov-apply-max-fee-rate').value) || 0,
+    rgb20WithdrawFeeLockVbytes: Number($('gov-apply-lock-vbytes').value) || 0,
+    rgb20WithdrawFee: parseFeeList($('gov-apply-fees').value),
+  };
+  setResult('gov-apply-result', 'submitting BridgeConfigApply…');
+  try {
+    const r = await api('/api/gov/apply', { method: 'POST', body: body });
+    $('gov-approve-apply-id').value = r.applyConfigId || r.txHash;
+    setResult('gov-apply-result', 'apply submitted: ' + r.txHash + '\n' + (r.note || ''), 'ok');
+    watchTx(r.txHash, 'gov-apply-result');
+  } catch (e) {
+    setResult('gov-apply-result', 'apply failed: ' + e.message, 'bad');
+  }
+}
+
+async function submitGovApprove() {
+  const body = {
+    user: $('gov-approve-user').value,
+    applyConfigId: $('gov-approve-apply-id').value.trim(),
+    autonomyItemId: $('gov-approve-item-id').value.trim(),
+  };
+  if (!body.applyConfigId || !body.autonomyItemId) {
+    setResult('gov-approve-result', 'applyConfigId and autonomyItemId are required', 'bad');
+    return;
+  }
+  setResult('gov-approve-result', 'submitting BridgeConfigApprove…');
+  try {
+    const r = await api('/api/gov/approve', { method: 'POST', body: body });
+    setResult('gov-approve-result', 'approve submitted: ' + r.txHash + '\n' + (r.note || ''), 'ok');
+    watchTx(r.txHash, 'gov-approve-result');
+  } catch (e) {
+    setResult('gov-approve-result', 'approve failed: ' + e.message, 'bad');
+  }
+}
+
+async function checkGovTx() {
+  const hash = $('gov-tx-check-hash').value.trim();
+  if (!hash) {
+    setResult('gov-tx-check-result', 'enter a tx hash', 'bad');
+    return;
+  }
+  try {
+    const d = await api('/api/tx?hash=' + encodeURIComponent(hash));
+    setResult('gov-tx-check-result', JSON.stringify(d, null, 2), d.execErr ? 'bad' : d.execOk ? 'ok' : '');
+  } catch (e) {
+    setResult('gov-tx-check-result', 'check error: ' + e.message, 'bad');
+  }
+}
+
+async function loadGovSeal() {
+  const symbol = $('gov-seal-symbol').value;
+  const user = $('gov-seal-user').value.trim();
+  const el = $('gov-seal-result');
+  el.textContent = 'loading…';
+  try {
+    const r = await api('/api/gov/seal?symbol=' + encodeURIComponent(symbol) + '&user=' + encodeURIComponent(user));
+    el.innerHTML = '';
+    renderTable(el, ['field', 'value'], [
+      ['asset', r.assetSymbol],
+      ['wrapped symbol', r.wrappedSymbol],
+      ['TSS address', r.tssAddress],
+      ['TSS pubkey', r.pubkeyHex],
+      ['TSS pkScript', r.pkScriptHex],
+      ['assetKind', r.assetKind],
+      ['precision', r.precision],
+    ]);
+    if (r.derived) {
+      appendTableSection(el, 'Derived per-user P2WSH deposit address', ['field', 'value'], [
+        ['userID', r.derived.userID],
+        ['address', r.derived.address],
+        ['pkScript', r.derived.pkScript],
+        ['witnessScript', r.derived.witnessScript],
+        ['spec', r.derived.spec],
+      ]);
+    }
+    if (r.derivationError) {
+      const p = document.createElement('p');
+      p.className = 'result bad';
+      p.textContent = 'derivation error: ' + r.derivationError;
+      el.appendChild(p);
+    }
+  } catch (e) {
+    el.textContent = 'seal query error: ' + e.message;
+  }
+}
+
+// ---------- Finance ----------
+
+async function loadFinance() {
+  const el = $('finance-ledger');
+  el.textContent = 'loading…';
+  try {
+    const f = await api('/api/finance/summary');
+    el.textContent = f.ledger && f.ledger.available
+      ? 'ledger: ' + f.ledger.events + ' events (last cursor ' + f.ledger.last_cursor + ')'
+      : 'ledger unavailable: ' + ((f.ledger && f.ledger.error) || '');
+    if (f.revenue && f.revenue.available) {
+      renderTable('finance-revenue', ['asset', 'settled withdrawals', 'locked amount', 'expected payout', 'fee revenue'], (f.revenue.assets || []).map((a) => [
+        a.assetSymbol, a.settledWithdrawals, a.lockedAmount, a.expectedPayout, a.feeRevenue,
+      ]));
+      const note = document.createElement('p');
+      note.className = 'hint';
+      note.textContent = f.revenue.note || '';
+      $('finance-revenue').appendChild(note);
+    } else {
+      $('finance-revenue').textContent = 'unavailable: ' + ((f.revenue && f.revenue.error) || '');
+    }
+
+    const costs = f.costs || {};
+    if (costs.available) {
+      const rows = [];
+      const sw = costs.sweep || {};
+      rows.push(['sweep miner fees', sw.available ? sw.feeSats + ' sats' : 'unavailable', sw.available ? sw.count + ' sweep(s), input ' + sw.inputSats + ' sats' : '']);
+      const wm = costs.withdrawMiner || {};
+      rows.push(['withdrawal / RGB anchor miner fees (derived)', wm.available ? wm.feeSats + ' sats' : 'unavailable', wm.note || '']);
+      rows.push(['  of which BTC withdrawals', wm.feeSats == null ? '' : wm.btcFeeSats + ' sats', 'derived from ' + (wm.derivedCount || 0) + ' tx(s); failed ' + (wm.failedCount || 0)]);
+      rows.push(['  of which RGB anchors', wm.feeSats == null ? '' : wm.rgbFeeSats + ' sats', '']);
+      renderTable('finance-costs', ['cost', 'value', 'basis'], rows);
+      if (wm.errors && wm.errors.length) {
+        appendTableSection($('finance-costs'), 'Derivation errors', ['error'], wm.errors.map((e) => [e]));
+      }
+      if (wm.error) {
+        const p = document.createElement('p');
+        p.className = 'result bad';
+        p.textContent = wm.error;
+        $('finance-costs').appendChild(p);
+      }
+    } else {
+      $('finance-costs').textContent = 'unavailable: ' + (costs.error || '');
+    }
+
+    renderTable('finance-coverage', ['asset', 'revenue units', 'costs (sats)', 'comparable', 'note'], (f.coverage || []).map((c) => [
+      c.assetSymbol, c.revenueUnits, c.costsSats == null ? '' : c.costsSats, c.comparable ? 'yes' : 'no',
+      (c.note || '') + (c.coverageRatio != null ? ' ratio=' + c.coverageRatio.toFixed(4) : ''),
+    ]));
+    renderTreasury('finance-treasury', f.treasury || {});
+  } catch (e) {
+    el.textContent = 'finance error: ' + e.message;
+  }
+}
+
+// ---------- Developer / Integration ----------
+
+const devQueries = {
+  chain: ['GetCrossChainInfo', 'GetEffectiveBridgeConfig', 'GetBridgeConfig', 'GetAsset', 'GetWithdrawStatus', 'GetWithdrawFinalState', 'GetDepositAddress', 'ListPendingTxByFrom', 'ListOperations', 'GetBalance'],
+  sidecar: ['ListAssets', 'ListSeals', 'GetBalance', 'ParseInvoice'],
+  gateway: ['healthz', 'deposit-status', 'deposit-request', 'events', 'metrics', 'bridge-metrics'],
+  btc: ['height', 'received', 'tx', 'fee'],
+};
+
+function populateDevQueries() {
+  const target = $('dev-query-target').value;
+  const sel = $('dev-query-name');
+  sel.innerHTML = '';
+  for (const name of (devQueries[target] || [])) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+}
+
+async function runDevQuery() {
+  let params = {};
+  const raw = $('dev-query-params').value.trim();
+  if (raw) {
+    try {
+      params = JSON.parse(raw);
+    } catch (e) {
+      $('dev-query-result').textContent = 'invalid params JSON: ' + e.message;
+      return;
+    }
+  }
+  const body = { target: $('dev-query-target').value, name: $('dev-query-name').value, params: params };
+  $('dev-query-result').textContent = 'running…';
+  try {
+    const r = await api('/api/dev/query', { method: 'POST', body: body });
+    $('dev-query-result').textContent = r.error ? 'ERROR: ' + r.error : JSON.stringify(r.result, null, 2);
+  } catch (e) {
+    $('dev-query-result').textContent = 'query error: ' + e.message;
+  }
+}
+
+async function devVerifyInvoice() {
+  const invoice = $('dev-invoice').value.trim();
+  const amount = Number($('dev-invoice-amount').value);
+  const mode = $('dev-invoice-mode').value;
+  if (!invoice) {
+    setVerify('dev-invoice-result', 'paste an invoice first');
+    $('dev-invoice-json').textContent = '';
+    return;
+  }
+  setVerify('dev-invoice-result', 'parsing and verifying…');
+  try {
+    const result = await verifyInvoice(invoice, amount, mode, true);
+    state.lastVerify = result;
+    renderVerification($('dev-invoice-result'), result, 'Playground invoice');
+    $('dev-invoice-json').textContent = JSON.stringify({ source: result.source, parsed: result.parsed, expected: result.expected, checks: result.checks, parseNote: result.parseNote }, null, 2);
+  } catch (e) {
+    setResult('dev-invoice-result', 'REFUSED: ' + e.message, 'bad');
+    $('dev-invoice-json').textContent = '';
+  }
+}
+
+let devEventSource = null;
+
+function appendDevLog(line) {
+  const el = $('dev-sse-log');
+  const lines = (el.textContent ? el.textContent.split('\n') : []);
+  lines.push(new Date().toLocaleTimeString() + '  ' + line);
+  while (lines.length > 200) lines.shift();
+  el.textContent = lines.join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+function startDevStream() {
+  stopDevStream();
+  if (!state.cfg.capabilities.depositSse) {
+    appendDevLog('gateway.bridgeToken is not configured; SSE is unavailable');
+    return;
+  }
+  devEventSource = new EventSource('/api/dev/stream');
+  devEventSource.addEventListener('stream-open', (ev) => appendDevLog('stream-open ' + ev.data));
+  devEventSource.addEventListener('stream-error', (ev) => appendDevLog('stream-error ' + ev.data));
+  devEventSource.onmessage = (ev) => appendDevLog('data ' + ev.data);
+  devEventSource.onerror = () => appendDevLog('transport error (EventSource will retry)');
+}
+
+function stopDevStream() {
+  if (devEventSource) {
+    devEventSource.close();
+    devEventSource = null;
+    appendDevLog('stopped');
+  }
+}
+
+// ---------- tabs ----------
+
+const loadedTabs = {};
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (!loadedTabs[name]) {
+    loadedTabs[name] = true;
+    if (name === 'ops') loadOps();
+    if (name === 'gov') loadGov();
+    if (name === 'finance') loadFinance();
+    if (name === 'dev') {
+      populateDevQueries();
+      if (!state.cfg.capabilities.depositSse) $('dev-sse-start').disabled = true;
+    }
+    if (name === 'user') loadUserHistory();
+  }
+}
+
 // ---------- init ----------
 
 function updateParserStatus() {
@@ -807,6 +1460,8 @@ async function onUserChange() {
   try { await refreshDepositAddress(false); } catch (e) { /* ignore until register */ }
   await loadBalances().catch(() => {});
   await loadWithdrawalFee();
+  $('gov-seal-user').value = u.address;
+  await loadUserHistory();
 }
 
 async function init() {
@@ -832,7 +1487,57 @@ async function init() {
   }
 
   sel.addEventListener('change', onUserChange);
-  $('refresh-all').addEventListener('click', async () => { await loadStatus(); await loadBalances().catch(() => {}); });
+
+  const symbols = [cfg.assets.btc.sourceSymbol, cfg.assets.rgb20.sourceSymbol];
+  const fillSelect = (id, values, selected) => {
+    const el = $(id);
+    el.innerHTML = '';
+    for (const v of values) {
+      const opt = document.createElement('option');
+      opt.value = v.value || v;
+      opt.textContent = v.label || v;
+      el.appendChild(opt);
+    }
+    if (selected) el.value = selected;
+  };
+  fillSelect('gov-asset', symbols, cfg.assets.rgb20.sourceSymbol);
+  fillSelect('gov-seal-symbol', symbols, cfg.assets.btc.sourceSymbol);
+  const userChoices = cfg.users.map((u) => ({ value: u.id, label: u.label }));
+  fillSelect('gov-apply-user', userChoices, cfg.users[0].id);
+  fillSelect('gov-approve-user', userChoices, cfg.users[0].id);
+  $('gov-apply-asset').value = cfg.assets.rgb20.sourceSymbol;
+  $('gov-seal-user').value = cfg.users[0].address;
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  $('refresh-all').addEventListener('click', async () => {
+    await loadStatus();
+    await loadBalances().catch(() => {});
+    await loadUserHistory();
+  });
+  $('user-history-refresh').addEventListener('click', loadUserHistory);
+
+  $('ops-refresh').addEventListener('click', loadOps);
+  $('ops-metrics-load').addEventListener('click', loadOpsMetrics);
+  $('ops-events-load').addEventListener('click', loadOpsEvents);
+
+  $('gov-refresh').addEventListener('click', loadGov);
+  $('gov-asset').addEventListener('change', loadGov);
+  $('gov-apply-submit').addEventListener('click', submitGovApply);
+  $('gov-approve-submit').addEventListener('click', submitGovApprove);
+  $('gov-tx-check').addEventListener('click', checkGovTx);
+  $('gov-seal-load').addEventListener('click', loadGovSeal);
+
+  $('finance-refresh').addEventListener('click', loadFinance);
+
+  $('dev-query-target').addEventListener('change', populateDevQueries);
+  $('dev-query-run').addEventListener('click', runDevQuery);
+  $('dev-invoice-verify').addEventListener('click', devVerifyInvoice);
+  $('dev-sse-start').addEventListener('click', startDevStream);
+  $('dev-sse-stop').addEventListener('click', stopDevStream);
+
   $('rgb-deposit-amount').addEventListener('change', () => {
     // The invoice is bound to the amount that was verified; changing the input invalidates it.
     state.deposit = { requestId: null, invoice: null, receiveId: null, recipientId: null, amount: 0 };

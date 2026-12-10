@@ -147,3 +147,15 @@ func (s *Sidecar) assetIDFor(ctx context.Context, sidecarSymbol string) (string,
 	}
 	return "", 0, fmt.Errorf("sidecar has no asset with symbol %q", sidecarSymbol)
 }
+
+func (s *Sidecar) listSeals(ctx context.Context, symbol string) (*pb.ListSealsResponse, error) {
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return s.client.ListSeals(cctx, &pb.ListSealsRequest{AssetSymbol: symbol})
+}
+
+func (s *Sidecar) getBalance(ctx context.Context, symbol string) (*pb.Balance, error) {
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return s.client.GetBalance(cctx, &pb.GetBalanceRequest{AssetSymbol: symbol})
+}

@@ -3,145 +3,355 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RGB / BTC Bridge — Signet Demo</title>
+<title>RGB / BTC Bridge — Signet Console</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <header>
   <div>
-    <h1>RGB / BTC Bridge — Signet Demo</h1>
+    <h1>RGB / BTC Bridge — Signet Console</h1>
     <div class="warn">TEST ENVIRONMENT ONLY · signet test keys · not for production</div>
   </div>
   <div class="env" id="env-line">loading config…</div>
 </header>
 
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-tab="user">User</button>
+  <button class="tab" data-tab="ops">Ops</button>
+  <button class="tab" data-tab="gov">Governance</button>
+  <button class="tab" data-tab="finance">Finance</button>
+  <button class="tab" data-tab="dev">Developer / Integration</button>
+</nav>
+
 <section class="status" id="status-grid"></section>
 
-<section class="account card">
-  <div class="row">
-    <label>Demo user
-      <select id="user-select"></select>
-    </label>
-    <button id="refresh-all">Refresh balances</button>
-  </div>
-  <div class="account-line">
-    <span>chain33 address: <code id="account-address">—</code></span>
-    <span class="balance">XBTC: <strong id="bal-xbtc">—</strong></span>
-    <span class="balance">XRGB20_USDT: <strong id="bal-rgb20">—</strong></span>
-  </div>
-</section>
+<!-- ============================ USER ============================ -->
+<div id="tab-user" class="tab-panel active">
+  <section class="account card">
+    <div class="row">
+      <label>Demo user
+        <select id="user-select"></select>
+      </label>
+      <button id="refresh-all">Refresh balances</button>
+    </div>
+    <div class="account-line">
+      <span>chain33 address: <code id="account-address">—</code></span>
+      <span class="balance">XBTC: <strong id="bal-xbtc">—</strong></span>
+      <span class="balance">XRGB20_USDT: <strong id="bal-rgb20">—</strong></span>
+    </div>
+  </section>
 
-<main class="columns">
-  <section class="card">
-    <h2>BTC → XBTC</h2>
+  <main class="columns">
+    <section class="card">
+      <h2>BTC → XBTC</h2>
 
-    <h3>Deposit</h3>
-    <p class="hint">Register a per-user P2WSH deposit address on chain, then pay BTC to it. The bridge mints XBTC after the chain confirms it.</p>
-    <button id="btc-register">1. Register deposit script</button>
-    <div class="result" id="btc-register-result"></div>
+      <h3>Deposit</h3>
+      <p class="hint">Register a per-user P2WSH deposit address on chain, then pay BTC to it. The bridge mints XBTC after the chain confirms it.</p>
+      <button id="btc-register">1. Register deposit script</button>
+      <div class="result" id="btc-register-result"></div>
 
-    <div id="btc-address-box" hidden>
-      <div class="qr" id="btc-qr"></div>
-      <div class="copy-row">
-        <code id="btc-address" class="mono"></code>
-        <button id="btc-copy">Copy</button>
+      <div id="btc-address-box" hidden>
+        <div class="qr" id="btc-qr"></div>
+        <div class="copy-row">
+          <code id="btc-address" class="mono"></code>
+          <button id="btc-copy">Copy</button>
+        </div>
+        <div class="result" id="btc-address-meta"></div>
       </div>
-      <div class="result" id="btc-address-meta"></div>
-    </div>
 
-    <div class="row">
-      <label>Sats to send <input id="btc-deposit-sats" type="number" min="1" value="2500"></label>
-      <button id="btc-send-deposit">2. Send test BTC deposit</button>
-    </div>
-    <p class="hint">Uses the configured signet faucet WIF. A real wallet can pay the address above instead.</p>
-    <div class="result" id="btc-deposit-status"></div>
+      <div class="row">
+        <label>Sats to send <input id="btc-deposit-sats" type="number" min="1" value="2500"></label>
+        <button id="btc-send-deposit">2. Send test BTC deposit</button>
+      </div>
+      <p class="hint">Uses the configured signet faucet WIF. A real wallet can pay the address above instead.</p>
+      <div class="result" id="btc-deposit-status"></div>
 
-    <h3>Withdraw</h3>
-    <div class="row">
-      <label>Sats <input id="btc-withdraw-sats" type="number" min="1" value="2000"></label>
-      <label>Fee rate (sat/vB) <input id="btc-withdraw-feerate" type="number" min="1" value="1"></label>
-    </div>
-    <label>BTC destination <input id="btc-withdraw-dest" placeholder="tb1…"></label>
-    <button id="btc-withdraw-submit">Submit BTC withdraw</button>
-    <div class="result" id="btc-withdraw-status"></div>
+      <h3>Withdraw</h3>
+      <div class="row">
+        <label>Sats <input id="btc-withdraw-sats" type="number" min="1" value="2000"></label>
+        <label>Fee rate (sat/vB) <input id="btc-withdraw-feerate" type="number" min="1" value="1"></label>
+      </div>
+      <label>BTC destination <input id="btc-withdraw-dest" placeholder="tb1…"></label>
+      <button id="btc-withdraw-submit">Submit BTC withdraw</button>
+      <div class="result" id="btc-withdraw-status"></div>
+    </section>
+
+    <section class="card">
+      <h2>USDT / RGB20 → XRGB20_USDT</h2>
+
+      <h3>Deposit</h3>
+      <div class="row">
+        <label>Amount (min units) <input id="rgb-deposit-amount" type="number" min="1" value="100000"></label>
+        <label>Invoice mode
+          <select id="rgb-deposit-mode">
+            <option value="api">API (gateway deposit request)</option>
+            <option value="local">Local-compute (verify in browser / local parser)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="rgb-api-controls">
+        <button id="rgb-request-invoice">1. Request invoice via gateway</button>
+        <div class="result" id="rgb-request-status"></div>
+      </div>
+
+      <div id="rgb-local-controls" hidden>
+        <label>Paste an RGB invoice <textarea id="rgb-local-invoice" rows="3" placeholder="rgb:…"></textarea></label>
+        <button id="rgb-local-verify">Verify pasted invoice</button>
+        <div class="result" id="rgb-local-status"></div>
+      </div>
+
+      <div id="rgb-invoice-box" hidden>
+        <h4>Verified invoice</h4>
+        <div class="verify" id="rgb-verify-result"></div>
+        <div class="qr" id="rgb-qr"></div>
+        <div class="copy-row">
+          <textarea id="rgb-invoice" rows="3" readonly></textarea>
+          <button id="rgb-copy">Copy</button>
+        </div>
+        <button id="rgb-pay-test">Simulate payment (test-only)</button>
+        <div class="result" id="rgb-pay-status"></div>
+      </div>
+
+      <div class="result" id="rgb-deposit-status"></div>
+
+      <h3>Withdraw</h3>
+      <div class="row">
+        <label>Amount (min units) <input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
+        <label>Fee rate (sat/vB) <input id="rgb-withdraw-feerate" type="number" min="1" value="1"></label>
+      </div>
+      <div class="result" id="rgb-fee-info">reading withdrawal fee…</div>
+      <label>Recipient invoice (payout amount must equal amount − fee)
+        <textarea id="rgb-withdraw-invoice" rows="3" placeholder="rgb:…"></textarea>
+      </label>
+      <div class="row">
+        <button id="rgb-gen-invoice">Generate test invoice</button>
+        <button id="rgb-withdraw-verify">Verify invoice</button>
+      </div>
+      <div class="verify" id="rgb-withdraw-verify-result"></div>
+      <button id="rgb-withdraw-submit" disabled>Submit USDT withdraw</button>
+      <div class="result" id="rgb-withdraw-status"></div>
+    </section>
+  </main>
+
+  <section class="card" id="verification-panel">
+    <h2>Invoice verification (mandatory)</h2>
+    <p class="hint">
+      An invoice is shown only after its beneficiary script, contract and amount match the expected
+      values read from this environment. Expected seal source: <code id="seal-source">—</code>.
+      Today that is the TSS script published in <code>CrossChainInfo.pkScript</code>; a per-user
+      seal source is a documented extension point.
+    </p>
+    <label class="checkbox">
+      <input type="checkbox" id="prefer-wasm" checked>
+      Prefer a browser WASM invoice parser if <code>window.RGBInvoiceParser</code> is loaded
+    </label>
+    <div class="result" id="parser-status"></div>
+    <div class="verify" id="verify-details"></div>
   </section>
 
   <section class="card">
-    <h2>USDT / RGB20 → XRGB20_USDT</h2>
-
-    <h3>Deposit</h3>
     <div class="row">
-      <label>Amount (min units) <input id="rgb-deposit-amount" type="number" min="1" value="100000"></label>
-      <label>Invoice mode
-        <select id="rgb-deposit-mode">
-          <option value="api">API (gateway deposit request)</option>
-          <option value="local">Local-compute (verify in browser / local parser)</option>
+      <h2>History / status</h2>
+      <button id="user-history-refresh">Refresh history</button>
+    </div>
+    <p class="hint">On-chain mint/burn operation records, pending withdrawals, and the gateway audit events that can be tied to this user.</p>
+    <div id="user-history"></div>
+  </section>
+</div>
+
+<!-- ============================ OPS ============================ -->
+<div id="tab-ops" class="tab-panel">
+  <section class="card">
+    <div class="row">
+      <h2>Component health & heights</h2>
+      <button id="ops-refresh">Refresh</button>
+    </div>
+    <p class="hint">Read-only. Parallel-chain nodes are queried with <code>docker exec … chain33-cli</code> because the signet compose file publishes no para RPC ports.</p>
+    <div id="ops-overview"></div>
+  </section>
+
+  <section class="card">
+    <h2>Treasury / TSS main pool / fee reserve</h2>
+    <div id="ops-treasury"></div>
+  </section>
+
+  <section class="card">
+    <h2>Sweep status</h2>
+    <div id="ops-sweep"></div>
+  </section>
+
+  <section class="card">
+    <h2>Bridge snapshots / breaker / outbox</h2>
+    <div id="ops-bridge"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <h2>Gateway /metrics</h2>
+      <button id="ops-metrics-load">Load /metrics</button>
+    </div>
+    <div id="ops-metrics-summary"></div>
+    <details><summary>Raw Prometheus text</summary><pre id="ops-metrics-raw" class="result-pre"></pre></details>
+  </section>
+
+  <section class="card">
+    <h2>Event ledger</h2>
+    <div class="row">
+      <label>Type filter <input id="ops-events-type" placeholder="withdraw.settled"></label>
+      <label>Contains <input id="ops-events-contains" placeholder="address / txid"></label>
+      <label>Limit <input id="ops-events-limit" type="number" value="100" min="1" max="1000"></label>
+      <button id="ops-events-load">Load events</button>
+    </div>
+    <p class="hint">Recent events from the gateway append-only ledger (oldest first; the latest <code>limit</code> matching events are shown). Requires <code>gateway.eventsToken</code> or <code>gateway.bridgeToken</code>.</p>
+    <div id="ops-events-meta"></div>
+    <div id="ops-events-table" class="table-wrap"></div>
+  </section>
+</div>
+
+<!-- ========================= GOVERNANCE ========================= -->
+<div id="tab-gov" class="tab-panel">
+  <section class="card">
+    <div class="row">
+      <h2>Effective BridgeConfig</h2>
+      <label>Asset
+        <select id="gov-asset"></select>
+      </label>
+      <button id="gov-refresh">Load</button>
+    </div>
+    <p class="hint">Read-only until you submit an apply/approve transaction below. Timelocked loosening shows its activation height; tightenings apply immediately after approval.</p>
+    <div id="gov-status"></div>
+    <div id="gov-effective"></div>
+    <details><summary>Raw governance records</summary><pre id="gov-raw" class="result-pre"></pre></details>
+    <div id="gov-crosschain"></div>
+  </section>
+
+  <section class="card">
+    <h2>Apply BridgeConfig (submits a real transaction)</h2>
+    <p class="hint">This builds and sends a <code>BridgeConfigApply</code>. It is only a pending snapshot until an autonomy proposal approves it and a <code>BridgeConfigApprove</code> executes. Empty <code>fields</code> = full replace; otherwise only the listed fields are updated. Global config (empty asset symbol) must leave numeric limits at 0.</p>
+    <div class="row">
+      <label>Signing user <select class="gov-user" id="gov-apply-user"></select></label>
+      <label>Asset symbol (empty = global) <input id="gov-apply-asset" placeholder="RGB20_USDT"></label>
+    </div>
+    <label>Fields mask (comma-separated, e.g. pauseWithdraw,rgb20WithdrawFee) <input id="gov-apply-fields"></label>
+    <div class="form-grid">
+      <label class="checkbox"><input type="checkbox" id="gov-apply-limits"> limitsEnabled</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-deposit"> pauseDeposit</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-withdraw"> pauseWithdraw</label>
+      <label>maxPerTx <input id="gov-apply-max-per-tx" type="number" value="0"></label>
+      <label>maxPerWindow1h <input id="gov-apply-max-1h" type="number" value="0"></label>
+      <label>maxPerWindow24h <input id="gov-apply-max-24h" type="number" value="0"></label>
+      <label>maxMintPerWindow <input id="gov-apply-max-mint" type="number" value="0"></label>
+      <label>largeDepositThreshold <input id="gov-apply-large-threshold" type="number" value="0"></label>
+      <label>largeDepositExtraConfirmations <input id="gov-apply-large-extra" type="number" value="0"></label>
+      <label>withdrawMaxFeeRateSatPerVbyte <input id="gov-apply-max-fee-rate" type="number" value="0"></label>
+      <label>rgb20WithdrawFeeLockVbytes <input id="gov-apply-lock-vbytes" type="number" value="0"></label>
+    </div>
+    <label>rgb20WithdrawFee (SYMBOL=AMOUNT, comma-separated) <input id="gov-apply-fees" placeholder="RGB20_USDT=1000"></label>
+    <button id="gov-apply-submit">Submit BridgeConfigApply</button>
+    <div class="result" id="gov-apply-result"></div>
+  </section>
+
+  <section class="card">
+    <h2>Approve (needs an autonomy item id)</h2>
+    <p class="hint">Sends <code>BridgeConfigApprove</code>. If autonomy is absent or the item is not approved, the transaction executes as <code>ExecErr</code> and the config is NOT applied; the receipt check below shows the real result.</p>
+    <div class="row">
+      <label>Signing user <select class="gov-user" id="gov-approve-user"></select></label>
+      <label>applyConfigId <input id="gov-approve-apply-id" placeholder="0x…"></label>
+      <label>autonomyItemId <input id="gov-approve-item-id" placeholder="item id"></label>
+    </div>
+    <button id="gov-approve-submit">Submit BridgeConfigApprove</button>
+    <div class="result" id="gov-approve-result"></div>
+    <div class="row">
+      <label>Check transaction receipt <input id="gov-tx-check-hash" placeholder="0x…"></label>
+      <button id="gov-tx-check">Check</button>
+    </div>
+    <div class="result" id="gov-tx-check-result"></div>
+  </section>
+
+  <section class="card">
+    <h2>TSS pubkey / seal-script derivation</h2>
+    <div class="row">
+      <label>Symbol <select id="gov-seal-symbol"></select></label>
+      <label>chain33 user (for per-user P2WSH derivation) <input id="gov-seal-user"></label>
+      <button id="gov-seal-load">Derive</button>
+    </div>
+    <div id="gov-seal-result"></div>
+  </section>
+</div>
+
+<!-- ========================== FINANCE ========================== -->
+<div id="tab-finance" class="tab-panel">
+  <section class="card">
+    <div class="row">
+      <h2>Finance summary</h2>
+      <button id="finance-refresh">Refresh</button>
+    </div>
+    <p class="hint">Derived from the gateway event ledger and BTC transactions. Every derived number is labelled; unavailable inputs are shown as unavailable, never replaced by guesses.</p>
+    <div id="finance-ledger"></div>
+    <h3>Withdrawal fee revenue</h3>
+    <div id="finance-revenue"></div>
+    <h3>Costs paid by the bridge</h3>
+    <div id="finance-costs"></div>
+    <h3>Fee-vs-cost coverage</h3>
+    <div id="finance-coverage"></div>
+    <h3>Treasury</h3>
+    <div id="finance-treasury"></div>
+  </section>
+</div>
+
+<!-- ==================== DEVELOPER / INTEGRATION ==================== -->
+<div id="tab-dev" class="tab-panel">
+  <section class="card">
+    <h2>Invoice parse / verify playground</h2>
+    <p class="hint">Uses the sidecar parser and the expected on-chain values. “Local” tries <code>window.RGBInvoiceParser</code> first and falls back to the local sidecar when allowed; the parser source is labelled on the result.</p>
+    <label>Invoice <textarea id="dev-invoice" rows="4" placeholder="rgb:…"></textarea></label>
+    <div class="row">
+      <label>Amount (min units) <input id="dev-invoice-amount" type="number" min="1" value="100000"></label>
+      <label>Mode
+        <select id="dev-invoice-mode">
+          <option value="api">API / sidecar</option>
+          <option value="local">Local-compute</option>
         </select>
       </label>
+      <button id="dev-invoice-verify">Parse &amp; verify</button>
     </div>
-
-    <div id="rgb-api-controls">
-      <button id="rgb-request-invoice">1. Request invoice via gateway</button>
-      <div class="result" id="rgb-request-status"></div>
-    </div>
-
-    <div id="rgb-local-controls" hidden>
-      <label>Paste an RGB invoice <textarea id="rgb-local-invoice" rows="3" placeholder="rgb:…"></textarea></label>
-      <button id="rgb-local-verify">Verify pasted invoice</button>
-      <div class="result" id="rgb-local-status"></div>
-    </div>
-
-    <div id="rgb-invoice-box" hidden>
-      <h4>Verified invoice</h4>
-      <div class="verify" id="rgb-verify-result"></div>
-      <div class="qr" id="rgb-qr"></div>
-      <div class="copy-row">
-        <textarea id="rgb-invoice" rows="3" readonly></textarea>
-        <button id="rgb-copy">Copy</button>
-      </div>
-      <button id="rgb-pay-test">Simulate payment (test-only)</button>
-      <div class="result" id="rgb-pay-status"></div>
-    </div>
-
-    <div class="result" id="rgb-deposit-status"></div>
-
-    <h3>Withdraw</h3>
-    <div class="row">
-      <label>Amount (min units) <input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
-      <label>Fee rate (sat/vB) <input id="rgb-withdraw-feerate" type="number" min="1" value="1"></label>
-    </div>
-    <div class="result" id="rgb-fee-info">reading withdrawal fee…</div>
-    <label>Recipient invoice (payout amount must equal amount − fee)
-      <textarea id="rgb-withdraw-invoice" rows="3" placeholder="rgb:…"></textarea>
-    </label>
-    <div class="row">
-      <button id="rgb-gen-invoice">Generate test invoice</button>
-      <button id="rgb-withdraw-verify">Verify invoice</button>
-    </div>
-    <div class="verify" id="rgb-withdraw-verify-result"></div>
-    <button id="rgb-withdraw-submit" disabled>Submit USDT withdraw</button>
-    <div class="result" id="rgb-withdraw-status"></div>
+    <div class="verify" id="dev-invoice-result"></div>
+    <details><summary>Parsed / expected JSON</summary><pre id="dev-invoice-json" class="result-pre"></pre></details>
   </section>
-</main>
 
-<section class="card" id="verification-panel">
-  <h2>Invoice verification (mandatory)</h2>
-  <p class="hint">
-    An invoice is shown only after its beneficiary script, contract and amount match the expected
-    values read from this environment. Expected seal source: <code id="seal-source">—</code>.
-    Today that is the TSS script published in <code>CrossChainInfo.pkScript</code>; a per-user
-    seal source is a documented extension point.
-  </p>
-  <label class="checkbox">
-    <input type="checkbox" id="prefer-wasm" checked>
-    Prefer a browser WASM invoice parser if <code>window.RGBInvoiceParser</code> is loaded
-  </label>
-  <div class="result" id="parser-status"></div>
-  <div class="verify" id="verify-details"></div>
-</section>
+  <section class="card">
+    <h2>API explorer (allowlisted)</h2>
+    <p class="hint">Only backend-defined queries are reachable; the browser never supplies a URL.</p>
+    <div class="row">
+      <label>Target
+        <select id="dev-query-target">
+          <option value="chain">chain33</option>
+          <option value="sidecar">sidecar</option>
+          <option value="gateway">gateway</option>
+          <option value="btc">btc</option>
+        </select>
+      </label>
+      <label>Query <select id="dev-query-name"></select></label>
+      <button id="dev-query-run">Run</button>
+    </div>
+    <label>Params JSON <textarea id="dev-query-params" rows="4">{"symbol":"RGB20_USDT"}</textarea></label>
+    <pre id="dev-query-result" class="result-pre"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Gateway deposit-request SSE</h2>
+    <p class="hint">Proxies the gateway <code>/bridge/deposit/requests/stream</code> through the backend using the bridge token. Requires <code>gateway.bridgeToken</code>.</p>
+    <div class="row">
+      <button id="dev-sse-start">Connect</button>
+      <button id="dev-sse-stop" class="secondary">Stop</button>
+    </div>
+    <pre id="dev-sse-log" class="result-pre"></pre>
+  </section>
+</div>
 
 <footer>
-  <p>Test-only demo. Backend keys never reach the browser. See <code>README.md</code> for the API list, config keys and the local-compute parser contract.</p>
+  <p>Test-only console. Backend keys never reach the browser. See <code>README.md</code> for the API list, config keys, token requirements and the local-compute parser contract.</p>
 </footer>
 
 <script src="/assets/qrcode.min.js"></script>
