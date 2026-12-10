@@ -275,6 +275,11 @@ message crossChainInfo {
     // 0 = unset, 1 = the "rgb-seal:" P2WSH derivation implemented by
     // types.DeriveRgbSealPkScript. Unknown versions are rejected.
     uint32 rgbSealScriptVersion = 10;
+    // BTC deposit script derivation scheme. 0 = unset; 1 = the frozen "p2wsh-deposit-v1"
+    // derivation implemented by types.DeriveDepositPkScript. CommitDKG writes it for
+    // BTC-class assets (the scheme is known at DKG, unlike the RGB identity) and both the
+    // registration and the deposit paths reject any other value. RGB20 records leave it zero.
+    uint32 btcDepositScriptVersion = 11;
 }
 
 // crossChainAssetMeta 跨链资产元数据回填（发行后回填路径）。

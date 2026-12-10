@@ -62,9 +62,11 @@ func newP2WSHDepositFixture(t *testing.T, v p2wshFrozenVector) *p2wshDepositFixt
 // crossChainInfo 该 symbol 的链上跨链信息：主池脚本（P2WPKH）+ TSS 群公钥。
 func (f *p2wshDepositFixture) crossChainInfo(mainPoolScript []byte) *rtypes.CrossChainInfo {
 	return &rtypes.CrossChainInfo{
-		AssetSymbol: rtypes.BTCSymbol,
-		PkScript:    mainPoolScript,
-		Pubkey:      f.tssPub,
+		AssetSymbol:             rtypes.BTCSymbol,
+		PkScript:                mainPoolScript,
+		Pubkey:                  f.tssPub,
+		AssetKind:               uint32(rtypes.CrossChainAssetBtc),
+		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
 	}
 }
 

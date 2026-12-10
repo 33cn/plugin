@@ -216,6 +216,11 @@ func (r *rgbx) deriveDepositPkScript(txHash, symbol, depositAddr string) ([]byte
 		elog.Error("deriveDepositPkScript getCrossChainInfo", "txHash", txHash, "symbol", symbol, "err", err)
 		return nil, ErrGetCrossChainInfo
 	}
+	// Fail closed unless the record selects the derivation this build implements: rebuilding a
+	// V1 program for a record that names another scheme would credit a script nobody derives.
+	if err = checkBtcDepositScriptVersion(txHash, info); err != nil {
+		return nil, err
+	}
 	pkScript, err := rtypes.DeriveDepositPkScript(depositAddr, info.GetPubkey())
 	if err != nil {
 		elog.Error("deriveDepositPkScript derive p2wsh", "txHash", txHash, "symbol", symbol,

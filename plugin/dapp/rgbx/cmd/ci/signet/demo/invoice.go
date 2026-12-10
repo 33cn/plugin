@@ -44,6 +44,12 @@ func (a *app) expectedRGBSeal(ctx context.Context, user string, rgbInfo *rtypes.
 		if rgbPk == "" || rgbAddr == "" {
 			return nil, fmt.Errorf("registration for %s has only one of rgbPkScript/rgbAddress; re-register on the current chain", user)
 		}
+		// The per-user seal is only meaningful for the scheme this build derives. A missing
+		// (0) or unknown version must fail closed instead of being assumed to be V1.
+		if version := rgbInfo.GetRgbSealScriptVersion(); version != rtypes.RgbSealScriptVersionV1 {
+			return nil, fmt.Errorf("chain records rgbSealScriptVersion=%d for %s but this build only supports the per-user RGB seal scheme %d; refusing to derive (fail closed)",
+				version, rgbInfo.GetAssetSymbol(), rtypes.RgbSealScriptVersionV1)
+		}
 		btcInfo, err := a.chain.crossChainInfo(a.cfg.Assets.BTC.SourceSymbol)
 		if err != nil {
 			return nil, fmt.Errorf("read BTC TSS pubkey: %w", err)

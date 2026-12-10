@@ -74,7 +74,11 @@ var (
 	// ErrUnsupportedRgbSealScriptVersion an unknown seal derivation version was submitted.
 	// Only 0 (unset) and 1 (this derivation) are defined.
 	ErrUnsupportedRgbSealScriptVersion = errors.New("unsupported rgb seal script version")
-	ErrInvalidWithdrawFeeRate          = errors.New("invalid withdraw fee rate")
+	// ErrUnsupportedBtcDepositScriptVersion the on-chain BTC deposit script derivation
+	// version is missing or unknown to this build. Only version 1 (p2wsh-deposit-v1) is
+	// implemented; failing closed keeps a future scheme from being used with the wrong script.
+	ErrUnsupportedBtcDepositScriptVersion = errors.New("unsupported btc deposit script version")
+	ErrInvalidWithdrawFeeRate             = errors.New("invalid withdraw fee rate")
 	// ErrRgb20WithdrawFeeRateNotAllowed RGB20 提现不接受用户自带的矿工费率：费率由桥
 	// 按 estimatesmartfee 估算并夹到治理上限后决定，链上这个字段只允许是 0。
 	ErrRgb20WithdrawFeeRateNotAllowed   = errors.New("rgb20 withdraw must not set a fee rate")

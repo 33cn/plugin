@@ -90,8 +90,11 @@ func Test_rgbx_validateDepositTxContent(t *testing.T) {
 	require.Equal(t, ErrGetCrossChainInfo, err)
 
 	// 2) CrossChainInfo 存在但没有 pubkey（旧状态/未带 pubkey 的 CommitDKG）→ 拒，且不留兼容分支
+	//    （脚本方案版本先置成本版，确保本用例只钉 pubkey 这一条判据）
 	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{
 		AssetSymbol: "BTC", PkScript: []byte{0x51},
+		AssetKind:               uint32(rtypes.CrossChainAssetBtc),
+		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
 	})))
 	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
 	require.Equal(t, ErrInvalidCrossChainInfo, err)
@@ -132,6 +135,15 @@ func Test_rgbx_validateDepositTxContent(t *testing.T) {
 	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(info)))
 	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), noOutput)
 	require.Equal(t, ErrInvalidDepositScript, err)
+
+	// 9) BTC 脚本方案版本缺失（0）或未知：一律 fail-closed，不按 V1 假定派生。
+	for _, version := range []uint32{0, rtypes.BtcDepositScriptVersionV1 + 1} {
+		badVersion := userA.crossChainInfo([]byte{0x51})
+		badVersion.BtcDepositScriptVersion = version
+		require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(badVersion)))
+		err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
+		require.Equal(t, ErrUnsupportedBtcDepositScriptVersion, err, "version=%d", version)
+	}
 }
 
 func Test_rgbx_validateWithdrawTxContent(t *testing.T) {

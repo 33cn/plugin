@@ -318,3 +318,64 @@ func TestDepositScript_QueryUsesRegisteredName(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, list.GetItems(), 1)
 }
+
+// TestDepositScript_RejectsUnsupportedBtcScriptVersion The BTC deposit script scheme is
+// versioned on chain. A record that selects a scheme this build does not implement (0 =
+// unset, or any future value) must be rejected by both the cheap CheckTx gate and the
+// Exec path, instead of being derived as V1.
+func TestDepositScript_RejectsUnsupportedBtcScriptVersion(t *testing.T) {
+	for _, version := range []uint32{0, rtypes.BtcDepositScriptVersionV1 + 1} {
+		f := newDepositScriptFixture(t)
+		fixture := newP2WSHDepositFixture(t, frozenVectorA)
+		info := fixture.crossChainInfo([]byte{0x51})
+		info.AssetSymbol = rtypes.BTCSymbol
+		info.BtcDepositScriptVersion = version
+		require.NoError(t, f.state.Set(formatCrossChainInfoKey(rtypes.BTCSymbol), types.Encode(info)))
+
+		tx := signedTestTx("register-bad-version")
+		err := f.r.checkRegisterDepositScript("tx", tx.From())
+		require.Equal(t, ErrUnsupportedBtcDepositScriptVersion, err, "version=%d", version)
+
+		_, err = f.r.Exec_RegisterDepositScript(&rtypes.RegisterDepositScript{}, tx, 0)
+		require.Equal(t, ErrUnsupportedBtcDepositScriptVersion, err, "version=%d", version)
+	}
+}
+
+// TestCommitDKG_RecordsBtcDepositScriptVersion CommitDKG is the only writer of the BTC
+// deposit script scheme. BTC-class records must carry V1 so registration and deposits can
+// verify it; RGB20 records leave it unset (they use rgbSealScriptVersion instead).
+func TestCommitDKG_RecordsBtcDepositScriptVersion(t *testing.T) {
+	cases := []struct {
+		symbol string
+		kind   rtypes.CrossChainAssetKind
+		prec   uint32
+		want   uint32
+	}{
+		{symbol: rtypes.BTCSymbol, kind: rtypes.CrossChainAssetBtc, prec: rtypes.BTCChainPrecision, want: rtypes.BtcDepositScriptVersionV1},
+		{symbol: rtypes.RGB20USDTSymbol, kind: rtypes.CrossChainAssetRgb20, prec: rtypes.PrecisionUnknown, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.symbol, func(t *testing.T) {
+			r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+			tx := signedTestTx("commit-dkg-" + tc.symbol)
+			r.SetAPI(mockGuardianAPI(t, tx.From()))
+
+			dkgAddr, validPk, validPub := newTestnetWitnessAddrAndPub(t)
+			commit := &rtypes.CommitDKG{
+				AssetSymbol: tc.symbol,
+				DkgAddress:  dkgAddr,
+				PkScript:    validPk,
+				Pubkey:      validPub,
+				AssetKind:   uint32(tc.kind),
+				Precision:   tc.prec,
+			}
+			receipt, err := r.Exec_CommitDKG(commit, tx, 0)
+			require.NoError(t, err)
+			applyStateKV(t, state, receipt.GetKV())
+
+			info := &rtypes.CrossChainInfo{}
+			require.NoError(t, readDB(state, formatCrossChainInfoKey(tc.symbol), info))
+			require.Equal(t, tc.want, info.GetBtcDepositScriptVersion())
+		})
+	}
+}

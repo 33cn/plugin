@@ -105,6 +105,25 @@ func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 			"symbol", rtypes.BTCSymbol, "pubkeyLen", len(info.GetPubkey()), "err", err)
 		return ErrInvalidCrossChainInfo
 	}
+	// The derivation scheme must be one this build implements: registering an address for an
+	// unknown BTC script version would hand users a script the deposit path cannot rebuild.
+	if err = checkBtcDepositScriptVersion(txHash, info); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkBtcDepositScriptVersion fails closed unless the BTC record selects the only
+// derivation this build implements. Missing (0) counts as unsupported: registration and
+// deposits must never assume V1 for a record that does not say so.
+func checkBtcDepositScriptVersion(txHash string, info *rtypes.CrossChainInfo) error {
+	if info.GetBtcDepositScriptVersion() != rtypes.BtcDepositScriptVersionV1 {
+		elog.Error("btc deposit script version unsupported", "txHash", txHash,
+			"symbol", info.GetAssetSymbol(),
+			"btcDepositScriptVersion", info.GetBtcDepositScriptVersion(),
+			"supportedVersion", rtypes.BtcDepositScriptVersionV1)
+		return ErrUnsupportedBtcDepositScriptVersion
+	}
 	return nil
 }
 
@@ -113,9 +132,14 @@ func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 // matching the helpers used by the deposit/withdraw paths.
 //
 // Both scripts are derived here, from the same (userID, tssPub):
-//   - the BTC deposit script (P2WSHDepositSpecV1), and
+//   - the BTC deposit script (P2WSHDepositSpecV1, gated by btcDepositScriptVersion), and
 //   - the dedicated RGB seal script (RgbSealScriptVersionV1), which is domain-separated with
 //     the "rgb-seal:" prefix so it never collides with the BTC deposit script.
+//
+// The RGB seal has no per-symbol version check here because registration is driven by the BTC
+// record and does not name an RGB20 symbol. The RGB20 deposit path is the authoritative gate:
+// checkRgbAssetIdentity rejects any record whose rgbSealScriptVersion is not V1, and the chain
+// never records an unknown version (mergeCrossChainMetaIdentity rejects it).
 func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem, error) {
 	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
 	if err != nil {
@@ -127,6 +151,11 @@ func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem
 		elog.Error("deriveDepositScriptItem invalid tss pubkey", "symbol", rtypes.BTCSymbol,
 			"pubkeyLen", len(info.GetPubkey()), "err", err)
 		return nil, ErrInvalidCrossChainInfo
+	}
+	// Exec can be reached without CheckTx (e.g. a block built by another node), so re-check
+	// the scheme version here too: never derive a script this record did not select.
+	if err = checkBtcDepositScriptVersion("", info); err != nil {
+		return nil, err
 	}
 	pkScript, err := rtypes.DeriveDepositPkScript(userID, tssPub)
 	if err != nil {

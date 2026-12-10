@@ -54,6 +54,11 @@ func setCrossChainInfoForTest(t *testing.T, state kvSetter, symbol string,
 		AssetKind:     uint32(kind),
 		Precision:     precision,
 	}
+	// CommitDKG records the BTC deposit script scheme for BTC-class assets; mirror it here so
+	// registration / deposit tests exercise the accepted path rather than the version gate.
+	if kind == rtypes.CrossChainAssetBtc {
+		info.BtcDepositScriptVersion = rtypes.BtcDepositScriptVersionV1
+	}
 	require.NoError(t, state.Set(formatCrossChainInfoKey(symbol), types.Encode(info)))
 }
 

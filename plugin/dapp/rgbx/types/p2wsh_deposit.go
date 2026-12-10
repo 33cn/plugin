@@ -47,6 +47,11 @@ const (
 	// 0 = 未设置；1 = 本文件 DeriveRgbSealPkScript 的实现。链上只接受 0 与 1。
 	RgbSealScriptVersionV1 uint32 = 1
 
+	// BtcDepositScriptVersionV1 CrossChainInfo.btcDepositScriptVersion 的"本版派生"取值。
+	// 0 = 未设置；1 = 本文件 DeriveDepositPkScript 的实现（p2wsh-deposit-v1）。BTC 类资产
+	// 由 CommitDKG 写入；登记与充值路径对其它取值一律 fail-closed。
+	BtcDepositScriptVersionV1 uint32 = 1
+
 	// MaxDepositUserIDLen userID（chain33 地址串原始字节）的最大长度。
 	// 上限 75 = 最小 push 编码（OP_PUSHBYTES_n，n ∈ [1,75]）的分界：
 	// 超过 75 字节就必须用 OP_PUSHDATA1，规格未定义、拒绝。

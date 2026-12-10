@@ -68,6 +68,11 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 			// 合约可能还没发行，所以这里留零值（0 / empty），由桥核对出合约后经
 			// crossChainAssetMeta 一次性回填。回填前 RGB20 充值 fail-closed；BTC 分支不读它们。
 		}
+		// BTC 充值脚本派生方案在建记录时就已确定（不依赖任何发行后事实），因此随 CommitDKG
+		// 一起落链；登记与充值路径据此拒绝本版不认识的方案。RGB20 记录不使用 BTC 脚本，留 0。
+		if rtypes.CrossChainAssetKind(commit.GetAssetKind()) == rtypes.CrossChainAssetBtc {
+			info.BtcDepositScriptVersion = rtypes.BtcDepositScriptVersionV1
+		}
 		receipt.KV = append(receipt.KV, &types.KeyValue{
 			Key:   formatCrossChainInfoKey(symbol),
 			Value: types.Encode(info),
