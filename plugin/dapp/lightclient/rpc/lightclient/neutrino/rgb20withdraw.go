@@ -86,7 +86,24 @@ const (
 	// rgb20WithdrawMaxFeeInputs 单笔 RGB20 提现最多预留（也允许侧车使用）的 BTC 费输入数量上界。
 	// 它同时界定预留数量与最坏情况的交易体积（见 rgb20WithdrawFeeReserveTarget）。
 	rgb20WithdrawMaxFeeInputs = 4
+	// rgb20ConsolidationSealInputVBytes 合并交易里一枚 RGB seal 输入的最坏体积（P2WSH
+	// CHECKSIG 输入按 109 vbytes 计，与侧车的字节模型同源）。
+	rgb20ConsolidationSealInputVBytes = 109
 )
+
+// rgb20ConsolidationFeeReserveTarget 返回合并预留费输入时要覆盖的最坏情况金额（sat）：
+// 新 seal 的 dust + 按「maxInputs 枚 seal 输入 + 有界费输入」估算的矿工费。
+func rgb20ConsolidationFeeReserveTarget(maxFeeRate int64, maxInputs uint32) btcutil.Amount {
+	if maxFeeRate < 0 {
+		maxFeeRate = 0
+	}
+	if maxInputs < 2 {
+		maxInputs = 2
+	}
+	n := int64(maxInputs) + int64(rgb20WithdrawMaxFeeInputs)
+	vbytes := int64(10) + rgb20ConsolidationSealInputVBytes*n + 31*3
+	return btcutil.Amount(rgb20WithdrawRecipientDust + vbytes*maxFeeRate)
+}
 
 // rgb20WithdrawFeeReserveTarget 返回预留费输入时要覆盖的最坏情况金额（sat）：
 // 收款 dust + 按「seal 输入上界 + 费输入上界」估算的整笔交易矿工费（与侧车 engine 的字节模型
@@ -150,6 +167,50 @@ func (n *neutrinoClient) ReleaseWithdrawFeeInputs(candidates []*rgb20.FeeInputCa
 	log.Debug("ReleaseWithdrawFeeInputs", "count", len(utxos))
 }
 
+// ReserveConsolidationFeeInputs 见 rgb20.Chain33Bridge：为 seal 合并预留主池费输入候选。
+// 与提现共用同一个费池/锁定机制，目标金额按 maxInputs 枚 P2WSH seal 输入 + 有界费输入的最坏
+// 体积计算；费率取「链上上限」与本次费率的较大者，保证覆盖最坏情况。
+func (n *neutrinoClient) ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*rgb20.FeeInputCandidate, error) {
+	if n == nil || n.bw == nil || n.bw.Wallet == nil {
+		return nil, fmt.Errorf("btc wallet not started")
+	}
+	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
+	if feeRate > maxRate {
+		maxRate = feeRate
+	}
+	target := rgb20ConsolidationFeeReserveTarget(maxRate, maxInputs)
+	utxos, err := n.bw.reserveMainPoolUTXOs(target, rgb20WithdrawMaxFeeInputs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*rgb20.FeeInputCandidate, 0, len(utxos))
+	for _, u := range utxos {
+		out = append(out, &rgb20.FeeInputCandidate{
+			Outpoint: u.OutPoint.String(),
+			PkScript: append([]byte(nil), u.PkScript...),
+			Amount:   int64(u.Amount),
+		})
+	}
+	log.Debug("ReserveConsolidationFeeInputs", "count", len(out), "targetSat", int64(target),
+		"maxFeeRate", maxRate, "maxInputs", maxInputs)
+	return out, nil
+}
+
+// RgbSealPoolPkScript 见 rgb20.Chain33Bridge：共享 seal 脚本（合并后的 seal 收款脚本）的
+// 34 字节 P2WSH program。由本节点 TSS 群公钥 + 固定 label 派生，签名节点据此独立核对合并输出。
+func (n *neutrinoClient) RgbSealPoolPkScript() []byte {
+	pub := n.depositTssPubKey()
+	if len(pub) == 0 {
+		return nil
+	}
+	pkScript, err := rtypes.DeriveSharedSealPkScript(pub)
+	if err != nil {
+		log.Error("RgbSealPoolPkScript derive shared seal script", "err", err)
+		return nil
+	}
+	return pkScript
+}
+
 // IsUserDepositScript 判断某个输入脚本是否为桥已登记的用户 P2WSH 脚本（BTC 充值脚本 **或**
 // 每用户 RGB seal 脚本），返回其 userID。签名节点交叉核对提现 PSBT 输入归属时用（C3）：
 // 两类脚本的 program 都由 TSS 群钥控制，只有 CGGMP 组签名才能花，因此都必须被认作"受桥控制"。
@@ -203,6 +264,11 @@ func (n *neutrinoClient) SignPsbtTestOnly(psbtBytes []byte) ([]byte, error) {
 // 本节点自己的事实（见 rgb20.Adapter.ValidateSweepPsbt），不采信协调者的声称值。
 func (n *neutrinoClient) SignSweepPsbt(psbtBytes []byte) ([]byte, error) {
 	return n.tss.signSweepPsbt(psbtBytes)
+}
+
+// SignConsolidatePsbt 通过 TSS 组对一笔 seal 合并 PSBT 签名（见 rgb20.Adapter.ValidateConsolidatePsbt）。
+func (n *neutrinoClient) SignConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]byte, error) {
+	return n.tss.signConsolidatePsbt(req)
 }
 
 // attachRgb20ConsignmentHash 为 RGB20 提现的确认交易填入 consignment 哈希（sha256，32 字节）。

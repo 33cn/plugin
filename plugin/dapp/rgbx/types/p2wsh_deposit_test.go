@@ -336,6 +336,42 @@ func TestDeriveRgbSeal_vectors(t *testing.T) {
 	require.Equal(t, "0020f14c15ff09957599e49cdde740e8f6300b84ef164af707dd098a06cc4cbb6dcd", hex.EncodeToString(pks))
 }
 
+// TestDeriveSharedSeal_vectors 共享 seal 脚本的冻结字面量（Rust 侧 wallet 测试用同一串）。
+func TestDeriveSharedSeal_vectors(t *testing.T) {
+	const (
+		tssPubHex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+		// push("rgb-seal-pool")（13 字节，0x0d）+ OP_DROP + push(tssPub) + OP_CHECKSIG。
+		witnessScript = "0d7267622d7365616c2d706f6f6c75210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"
+	)
+	pub, err := hex.DecodeString(tssPubHex)
+	require.NoError(t, err)
+
+	ws, err := DeriveSharedSealWitnessScript(pub)
+	require.NoError(t, err)
+	require.Equal(t, witnessScript, hex.EncodeToString(ws))
+
+	pks, err := DeriveSharedSealPkScript(pub)
+	require.NoError(t, err)
+	require.Len(t, pks, 34)
+	require.Equal(t, []byte{0x00, 0x20}, pks[:2])
+	// A user's RGB seal script is a different program (the label differs), so a consolidation
+	// output can never be mistaken for a user seal.
+	userPks, err := DeriveRgbSealPkScript("1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", pub)
+	require.NoError(t, err)
+	require.NotEqual(t, hex.EncodeToString(userPks), hex.EncodeToString(pks))
+
+	addr, err := DeriveSharedSealAddress(pub, &chaincfg.RegressionNetParams)
+	require.NoError(t, err)
+	decoded, err := btcutil.DecodeAddress(addr, &chaincfg.RegressionNetParams)
+	require.NoError(t, err)
+	back, err := txscript.PayToAddrScript(decoded)
+	require.NoError(t, err)
+	require.Equal(t, pks, back)
+
+	_, err = DeriveSharedSealPkScript(pub[:32])
+	require.Equal(t, ErrInvalidTssPubKey, err)
+}
+
 // TestDeriveRgbSeal_userIDLimit "rgb-seal:" 前缀计入最小 push 上限：userID 最多 66 字节。
 func TestDeriveRgbSeal_userIDLimit(t *testing.T) {
 	pub, err := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")

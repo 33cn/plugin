@@ -109,6 +109,14 @@ type fakeBridge struct {
 	rgbSealScripts map[string]string
 	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
 	reserveFeeFn func(feeRate int64) ([]*FeeInputCandidate, error)
+	// reserveConsolidationFn 可选：合并预留候选（默认复用 reserveFeeFn）。
+	reserveConsolidationFn func(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error)
+	// consolidationSignReq 最近一次合并签名请求；signConsolidateErr 注入拒签。
+	consolidationSignReq *ConsolidateSignRequest
+	signConsolidateErr   error
+	signConsolidateCalls int
+	// sealPoolScript 共享 seal 脚本（未设置时按测试群公钥派生）。
+	sealPoolScript []byte
 	// reserveCalls 预留调用次数（断言"构建前先预留、失败即释放"）。
 	reserveCalls int
 	// releaseCalls 每次释放的候选集合（含空集合调用）。
@@ -448,6 +456,53 @@ func (f *fakeBridge) ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate) {
 	cp := make([]*FeeInputCandidate, len(candidates))
 	copy(cp, candidates)
 	f.releaseCalls = append(f.releaseCalls, cp)
+}
+
+// ReserveConsolidationFeeInputs 记录合并预留调用；reserveConsolidationFn / reserveFeeFn 可注入。
+func (f *fakeBridge) ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error) {
+	f.mu.Lock()
+	f.reserveCalls++
+	fn := f.reserveConsolidationFn
+	fallback := f.reserveFeeFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(feeRate, maxInputs)
+	}
+	if fallback != nil {
+		return fallback(feeRate)
+	}
+	return nil, nil
+}
+
+// SignConsolidatePsbt 记录合并签名请求（默认原样返回 PSBT）。
+func (f *fakeBridge) SignConsolidatePsbt(req *ConsolidateSignRequest) ([]byte, error) {
+	f.mu.Lock()
+	f.signConsolidateCalls++
+	f.consolidationSignReq = req
+	err := f.signConsolidateErr
+	signed := f.signedPSBT
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if signed != nil {
+		return signed, nil
+	}
+	return req.Psbt, nil
+}
+
+// RgbSealPoolPkScript 返回共享 seal 脚本（测试可显式设置，否则按固定测试群公钥派生）。
+func (f *fakeBridge) RgbSealPoolPkScript() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sealPoolScript) > 0 {
+		return append([]byte(nil), f.sealPoolScript...)
+	}
+	pk, err := rtypes.DeriveSharedSealPkScript(testRgbSealTssPub)
+	if err != nil {
+		return nil
+	}
+	return pk
 }
 
 // reserveCallCount 预留调用次数。

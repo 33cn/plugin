@@ -377,6 +377,14 @@ func (n *neutrinoClient) Start() {
 			"BTC deposited to per-user P2WSH addresses stays there until it is swept, so withdrawals " +
 			"have no main-pool BTC to spend unless something else refills the pool")
 	}
+	// RGB seal 合并：把同一资产的多枚 minted seal 合并成一枚（共享 seal 脚本），控制提现输入
+	// 数量。与扫集一样，只在官方节点开启（需要 btcwallet 费池与 TSS 协调者身份）。
+	if n.cfg.Rgb20Consolidation.Enable {
+		go n.consolidationWorker()
+	} else {
+		log.Info("rgb seal consolidation is disabled (neutrino.rgb20Consolidation.enable=false): " +
+			"RGB deposits leave one dust seal each and the withdrawal input count keeps growing")
+	}
 	// Deposit addresses are registered on chain (RegisterDepositScript) and imported into the
 	// wallet by depositRegistryWorker; the bridge exposes no HTTP endpoint for them.
 	n.rgbx.start(n)

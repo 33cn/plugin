@@ -327,6 +327,56 @@ impl std::fmt::Display for FeeInputsInsufficient {
 
 impl std::error::Error for FeeInputsInsufficient {}
 
+/// A consolidation request that cannot be satisfied: fewer than two spendable seals (a one-seal
+/// "consolidation" would just pay a miner fee to move dust), or an explicitly named seal that is
+/// not a minted seal of this asset.
+///
+/// The threshold-driven entry point ([`RgbEngine::build_consolidation`]) reports "below threshold"
+/// as `Ok(None)` instead of this error; this type is what the explicit-seal builder uses so a
+/// caller that asked for a specific set cannot mistake "not possible" for "nothing to do".
+#[derive(Debug)]
+pub struct NotEnoughSeals(pub String);
+
+impl std::fmt::Display for NotEnoughSeals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for NotEnoughSeals {}
+
+/// One consolidation build: spend `input_seals` into a single seal on the shared seal script.
+#[derive(Clone, Debug)]
+pub struct ConsolidationBuild {
+    pub psbt: Psbt,
+    pub txid: Txid,
+    /// The RGB seals this build spends, in input order (the caller records them for the audit
+    /// event and for the signer-side cross-check).
+    pub input_seals: Vec<String>,
+    pub input_amounts: Vec<i64>,
+    /// Sum of `input_amounts`; the consolidated seal carries exactly this amount.
+    pub total_amount: i64,
+    /// Bridge-supplied fee-input candidates actually spent (the caller releases the rest).
+    pub used_fee_inputs: Vec<String>,
+    pub consignment: Vec<u8>,
+    /// The shared seal script the consolidated seal is paid to (derived, never caller-supplied).
+    pub shared_seal_script: Vec<u8>,
+    pub fee: u64,
+}
+
+/// A consolidation build awaiting external signature (keyed by txid).
+#[derive(Clone, Debug)]
+struct PendingConsolidation {
+    pub asset_id: String,
+    pub asset_symbol: String,
+    pub input_outpoints: Vec<OutPoint>,
+    /// Every input of the built transaction (seals + bridge fee inputs), in order. The signed
+    /// PSBT must spend exactly these — a different/extra input is not this consolidation.
+    pub all_input_outpoints: Vec<OutPoint>,
+    pub total_amount: i64,
+    pub fascia: Fascia,
+}
+
 /// 一笔待签的扫集（未签 PSBT + 它的构成，供调用方判断/记账）。
 #[derive(Clone, Debug)]
 pub struct SweepBuild {
@@ -357,6 +407,17 @@ fn confirmations_of(u: &WalletUtxo, best: u32) -> u32 {
         Some(h) if best >= h => best - h + 1,
         _ => 0,
     }
+}
+
+/// 某个 seal 是否达到合并要求的确认数（`maturity_height` 由 `sync` 从钱包视图写入）。
+fn consolidation_confirmed(seal: &SealTxOut, tip: u32, min_confirmations: u32) -> bool {
+    if min_confirmations == 0 {
+        return true;
+    }
+    if seal.maturity_height == 0 || tip < seal.maturity_height {
+        return false;
+    }
+    tip - seal.maturity_height + 1 >= min_confirmations
 }
 
 /// A built (unsigned) withdrawal awaiting external signature.
@@ -399,8 +460,18 @@ pub struct RgbEngine {
     chain_net: ChainNet,
     tss_script: ScriptBuf,
     tss_address: Address,
+    /// The single bridge-owned P2WSH all consolidated seals are paid to. Derived from the TSS
+    /// group key with a fixed label, so it is distinct from every per-user BTC deposit / RGB seal
+    /// script and is never swept or spent as user BTC.
+    shared_seal_script: ScriptBuf,
+    shared_seal_witness_script: ScriptBuf,
     resolver: BtcdResolver,
     pending_withdrawals: HashMap<String, PendingWithdrawal>,
+    /// Consolidation builds awaiting signature. Unlike withdrawals there is no external payment
+    /// to make idempotent, so these need not be persisted: a restart drops the pending entry and
+    /// the bridge's next tick rebuilds (a rebuilt tx spends the same still-minted seals; only one
+    /// spend can ever confirm).
+    pending_consolidations: HashMap<String, PendingConsolidation>,
     /// Txs built by `build_transfer` that are not yet broadcast (withdrawal anchors awaiting TSS
     /// signature). Shared with `resolver` so pre-broadcast consignment validation can resolve them.
     local_anchors: Arc<Mutex<HashMap<Txid, Transaction>>>,
@@ -500,6 +571,8 @@ impl RgbEngine {
         wallet.load_user_scripts()?;
         let tss_address = wallet.address().clone();
         let tss_script = wallet.script().clone();
+        let shared_seal_script = wallet.shared_seal_script().clone();
+        let shared_seal_witness_script = wallet.shared_seal_witness_script().clone();
         let chain_net = network_to_chainnet(cfg.network);
         let local_anchors = Arc::new(Mutex::new(HashMap::new()));
         let resolver = BtcdResolver {
@@ -520,8 +593,11 @@ impl RgbEngine {
             chain_net,
             tss_script,
             tss_address,
+            shared_seal_script,
+            shared_seal_witness_script,
             resolver,
             pending_withdrawals: HashMap::new(),
+            pending_consolidations: HashMap::new(),
             local_anchors,
             claim_resolver: None,
         };
@@ -622,6 +698,15 @@ impl RgbEngine {
 
     pub fn tss_script(&self) -> &ScriptBuf {
         &self.tss_script
+    }
+
+    /// The shared seal script (where consolidated seals live) and its witnessScript.
+    pub fn shared_seal_script(&self) -> &ScriptBuf {
+        &self.shared_seal_script
+    }
+
+    pub fn shared_seal_witness_script(&self) -> &ScriptBuf {
+        &self.shared_seal_witness_script
     }
 
     /// Bitcoin network (regtest/testnet/mainnet).
@@ -840,9 +925,11 @@ impl RgbEngine {
                 .ok_or_else(|| anyhow!("sweep input {i} has no witness utxo"))?
                 .script_pubkey
                 .clone();
-            let registered = self.wallet.witness_script_for(&prev).ok_or_else(|| {
+            // 这里必须只认 **BTC 充值脚本**：`witness_script_for` 现在还认识共享 seal 脚本
+            // （合并 output 的 scriptCode），但共享 seal 承载 RGB 状态，扫走它会直接丢状态。
+            let registered = self.wallet.btc_deposit_witness_script_for(&prev).ok_or_else(|| {
                 anyhow!(
-                    "sweep input {i} pays {} which is not a registered user deposit script",
+                    "sweep input {i} pays {} which is not a registered BTC deposit script",
                     hex_encode(prev.as_bytes())
                 )
             })?;
@@ -1976,15 +2063,21 @@ impl RgbEngine {
         }
     }
 
-    /// Update seal lifecycles from the TSS script UTXO set.
+    /// Update seal lifecycles from the wallet's UTXO set (main pool + every watched user script
+    /// + the shared seal script).
+    ///
+    /// Seals no longer live only under the TSS script: deposits pay the user's per-user RGB seal
+    /// script and consolidated seals live on the shared seal script. Both must be watched here or
+    /// a `PendingMint` seal could never become spendable.
     pub fn sync(&mut self) -> Result<(bool, Vec<String>)> {
         self.wallet.sync()?;
-        let unspents = self.wallet.list_unspent();
-        // `list_unspent` maps an RPC failure to an empty set. Treating that as "no UTXOs" would
-        // wrongly mark every live seal Consumed (the transition below is one-way), so an empty
-        // view while the ledger still holds live seals is treated as "no information" and skipped.
-        // A genuinely all-spent wallet still has the pool/change path; this guard only avoids
-        // destroying state on a flaky RPC.
+        let (unspents, complete) = self.wallet.list_unspent_all_checked();
+        // Some scripts can fail to answer while others succeed (the per-script search result is
+        // swallowed into an empty set). Treating that as "these seals are gone" would mark them
+        // `Consumed` irreversibly, so demotion is gated on `complete`. Promotion is always safe.
+        //
+        // An entirely empty view while the ledger still holds live seals is treated as "no
+        // information" and skipped (as before): most often a btcd RPC outage.
         let has_live_seals = self
             .ledger
             .seals
@@ -1998,12 +2091,10 @@ impl RgbEngine {
         }
         let unspent_outpoints: std::collections::BTreeSet<String> = unspents
             .iter()
-            .filter(|u| u.script_pubkey == self.tss_script)
             .map(|u| u.outpoint.to_string())
             .collect();
         let by_outpoint: HashMap<String, &WalletUtxo> = unspents
             .iter()
-            .filter(|u| u.script_pubkey == self.tss_script)
             .map(|u| (u.outpoint.to_string(), u))
             .collect();
 
@@ -2015,7 +2106,7 @@ impl RgbEngine {
                     seal.status = SealStatus::Minted;
                     changed = true;
                 }
-                SealStatus::Minted if !is_unspent => {
+                SealStatus::Minted if complete && !is_unspent => {
                     seal.status = SealStatus::Consumed;
                     changed = true;
                 }
@@ -2152,6 +2243,41 @@ impl RgbEngine {
             .ok_or_else(|| anyhow!("blinded-receive invoices not supported for transfers (v1)"))?;
         let invoice_amount = invoice.amount.map(|a| a.value() as i64).unwrap_or(0);
 
+        // `None` = send the whole input total (consolidation); `Some(x)` = the invoice amount.
+        self.build_transfer_to_script(
+            symbol,
+            input_outpoints,
+            &recipient_script,
+            (invoice_amount > 0).then_some(invoice_amount),
+            change_script,
+            fee_rate,
+            recipient_btc,
+            fee_candidates,
+        )
+    }
+
+    /// Core transfer builder: spend `input_outpoints` (carrying `symbol` state) to
+    /// `recipient_script`, with `send_amount = None` meaning "all input amount" and the rest
+    /// returned as an RGB change seal. The caller has already validated the target (an invoice
+    /// beneficiary for withdrawals, the shared seal script for consolidation).
+    #[allow(clippy::too_many_arguments)]
+    fn build_transfer_to_script(
+        &mut self,
+        symbol: &str,
+        input_outpoints: &[OutPoint],
+        recipient_script: &ScriptBuf,
+        send_amount: Option<i64>,
+        change_script: &ScriptBuf,
+        fee_rate: u64,
+        recipient_btc: u64,
+        fee_candidates: Option<&[FeeInputCandidate]>,
+    ) -> Result<BuildTransferOutcome> {
+        let asset = self
+            .ledger
+            .asset(symbol)
+            .ok_or_else(|| PermanentError(format!("asset {symbol} not issued")))?;
+        let contract_id = ContractId::from_str(&asset.asset_id)?;
+
         // Gather input opouts + states from the Stock.
         let mut builder: TransitionBuilder = self
             .stock
@@ -2190,11 +2316,7 @@ impl RgbEngine {
         }
 
         let total_input = input_amounts.iter().sum::<i64>();
-        let send_amount = if invoice_amount > 0 {
-            invoice_amount
-        } else {
-            total_input
-        };
+        let send_amount = send_amount.unwrap_or(total_input);
         if send_amount > total_input {
             return Err(anyhow!(
                 "invoice amount {send_amount} exceeds input total {total_input}"
@@ -2797,6 +2919,279 @@ impl RgbEngine {
         );
         self.save()?;
         Ok((txid, recipient_outpoint, change_outpoint))
+    }
+
+    // ===================================================================
+    // Seal consolidation
+    // ===================================================================
+
+    /// Dust paid to the consolidated output (same value as a receive seal).
+    const CONSOLIDATION_DUST_SAT: u64 = 546;
+
+    /// Threshold-driven consolidation: select up to `max_inputs` minted seals of `symbol` and merge
+    /// them into one seal on the shared seal script.
+    ///
+    /// Returns `Ok(None)` when fewer than `min_seals` spendable seals exist — "nothing to do" is a
+    /// normal tick result, not an error. The caller (the bridge's idle worker) then simply waits for
+    /// the next tick.
+    ///
+    /// `min_confirmations` is applied to the seal's confirmation height as recorded by `sync`; a
+    /// seal without a known height is not eligible while a non-zero requirement is configured.
+    pub fn build_consolidation(
+        &mut self,
+        symbol: &str,
+        min_seals: u32,
+        max_inputs: u32,
+        min_confirmations: u32,
+        fee_rate: u64,
+        fee_candidates: &[FeeInputCandidate],
+    ) -> Result<Option<ConsolidationBuild>> {
+        if max_inputs < 2 {
+            return Err(NotEnoughSeals(format!(
+                "consolidation needs at least two seal inputs, got max_inputs={max_inputs}"
+            ))
+            .into());
+        }
+        self.sync()?;
+        let tip = self.synced_height() as u32;
+        let mut minted: Vec<SealTxOut> = self
+            .ledger
+            .seals_for(symbol)
+            .filter(|s| s.status == SealStatus::Minted)
+            .filter(|s| consolidation_confirmed(s, tip, min_confirmations))
+            .cloned()
+            .collect();
+        // Smallest first: merging the dustiest seals is what actually shrinks the withdrawal
+        // input count; larger seals are also fine but no more useful as consolidation inputs.
+        minted.sort_by(|a, b| {
+            a.amount
+                .cmp(&b.amount)
+                .then_with(|| a.outpoint.cmp(&b.outpoint))
+        });
+        minted.truncate(max_inputs as usize);
+        let threshold = std::cmp::max(min_seals, 2) as usize;
+        if minted.len() < threshold {
+            return Ok(None);
+        }
+        let input_seals: Vec<String> = minted.iter().map(|s| s.outpoint.clone()).collect();
+        self.build_consolidation_from_seals(symbol, &input_seals, fee_rate, fee_candidates)
+            .map(Some)
+    }
+
+    /// Build a consolidation from an explicit seal set (used by the threshold path and by tests).
+    ///
+    /// Every named outpoint must be a `Minted` seal of `symbol` in this sidecar's ledger: the
+    /// caller cannot make a consolidation spend arbitrary UTXOs, a user's BTC deposit script, or
+    /// the main pool as an RGB input. The output seal is always paid to the shared seal script;
+    /// the whole input amount moves there (no RGB change).
+    pub fn build_consolidation_from_seals(
+        &mut self,
+        symbol: &str,
+        input_seals: &[String],
+        fee_rate: u64,
+        fee_candidates: &[FeeInputCandidate],
+    ) -> Result<ConsolidationBuild> {
+        if input_seals.len() < 2 {
+            return Err(NotEnoughSeals(format!(
+                "a consolidation needs at least two seals, got {}",
+                input_seals.len()
+            ))
+            .into());
+        }
+        let asset_id = self
+            .ledger
+            .asset(symbol)
+            .map(|a| a.asset_id.clone())
+            .ok_or_else(|| PermanentError(format!("asset {symbol} not issued")))?;
+        let mut outpoints: Vec<OutPoint> = Vec::with_capacity(input_seals.len());
+        let mut total_amount: i64 = 0;
+        for s in input_seals {
+            let outpoint = OutPoint::from_str(s).map_err(|e| anyhow!("invalid seal {s:?}: {e}"))?;
+            if outpoints.contains(&outpoint) {
+                continue;
+            }
+            let seal = self.ledger.seal(s).ok_or_else(|| {
+                NotEnoughSeals(format!("{s} is not a tracked RGB seal of {symbol}"))
+            })?;
+            if seal.asset_symbol != symbol {
+                return Err(NotEnoughSeals(format!(
+                    "{s} carries {}, not {symbol}",
+                    seal.asset_symbol
+                ))
+                .into());
+            }
+            if seal.status != SealStatus::Minted {
+                return Err(NotEnoughSeals(format!(
+                    "{s} is {} and cannot be consolidated",
+                    seal.status.as_str()
+                ))
+                .into());
+            }
+            total_amount = total_amount.checked_add(seal.amount).ok_or_else(|| {
+                NotEnoughSeals(format!("consolidation amount overflow at {s}"))
+            })?;
+            outpoints.push(outpoint);
+        }
+        if outpoints.len() < 2 {
+            return Err(NotEnoughSeals("a consolidation needs at least two distinct seals".into()).into());
+        }
+
+        // Everything the input seals carry moves to the shared seal script: no recipient invoice,
+        // no RGB change. BTC change (fee-input excess) returns to the main pool as usual.
+        let shared_seal_script = self.shared_seal_script.clone();
+        let change_script = self.tss_script.clone();
+        let outcome = self.build_transfer_to_script(
+            symbol,
+            &outpoints,
+            &shared_seal_script,
+            None,
+            &change_script,
+            fee_rate,
+            Self::CONSOLIDATION_DUST_SAT,
+            Some(fee_candidates),
+        )?;
+        if outcome.change_amount != 0 {
+            return Err(anyhow!(
+                "consolidation built an unexpected RGB change of {}",
+                outcome.change_amount
+            ));
+        }
+        let total_output: u64 = outcome
+            .psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .map(|o| o.value.to_sat())
+            .sum();
+        let total_btc: u64 = outcome.input_btc_values.iter().sum();
+        let fee = total_btc.saturating_sub(total_output);
+        let input_outpoints = outpoints.clone();
+        let all_input_outpoints: Vec<OutPoint> = outcome
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        let input_seals: Vec<String> = outpoints.iter().map(|o| o.to_string()).collect();
+        let used_fee_inputs = outcome.used_fee_inputs.clone();
+        let input_amounts = outcome.input_amounts.clone();
+        let consignment = outcome.consignment.clone();
+        let txid = outcome.txid;
+        self.pending_consolidations.insert(
+            txid.to_string(),
+            PendingConsolidation {
+                asset_id,
+                asset_symbol: symbol.to_string(),
+                input_outpoints,
+                all_input_outpoints,
+                total_amount,
+                fascia: outcome.fascia.clone(),
+            },
+        );
+        Ok(ConsolidationBuild {
+            psbt: outcome.psbt,
+            txid,
+            input_seals,
+            input_amounts,
+            total_amount,
+            used_fee_inputs,
+            consignment,
+            shared_seal_script: shared_seal_script.to_bytes(),
+            fee,
+        })
+    }
+
+    /// Complete a consolidation: verify the signed PSBT spends exactly the built seal set and pays
+    /// one output to the shared seal script (the rest may only be the main pool / OP_RETURN),
+    /// merge the transition into the Stock, mark the input seals consumed, and register the
+    /// consolidated seal as `PendingMint`.
+    ///
+    /// Returns `(txid, consolidated_outpoint, raw tx)`.
+    pub fn finalize_consolidation(
+        &mut self,
+        signed_psbt: &Psbt,
+    ) -> Result<(Txid, String, Transaction)> {
+        let tx = signed_psbt.clone().extract_tx()?;
+        let txid = tx.compute_txid();
+        let pending = self
+            .pending_consolidations
+            .get(&txid.to_string())
+            .cloned()
+            .ok_or_else(|| anyhow!("no pending consolidation for txid {txid}"))?;
+
+        // The signed PSBT must spend exactly the seal set the build spent (plus the fee inputs it
+        // selected). A PSBT with different/extra inputs is a different transaction, never a
+        // signature for this consolidation.
+        let psbt_inputs: Vec<OutPoint> = signed_psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        if psbt_inputs != pending.all_input_outpoints {
+            return Err(anyhow!(
+                "consolidation inputs differ from the built transaction: refusing to finalize"
+            ));
+        }
+
+        // Output invariants: exactly one shared-seal output, everything else OP_RETURN or main
+        // pool. This is what keeps a consolidation from paying any user/foreign script.
+        let mut seal_output: Option<(usize, u64)> = None;
+        for (i, out) in tx.output.iter().enumerate() {
+            if out.script_pubkey.is_op_return() {
+                continue;
+            }
+            if out.script_pubkey == self.shared_seal_script {
+                if seal_output.is_some() {
+                    return Err(anyhow!("consolidation has more than one shared-seal output"));
+                }
+                seal_output = Some((i, out.value.to_sat()));
+                continue;
+            }
+            if out.script_pubkey == self.tss_script {
+                continue;
+            }
+            return Err(anyhow!(
+                "consolidation output {i} pays {} which is neither the shared seal script nor \
+                 the main pool",
+                hex_encode(out.script_pubkey.as_bytes())
+            ));
+        }
+        let (seal_vout, seal_btc) = seal_output
+            .ok_or_else(|| anyhow!("consolidation has no shared-seal output"))?;
+
+        // Merge the transition before mutating the ledger, exactly like withdrawals: a failure
+        // here leaves the consolidation retryable rather than half-applied.
+        let resolver = BtcdResolver {
+            rpc: self.rpc.clone(),
+            chain_net: self.chain_net,
+            local_anchors: self.local_anchors.clone(),
+        };
+        self.stock
+            .consume_fascia(pending.fascia.clone(), resolver)
+            .map_err(|e| anyhow!("consume_fascia (consolidation): {e:?}"))?;
+        self.local_anchors.lock().unwrap().remove(&txid);
+
+        for o in &pending.input_outpoints {
+            if let Some(s) = self.ledger.seals.get_mut(&o.to_string()) {
+                s.status = SealStatus::Consumed;
+            }
+        }
+        let outpoint = format!("{txid}:{seal_vout}");
+        self.ledger.upsert_seal(SealTxOut {
+            outpoint: outpoint.clone(),
+            asset_id: pending.asset_id,
+            asset_symbol: pending.asset_symbol,
+            amount: pending.total_amount,
+            btc_value: seal_btc as i64,
+            maturity_height: 0,
+            status: SealStatus::PendingMint,
+            secret_seal_hex: None,
+        });
+        self.save()?;
+        self.pending_consolidations.remove(&txid.to_string());
+        Ok((txid, outpoint, tx))
     }
 
     // ===================================================================
@@ -3584,7 +3979,30 @@ mod sweep_tests {
         bad.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = tss;
         let err = engine.finalize_sweep(&bad).unwrap_err();
         assert!(
-            format!("{err}").contains("not a registered user deposit script"),
+            format!("{err}").contains("not a registered BTC deposit script"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
+    }
+
+    /// The shared seal script now resolves to a scriptCode (consolidation outputs are P2WSH), so
+    /// the sweep's "registered deposit script" check must not be satisfied by it: sweeping an RGB
+    /// seal would destroy its state.
+    #[test]
+    fn sweep_refuses_the_shared_seal_script() {
+        let mut engine = test_engine();
+        let (a, b) = two_users(&mut engine);
+        let build = engine
+            .build_sweep_from_utxos(vec![utxo(0, 20_000, a), utxo(1, 30_000, b)], 1, 1)
+            .unwrap()
+            .unwrap();
+        let mut bad = build.psbt.clone();
+        let shared = engine.shared_seal_script().clone();
+        bad.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = shared;
+        bad.inputs[0].witness_script = Some(engine.shared_seal_witness_script().clone());
+        let err = engine.finalize_sweep(&bad).unwrap_err();
+        assert!(
+            format!("{err}").contains("not a registered BTC deposit script"),
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);

@@ -38,6 +38,12 @@ type MockSidecar struct {
 	SidecarAddr     string // 提供给 BuildWithdrawal 的找零地址（TSS 地址）
 	// buildReqs 依次记录收到的 BuildWithdrawal 请求（断言重放时下发 input_seals、状态门拦住时不下发）。
 	buildReqs []*pb.BuildWithdrawalRequest
+	// 合并（consolidation）的假响应与记录。
+	BuildConsolidationResp    *pb.BuildConsolidationResponse
+	BuildConsolidationErr     error
+	FinalizeConsolidationResp *pb.FinalizeConsolidationResponse
+	FinalizeConsolidationErr  error
+	buildConsolidationReqs    []*pb.BuildConsolidationRequest
 }
 
 // buildRequests 返回全部 BuildWithdrawal 请求（副本）。
@@ -218,6 +224,40 @@ func (m *MockSidecar) FinalizeWithdrawal(_ context.Context, _ *pb.FinalizeWithdr
 		return m.FinalizeResp, nil
 	}
 	return nil, fmt.Errorf("FinalizeWithdrawal not configured in mock")
+}
+
+func (m *MockSidecar) BuildConsolidation(_ context.Context, req *pb.BuildConsolidationRequest) (*pb.BuildConsolidationResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.buildConsolidationReqs = append(m.buildConsolidationReqs, proto.Clone(req).(*pb.BuildConsolidationRequest))
+	if m.BuildConsolidationErr != nil {
+		return nil, m.BuildConsolidationErr
+	}
+	if m.BuildConsolidationResp != nil {
+		return m.BuildConsolidationResp, nil
+	}
+	return &pb.BuildConsolidationResponse{}, nil
+}
+
+func (m *MockSidecar) FinalizeConsolidation(_ context.Context, req *pb.FinalizeConsolidationRequest) (*pb.FinalizeConsolidationResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.FinalizeConsolidationErr != nil {
+		return nil, m.FinalizeConsolidationErr
+	}
+	if m.FinalizeConsolidationResp != nil {
+		return m.FinalizeConsolidationResp, nil
+	}
+	return nil, fmt.Errorf("FinalizeConsolidation not configured in mock")
+}
+
+// consolidationRequests 返回收到的合并构建请求（副本）。
+func (m *MockSidecar) consolidationRequests() []*pb.BuildConsolidationRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*pb.BuildConsolidationRequest, len(m.buildConsolidationReqs))
+	copy(out, m.buildConsolidationReqs)
+	return out
 }
 
 func (m *MockSidecar) ParseBtcTx(_ context.Context, _ *pb.ParseBtcTxRequest) (*pb.ParseBtcTxResponse, error) {

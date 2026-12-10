@@ -14,7 +14,7 @@ use tonic::{Request, Response, Status};
 
 use crate::engine::{
     ConsignmentInspection, ConsignmentRejected, DepositScriptRequest, FeeInputCandidate,
-    FeeInputsInsufficient, NotForReceive, PermanentError, RgbEngine,
+    FeeInputsInsufficient, NotEnoughSeals, NotForReceive, PermanentError, RgbEngine,
 };
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
@@ -59,6 +59,41 @@ fn build_withdrawal_status(e: anyhow::Error) -> Status {
         Ok(p) => Status::resource_exhausted(p.0),
         Err(e) => err(e),
     }
+}
+
+/// The status-code contract of `BuildConsolidation`.
+///
+/// `NotEnoughSeals` means the request cannot be satisfied (an explicit seal set with fewer than
+/// two minted seals, or a seal that does not belong to the asset) — retrying the same request can
+/// never succeed, so it maps to `FAILED_PRECONDITION` like other permanent errors. A fee-input
+/// gap stays retryable (`RESOURCE_EXHAUSTED`). The threshold path itself does not use this error:
+/// "below threshold" is an empty response.
+fn consolidation_status(e: anyhow::Error) -> Status {
+    match e.downcast::<NotEnoughSeals>() {
+        Ok(n) => Status::failed_precondition(n.0),
+        Err(e) => build_withdrawal_status(e),
+    }
+}
+
+/// Parse the wire fee-input candidates (authoritative outpoint/script/value).
+fn parse_fee_candidates(
+    candidates: &[crate::pb::FeeInputCandidate],
+) -> Result<Vec<FeeInputCandidate>, Status> {
+    let mut out = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let outpoint = OutPoint::from_str(&c.outpoint).map_err(|e| {
+            Status::invalid_argument(format!(
+                "bad fee-input candidate outpoint {:?}: {e}",
+                c.outpoint
+            ))
+        })?;
+        out.push(FeeInputCandidate {
+            outpoint,
+            value: c.amount,
+            script_pubkey: ScriptBuf::from_bytes(c.script_pub_key.clone()),
+        });
+    }
+    Ok(out)
 }
 
 /// The status-code contract of `ProvideConsignment` (see `proto/rgb_sidecar.proto`).
@@ -335,20 +370,7 @@ impl RgbSidecar for RgbSidecarService {
         let req = request.into_inner();
         // The candidate outpoint/script/value are authoritative (BIP143 commits to the prevout
         // value). A malformed outpoint is a caller error, not an internal failure.
-        let mut fee_candidates = Vec::with_capacity(req.fee_input_candidates.len());
-        for c in &req.fee_input_candidates {
-            let outpoint = OutPoint::from_str(&c.outpoint).map_err(|e| {
-                Status::invalid_argument(format!(
-                    "bad fee-input candidate outpoint {:?}: {e}",
-                    c.outpoint
-                ))
-            })?;
-            fee_candidates.push(FeeInputCandidate {
-                outpoint,
-                value: c.amount,
-                script_pubkey: ScriptBuf::from_bytes(c.script_pub_key.clone()),
-            });
-        }
+        let fee_candidates = parse_fee_candidates(&req.fee_input_candidates)?;
         let mut engine = self.engine.lock().await;
         let outcome = engine
             .build_withdrawal(
@@ -382,6 +404,69 @@ impl RgbSidecar for RgbSidecarService {
             txid: txid.to_string(),
             recipient_seal_outpoint: recipient_outpoint,
             change_seal_outpoint: change_outpoint.unwrap_or_default(),
+        }))
+    }
+
+    async fn build_consolidation(
+        &self,
+        request: Request<BuildConsolidationRequest>,
+    ) -> Result<Response<BuildConsolidationResponse>, Status> {
+        let req = request.into_inner();
+        let fee_candidates = parse_fee_candidates(&req.fee_input_candidates)?;
+        let mut engine = self.engine.lock().await;
+        let built = engine
+            .build_consolidation(
+                &req.asset_symbol,
+                req.min_seals,
+                req.max_inputs,
+                req.min_confirmations,
+                req.fee_rate as u64,
+                &fee_candidates,
+            )
+            .map_err(consolidation_status)?;
+        match built {
+            // Below threshold: a normal "nothing to do" tick, not an error.
+            None => Ok(Response::new(BuildConsolidationResponse::default())),
+            Some(b) => {
+                eprintln!(
+                    "consolidation built: txid={} seals={} amount={} fee={} fee_inputs={}",
+                    b.txid,
+                    b.input_seals.len(),
+                    b.total_amount,
+                    b.fee,
+                    b.used_fee_inputs.len()
+                );
+                Ok(Response::new(BuildConsolidationResponse {
+                    psbt: psbt_to_bytes(&b.psbt),
+                    input_amounts: b.input_amounts,
+                    input_seals: b.input_seals,
+                    used_fee_inputs: b.used_fee_inputs,
+                    consignment: b.consignment,
+                    txid: b.txid.to_string(),
+                    fee: b.fee,
+                    shared_seal_script: b.shared_seal_script,
+                    total_amount: b.total_amount,
+                }))
+            }
+        }
+    }
+
+    async fn finalize_consolidation(
+        &self,
+        request: Request<FinalizeConsolidationRequest>,
+    ) -> Result<Response<FinalizeConsolidationResponse>, Status> {
+        let req = request.into_inner();
+        let psbt = psbt_from_bytes(&req.psbt_signed)?;
+        let mut engine = self.engine.lock().await;
+        let (txid, seal_outpoint, tx) = engine.finalize_consolidation(&psbt).map_err(err)?;
+        use bitcoin::consensus::Encodable;
+        let mut raw = Vec::new();
+        tx.consensus_encode(&mut raw)
+            .map_err(|e| Status::internal(format!("encode consolidation tx: {e}")))?;
+        Ok(Response::new(FinalizeConsolidationResponse {
+            txid: txid.to_string(),
+            seal_outpoint,
+            raw_tx: raw,
         }))
     }
 

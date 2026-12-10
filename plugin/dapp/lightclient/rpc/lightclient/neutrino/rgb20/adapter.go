@@ -238,7 +238,19 @@ type Chain33Bridge interface {
 	ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandidate, error)
 	// ReleaseWithdrawFeeInputs 释放 ReserveWithdrawFeeInputs 预留的候选锁（幂等）。
 	// 未被侧车使用的候选应立即释放；已使用的保留到 broadcast/放弃（与既有 lease 生命周期一致）。
+	// seal 合并（consolidation）复用同一个释放入口。
 	ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate)
+	// ReserveConsolidationFeeInputs 为 seal 合并预留主池费输入候选。与提现同一个费池、
+	// 同一条约束（只由 Go 侧 btcwallet 选池/锁池），但金额目标按 maxInputs 枚 P2WSH seal
+	// 输入 + 有界费输入的最坏体积计算。
+	ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error)
+	// SignConsolidatePsbt 通过 TSS 组对一笔 seal 合并 PSBT 签名。签名节点独立核对
+	// "输入正是那组 seal、输出只有一枚共享 seal 脚本 + 主池找零、费率在 [1, 治理上限]"后参与签名
+	// （见 Adapter.ValidateConsolidatePsbt）。
+	SignConsolidatePsbt(req *ConsolidateSignRequest) ([]byte, error)
+	// RgbSealPoolPkScript 返回共享 seal 脚本的 34 字节 P2WSH program（由本节点 TSS 群公钥 +
+	// 固定 label 派生）。签名节点用它核对合并输出，不采信协调者下发的脚本。
+	RgbSealPoolPkScript() []byte
 	// WithdrawState 返回该笔提现落盘的本地状态（空 = 从未处理到广播；见 neutrino 的
 	// withdrawStateBucket）。RGB20 提现用它做与 BTC 侧同构的状态门：状态非空说明本笔已经走到过
 	// 广播，此时若 sticky seal 记录为空，重新选 seal 构建就是 E9 的双付形态，必须停下。

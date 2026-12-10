@@ -99,6 +99,30 @@ type config struct {
 
 	// UserDepositSweep 扫集配置（C4）：把散在用户 P2WSH 充值地址上的 BTC 闲时归集回主池。
 	UserDepositSweep userDepositSweepConfig `json:"userDepositSweep"`
+
+	// Rgb20Consolidation RGB seal 合并配置：把同一资产的多枚 minted seal 合并成一枚（共享 seal
+	// 脚本），控制提现输入数量。只在官方节点开启。
+	Rgb20Consolidation rgb20ConsolidationConfig `json:"rgb20Consolidation"`
+}
+
+// rgb20ConsolidationConfig RGB seal 合并（consolidation）。
+//
+// 每笔 RGB 充值都会在用户的 RGB seal 脚本上留下一枚 dust seal；提现按面额可能花多枚，seal
+// 数量会无界增长。合并是桥的一次**自转移**：花掉 N 枚 minted seal，在共享 seal 脚本上生成一枚
+// 新 seal，资产总额守恒。它不改变任何用户余额、不写 chain33 状态，只付一笔桥自有的矿工费。
+//
+// 只在**官方节点**开启：与扫集一样，它需要协调者身份（btcwallet 的费池、TSS 签名轮次）。
+type rgb20ConsolidationConfig struct {
+	// Enable 是否开启合并（默认 false）。
+	Enable bool `json:"enable"`
+	// IntervalSeconds 触发检查间隔（秒）。<=0 用默认值（defaultConsolidationIntervalSeconds）。
+	IntervalSeconds int `json:"intervalSeconds"`
+	// MinSeals 可花 seal 少于此数就不做（no-op）。<=0 用默认值；至少为 2。
+	MinSeals int `json:"minSeals"`
+	// MaxInputs 单次合并最多花几枚 seal。<=0 用默认值；至少为 2。
+	MaxInputs int `json:"maxInputs"`
+	// MinConfirmations 只合并达到该确认数的 seal。<=0 用默认值。
+	MinConfirmations int `json:"minConfirmations"`
 }
 
 // userDepositSweepConfig 扫集（C4）。只在**发放充值地址的那个节点**（官方节点）上开启：

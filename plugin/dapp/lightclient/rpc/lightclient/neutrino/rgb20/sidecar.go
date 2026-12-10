@@ -159,6 +159,21 @@ func (s *Sidecar) FinalizeWithdrawal(ctx context.Context, req *pb.FinalizeWithdr
 	return s.client.FinalizeWithdrawal(cctx, req)
 }
 
+// BuildConsolidation 请求侧车把同一资产的多枚 minted seal 合并成一枚（共享 seal 脚本）。
+// psbt 为空表示本轮未达阈值（no-op），不是错误。
+func (s *Sidecar) BuildConsolidation(ctx context.Context, req *pb.BuildConsolidationRequest) (*pb.BuildConsolidationResponse, error) {
+	cctx, cancel := s.ctx(ctx)
+	defer cancel()
+	return s.client.BuildConsolidation(cctx, req)
+}
+
+// FinalizeConsolidation 提交已签的合并 PSBT，返回 txid、新 seal outpoint 与交易字节。
+func (s *Sidecar) FinalizeConsolidation(ctx context.Context, req *pb.FinalizeConsolidationRequest) (*pb.FinalizeConsolidationResponse, error) {
+	cctx, cancel := s.ctx(ctx)
+	defer cancel()
+	return s.client.FinalizeConsolidation(cctx, req)
+}
+
 // RegisterDepositScripts 把桥的用户 P2WSH 充值脚本登记下发给侧车（C4），返回侧车登记的**并集**
 // （含别的节点推来的条目）。侧车不采信下发内容：逐条按自己的 tssPub 重新派生核对。
 func (s *Sidecar) RegisterDepositScripts(ctx context.Context, req *pb.RegisterDepositScriptsRequest) (*pb.RegisterDepositScriptsResponse, error) {

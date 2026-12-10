@@ -393,6 +393,46 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
     桥的自有付款落到用户 P2WSH 会被该用户回头当充值证明再认领一次）。签名节点与侧车在广播前
     各核对一遍这条不变式，判据全部来自 PSBT 与本节点自己的事实（不采信协调者的声称值）。
 
+#### 4.1.5 RGB seal 合并（consolidation）
+
+每笔 RGB 充值都会在用户的 RGB seal 脚本上留下一枚 dust seal；提现按面额可能花多枚，seal 数量会
+无界增长。合并是桥的一次**自转移**：花掉同一资产的 N 枚 minted seal，在**共享 seal 脚本**上生成
+一枚新 seal，资产总额守恒。它不改变任何用户余额、不写 chain33 状态，只付一笔桥自有的 BTC 矿工费。
+
+- `rgb20Consolidation.enable` (bool)
+  - 含义：是否开启合并（默认 **false**）。只在**官方节点**开启（与扫集一样需要 btcwallet 费池与
+    TSS 协调者身份）。
+  - 不开启的后果：每笔充值留一枚 seal，提现输入数量随充值笔数增长（启动时打一条 Info 说明）。
+- `rgb20Consolidation.intervalSeconds` (int)
+  - 含义：触发检查间隔（秒）。默认 3600。合并是低优先级维护动作，不需要像扫集那样频繁。
+- `rgb20Consolidation.minSeals` (int)
+  - 含义：可花的 minted seal 少于这个数就不做（返回 no-op，不是错误）。默认 10；最小 2。
+- `rgb20Consolidation.maxInputs` (int)
+  - 含义：单次合并最多花几枚 seal。默认 32；最小 2；小于 `minSeals` 时按 `minSeals` 处理。
+- `rgb20Consolidation.minConfirmations` (int)
+  - 含义：只合并达到该确认数的 seal。默认 6。
+- 共享 seal 脚本
+  - 派生：与每用户脚本同一套冻结模板（`<push label> OP_DROP <push tssPub> OP_CHECKSIG`），但
+    label 固定为 `"rgb-seal-pool"`。它与每用户 BTC 充值脚本、每用户 RGB seal 脚本都是不同的
+    program，因此扫集与用户脚本的花费路径都不会碰它；它仍由 TSS 群钥控制，可以继续合并。
+- 费输入与费
+  - 合并的 BTC 费输入只从桥预留的主池候选中取（与提现同一条约束：侧车绝不自己挑主池 UTXO）。
+    候选覆盖不了新 seal 的 dust + 矿工费时，本轮跳过，下一轮重试。
+  - 矿工费由桥承担（不向用户收），费率与提现同一套估算并夹到 `[1, withdrawMaxFeeRateSatPerVbyte]`。
+- 签名核对
+  - 协调者与签名节点用同一套判据：输入是声明的 seal 集合（PSBT 里的 RGB seal 输入必须与声明
+    完全一致，且只能是已登记的用户 RGB seal 脚本 / 共享 seal 脚本 / 主池费输入）；输出只有一枚
+    共享 seal 脚本（dust）+ 主池找零；手续费在 `[1 sat/vB, 治理上限]`。
+- 串行
+  - 合并与提现共用同一个串行锁（构建→签名→定稿不会交错），避免同一批 seal 被两边同时花。
+- 观测
+  - 成功：日志 `consolidateOnce consolidated seals`（asset / btcTxid / seals / totalAmount / fee /
+    sealOutpoint），并投递审计事件 `seal.consolidated`。
+  - no-op：DEBUG 日志 `consolidateOnce nothing to consolidate`。
+  - 失败：ERROR 日志 `consolidateOnce failed, retry next round`，下一轮自动重试。
+  - 广播失败：定稿交易先落盘（`rgb20-consolidation-pending`），下一轮开始前先重播它（广播幂等）。
+    侧车定稿时已把输入 seal 标成 consumed，重播保证"账本说花掉的 seal 最终真的上链"。
+
 ### 4.2 `[rpc.sub.light.neutrino.btcRPC]`
 
 - `host`

@@ -28,9 +28,19 @@ use crate::rpc::BtcdRpc;
 pub const DEPOSIT_SCRIPT_KIND_BTC: u32 = 0;
 /// 用户脚本类别：每用户 RGB seal 的 P2WSH 脚本（承载 RGB 状态，**不得**参与扫集）。
 pub const DEPOSIT_SCRIPT_KIND_RGB_SEAL: u32 = 1;
+/// 伪类别：共享 seal 脚本（不在 `user_scripts` 注册表里）。只用于 [`BtcWallet`] 内部按类别
+/// 过滤 scriptCode 查询，不会出现在注册/下发协议中。
+const DEPOSIT_SCRIPT_KIND_SHARED_SEAL: u32 = 2;
 
 /// RGB seal 脚本里 push 的域前缀，与 Go 侧 `rgbSealDomainPrefix` 逐字节一致。
 const RGB_SEAL_DOMAIN_PREFIX: &str = "rgb-seal:";
+
+/// Label of the **shared seal script**: the single bridge-owned P2WSH that consolidated seals are
+/// paid to. It uses the same frozen template as the per-user RGB seal scripts
+/// (`<push label> OP_DROP <push tssPub> OP_CHECKSIG`) with a fixed label instead of a user ID, so
+/// it is a distinct program from every user's BTC deposit / RGB seal script. Must match Go's
+/// `rgbx/types.RgbSharedSealLabel` byte for byte.
+pub const SHARED_SEAL_LABEL: &str = "rgb-seal-pool";
 
 /// 派生 `witnessScript = <push userID> OP_DROP <push tssPub> OP_CHECKSIG`（规格 §1.2 冻结形态）。
 ///
@@ -74,6 +84,19 @@ pub fn rgb_seal_witness_script(
             user_id.len()
         )
     })
+}
+
+/// 派生**共享 seal 脚本**的 witnessScript（合并后的 seal 只落在它上面）。
+///
+/// 模板与每用户 RGB seal 脚本完全相同（`<push label> OP_DROP <push tssPub> OP_CHECKSIG`），
+/// 但 label 是固定的 [`SHARED_SEAL_LABEL`]，而不是 `"rgb-seal:" + userID`。因此：
+///   - 它不是任何用户登记的 BTC 充值脚本（扫集不会碰它）；
+///   - 它也不是任何用户登记的 RGB seal 脚本（用户脚本的花费路径不会选中它）；
+///   - 它仍由同一个 TSS 群钥控制，桥可以用 CGGMP 组签名花掉它继续合并。
+///
+/// 与 Go 侧 `rgbx/types.DeriveSharedSealWitnessScript` 逐字节一致。
+pub fn shared_seal_witness_script(tss_pubkey: &CompressedPublicKey) -> Result<ScriptBuf> {
+    push_label_witness_script(SHARED_SEAL_LABEL, tss_pubkey)
 }
 
 /// 构造 `push(label) OP_DROP push(tssPub) OP_CHECKSIG`。`label` 必须落在最小 push 的
@@ -180,6 +203,11 @@ pub struct BtcWallet {
     tss_pubkey: CompressedPublicKey,
     /// programme(pkScript) → 该用户充值脚本的原文与 userID（主池之外的 watch 集）。
     user_scripts: HashMap<ScriptBuf, UserDepositScript>,
+    /// 共享 seal 脚本（合并后的 seal 收款脚本）及其 witnessScript。它不在 `user_scripts` 里：
+    /// 既不是 BTC 充值脚本（不可扫），也不属于任何用户（不能被用户脚本的无花费路径选中）；
+    /// 但它的 UTXO 必须被发现（`list_unspent_all`）以便侧车构造下一次合并。
+    shared_seal_witness_script: ScriptBuf,
+    shared_seal_script: ScriptBuf,
     /// Legacy registry file path (`data_dir/user_scripts.json`); `None` = purely in-memory.
     /// The registry must be persisted: losing the watch set on restart makes the `witnessScript`
     /// of already-handed-out addresses unrecoverable (it can only be re-derived from
@@ -199,12 +227,16 @@ impl BtcWallet {
             .map_err(|e| anyhow!("invalid TSS pubkey {tss_pubkey_hex}: {e}"))?;
         let address = Address::p2wpkh(&pubkey, network);
         let script = ScriptBuf::from(address.script_pubkey());
+        let shared_seal_witness_script = shared_seal_witness_script(&pubkey)?;
+        let shared_seal_script = ScriptBuf::new_p2wsh(&shared_seal_witness_script.wscript_hash());
         Ok(Self {
             rpc,
             address,
             script,
             tss_pubkey: pubkey,
             user_scripts: HashMap::new(),
+            shared_seal_witness_script,
+            shared_seal_script,
             user_scripts_path: None,
         })
     }
@@ -242,6 +274,21 @@ impl BtcWallet {
 
     pub fn script(&self) -> &ScriptBuf {
         &self.script
+    }
+
+    /// 共享 seal 脚本（合并后的 seal 收款脚本，34 字节 P2WSH program）。
+    pub fn shared_seal_script(&self) -> &ScriptBuf {
+        &self.shared_seal_script
+    }
+
+    /// 共享 seal 脚本的 witnessScript（BIP143 scriptCode）。
+    pub fn shared_seal_witness_script(&self) -> &ScriptBuf {
+        &self.shared_seal_witness_script
+    }
+
+    /// 该脚本是否为共享 seal 脚本。
+    pub fn is_shared_seal_script(&self, script: &ScriptBuf) -> bool {
+        script == &self.shared_seal_script
     }
 
     /// btcd is queried live on `list_unspent`, so there is nothing to sync. Kept for API parity.
@@ -386,7 +433,28 @@ impl BtcWallet {
     /// 该脚本的 witnessScript（= BIP143 scriptCode）。非注册的用户脚本返回 `None`
     /// —— 调用方据此 fail-closed，绝不拿 prevout 的 output program 去顶替。
     pub fn witness_script_for(&self, script: &ScriptBuf) -> Option<ScriptBuf> {
-        self.user_scripts.get(script).map(|e| e.witness_script.clone())
+        self.deposit_witness_script_for(script, |_| true)
+    }
+
+    /// 只有 **BTC 充值脚本**（kind=0）的 witnessScript。扫集用它判定输入归属：共享 seal 脚本
+    /// 虽然也能解析出 scriptCode，但它承载 RGB 状态，绝不能当普通充值 UTXO 扫走。
+    pub fn btc_deposit_witness_script_for(&self, script: &ScriptBuf) -> Option<ScriptBuf> {
+        self.deposit_witness_script_for(script, |kind| kind == DEPOSIT_SCRIPT_KIND_BTC)
+    }
+
+    fn deposit_witness_script_for(
+        &self,
+        script: &ScriptBuf,
+        accept: impl Fn(u32) -> bool,
+    ) -> Option<ScriptBuf> {
+        if script == &self.shared_seal_script {
+            return accept(DEPOSIT_SCRIPT_KIND_SHARED_SEAL)
+                .then(|| self.shared_seal_witness_script.clone());
+        }
+        self.user_scripts
+            .get(script)
+            .filter(|e| accept(e.kind))
+            .map(|e| e.witness_script.clone())
     }
 
     /// 该脚本对应的 userID（充值归因/对账用）。非注册的用户脚本返回 `None`。
@@ -394,9 +462,11 @@ impl BtcWallet {
         self.user_scripts.get(script).map(|e| e.user_id.clone())
     }
 
-    /// 该脚本是否在 watch 集里（主池脚本 或 已登记的用户充值脚本）。
+    /// 该脚本是否在 watch 集里（主池脚本、已登记的用户充值脚本，或共享 seal 脚本）。
     pub fn is_watched(&self, script: &ScriptBuf) -> bool {
-        script == &self.script || self.user_scripts.contains_key(script)
+        script == &self.script
+            || script == &self.shared_seal_script
+            || self.user_scripts.contains_key(script)
     }
 
     /// 已登记的用户充值脚本（program → 条目）。C4 的扫集/对账与未来的注册 RPC 用。
@@ -569,10 +639,21 @@ impl BtcWallet {
     /// Includes **both** kinds: RGB seal UTXOs are P2WSH inputs the TSS must sign, so PSBT input
     /// resolution (`witness_script_for`) has to know their witnessScript too.
     pub fn list_unspent_all(&self) -> Vec<WalletUtxo> {
-        let mut scripts = Vec::with_capacity(self.user_scripts.len() + 1);
+        self.list_unspent_all_checked().0
+    }
+
+    /// [`Self::list_unspent_all`] plus whether **every** script's discovery query succeeded.
+    ///
+    /// The second value is what lets `RgbEngine::sync` tell "this seal is really gone" from
+    /// "the node could not answer for this script right now": a `searchrawtransactions` failure is
+    /// swallowed into an empty set, and demoting a seal to `Consumed` on that basis would be
+    /// irreversible.
+    pub fn list_unspent_all_checked(&self) -> (Vec<WalletUtxo>, bool) {
+        let mut scripts = Vec::with_capacity(self.user_scripts.len() + 2);
         scripts.push(self.script.clone());
+        scripts.push(self.shared_seal_script.clone());
         scripts.extend(self.user_scripts.keys().cloned());
-        self.list_unspent_many(&scripts)
+        self.list_unspent_many_checked(&scripts)
     }
 
     /// **只有用户 P2WSH 充值脚本**的 UTXO 集（扫集器的输入候选）。
@@ -612,15 +693,24 @@ impl BtcWallet {
     /// transport is batched — no local UTXO state is introduced, so there is no cursor to persist,
     /// no reorg rollback and no startup rebuild to get wrong.
     fn list_unspent_many(&self, scripts: &[ScriptBuf]) -> Vec<WalletUtxo> {
+        self.list_unspent_many_checked(scripts).0
+    }
+
+    /// [`Self::list_unspent_many`] plus "every `searchrawtransactions` call answered".
+    fn list_unspent_many_checked(&self, scripts: &[ScriptBuf]) -> (Vec<WalletUtxo>, bool) {
         let searches = self.rpc.search_txs_for_scripts(scripts);
         // A single tip read for the whole sweep: `gettxout` confirmations are relative to the tip
         // at query time, and the pre-O4 code re-read the same value once per script.
         let best = self.rpc.get_block_count().unwrap_or(0);
 
         let mut candidates: Vec<(OutPoint, ScriptBuf)> = Vec::new();
+        let mut complete = true;
         for result in searches {
             // Per-script failure ⇒ empty set, matching the pre-O4 `let Ok(txs) = ... else return`.
-            let Ok(txs) = result else { continue };
+            let Ok(txs) = result else {
+                complete = false;
+                continue;
+            };
             for tx in txs {
                 for (vout, txout) in tx.outputs {
                     candidates.push((
@@ -653,7 +743,7 @@ impl BtcWallet {
                 height,
             });
         }
-        out
+        (out, complete)
     }
 }
 
@@ -751,6 +841,31 @@ mod tests {
         // 76 字节：不再是单字节长度前缀的最小 push，与 Go 侧同界拒绝。
         assert!(deposit_witness_script(&"a".repeat(76), &vector_pubkey()).is_err());
         assert!(deposit_witness_script(&"a".repeat(75), &vector_pubkey()).is_ok());
+    }
+
+    /// The shared seal script is the same frozen template with a fixed label. The literal below is
+    /// also asserted by the Go test (`DeriveSharedSealWitnessScript`), so the two implementations
+    /// cannot drift.
+    #[test]
+    fn shared_seal_derivation_matches_the_go_vector() {
+        let ws = shared_seal_witness_script(&vector_pubkey()).unwrap();
+        assert_eq!(
+            hex_of(ws.as_bytes()),
+            "0d7267622d7365616c2d706f6f6c75210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"
+        );
+        let pk = ScriptBuf::new_p2wsh(&ws.wscript_hash());
+        assert_eq!(pk.as_bytes().len(), 34, "v0 P2WSH program");
+        // "rgb-seal-pool" cannot be a chain33 address (base58 has no '-'), so this label cannot
+        // collide with a per-user script's label.
+        assert_ne!(
+            ws,
+            deposit_witness_script(VECTOR_USER_ID, &vector_pubkey()).unwrap()
+        );
+        let w = test_wallet_with(VECTOR_TSS_PUB, None);
+        assert_eq!(w.shared_seal_script().as_bytes(), pk.as_bytes());
+        assert_eq!(w.witness_script_for(&pk), Some(ws));
+        assert!(w.is_shared_seal_script(&pk));
+        assert!(w.is_watched(&pk));
     }
 
     #[test]

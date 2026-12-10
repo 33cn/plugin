@@ -200,11 +200,11 @@ fn sweep_batches_rpcs_and_reads_the_tip_once() -> Result<()> {
             1,
             "the tip must be read once per sweep, not once per script"
         );
-        assert_eq!(c.call_count("searchrawtransactions"), N + 1);
+        assert_eq!(c.call_count("searchrawtransactions"), N + 2);
         assert_eq!(c.call_count("gettxout"), N);
-        // main + N scripts fit in one search batch; the N gettxout calls fit in one batch; plus
-        // the single getblockcount request. The pre-O4 shape was (N+1) searches + (N+1) tips + N
-        // outputs = 3N+2 round-trips here.
+        // main + shared seal script + N scripts fit in one search batch; the N gettxout calls fit
+        // in one batch; plus the single getblockcount request. The pre-O4 shape was (N+1)
+        // searches + (N+1) tips + N outputs = 3N+2 round-trips here.
         assert_eq!(
             c.http_requests, 3,
             "sweep must be 3 HTTP requests (search batch, tip, gettxout batch): {:?}",
@@ -254,14 +254,14 @@ fn batch_unsupported_node_falls_back_to_the_same_set() -> Result<()> {
         "the fallback transport must not change the discovered set"
     );
     let c = chain.lock().unwrap();
-    assert_eq!(c.call_count("searchrawtransactions"), N + 1);
+    assert_eq!(c.call_count("searchrawtransactions"), N + 2);
     assert_eq!(
         c.call_count("getblockcount"),
         1,
         "the tip hoist applies to the sequential path too"
     );
     assert_eq!(c.call_count("gettxout"), N);
-    // Two rejected batch attempts + (N+1) single searches + 1 tip + N single gettxout calls.
-    assert_eq!(c.http_requests, 2 + (N + 1) + 1 + N);
+    // Two rejected batch attempts + (N+2) single searches + 1 tip + N single gettxout calls.
+    assert_eq!(c.http_requests, 2 + (N + 2) + 1 + N);
     Ok(())
 }

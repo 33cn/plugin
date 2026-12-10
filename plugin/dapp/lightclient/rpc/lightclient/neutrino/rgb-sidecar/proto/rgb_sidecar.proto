@@ -31,6 +31,9 @@ service RgbSidecar {
   // ---- 提现 ----
   rpc BuildWithdrawal(BuildWithdrawalRequest) returns (BuildWithdrawalResponse);
   rpc FinalizeWithdrawal(FinalizeWithdrawalRequest) returns (FinalizeWithdrawalResponse);
+  // ---- seal 合并（consolidation）----
+  rpc BuildConsolidation(BuildConsolidationRequest) returns (BuildConsolidationResponse);
+  rpc FinalizeConsolidation(FinalizeConsolidationRequest) returns (FinalizeConsolidationResponse);
   // ---- 用户充值脚本 watch 集（C4）----
   rpc RegisterDepositScripts(RegisterDepositScriptsRequest) returns (RegisterDepositScriptsResponse);
   // ---- 扫集（C4）----
@@ -243,6 +246,48 @@ message FinalizeWithdrawalResponse {
   string txid = 1;                     // 广播用 txid；Go 侧据此做 txid↔pending 关联
   string recipient_seal_outpoint = 2;  // 新打开的收款 seal
   string change_seal_outpoint = 3;     // change seal（可能为空）
+}
+
+// ================= seal 合并（consolidation）=================
+//
+// 每笔 RGB 充值都会在用户的 RGB seal 脚本上留下一枚 dust seal；提现按面额可能花多枚，seal
+// 数量会无界增长。合并是桥的一次**自转移**：把同一资产的 N 枚 minted seal 花掉，在**共享 seal
+// 脚本**上生成一枚新 seal，资产总额守恒。
+//
+// 共享 seal 脚本 = 固定 label（"rgb-seal-pool"）的同一套冻结模板派生出的 P2WSH，由 TSS 群钥
+// 控制。它与每用户的 BTC 充值脚本、每用户 RGB seal 脚本都是不同的 program，因此扫集与用户脚本
+// 的花费路径都不会碰它。
+//
+// BuildConsolidation 只从桥下发的费输入候选里取 BTC，绝不自己挑主池 UTXO（与提现同一条约束）。
+message BuildConsolidationRequest {
+  string asset_symbol = 1;
+  // 低于这个数量的可花 seal 就**什么都不做**（返回空 psbt，不是错误）。
+  uint32 min_seals = 2;
+  // 单次最多花几枚 seal（有界交易体积）。
+  uint32 max_inputs = 3;
+  uint32 min_confirmations = 4;        // seal 至少达到该确认数（0 = 含未确认）
+  uint32 fee_rate = 5;                 // sat/vB
+  repeated FeeInputCandidate fee_input_candidates = 6;
+}
+message BuildConsolidationResponse {
+  // 空 = 本轮未达阈值（no-op）。调用方据此静默跳过，不是错误。
+  bytes psbt = 1;
+  repeated int64 input_amounts = 2;    // 各 seal 输入的资产数量，顺序同 input_seals
+  repeated string input_seals = 3;     // 本次实际花掉的 seal outpoint（"txid:vout"）
+  repeated string used_fee_inputs = 4; // 实际使用的费输入（candidates 的子集）
+  bytes consignment = 5;               // 自转移的 consignment（审计/签名节点核对用）
+  string txid = 6;                     // 未签交易 txid
+  uint64 fee = 7;                      // 矿工费（sat）
+  bytes shared_seal_script = 8;        // 合并 output seal 的脚本（共享 seal P2WSH program）
+  int64 total_amount = 9;              // 合并后新 seal 的资产数量（= input_amounts 之和）
+}
+message FinalizeConsolidationRequest {
+  bytes psbt_signed = 1;
+}
+message FinalizeConsolidationResponse {
+  string txid = 1;
+  string seal_outpoint = 2;            // 新合并 seal 的 outpoint（txid:vout）
+  bytes raw_tx = 3;                    // 已定稿交易字节（调用方广播）
 }
 
 // ================= 用户充值脚本 watch 集（C4）=================

@@ -54,6 +54,11 @@ const (
 	// 与 transactionTypeTestSign（无上下文的测试签名）的区别是实质性的：那个类型不做**任何**
 	// 核对、必须由本地配置显式打开；扫集有自己的一套完整核对，是生产路径。
 	transactionTypeBtcSweep = "btc-sweep"
+	// transactionTypeRgb20Consolidate seal 合并 PSBT 的签名通知类型：Payload = 合并上下文
+	// （rgb20.ConsolidateSignPayload JSON：输入 seal 集合、金额、费率），Psbt = 待签交易。
+	// 签名节点独立核对"输入正是那组 seal、输出只有一枚共享 seal 脚本 + 主池找零、费率在
+	// [1, 治理上限]"后参与签名（见 rgb20.Adapter.ValidateConsolidatePsbt）。
+	transactionTypeRgb20Consolidate = "rgb20-consolidate"
 
 	// Database bucket and keys
 	tssBucketName  = "rgbx-tss"
@@ -1189,6 +1194,87 @@ func (t *tssService) testSignEnabled() bool {
 	return t.client != nil && t.client.cfg.Rgb20.TestSignPsbt
 }
 
+// consolidateValidateRequest 组装合并的签名核对输入。MaxFeeRate 由本节点自己的链上治理配置
+// 填充，不采信协调者的声称值。
+func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20.ConsolidateSignPayload) *rgb20.ValidateConsolidateRequest {
+	maxRate := int64(0)
+	if t != nil && t.client != nil {
+		maxRate = int64(t.client.withdrawMaxFeeRateSatPerVbyte())
+	}
+	return &rgb20.ValidateConsolidateRequest{
+		Psbt:       psbtBytes,
+		InputSeals: payload.InputSeals,
+		Amount:     payload.Amount,
+		FeeRate:    payload.FeeRate,
+		MaxFeeRate: maxRate,
+	}
+}
+
+// signConsolidatePsbt 协调者侧发起合并签名：先在本节点过一遍 ValidateConsolidatePsbt，再发布
+// rgb20-consolidate 签名通知让其它签名节点独立核对后入场，最后本地参与 CGGMP 组签名。
+func (t *tssService) signConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]byte, error) {
+	if req == nil || len(req.Psbt) == 0 {
+		return nil, fmt.Errorf("invalid consolidation sign request: empty psbt")
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
+	if err != nil {
+		return nil, fmt.Errorf("decode consolidation psbt: %w", err)
+	}
+	if t.client.rgb20 == nil {
+		return nil, fmt.Errorf("rgb20 adapter not configured")
+	}
+	if err := t.client.rgb20.ValidateConsolidatePsbt(t.consolidateValidateRequest(req.Psbt, &req.ConsolidateSignPayload)); err != nil {
+		return nil, fmt.Errorf("validate rgb seal consolidation before signing: %w", err)
+	}
+	body, err := json.Marshal(req.ConsolidateSignPayload)
+	if err != nil {
+		return nil, fmt.Errorf("encode consolidation sign payload: %w", err)
+	}
+	signers := t.waitForSufficientSigners()
+	sessionNonce := nextSignSessionNonce()
+	if len(signers) > 0 {
+		notify := &ltypes.TssSignNotify{
+			TxType:       transactionTypeRgb20Consolidate,
+			Payload:      body,
+			Psbt:         req.Psbt,
+			Signers:      signers,
+			SessionNonce: sessionNonce,
+		}
+		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
+	}
+	log.Info("signConsolidatePsbt signing consolidation psbt", "psbtLen", len(req.Psbt),
+		"seals", len(req.InputSeals), "signers", len(signers))
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
+		return t.signMsg(sigHash, sessionName, signers)
+	})
+}
+
+// handleRgb20ConsolidateSign 签名节点处理合并 PSBT：解析上下文，独立核对后参与组签名。
+func (t *tssService) handleRgb20ConsolidateSign(notify *ltypes.TssSignNotify) error {
+	if notify == nil || len(notify.Psbt) == 0 {
+		return fmt.Errorf("rgb20 consolidation sign notify without psbt")
+	}
+	if t.client.rgb20 == nil {
+		return fmt.Errorf("rgb20 adapter not configured")
+	}
+	payload := &rgb20.ConsolidateSignPayload{}
+	if err := json.Unmarshal(notify.Payload, payload); err != nil {
+		return fmt.Errorf("decode consolidation sign payload: %w", err)
+	}
+	if err := t.client.rgb20.ValidateConsolidatePsbt(t.consolidateValidateRequest(notify.Psbt, payload)); err != nil {
+		return fmt.Errorf("validate rgb20 consolidation: %w", err)
+	}
+	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+		return err
+	}
+	if _, err := t.signPsbtInternal(notify.Psbt, notify.Signers, notify.SessionNonce); err != nil {
+		return fmt.Errorf("sign rgb20 consolidation psbt: %w", err)
+	}
+	log.Info("handleRgb20ConsolidateSign signed consolidation psbt", "psbtLen", len(notify.Psbt),
+		"seals", len(payload.InputSeals))
+	return nil
+}
+
 // setSignRoundSigners 记录本节点为某笔提现选定的签名节点（拒签回执的来源核对用）。
 func (t *tssService) setSignRoundSigners(chain33Hash []byte, signers []string) {
 	t.signMu.Lock()
@@ -1914,6 +2000,11 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 	case transactionTypeBtcSweep:
 		if err := t.handleBtcSweepSign(notify); err != nil {
 			log.Error("handleSignNotify handleBtcSweepSign", "err", err)
+		}
+		return
+	case transactionTypeRgb20Consolidate:
+		if err := t.handleRgb20ConsolidateSign(notify); err != nil {
+			log.Error("handleSignNotify handleRgb20ConsolidateSign", "err", err)
 		}
 		return
 	case transactionTypeRgbxUnlock:

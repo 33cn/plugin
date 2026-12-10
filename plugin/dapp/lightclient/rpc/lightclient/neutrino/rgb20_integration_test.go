@@ -514,6 +514,13 @@ func (s *stubRgb20Bridge) RgbSealScriptUser([]byte) (string, bool) { return "", 
 // SignSweepPsbt / BroadcastRawTx：C4 扫集接口。本用例不跑扫集，占位即可。
 func (s *stubRgb20Bridge) SignSweepPsbt(psbtBytes []byte) ([]byte, error) { return psbtBytes, nil }
 func (s *stubRgb20Bridge) BroadcastRawTx([]byte, string) error            { return nil }
+func (s *stubRgb20Bridge) SignConsolidatePsbt(*rgb20.ConsolidateSignRequest) ([]byte, error) {
+	return nil, fmt.Errorf("stubRgb20Bridge: SignConsolidatePsbt not implemented")
+}
+func (s *stubRgb20Bridge) RgbSealPoolPkScript() []byte { return nil }
+func (s *stubRgb20Bridge) ReserveConsolidationFeeInputs(int64, uint32) ([]*rgb20.FeeInputCandidate, error) {
+	return nil, nil
+}
 
 // ReserveWithdrawFeeInputs / ReleaseWithdrawFeeInputs：本用例不跑完整提现编排（只调校验），占位。
 func (s *stubRgb20Bridge) ReserveWithdrawFeeInputs(int64) ([]*rgb20.FeeInputCandidate, error) {

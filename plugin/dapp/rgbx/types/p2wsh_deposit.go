@@ -61,6 +61,14 @@ const (
 	// 认领，反之亦然。
 	rgbSealDomainPrefix = "rgb-seal:"
 
+	// RgbSharedSealLabel 是**共享 seal 脚本**在冻结模板里 push 的固定标签。合并（consolidation）
+	// 后的 seal 只落在这个脚本上：它不属于任何用户，因此扫集（只取 BTC 充值脚本 kind=0）与
+	// 用户脚本的花费路径都不会碰它；它仍由 TSS 群钥控制，桥可以继续合并。
+	//
+	// 标签含 '-'，而 chain33 地址串（base58）不含 '-'，因此它不可能与任何 userID 派生的脚本重合。
+	// 必须与 Rust 侧 `rgb_sidecar::wallet::SHARED_SEAL_LABEL` 逐字节一致。
+	RgbSharedSealLabel = "rgb-seal-pool"
+
 	// depositTssPubKeyLen 压缩 secp256k1 公钥长度。只接受压缩格式：
 	// 非压缩（65 字节）会让脚本与地址随提交格式漂移，规格明确禁止。
 	depositTssPubKeyLen = 33
@@ -188,6 +196,54 @@ func DeriveRgbSealAddress(userID string, tssPub []byte, params *chaincfg.Params)
 		return "", ErrInvalidTssPubKey
 	}
 	witnessScript, err := DeriveRgbSealWitnessScript(userID, tssPub)
+	if err != nil {
+		return "", err
+	}
+	program := sha256.Sum256(witnessScript)
+	addr, err := btcutil.NewAddressWitnessScriptHash(program[:], params)
+	if err != nil {
+		return "", err
+	}
+	return addr.String(), nil
+}
+
+// DeriveSharedSealWitnessScript 派生**共享 seal 脚本**的 witnessScript（合并后的 seal 只落在这里）。
+//
+//	witnessScript := push("rgb-seal-pool") || OP_DROP || push(tssPub) || OP_CHECKSIG
+//
+// 与每用户脚本同一套冻结模板，只把 label 换成固定值。Rust 侧
+// `rgb_sidecar::wallet::shared_seal_witness_script` 必须逐字节一致。
+func DeriveSharedSealWitnessScript(tssPub []byte) ([]byte, error) {
+	pub, err := ParseDepositTssPubKey(tssPub)
+	if err != nil {
+		return nil, err
+	}
+	script, err := appendCanonicalPush(nil, []byte(RgbSharedSealLabel))
+	if err != nil {
+		return nil, err
+	}
+	script = append(script, txscript.OP_DROP)
+	if script, err = appendCanonicalPush(script, pub); err != nil {
+		return nil, err
+	}
+	return append(script, txscript.OP_CHECKSIG), nil
+}
+
+// DeriveSharedSealPkScript 派生共享 seal 脚本的 pkScript（34 字节 v0 P2WSH program）。
+func DeriveSharedSealPkScript(tssPub []byte) ([]byte, error) {
+	witnessScript, err := DeriveSharedSealWitnessScript(tssPub)
+	if err != nil {
+		return nil, err
+	}
+	return witnessScriptPkScript(witnessScript), nil
+}
+
+// DeriveSharedSealAddress 派生共享 seal 脚本在指定网络上的 bech32 地址（展示/排障用）。
+func DeriveSharedSealAddress(tssPub []byte, params *chaincfg.Params) (string, error) {
+	if params == nil {
+		return "", ErrInvalidTssPubKey
+	}
+	witnessScript, err := DeriveSharedSealWitnessScript(tssPub)
 	if err != nil {
 		return "", err
 	}
