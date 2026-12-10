@@ -301,7 +301,7 @@ fn a_valid_mint_is_validated_against_its_lock_claim() -> Result<()> {
 
     let mut engine = engine;
     engine.set_claim_resolver(Box::new(ConfirmClaim(built.expected.clone())));
-    let insp = engine.validate_consignment(&built.consignment, None)?;
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
     assert!(
         insp.valid,
         "a well-formed mint must validate: {:?}",
@@ -325,7 +325,7 @@ fn a_valid_mint_is_validated_against_its_lock_claim() -> Result<()> {
         },
     };
     engine.set_claim_resolver(Box::new(ConfirmClaim(wrong)));
-    let insp = engine.validate_consignment(&built.consignment, None)?;
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
     assert!(
         !insp.valid,
         "a claim the bridge did not confirm must not validate"
@@ -358,7 +358,7 @@ fn a_mint_whose_outputs_do_not_equal_issued_supply_is_refused() -> Result<()> {
 
     let mut engine = engine;
     engine.set_claim_resolver(Box::new(ConfirmClaim(built.expected.clone())));
-    let insp = engine.validate_consignment(&built.consignment, None)?;
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
     assert!(
         !insp.valid,
         "a mint whose output sum differs from issuedSupply must be rejected"
@@ -408,7 +408,7 @@ fn a_mint_spending_something_other_than_a_mint_right_is_refused() -> Result<()> 
     )?;
 
     engine.set_claim_resolver(Box::new(ConfirmClaim(built.expected.clone())));
-    let insp = engine.validate_consignment(&built.consignment, None)?;
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
     assert!(
         !insp.valid,
         "a mint that spends an asset allocation instead of a mint right must be rejected"
@@ -436,7 +436,7 @@ fn a_mint_without_a_configured_claim_resolver_is_refused() -> Result<()> {
 
     let mut engine = engine;
     // No `set_claim_resolver`: the mint's lock claim cannot be confirmed.
-    let insp = engine.validate_consignment(&built.consignment, None)?;
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
     assert!(
         !insp.valid,
         "an unconfirmed claim must never be accepted as valid"

@@ -56,10 +56,19 @@ func Test_SidecarLive_RoundTrip(t *testing.T) {
 	}
 
 	// ---- CreateReceive round-trip ----
+	// RGB20 receives carry the bridge's per-user P2WSH seal script; the sidecar refuses a
+	// receive that does not name one (legacy shared-TSS fallback is for internal drivers only).
+	// This test only exercises the wire contract, so any well-formed v0 P2WSH program works.
+	sealScript := make([]byte, 34)
+	sealScript[0], sealScript[1] = 0x00, 0x20
+	for i := 2; i < len(sealScript); i++ {
+		sealScript[i] = 0x01
+	}
 	rec, err := sc.CreateReceive(ctx, &pb.CreateReceiveRequest{
 		AssetSymbol:      symbol,
 		Amount:           100,
 		MinConfirmations: 1,
+		SealScript:       sealScript,
 	})
 	require.NoError(t, err, "CreateReceive must succeed")
 	require.NotEmpty(t, rec.ReceiveId, "receive_id must be non-empty")

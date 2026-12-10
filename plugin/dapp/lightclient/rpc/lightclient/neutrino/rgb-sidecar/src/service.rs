@@ -329,8 +329,16 @@ impl RgbSidecar for RgbSidecarService {
         // 0 means "not provided" on the wire; when the bridge does provide it, the recipient is
         // matched against this exact amount so a historical bundle cannot answer for the delivery.
         let expected_amount = (req.expected_amount > 0).then_some(req.expected_amount);
+        // When the bridge names the expected recipient pkScript (the receive's per-user RGB seal
+        // script), pin the opening to it instead of trusting "any registered script of ours".
+        let expected_seal_script = (!req.expected_recipient_seal.is_empty())
+            .then(|| ScriptBuf::from_bytes(req.expected_recipient_seal));
         let insp: ConsignmentInspection = engine
-            .validate_consignment(&req.consignment, expected_amount)
+            .validate_consignment(
+                &req.consignment,
+                expected_amount,
+                expected_seal_script.as_ref(),
+            )
             .map_err(err)?;
         let synced_height = engine.synced_height();
         Ok(Response::new(validation_response(insp, synced_height)))

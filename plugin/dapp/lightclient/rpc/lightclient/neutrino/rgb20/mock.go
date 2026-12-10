@@ -38,6 +38,8 @@ type MockSidecar struct {
 	SidecarAddr     string // 提供给 BuildWithdrawal 的找零地址（TSS 地址）
 	// buildReqs 依次记录收到的 BuildWithdrawal 请求（断言重放时下发 input_seals、状态门拦住时不下发）。
 	buildReqs []*pb.BuildWithdrawalRequest
+	// validateReqs 依次记录收到的 ValidateConsignment 请求（断言 expected_recipient_seal 是派生的 pkScript）。
+	validateReqs []*pb.ValidateConsignmentRequest
 	// 合并（consolidation）的假响应与记录。
 	BuildConsolidationResp    *pb.BuildConsolidationResponse
 	BuildConsolidationErr     error
@@ -52,6 +54,15 @@ func (m *MockSidecar) buildRequests() []*pb.BuildWithdrawalRequest {
 	defer m.mu.Unlock()
 	out := make([]*pb.BuildWithdrawalRequest, len(m.buildReqs))
 	copy(out, m.buildReqs)
+	return out
+}
+
+// validateRequests 返回全部 ValidateConsignment 请求（副本）。
+func (m *MockSidecar) validateRequests() []*pb.ValidateConsignmentRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*pb.ValidateConsignmentRequest, len(m.validateReqs))
+	copy(out, m.validateReqs)
 	return out
 }
 
@@ -152,9 +163,10 @@ func (m *MockSidecar) ListTransfers(_ context.Context, req *pb.ListTransfersRequ
 	return out, nil
 }
 
-func (m *MockSidecar) ValidateConsignment(_ context.Context, _ *pb.ValidateConsignmentRequest) (*pb.ConsignmentValidation, error) {
+func (m *MockSidecar) ValidateConsignment(_ context.Context, req *pb.ValidateConsignmentRequest) (*pb.ConsignmentValidation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.validateReqs = append(m.validateReqs, proto.Clone(req).(*pb.ValidateConsignmentRequest))
 	if len(m.ValidateResp) > 0 {
 		resp := m.ValidateResp[0]
 		m.ValidateResp = m.ValidateResp[1:]

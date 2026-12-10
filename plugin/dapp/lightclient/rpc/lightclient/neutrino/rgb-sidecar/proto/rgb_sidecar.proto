@@ -97,7 +97,7 @@ message ListTransfersResponse {
 message ValidateConsignmentRequest {
   bytes consignment = 1;
   int64 expected_amount = 2;
-  bytes expected_recipient_seal = 3;   // 预期收款 seal（outpoint 字节）
+  bytes expected_recipient_seal = 3;   // 预期收款 seal 输出的 pkScript 字节（RGB20 充值为每用户 34 字节 P2WSH program）
   repeated string expected_closed_seals = 4; // 预期关闭的 seal outpoint
 }
 message ConsignmentValidation {

@@ -860,8 +860,8 @@ func (n *neutrinoClient) rgbSealScriptUser(pkScript []byte) (string, bool) {
 }
 
 // RgbSealPkScript 实现 rgb20.Chain33Bridge：按 (userID, 本节点 TSS 群公钥) 派生每用户 RGB
-// seal 的 34 字节 P2WSH program。CreateReceive 用它作为 invoice beneficiary，签名节点用它独立
-// 核对 consignment 的收款脚本。
+// seal 的 34 字节 P2WSH program。纯派生，不改动 watch 集；签名节点用它独立核对 consignment
+// 的收款脚本。
 func (n *neutrinoClient) RgbSealPkScript(userID string) ([]byte, error) {
 	if err := validateDepositUserID(userID); err != nil {
 		return nil, err
@@ -871,6 +871,36 @@ func (n *neutrinoClient) RgbSealPkScript(userID string) ([]byte, error) {
 		return nil, fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
 	}
 	return rtypes.DeriveRgbSealPkScript(userID, pub)
+}
+
+// EnsureRgbSealScript 实现 rgb20.Chain33Bridge：派生每用户 RGB seal pkScript，并确保它已登记
+// 进本节点的 watch 集、立即下发给侧车（幂等）。
+//
+// RGB20 充值不要求用户绑定 BTC 充值地址，登记由开票（CreateReceive）触发，而不是
+// ensureUserDepositScript。侧车据此扫描该脚本的 UTXO，把充值 seal 从 pending-mint 推进到
+// minted；否则提现会因"没有 minted seal"失败。RGB seal 脚本不 import btcwallet、不参与扫集。
+func (n *neutrinoClient) EnsureRgbSealScript(userID string) ([]byte, error) {
+	if err := validateDepositUserID(userID); err != nil {
+		return nil, err
+	}
+	pub := n.depositTssPubKey()
+	if len(pub) == 0 {
+		return nil, fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
+	}
+	if n.deposits.watchedKind(userID, depositScriptKindRgbSeal) {
+		return rtypes.DeriveRgbSealPkScript(userID, pub)
+	}
+	entry, err := deriveDepositEntry(userID, depositScriptKindRgbSeal, pub)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.saveDepositScripts([]depositScriptEntry{entry}); err != nil {
+		return nil, fmt.Errorf("persist rgb seal script: %w", err)
+	}
+	n.deposits.addEntry(entry)
+	// 立刻下发，不等周期 worker：失败只告警（worker 下一轮会重试），不影响开票。
+	n.syncDepositScriptsWithSidecar()
+	return entry.pkScript, nil
 }
 
 // RgbSealScriptUser 实现 rgb20.Chain33Bridge：按脚本反解登记的 RGB seal 归属。

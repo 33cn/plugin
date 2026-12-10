@@ -447,7 +447,7 @@ type ValidateConsignmentRequest struct {
 
 	Consignment           []byte   `protobuf:"bytes,1,opt,name=consignment,proto3" json:"consignment,omitempty"`
 	ExpectedAmount        int64    `protobuf:"varint,2,opt,name=expected_amount,json=expectedAmount,proto3" json:"expected_amount,omitempty"`
-	ExpectedRecipientSeal []byte   `protobuf:"bytes,3,opt,name=expected_recipient_seal,json=expectedRecipientSeal,proto3" json:"expected_recipient_seal,omitempty"` // 预期收款 seal（outpoint 字节）
+	ExpectedRecipientSeal []byte   `protobuf:"bytes,3,opt,name=expected_recipient_seal,json=expectedRecipientSeal,proto3" json:"expected_recipient_seal,omitempty"` // 预期收款 seal 输出的 pkScript 字节（RGB20 充值为每用户 34 字节 P2WSH program）
 	ExpectedClosedSeals   []string `protobuf:"bytes,4,rep,name=expected_closed_seals,json=expectedClosedSeals,proto3" json:"expected_closed_seals,omitempty"`       // 预期关闭的 seal outpoint
 }
 

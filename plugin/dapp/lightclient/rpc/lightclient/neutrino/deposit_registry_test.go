@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/lightninglabs/neutrino"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +46,51 @@ func fakeDepositQuery(items *[]*rtypes.DepositScriptItem, fail *bool) func(int64
 	}
 }
 
-// Test_depositRegistryProcessor_pollsRegistrations 登记被转成 ensure 调用；查询失败不推进游标；
+// Test_EnsureRgbSealScript_idempotent 开票路径的 RGB seal 登记：同一 userID 重复调用只登记一条、
+// 返回同一个派生脚本，并把登记持久化（侧车 watch 集的来源）。
+func Test_EnsureRgbSealScript_idempotent(t *testing.T) {
+	dir := t.TempDir()
+	_, db, err := openWalletDB(dir, "ensure_rgb_seal.db")
+	if err != nil {
+		t.Skipf("walletdb/bdb unavailable: %v", err)
+	}
+	defer db.Close()
+
+	svc := newTestTssService(t)
+	n := &neutrinoClient{
+		tss:         svc,
+		deposits:    newDepositScriptSet(),
+		neutrinoCfg: neutrino.Config{Database: db},
+	}
+	const userID = testDepositUserA
+	expected, err := rtypes.DeriveRgbSealPkScript(userID, svc.tssPublicKey.SerializeCompressed())
+	require.NoError(t, err)
+
+	got, err := n.EnsureRgbSealScript(userID)
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+	require.True(t, n.deposits.watchedKind(userID, depositScriptKindRgbSeal))
+	require.Equal(t, 1, n.deposits.totalSize())
+
+	// 幂等：重复调用不重复登记。
+	got2, err := n.EnsureRgbSealScript(userID)
+	require.NoError(t, err)
+	require.Equal(t, expected, got2)
+	require.Equal(t, 1, n.deposits.totalSize())
+
+	// 持久化：库里有且只有一条 RGB seal 记录。
+	entries, err := readDepositScriptEntries(db)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, depositScriptKindRgbSeal, entries[0].kind)
+	require.Equal(t, expected, entries[0].pkScript)
+
+	// 非法 userID 直接拒绝，不改 watch 集。
+	_, err = n.EnsureRgbSealScript("")
+	require.Error(t, err)
+	require.Equal(t, 1, n.deposits.totalSize())
+}
+
 // 游标越过已扫窗口后不再重复处理，新登记从断点继续。
 func Test_depositRegistryProcessor_pollsRegistrations(t *testing.T) {
 	items := []*rtypes.DepositScriptItem{

@@ -282,12 +282,19 @@ type Chain33Bridge interface {
 	// 扫集的输入只允许这类脚本：RGB seal 上的 UTXO 承载 RGB 状态，扫走它会直接丢状态。
 	IsBtcDepositScript(pkScript []byte) (string, bool)
 	// RgbSealPkScript 按 (userID, BTC TSS 群公钥) 派生该用户的 RGB seal pkScript
-	// （34 字节 v0 P2WSH program）。CreateReceive 用它作为 invoice beneficiary，
-	// ValidateDepositConsignment 用它独立核对 consignment 的收款 seal。
+	// （34 字节 v0 P2WSH program）。ValidateDepositConsignment 用它独立核对 consignment
+	// 的收款 seal；签名节点只用它做纯派生，不改动 watch 集。
 	//
 	// 实现方取自本节点的 TSS 群公钥；该公钥在启动自检时已与链上 BTC CrossChainInfo.pubkey
 	// 对齐（见 client.checkTssShareAgainstChain），因此与链上执行器的派生同源。
 	RgbSealPkScript(userID string) ([]byte, error)
+	// EnsureRgbSealScript 派生该用户的 RGB seal pkScript，并确保桥/侧车的 watch 集已经登记该
+	// 脚本（幂等）。CreateReceive 用它作为 invoice beneficiary：侧车只有扫描到这个脚本的 UTXO，
+	// 才能把充值 seal 从 pending-mint 推进到 minted（提现选 seal 的前提）。
+	//
+	// RGB20 充值不要求用户绑定 BTC 充值地址，所以登记由发 invoice 触发，而不是
+	// ensureUserDepositScript。签名节点继续用 RgbSealPkScript（纯派生），只有开票路径需要 watch。
+	EnsureRgbSealScript(userID string) ([]byte, error)
 	// RgbSealScriptUser 按脚本反解出登记的 RGB seal 归属；未登记或类别不是 RGB seal 时 ok=false。
 	// 充值路径用它把侧车报的 recipient_seal_script 反查回 userID，再与 DepositAddress 绑定。
 	RgbSealScriptUser(pkScript []byte) (string, bool)

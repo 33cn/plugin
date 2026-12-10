@@ -81,7 +81,10 @@ func (a *Adapter) CreateReceive(ctx context.Context, req *DepositRequest) (*Rece
 	}
 	// invoice 的收款脚本 = 该用户专属的 RGB seal 脚本。侧车用它作 beneficiary；链上执行器
 	// 用 (Chain33Addr, BTC CrossChainInfo.pubkey) 重建同一个脚本，铸造时逐字节比对。
-	sealScript, err := a.bridge.RgbSealPkScript(req.Chain33Addr)
+	// 这里同时要求桥登记该脚本并下发给侧车：否则侧车不会扫描它的 UTXO，充值 seal 停留在
+	// pending-mint，后续提现会因"没有 minted seal"而失败。RGB20 充值不要求用户绑定 BTC 地址，
+	// 所以登记只能由开票路径触发。
+	sealScript, err := a.bridge.EnsureRgbSealScript(req.Chain33Addr)
 	if err != nil {
 		return nil, fmt.Errorf("derive rgb seal script for %s: %w", req.Chain33Addr, err)
 	}
@@ -374,15 +377,16 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 }
 
 // resolveDepositSealScript 从侧车对 consignment 的只读校验结果里取出 beneficiary seal pkScript，
-// 并反查它属于本 receive 的用户。
+// 并核对它正是本 receive 的用户脚本。
 //
-// 三重绑定，缺一不可：
-//   - consignment 必须有效，且侧车识别出一个打开的收款输出（recipient_seal_script）；
-//   - 该脚本必须是**本桥登记过的 RGB seal 脚本**（反查 userID，拒绝任何未登记脚本）；
-//   - 反查出的 userID 必须等于本 receive 的 Chain33 地址（金额/资产相同不能代替地址归属）。
+// 权威判据是**与本地派生逐字节相等**：脚本由 (rec.Chain33Addr, BTC TSS pubkey) 确定性派生，
+// invoice 在 CreateReceive 时已命名它，链上执行器也会重新派生比对。登记表反查只是可选的交叉
+// 核对 —— 已登记时其 userID 必须等于本 receive 的 Chain33 地址；未登记（例如用户从未绑定 BTC
+// 充值地址，RGB20 充值并不要求绑定）不影响接受，只要与派生值相等即可。任何与派生值不等的脚本
+// 一律拒绝。
 //
-// 签进 DepositAsset 的 sealScript 因此与链上 (DepositAddress, BTC TSS pubkey) 的派生同源；
-// 签名节点（ValidateDepositConsignment）会用自己的派生再核对一次。
+// validate_consignment 请求里带上的 expected_recipient_seal 就是这个派生 pkScript（不是
+// receive 的 "txid:vout" outpoint），侧车据此把收款输出钉到本用户的脚本上。
 func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 	if rec == nil {
 		return nil, fmt.Errorf("nil receive record")
@@ -413,7 +417,7 @@ func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 	v, err := sc.ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
 		Consignment:           rec.Consignment,
 		ExpectedAmount:        rec.Amount,
-		ExpectedRecipientSeal: []byte(rec.Seal),
+		ExpectedRecipientSeal: expected,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("validate consignment for seal script: %w", err)
@@ -431,18 +435,17 @@ func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 		}
 		return expected, nil
 	}
-	userID, ok := a.bridge.RgbSealScriptUser(sealScript)
-	if !ok {
-		return nil, fmt.Errorf("recipient seal script %x is not a registered rgb seal script (refusing to sign)",
-			sealScript)
-	}
-	if userID != rec.Chain33Addr {
-		return nil, fmt.Errorf("recipient seal script belongs to user %s, not the receive's address %s",
-			userID, rec.Chain33Addr)
-	}
+	// Authoritative check: the sidecar's recipient output must be the locally derived script.
 	if !bytes.Equal(sealScript, expected) {
 		return nil, fmt.Errorf("recipient seal script %x does not match the receive's derived script %x",
 			sealScript, expected)
+	}
+	// Optional cross-check: if the registry knows this script, it must belong to this receive's
+	// address. An unregistered script is still acceptable because equality with the derivation
+	// above already binds it to (rec.Chain33Addr, TSS pubkey).
+	if userID, ok := a.bridge.RgbSealScriptUser(sealScript); ok && userID != rec.Chain33Addr {
+		return nil, fmt.Errorf("recipient seal script belongs to user %s, not the receive's address %s",
+			userID, rec.Chain33Addr)
 	}
 	return sealScript, nil
 }
@@ -752,14 +755,18 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	if a.sidecar.Load() == nil {
 		return fmt.Errorf("sidecar unavailable")
 	}
-	var expectedSeal []byte
-	if rec != nil {
-		expectedSeal = []byte(rec.Seal)
+	// 收款 seal 绑定的权威值：用 (DepositAddress, BTC TSS pubkey) 独立派生出的每用户 RGB seal
+	// program。上面已确认 DepositAddress 与充值请求地址一致。它既作为侧车校验的
+	// expected_recipient_seal（把收款输出钉到本用户的脚本），也用于核对侧车返回值和签名覆盖的
+	// DepositAsset.SealScript。
+	expectedSealScript, err := a.bridge.RgbSealPkScript(payload.Deposit.DepositAddress)
+	if err != nil {
+		return fmt.Errorf("derive expected rgb seal script: %w", err)
 	}
 	v, err := a.sidecar.Load().ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
 		Consignment:           payload.Consignment,
 		ExpectedAmount:        reqAmount,
-		ExpectedRecipientSeal: expectedSeal,
+		ExpectedRecipientSeal: expectedSealScript,
 	})
 	if err != nil {
 		return fmt.Errorf("validate consignment: %w", err)
@@ -767,14 +774,9 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	if !v.Valid {
 		return fmt.Errorf("consignment invalid: %s", v.ErrorMessage)
 	}
-	// 收款 seal 绑定（RGB20）：侧车报的 beneficiary seal pkScript 必须等于用
-	// (DepositAddress, BTC TSS pubkey) 独立派生出的每用户 RGB seal program；同时，签名覆盖的
+	// 收款 seal 绑定（RGB20）：侧车报的 beneficiary seal pkScript 必须等于独立派生值；同时，签名覆盖的
 	// DepositAsset.SealScript 也必须是同一个值。任一不符都拒签（fail closed）—— 链上执行器
 	// 同样会比对，但签名节点必须先自己判断，不能只信协调者填的字段。
-	expectedSealScript, err := a.bridge.RgbSealPkScript(payload.Deposit.DepositAddress)
-	if err != nil {
-		return fmt.Errorf("derive expected rgb seal script: %w", err)
-	}
 	if !bytes.Equal(v.GetRecipientSealScript(), expectedSealScript) {
 		return fmt.Errorf("recipient seal script mismatch: consignment=%x expected=%x",
 			v.GetRecipientSealScript(), expectedSealScript)

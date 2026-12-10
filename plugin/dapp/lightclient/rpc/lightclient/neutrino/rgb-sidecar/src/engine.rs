@@ -1785,14 +1785,19 @@ impl RgbEngine {
     /// `expected_amount` is the amount the caller is settling (the bridge's
     /// `ValidateConsignmentRequest::expected_amount`); when given, an opened seal carrying exactly
     /// that amount is preferred — see [`Self::inspect_opened_seals`].
+    ///
+    /// `expected_seal_script`, when the caller knows the expected recipient output script (a
+    /// receive's invoice script or a withdrawal's recipient script), pins the recipient output to
+    /// that exact script instead of falling back to "any registered script of ours".
     pub fn validate_consignment(
         &mut self,
         bytes: &[u8],
         expected_amount: Option<i64>,
+        expected_seal_script: Option<&ScriptBuf>,
     ) -> Result<ConsignmentInspection> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let mut inspection = self.inspect(&consignment, expected_amount, None);
+        let mut inspection = self.inspect(&consignment, expected_amount, expected_seal_script);
         let validated = self.validate_consignment_checked(
             consignment,
             &resolver,

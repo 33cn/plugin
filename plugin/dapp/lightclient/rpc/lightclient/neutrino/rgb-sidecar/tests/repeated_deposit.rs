@@ -124,7 +124,7 @@ fn second_deposit_of_a_different_amount_settles_its_own_amount() -> Result<()> {
     let expected_outpoint = format!("{}:{}", pay.txid, pay.recipient_vout);
     let insp = h
         .engine
-        .validate_consignment(&pay.consignment, Some(second_amount))?;
+        .validate_consignment(&pay.consignment, Some(second_amount), None)?;
     assert!(insp.valid, "{:?}", insp.error);
     assert_eq!(insp.recipient_amount, second_amount);
     assert_eq!(

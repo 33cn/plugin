@@ -509,6 +509,9 @@ func (s *stubRgb20Bridge) IsBtcDepositScript([]byte) (string, bool) { return "",
 func (s *stubRgb20Bridge) RgbSealPkScript(string) ([]byte, error) {
 	return nil, fmt.Errorf("stubRgb20Bridge: RgbSealPkScript not implemented")
 }
+func (s *stubRgb20Bridge) EnsureRgbSealScript(string) ([]byte, error) {
+	return nil, fmt.Errorf("stubRgb20Bridge: EnsureRgbSealScript not implemented")
+}
 func (s *stubRgb20Bridge) RgbSealScriptUser([]byte) (string, bool) { return "", false }
 
 // SignSweepPsbt / BroadcastRawTx：C4 扫集接口。本用例不跑扫集，占位即可。

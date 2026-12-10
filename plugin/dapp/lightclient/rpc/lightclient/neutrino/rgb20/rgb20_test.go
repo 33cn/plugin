@@ -107,6 +107,11 @@ type fakeBridge struct {
 	depositScripts map[string]string
 	// rgbSealScripts 已登记的 RGB seal 脚本（pkScript hex → userID，充值路径反查用）。
 	rgbSealScripts map[string]string
+	// suppressRgbSealRegistration 为 true 时 RgbSealPkScript 只派生不登记：模拟"可派生但桥的
+	// 登记表里没有该脚本"（RGB20 充值不要求用户绑定 BTC 充值地址）。
+	suppressRgbSealRegistration bool
+	// ensureRgbSealCalls EnsureRgbSealScript 收到的 userID（断言开票时把脚本登记进 watch 集）。
+	ensureRgbSealCalls []string
 	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
 	reserveFeeFn func(feeRate int64) ([]*FeeInputCandidate, error)
 	// reserveConsolidationFn 可选：合并预留候选（默认复用 reserveFeeFn）。
@@ -169,27 +174,48 @@ func (f *fakeBridge) IsBtcDepositScript(pkScript []byte) (string, bool) {
 }
 
 // RgbSealPkScript 用固定测试群公钥派生每用户 RGB seal 脚本（测试不关心具体密钥）。
-// 派生即视为登记：测试里的 RgbSealScriptUser 反查因此总能命中同一个脚本。
+// 默认派生即登记；suppressRgbSealRegistration 为 true 时只派生不登记，用于模拟未登记脚本。
 func (f *fakeBridge) RgbSealPkScript(userID string) ([]byte, error) {
 	pkScript, err := rtypes.DeriveRgbSealPkScript(userID, testRgbSealTssPub)
 	if err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
-	if f.rgbSealScripts == nil {
-		f.rgbSealScripts = make(map[string]string)
+	if !f.suppressRgbSealRegistration {
+		if f.rgbSealScripts == nil {
+			f.rgbSealScripts = make(map[string]string)
+		}
+		f.rgbSealScripts[hex.EncodeToString(pkScript)] = userID
 	}
-	f.rgbSealScripts[hex.EncodeToString(pkScript)] = userID
 	f.mu.Unlock()
 	return pkScript, nil
 }
 
-// RgbSealScriptUser 只认已登记的 RGB seal 脚本（与生产同一 fail-closed 口径）。
+// RgbSealScriptUser 只认已登记的 RGB seal 脚本；未登记返回 ok=false（生产侧同样如此，
+// 但充值路径把登记表当可选交叉核对，权威判据是与本地派生逐字节相等）。
 func (f *fakeBridge) RgbSealScriptUser(pkScript []byte) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	userID, ok := f.rgbSealScripts[hex.EncodeToString(pkScript)]
 	return userID, ok
+}
+
+// EnsureRgbSealScript 派生脚本并记录调用；单测里"登记"就是写 f.rgbSealScripts（由
+// RgbSealPkScript 完成，suppressRgbSealRegistration 可关闭）。
+func (f *fakeBridge) EnsureRgbSealScript(userID string) ([]byte, error) {
+	f.mu.Lock()
+	f.ensureRgbSealCalls = append(f.ensureRgbSealCalls, userID)
+	f.mu.Unlock()
+	return f.RgbSealPkScript(userID)
+}
+
+// ensureRgbSealRequests 返回 EnsureRgbSealScript 收到的 userID（副本）。
+func (f *fakeBridge) ensureRgbSealRequests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.ensureRgbSealCalls))
+	copy(out, f.ensureRgbSealCalls)
+	return out
 }
 
 // registerRgbSealScript 派生并登记一个用户的 RGB seal 脚本，返回脚本。
@@ -611,6 +637,13 @@ func Test_Deposit_Attribution(t *testing.T) {
 	require.Equal(t, "created", rec.Status)
 	require.NotEmpty(t, rec.Invoice)
 
+	// 开票路径必须把收款脚本登记进 watch 集（EnsureRgbSealScript），且返回的 invoice 脚本
+	// 等于该地址的派生 pkScript。
+	require.Equal(t, []string{"1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk"}, bridge.ensureRgbSealRequests())
+	expectedSeal, err := bridge.RgbSealPkScript("1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk")
+	require.NoError(t, err)
+	require.Equal(t, expectedSeal, rec.RgbSealScript)
+
 	// 交付 consignment → 结算
 	st, err := adapter.ProvideConsignment(context.Background(), []byte("consignment-bytes"), rec.ReceiveID)
 	require.NoError(t, err)
@@ -692,6 +725,94 @@ func Test_Deposit_FirstAttribution_SubmitsFreshTxid(t *testing.T) {
 	adapter.pollTransfersOnce()
 	require.Len(t, bridge.submitted, 1)
 	require.Len(t, bridge.spvTxids, 1)
+
+	// 5. 侧车校验请求的 expected_recipient_seal 是该 receive 派生的每用户 pkScript，而不是
+	//    "txid:vout" outpoint 字节：只有这样侧车才把收款输出钉到本用户的脚本。
+	validateReqs := mock.validateRequests()
+	require.Len(t, validateReqs, 1)
+	require.Equal(t, rec.RgbSealScript, validateReqs[0].ExpectedRecipientSeal)
+	require.NotEqual(t, []byte(updated.Seal), validateReqs[0].ExpectedRecipientSeal)
+}
+
+// Test_Deposit_UnregisteredRgbSealScriptStillMints 用户从未绑定 BTC 充值地址（RGB seal 脚本可派生
+// 但不在桥的登记表里）时，RGB20 充值仍必须能铸造：invoice 已命名该脚本，链上按
+// (Chain33Addr, TSS pubkey) 重新派生比对，不依赖用户绑定过充值地址。
+func Test_Deposit_UnregisteredRgbSealScriptStillMints(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{suppressRgbSealRegistration: true}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	rec, err := adapter.DepositFlow(context.Background(), signedDepositRequest(t, &DepositRequest{
+		RequestID:   "req-1",
+		AssetSymbol: "RGB20_USDT",
+		Amount:      1000,
+		Chain33Addr: "1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk",
+	}))
+	require.NoError(t, err)
+	require.NotEmpty(t, rec.RgbSealScript)
+	// 可派生但未登记。
+	_, registered := bridge.RgbSealScriptUser(rec.RgbSealScript)
+	require.False(t, registered)
+
+	_, err = adapter.ProvideConsignment(context.Background(), []byte("consignment-bytes"), rec.ReceiveID)
+	require.NoError(t, err)
+
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: rec.Amount, AssetId: mockSidecarAssetID, SyncedHeight: 1_000_000,
+		RecipientSealScript: rec.RgbSealScript,
+	}}
+	adapter.pollTransfersOnce()
+
+	updated, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, ReceiveStatusMinted, updated.Status)
+	require.Len(t, bridge.submitted, 1)
+	require.Equal(t, rec.RgbSealScript, bridge.submitted[0].GetSealScript())
+}
+
+// Test_Deposit_RejectsRecipientScriptMismatch 侧车报的收款脚本与本地派生不一致（例如 TSS 找零输出
+// 的 22 字节 P2WPKH，而不是每用户 34 字节 P2WSH）时不得提交铸造，并且下一轮仍会重试。
+func Test_Deposit_RejectsRecipientScriptMismatch(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	rec, err := adapter.DepositFlow(context.Background(), signedDepositRequest(t, &DepositRequest{
+		RequestID:   "req-1",
+		AssetSymbol: "RGB20_USDT",
+		Amount:      1000,
+		Chain33Addr: "1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk",
+	}))
+	require.NoError(t, err)
+
+	_, err = adapter.ProvideConsignment(context.Background(), []byte("consignment-bytes"), rec.ReceiveID)
+	require.NoError(t, err)
+
+	// TSS 风格的 22 字节 P2WPKH：0x00 0x14 + 20 字节。
+	tssScript := append([]byte{0x00, 0x14}, make([]byte, 20)...)
+	resp := []*pb.ConsignmentValidation{{
+		Valid: true, Amount: rec.Amount, AssetId: mockSidecarAssetID, SyncedHeight: 1_000_000,
+		RecipientSealScript: tssScript,
+	}}
+	mock.ValidateResp = resp
+	adapter.pollTransfersOnce()
+	require.Empty(t, bridge.submitted)
+
+	// 状态仍是 settled（未 minted），下一轮会重新校验、仍不提交。
+	updated, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.NotEqual(t, ReceiveStatusMinted, updated.Status)
+
+	mock.ValidateResp = resp
+	adapter.pollTransfersOnce()
+	require.Empty(t, bridge.submitted)
+	require.Len(t, mock.validateRequests(), 2)
+	// 请求里始终带派生的 pkScript：侧车据此把收款输出钉住，而不是随便挑一个金额相符的输出。
+	validateReqs := mock.validateRequests()
+	require.Equal(t, rec.RgbSealScript, validateReqs[0].ExpectedRecipientSeal)
+	require.Equal(t, rec.RgbSealScript, validateReqs[1].ExpectedRecipientSeal)
 }
 
 func Test_ValidateDepositConsignment(t *testing.T) {
@@ -731,6 +852,11 @@ func Test_ValidateDepositConsignment(t *testing.T) {
 		BtcBlockHeight: 100,
 	}
 	require.NoError(t, adapter.ValidateDepositConsignment(payload))
+
+	// 签名侧下发的 expected_recipient_seal 是派生的每用户 pkScript，不是 receive 的 outpoint。
+	signReqs := mock.validateRequests()
+	require.Len(t, signReqs, 1)
+	require.Equal(t, expectedSeal, signReqs[0].ExpectedRecipientSeal)
 
 	// 地址绑定不匹配应拒绝（TxProof 保持有效，确保拒绝来自地址绑定这一条）
 	bad := *payload
@@ -798,6 +924,42 @@ func Test_ValidateDepositConsignment_RejectsWrongOrEmptySeal(t *testing.T) {
 
 	mock.ValidateResp = validResp(wrongSeal)
 	require.Error(t, adapter.ValidateDepositConsignment(basePayload()))
+}
+
+// Test_ValidateDepositConsignment_AcceptsUnregisteredRgbSealScript 签名节点只认"侧车返回的脚本
+// 等于本地派生值"，不查桥的登记表：用户从未绑定 BTC 充值地址（脚本未登记）时同样要通过。
+func Test_ValidateDepositConsignment_AcceptsUnregisteredRgbSealScript(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{suppressRgbSealRegistration: true}
+	expectedSeal, err := bridge.RgbSealPkScript("addr")
+	require.NoError(t, err)
+	_, registered := bridge.RgbSealScriptUser(expectedSeal)
+	require.False(t, registered)
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSealScript: expectedSeal,
+	}}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	payload := &DepositSignPayload{
+		Deposit: &rtypes.DepositAsset{
+			Amount:         1000,
+			DepositAddress: "addr",
+			AssetSymbol:    "RGB20_USDT",
+			SealScript:     expectedSeal,
+			TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+		},
+		Consignment:    []byte("consignment"),
+		ReceiveID:      "recv-1",
+		Chain33Addr:    "addr",
+		BtcBlockHeight: 100,
+	}
+	require.NoError(t, adapter.ValidateDepositConsignment(payload))
+
+	signReqs := mock.validateRequests()
+	require.Len(t, signReqs, 1)
+	require.Equal(t, expectedSeal, signReqs[0].ExpectedRecipientSeal)
 }
 
 // Test_DepositSignPayload_JSONRoundTrip rgb20-deposit 消息经 JSON 在 P2P 通知中传输，
