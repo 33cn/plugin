@@ -682,9 +682,14 @@ function scenario_rgb20_consignment_hint_mismatch() {
 function rgb20_withdraw_once() {
     local amount="$1"
     local label="${2:-withdraw}"
-    local before after amt withdraw_hash expected payout
+    local before after before_units after_units amt withdraw_hash payout
 
+    # 余额口径：`asset balance` 的显示值只保留 4 位小数（截断），而提现额可以是任意最小单位
+    # （备份演练按"还原后余额的一半"取额，常见 14999 这类值）。用显示值做差值会在 4 位小数
+    # 以下丢失精度，断言必然错位；一律按最小单位比较。
     before=$(query_rgb20_balance "${USER_MAIN_ADDR}")
+    before_units=$(query_rgb20_balance_units "${USER_MAIN_ADDR}")
+    assert_non_empty "${before_units}" "rgb20 balance (min units) unreadable for ${USER_MAIN_ADDR} (${label})"
     # 1. 侧车 test-sim 创建用户发票（提现收款方）：金额按手续费扣减后的应发额
     payout=$((amount - RGB20_WITHDRAW_FEE))
     assert_true "$(awk "BEGIN{print (${payout} > 0)?\"true\":\"false\"}")" \
@@ -709,11 +714,14 @@ function rgb20_withdraw_once() {
     # 3. 等桥确认销毁（本轮这笔 pending 清除 = rgbx Confirm 已提交）
     wait_no_withdraw_pending_for_user "${USER_MAIN_ADDR}" "${withdraw_hash}"
 
-    # 4. 断言余额减少（-a 口径 *1e8 = min units，显示口径 /1e8）
-    expected=$(awk "BEGIN{printf \"%.8f\", ${before} - ${amt}}")
+    # 4. 断言余额减少：按最小单位精确比较（burn 额 = amount）
+    after_units=$(query_rgb20_balance_units "${USER_MAIN_ADDR}")
+    assert_non_empty "${after_units}" "rgb20 balance (min units) unreadable for ${USER_MAIN_ADDR} (${label})"
+    if [ "${after_units}" -ne $((before_units - amount)) ]; then
+        fail "rgb20 balance not decreased after withdraw (${label}): expect=$((before_units - amount)) min units, actual=${after_units} min units (before=${before_units})"
+    fi
     after=$(query_rgb20_balance "${USER_MAIN_ADDR}")
-    assert_balance "${after}" "${expected}" "rgb20 balance not decreased after withdraw (${label})"
-    log_step "RGB20 withdraw OK (${label}): balance ${before} -> ${after} (amount=${amount} min units)"
+    log_step "RGB20 withdraw OK (${label}): ${before_units} -> ${after_units} min units (${before} -> ${after}), amount=${amount}"
 }
 
 function scenario_rgb20_withdraw() {

@@ -197,9 +197,10 @@ function gov_ensure_ticket_vote_power() {
     fi
     gov_require_ok "governance: deposit into ticket exec account" \
         ${MAIN_CLI} send coins send_exec -e ticket -a "${GOV_TICKET_FUND_COINS}" -k "${GOV_BOARD_KEY}" >/dev/null
-    # pubHashes 是 repeated bytes：JSON 用 base64（32 个零字节）。
-    payload=$(printf '{"minerAddress":"%s","count":1,"returnAddress":"%s","randSeed":1,"pubHashes":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]}' \
-        "${GOV_BOARD_ADDR}" "${GOV_BOARD_ADDR}")
+    # pubHashes 是 repeated bytes：chain33 的 jsonpb 只接受 0x hex 或 str:// 前缀，不接受 base64
+    # （ErrBytesFormat）。32 个零字节写成 0x + 64 个 0。
+    payload=$(printf '{"minerAddress":"%s","count":1,"returnAddress":"%s","randSeed":1,"pubHashes":["0x%s"]}' \
+        "${GOV_BOARD_ADDR}" "${GOV_BOARD_ADDR}" "$(printf '0%.0s' $(seq 1 64))")
     gov_require_ok "governance: open one ticket (Topen)" \
         gov_send_exec_action ticket Topen "${payload}" "${GOV_BOARD_KEY}" >/dev/null
     frozen=$(gov_balance_units "${GOV_BOARD_ADDR}" ticket frozen)
