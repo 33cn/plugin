@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/asn1"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -486,6 +487,15 @@ func (s *stubRgb20Bridge) TSSPkScript() []byte { return testRgb20TssScript }
 
 // IsUserDepositScript 本用例没有登记任何用户充值脚本（C3 的输入归属核对只会认主池脚本）。
 func (s *stubRgb20Bridge) IsUserDepositScript([]byte) (string, bool) { return "", false }
+
+// IsBtcDepositScript 扫集输入核对；本用例不跑扫集。
+func (s *stubRgb20Bridge) IsBtcDepositScript([]byte) (string, bool) { return "", false }
+
+// RGB seal 相关：本用例不跑充值路径；被调用即说明测试走到了未预期的分支。
+func (s *stubRgb20Bridge) RgbSealPkScript(string) ([]byte, error) {
+	return nil, fmt.Errorf("stubRgb20Bridge: RgbSealPkScript not implemented")
+}
+func (s *stubRgb20Bridge) RgbSealScriptUser([]byte) (string, bool) { return "", false }
 
 // SignSweepPsbt / BroadcastRawTx：C4 扫集接口。本用例不跑扫集，占位即可。
 func (s *stubRgb20Bridge) SignSweepPsbt(psbtBytes []byte) ([]byte, error) { return psbtBytes, nil }

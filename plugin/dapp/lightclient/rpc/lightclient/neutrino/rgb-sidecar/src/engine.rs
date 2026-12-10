@@ -205,8 +205,12 @@ pub struct ConsignmentInspection {
     pub closed_seals: Vec<String>,
     /// outpoints opened by the transition + amounts (witness-txid:vout).
     pub opened_seals: Vec<OpenedSealInfo>,
-    /// the opened seal at the TSS script (recipient), if any.
+    /// the opened seal at the recipient's registered RGB seal script (or, for legacy
+    /// TSS-script invoices, the shared TSS script), if any.
     pub recipient_seal: Option<String>,
+    /// the pkScript paid by the recipient seal output (P2WSH program). The Go bridge
+    /// reverse-looks this up to the user and re-derives it independently on the signer side.
+    pub recipient_seal_script: Option<Vec<u8>>,
     pub recipient_amount: i64,
 }
 
@@ -215,6 +219,28 @@ pub struct OpenedSealInfo {
     pub outpoint: String,
     pub amount: i64,
     pub asset_id: String,
+}
+
+/// One script pushed by the bridge to the sidecar's watch/registry set.
+///
+/// `kind` selects the derivation: 0 = BTC deposit script (sweepable), 1 = per-user RGB seal
+/// script (carries RGB state, never swept). `witness_script` is what the bridge derived; the
+/// sidecar re-derives and requires an exact match.
+#[derive(Clone, Debug)]
+pub struct DepositScriptRequest {
+    pub user_id: String,
+    pub kind: u32,
+    pub pk_script: Vec<u8>,
+    pub witness_script: Vec<u8>,
+}
+
+/// A registered script as returned to the bridge (union of what every node pushed).
+#[derive(Clone, Debug)]
+pub struct DepositScriptReply {
+    pub user_id: String,
+    pub kind: u32,
+    pub pk_script: Vec<u8>,
+    pub witness_script: Vec<u8>,
 }
 
 /// Result of a BFA `mint` (see [`RgbEngine::mint_bfa`]).
@@ -245,6 +271,8 @@ pub struct ReceiveCreated {
     pub invoice: String,
     pub receive_id: String,
     pub recipient_id: String,
+    /// The P2WSH program this receive's invoice pays (the per-user RGB seal script).
+    pub seal_script: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -606,37 +634,42 @@ impl RgbEngine {
         self.rpc.get_block_count().unwrap_or(0)
     }
 
-    /// 登记桥下发的用户充值脚本（C4，跨节点 watch 集分发）。
+    /// 登记桥下发的用户脚本（C4，跨节点 watch 集分发）。
     ///
-    /// **不采信下发内容**：每条按 `(user_id, 本侧车的 tssPub)` 自己重新派生，program 与桥给的
-    /// `pk_script` 对不上就整批报错（见 `BtcWallet::register_deposit_script`）。返回
-    /// `(本次新增数, 登记后的全部条目)` —— 后者是**并集**，节点据此补齐自己没发放过的那些条目。
+    /// **不采信下发内容**：每条按 `kind + user_id + 本侧车的 tssPub` 自己重新派生，program（以及
+    /// 非空时的 witnessScript）与桥给的字节对不上就整批报错（见
+    /// `BtcWallet::register_deposit_script_kind`）。返回 `(本次新增数, 登记后的全部条目)` ——
+    /// 后者是**并集**，节点据此补齐自己没发放过的那些条目。
     pub fn register_deposit_scripts(
         &mut self,
-        entries: &[(String, Vec<u8>)],
-    ) -> Result<(u32, Vec<(String, Vec<u8>)>)> {
+        entries: &[DepositScriptRequest],
+    ) -> Result<(u32, Vec<DepositScriptReply>)> {
         let mut accepted = 0u32;
-        for (user_id, pk_script) in entries {
-            let pk = ScriptBuf::from_bytes(pk_script.clone());
-            if self.wallet.register_deposit_script(user_id, &pk)? {
+        for entry in entries {
+            let pk = ScriptBuf::from_bytes(entry.pk_script.clone());
+            if self.wallet.register_deposit_script_kind(
+                &entry.user_id,
+                entry.kind,
+                &pk,
+                Some(&entry.witness_script),
+            )? {
                 accepted += 1;
             }
         }
-        let all = self
-            .wallet
-            .user_scripts()
-            .into_iter()
-            .map(|(pk, e)| (e.user_id, pk.as_bytes().to_vec()))
-            .collect();
-        Ok((accepted, all))
+        Ok((accepted, self.deposit_scripts()))
     }
 
-    /// 已登记的用户充值脚本（并集，供调用方回显/对账）。
-    pub fn deposit_scripts(&self) -> Vec<(String, Vec<u8>)> {
+    /// 已登记的用户脚本（并集，供调用方回显/对账）。
+    pub fn deposit_scripts(&self) -> Vec<DepositScriptReply> {
         self.wallet
             .user_scripts()
             .into_iter()
-            .map(|(pk, e)| (e.user_id, pk.as_bytes().to_vec()))
+            .map(|(pk, e)| DepositScriptReply {
+                user_id: e.user_id,
+                kind: e.kind,
+                pk_script: pk.as_bytes().to_vec(),
+                witness_script: e.witness_script.as_bytes().to_vec(),
+            })
             .collect()
     }
 
@@ -974,6 +1007,7 @@ impl RgbEngine {
             asset_id,
             symbol: symbol.to_string(),
             schema: described.schema,
+            schema_id: described.schema_id,
             precision: described.precision,
             issued_supply: described.issued_supply,
             // Exactly the bytes we were handed: this is what a later Stock rebuild re-imports.
@@ -1643,7 +1677,17 @@ impl RgbEngine {
         asset_symbol: &str,
         amount: i64,
         transport_endpoint: Option<&str>,
+        seal_script: Option<&ScriptBuf>,
     ) -> Result<ReceiveCreated> {
+        // `None` keeps the legacy shared-TSS-script behaviour for internal test drivers; the gRPC
+        // entry point requires the per-user RGB seal script (see service.rs).
+        let beneficiary = match seal_script {
+            Some(script) => {
+                validate_p2wsh_seal_script(script).map_err(|e| anyhow!("create_receive: {e}"))?;
+                script.clone()
+            }
+            None => self.tss_script.clone(),
+        };
         let asset = self
             .ledger
             .asset(asset_symbol)
@@ -1661,7 +1705,7 @@ impl RgbEngine {
             .schema_id();
         let invoice = crate::invoice::build_address_invoice(
             self.cfg.network,
-            &self.tss_script,
+            &beneficiary,
             contract_id,
             schema_id,
             amount as u64,
@@ -1681,12 +1725,14 @@ impl RgbEngine {
             txid: String::new(),
             vout: 0,
             secret_seal_hex: None,
+            seal_script_hex: Some(hex_encode(beneficiary.as_bytes())),
         });
         self.save()?;
         Ok(ReceiveCreated {
             invoice,
             receive_id,
             recipient_id,
+            seal_script: beneficiary.to_bytes(),
         })
     }
 
@@ -1706,7 +1752,7 @@ impl RgbEngine {
     ) -> Result<ConsignmentInspection> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let mut inspection = self.inspect(&consignment, expected_amount);
+        let mut inspection = self.inspect(&consignment, expected_amount, None);
         let validated = self.validate_consignment_checked(
             consignment,
             &resolver,
@@ -1745,7 +1791,19 @@ impl RgbEngine {
             })?),
         };
 
-        let inspection = self.inspect(&consignment, hinted.as_ref().map(|r| r.amount_requested));
+        // When the hinted receive carries its invoice's seal script, require the delivery to pay
+        // exactly that script; otherwise fall back to "any registered script of ours".
+        let expected_seal_script = hinted.as_ref().and_then(|r| {
+            r.seal_script_hex
+                .as_deref()
+                .and_then(|hex| hex_decode(hex).ok())
+                .map(ScriptBuf::from_bytes)
+        });
+        let inspection = self.inspect(
+            &consignment,
+            hinted.as_ref().map(|r| r.amount_requested),
+            expected_seal_script.as_ref(),
+        );
 
         // ⚠️ The hint **narrows** which receive this consignment is for; it must never *skip* the
         // checking. The Go bridge always sends one (`rgb20/deposit.go:111`), so the un-hinted search
@@ -1837,7 +1895,7 @@ impl RgbEngine {
         })?;
 
         let recipient_outpoint = inspection.recipient_seal.clone().ok_or_else(|| {
-            NotForReceive("consignment opens no seal at the TSS script".to_string())
+            NotForReceive("consignment opens no seal at the receive's seal script".to_string())
         })?;
         let (txid, vout) = split_outpoint(&recipient_outpoint)?;
 
@@ -1898,12 +1956,13 @@ impl RgbEngine {
         &self,
         consignment: &Consignment<true>,
         expected_amount: Option<i64>,
+        expected_seal_script: Option<&ScriptBuf>,
     ) -> ConsignmentInspection {
         let asset_id = consignment.contract_id().to_string();
         let schema_id = consignment.schema_id().to_string();
         let closed_seals = self.resolve_closed_seals(consignment);
-        let (opened, recipient, recipient_amount) =
-            self.inspect_opened_seals(consignment, expected_amount);
+        let (opened, recipient, recipient_script, recipient_amount) =
+            self.inspect_opened_seals(consignment, expected_amount, expected_seal_script);
         ConsignmentInspection {
             asset_id,
             schema_id,
@@ -1912,6 +1971,7 @@ impl RgbEngine {
             closed_seals,
             opened_seals: opened,
             recipient_seal: recipient,
+            recipient_seal_script: recipient_script,
             recipient_amount,
         }
     }
@@ -2827,7 +2887,8 @@ impl RgbEngine {
         &self,
         consignment: &Consignment<true>,
         expected_amount: Option<i64>,
-    ) -> (Vec<OpenedSealInfo>, Option<String>, i64) {
+        expected_seal_script: Option<&ScriptBuf>,
+    ) -> (Vec<OpenedSealInfo>, Option<String>, Option<Vec<u8>>, i64) {
         let asset_id = consignment.contract_id().to_string();
         let mut opened = Vec::new();
         // Reporting covers the whole consignment (history included): the bridge cross-checks these
@@ -2854,36 +2915,50 @@ impl RgbEngine {
         }
 
         let mut recipient: Option<String> = None;
+        let mut recipient_script: Option<Vec<u8>> = None;
         let mut recipient_amount = 0i64;
         if let Some(bundle) = bundles.last() {
             let delivery = expected_amount
                 .and_then(|expected| {
-                    self.tss_receipt_in_bundle(bundle, |amount| amount == expected)
+                    self.receipt_in_bundle(
+                        bundle,
+                        |amount| amount == expected,
+                        expected_seal_script,
+                    )
                 })
-                .or_else(|| self.tss_receipt_in_bundle(bundle, |_| true));
-            if let Some((outpoint, amount)) = delivery {
+                .or_else(|| self.receipt_in_bundle(bundle, |_| true, expected_seal_script));
+            if let Some((outpoint, amount, script)) = delivery {
                 recipient = Some(outpoint);
                 recipient_amount = amount;
+                recipient_script = Some(script.to_bytes());
             }
         }
-        (opened, recipient, recipient_amount)
+        (opened, recipient, recipient_script, recipient_amount)
     }
 
-    /// The first opened assignment in `bundle` that pays the TSS script and whose fungible amount
-    /// satisfies `accept`, as `(outpoint, amount)`.
+    /// The first opened assignment in `bundle` that pays one of **our** scripts (a registered
+    /// per-user RGB seal script, or the legacy shared TSS script) and whose fungible amount
+    /// satisfies `accept`, as `(outpoint, amount, script_pubkey)`.
+    ///
+    /// When `expected_seal_script` is given (the receive's own invoice script), only that script
+    /// matches. Otherwise a registered RGB seal script is preferred over the TSS script: for an
+    /// RGB20 deposit the delivery pays the user's seal, while the TSS script may still appear as
+    /// the bridge's change output.
     ///
     /// The witness transaction is resolved through the local anchor cache as well: for a withdrawal
     /// the anchor is still unbroadcast here, and resolving it only from btcd left
     /// `recipient_amount` at 0 — the bridge then rejected the withdrawal with
     /// "consignment=0 expected=…" whenever the bridge holds nothing but the genesis seal (no
     /// earlier mined anchor).
-    fn tss_receipt_in_bundle(
+    fn receipt_in_bundle(
         &self,
         bundle: &WitnessBundle,
         accept: impl Fn(i64) -> bool,
-    ) -> Option<(String, i64)> {
+        expected_seal_script: Option<&ScriptBuf>,
+    ) -> Option<(String, i64, ScriptBuf)> {
         let wtxid = bundle.witness_id();
         let tx = self.witness_tx(&wtxid)?;
+        let mut best: Option<(String, i64, ScriptBuf, bool)> = None;
         for kt in bundle.bundle().known_transitions.iter() {
             for assigns in kt.transition.assignments.values() {
                 for a in assigns.as_fungible() {
@@ -2896,16 +2971,46 @@ impl RgbEngine {
                         continue;
                     }
                     let vout = seal.vout();
-                    if let Some(o) = tx.output.get(vout.to_u32() as usize) {
-                        if o.script_pubkey == self.tss_script {
-                            return Some((format!("{wtxid}:{vout}"), amount));
-                        }
+                    let Some(output) = tx.output.get(vout.to_u32() as usize) else {
+                        continue;
+                    };
+                    let script = output.script_pubkey.clone();
+                    let is_rgb_seal = self.wallet.is_rgb_seal_script(&script);
+                    let is_tss = script == self.tss_script;
+                    match expected_seal_script {
+                        Some(expected) if &script != expected => continue,
+                        Some(_) => {}
+                        None if !is_rgb_seal && !is_tss => continue,
+                        None => {}
+                    }
+                    // Prefer a registered RGB seal over the shared TSS script unless the caller
+                    // named an exact expected script.
+                    let replace = match &best {
+                        None => true,
+                        Some((_, _, _, best_is_rgb)) => is_rgb_seal && !best_is_rgb,
+                    };
+                    if replace {
+                        best = Some((format!("{wtxid}:{vout}"), amount, script, is_rgb_seal));
                     }
                 }
             }
         }
-        None
+        best.map(|(outpoint, amount, script, _)| (outpoint, amount, script))
     }
+}
+
+/// A receive's seal script must be a native v0 P2WSH program:
+/// `OP_0 0x20 <32-byte sha256(witnessScript)>` (34 bytes). Anything else would build an invoice
+/// the bridge cannot bind to `DeriveRgbSealPkScript`.
+fn validate_p2wsh_seal_script(script: &ScriptBuf) -> Result<()> {
+    let bytes = script.as_bytes();
+    if bytes.len() != 34 || bytes[0] != 0x00 || bytes[1] != 0x20 {
+        return Err(anyhow!(
+            "seal script must be a 34-byte v0 P2WSH program (OP_0 <32-byte sha256>), got {} bytes",
+            bytes.len()
+        ));
+    }
+    Ok(())
 }
 
 fn precision_of(p: u8) -> Result<Precision> {
@@ -2979,6 +3084,8 @@ impl ResolveClaim for ExactClaimResolver {
 struct ContractSelfDescription {
     /// The schema's own name, e.g. `InflatableFungibleAsset`.
     schema: String,
+    /// The schema id (`rgb:sch:...`). The RGB20 deposit path requires it on chain.
+    schema_id: String,
     /// The contract's own precision, or `None` when it does not declare one.
     ///
     /// **`None` is not `0`.** `0` is a real precision (an indivisible asset); `None` means the
@@ -3040,6 +3147,7 @@ fn describe_contract<S: ContractStateRead>(data: &ContractData<S>) -> ContractSe
         .sum();
     ContractSelfDescription {
         schema: data.schema().name.to_string(),
+        schema_id: schema_id.to_string(),
         precision,
         issued_supply,
     }
@@ -3177,7 +3285,12 @@ mod sweep_tests {
         let ws = deposit_witness_script(user_id, &pubkey).unwrap();
         let pk = ScriptBuf::new_p2wsh(&ws.wscript_hash());
         let (accepted, all) = engine
-            .register_deposit_scripts(&[(user_id.to_string(), pk.as_bytes().to_vec())])
+            .register_deposit_scripts(&[DepositScriptRequest {
+                user_id: user_id.to_string(),
+                kind: crate::wallet::DEPOSIT_SCRIPT_KIND_BTC,
+                pk_script: pk.as_bytes().to_vec(),
+                witness_script: ws.as_bytes().to_vec(),
+            }])
             .unwrap();
         assert_eq!(accepted, 1);
         assert_eq!(all.len(), engine.deposit_scripts().len());
@@ -3522,23 +3635,92 @@ mod sweep_tests {
         let ws_b = deposit_witness_script(user_b, &pubkey).unwrap();
         let pk_b = ScriptBuf::new_p2wsh(&ws_b.wscript_hash());
 
-        let (accepted, all) = engine
-            .register_deposit_scripts(&[(user_b.to_string(), pk_b.as_bytes().to_vec())])
-            .unwrap();
+        let push_b = || DepositScriptRequest {
+            user_id: user_b.to_string(),
+            kind: crate::wallet::DEPOSIT_SCRIPT_KIND_BTC,
+            pk_script: pk_b.as_bytes().to_vec(),
+            witness_script: ws_b.as_bytes().to_vec(),
+        };
+        let (accepted, all) = engine.register_deposit_scripts(&[push_b()]).unwrap();
         assert_eq!(accepted, 1);
         assert_eq!(all.len(), 2, "并集里既有自己先登记的，也有本次推来的");
         assert!(all
             .iter()
-            .any(|(u, _)| u == "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"));
+            .any(|e| e.user_id == "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"));
         assert_eq!(engine.deposit_scripts().len(), 2);
-        assert!(all.iter().any(|(u, _)| u == user_b));
-        assert!(all.iter().any(|(_, s)| s.as_slice() == a.as_bytes()));
+        assert!(all.iter().any(|e| e.user_id == user_b));
+        assert!(all.iter().any(|e| e.pk_script == a.as_bytes()));
         // 重复推同一条：accepted=0，集合不变（幂等，重试安全）。
-        let (accepted, all) = engine
-            .register_deposit_scripts(&[(user_b.to_string(), pk_b.as_bytes().to_vec())])
-            .unwrap();
+        let (accepted, all) = engine.register_deposit_scripts(&[push_b()]).unwrap();
         assert_eq!(accepted, 0);
         assert_eq!(all.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
+    }
+
+    #[test]
+    fn seal_script_must_be_a_34_byte_p2wsh_program() {
+        let mut p2wsh = vec![0x00u8, 0x20];
+        p2wsh.extend([7u8; 32]);
+        assert!(validate_p2wsh_seal_script(&ScriptBuf::from_bytes(p2wsh)).is_ok());
+        // 共享 TSS 脚本是 P2WPKH（22 字节），不能当 RGB seal beneficiary。
+        let p2wpkh = {
+            let mut b = vec![0x00u8, 0x14];
+            b.extend([7u8; 20]);
+            ScriptBuf::from_bytes(b)
+        };
+        assert!(validate_p2wsh_seal_script(&p2wpkh).is_err());
+        // 空 / 长度不对同样拒绝。
+        assert!(validate_p2wsh_seal_script(&ScriptBuf::new()).is_err());
+        let mut long = vec![0x00u8, 0x20];
+        long.extend([7u8; 33]);
+        assert!(validate_p2wsh_seal_script(&ScriptBuf::from_bytes(long)).is_err());
+    }
+
+    /// 两类脚本各自登记：BTC 充值脚本进扫集候选，RGB seal 脚本只用于 PSBT 的 witnessScript。
+    #[test]
+    fn register_deposit_scripts_accepts_btc_and_rgb_seal_kinds() {
+        use crate::wallet::{
+            rgb_seal_witness_script, DEPOSIT_SCRIPT_KIND_BTC, DEPOSIT_SCRIPT_KIND_RGB_SEAL,
+        };
+
+        let mut engine = test_engine();
+        let pubkey = CompressedPublicKey::from_str(VECTOR_TSS_PUB).unwrap();
+        let user = "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u";
+        let btc_ws = deposit_witness_script(user, &pubkey).unwrap();
+        let btc_pk = ScriptBuf::new_p2wsh(&btc_ws.wscript_hash());
+        let rgb_ws = rgb_seal_witness_script(user, &pubkey).unwrap();
+        let rgb_pk = ScriptBuf::new_p2wsh(&rgb_ws.wscript_hash());
+        assert_ne!(btc_pk, rgb_pk);
+
+        let (accepted, all) = engine
+            .register_deposit_scripts(&[
+                DepositScriptRequest {
+                    user_id: user.to_string(),
+                    kind: DEPOSIT_SCRIPT_KIND_BTC,
+                    pk_script: btc_pk.as_bytes().to_vec(),
+                    witness_script: btc_ws.as_bytes().to_vec(),
+                },
+                DepositScriptRequest {
+                    user_id: user.to_string(),
+                    kind: DEPOSIT_SCRIPT_KIND_RGB_SEAL,
+                    pk_script: rgb_pk.as_bytes().to_vec(),
+                    witness_script: rgb_ws.as_bytes().to_vec(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(accepted, 2);
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .any(|e| e.kind == DEPOSIT_SCRIPT_KIND_RGB_SEAL && e.pk_script == rgb_pk.as_bytes()));
+
+        // 扫集候选只含 BTC 充值脚本。
+        let sweep_scripts = engine.wallet.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC);
+        assert_eq!(sweep_scripts, vec![btc_pk]);
+        assert!(!sweep_scripts.contains(&rgb_pk));
+        // PSBT 输入解析对 RGB seal 给得出它的 witnessScript。
+        assert_eq!(engine.wallet.witness_script_for(&rgb_pk), Some(rgb_ws));
 
         let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
     }

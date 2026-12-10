@@ -43,6 +43,9 @@ type ReceiveRecord struct {
 	RequestPubKeyHex    string `json:"requestPubKey,omitempty"`
 	RequestSignatureHex string `json:"requestSignature,omitempty"`
 	RequestTimestamp    int64  `json:"requestTimestamp,omitempty"`
+	// RgbSealScript 该 receive 的 invoice beneficiary（每用户 RGB seal 的 34 字节 P2WSH program）。
+	// 创建时由 (Chain33Addr, TSS 群公钥) 派生；提交铸造前仍会以侧车校验结果为准再核对一次。
+	RgbSealScript []byte `json:"rgbSealScript,omitempty"`
 	// Consignment 用户上传/代理交付的 consignment（settle 后由 http 或 proxy 写入）。
 	Consignment []byte `json:"consignment"`
 	Txid        string `json:"txid"` // 付款 BTC 交易（结算后）

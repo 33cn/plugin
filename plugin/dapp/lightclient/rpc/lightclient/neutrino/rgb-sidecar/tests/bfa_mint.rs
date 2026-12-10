@@ -267,7 +267,7 @@ fn a_bfa_genesis_describes_itself_and_has_zero_supply() -> Result<()> {
 fn a_bfa_receive_invoice_advertises_the_bfa_schema() -> Result<()> {
     let (rpc, chain) = start_mock_btcd();
     let (mut engine, _contract_id, _outpoint) = engine_with_bfa("bfa-invoice", &rpc, &chain)?;
-    let created = engine.create_receive(SYMBOL, 1, None)?;
+    let created = engine.create_receive(SYMBOL, 1, None, None)?;
     let parsed = rgb_sidecar::invoice::parse_invoice(&created.invoice)?;
     assert_eq!(
         parsed.schema_id,

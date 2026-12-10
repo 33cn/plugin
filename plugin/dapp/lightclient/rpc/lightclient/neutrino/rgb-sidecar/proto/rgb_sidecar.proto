@@ -52,11 +52,16 @@ message CreateReceiveRequest {
   // 空 = 不写 transports（invoice 只含 beneficiary，付款方需另知交付地址）。
   // （字段 3 是历史遗留的复数形式，未被使用；本字段是唯一生效的入口。）
   string transport_endpoint = 5;
+  // 该 receive 的收款 seal 脚本（34 字节 P2WSH program，`OP_0 <sha256(witnessScript)>`）。
+  // RGB20 充值必须提供：invoice 的 beneficiary 就是它，缺省/非 P2WSH 一律拒绝（见
+  // `CreateReceive` 的说明）。gRPC 入口对空值直接拒绝；只有 crate 内的测试驱动路径可以省略
+  // 并退回共享 TSS 脚本。
+  bytes seal_script = 6;
 }
 message ReceiveData {
   string invoice = 1;
   string receive_id = 2;
-  bytes seal_script = 3;               // 该 receive 对应的 seal 脚本（单脚本钱包下= TSS 脚本）
+  bytes seal_script = 3;               // 该 receive 实际使用的收款 seal 脚本（P2WSH program）
   // 标准 RGB HTTP JSON-RPC 的 recipient_id：invoice 的 beneficiary 标识
   // （`<chain-net>:<beneficiary>`，与 invoice 里的 beneficiary 逐字一致）。
   // 由侧车从 invoice 解析，Go 侧不解析 RGB。
@@ -101,6 +106,9 @@ message ConsignmentValidation {
   repeated OpenedSeal opened_seals = 6;
   string recipient_seal = 7;           // 打开的收款 seal outpoint
   uint64 synced_height = 8;            // 侧车索引器已同步高度（签名节点据此做高度门槛）
+  // 打开的收款 seal 输出脚本（P2WSH program）。签名节点据此独立核对它等于
+  // DeriveRgbSealPkScript(depositAddress, BTC TSS pubkey)；为空 = 没识别出收款输出。
+  bytes recipient_seal_script = 9;
 }
 message OpenedSeal {
   string outpoint = 1;
@@ -154,6 +162,9 @@ message AssetInfo {
   // "未知"。两侧的常量名：Rust `rgb_sidecar::service::PRECISION_UNKNOWN`、Go `rgb20.PrecisionUnknown`；
   // 桥对未知精度 **fail-closed**（拒绝启动，不按猜测换算金额），见 CONFIG.md §4.4.3。
   uint32 precision = 4;
+  // 合约的 schema id（`rgb:sch:...`）。桥把它与 contractId / seal 版本一起回填到链上
+  // crossChainAssetMeta；RGB20 充值在链上要求它非空。旧侧车不返回它（空串）。
+  string schema_id = 5;
 }
 message ListAssetsResponse {
   repeated AssetInfo assets = 1;
@@ -253,15 +264,21 @@ message FinalizeWithdrawalResponse {
 message DepositScriptEntry {
   string user_id = 1;   // chain33 地址串 = 派生里的 userID（脚本里的 OP_DROP 标签）
   bytes pk_script = 2;  // 34 字节 = 0x00 0x20 || sha256(witnessScript)，桥侧派生结果
+  // 脚本类别：0 = BTC 充值脚本（扫集对象），1 = 每用户 RGB seal 脚本（承载 RGB 状态，
+  // **不得**参与扫集）。缺省 0 兼容未带 kind 的旧调用。
+  uint32 kind = 3;
+  // witnessScript 原文（BIP143 的 scriptCode）。侧车按 kind + userID 自行重新派生并逐字节
+  // 比对；空 = 只比对 pkScript（旧调用）。两者都不采信下发内容。
+  bytes witness_script = 4;
 }
 message RegisterDepositScriptsRequest {
   // 幂等：已在集合里的条目重复下发不报错。
   repeated DepositScriptEntry scripts = 1;
 }
 message RegisterDepositScriptsResponse {
-  // 侧车**不采信**下发内容：逐条按自己的 tssPub 重新派生 witnessScript 并要求 program 与
-  // pk_script 逐字节一致。任一条对不上就整批拒绝（桥与侧车的群公钥不一致必须响亮地失败 ——
-  // 收下一份花不掉的脚本，故障会拖到"提现时才炸"）。
+  // 侧车**不采信**下发内容：逐条按 kind + 自己的 tssPub 重新派生 witnessScript，并要求下发
+  // 的 pk_script（以及非空的 witness_script）逐字节一致。任一条对不上就整批拒绝（桥与侧车的
+  // 群公钥不一致必须响亮地失败 —— 收下一份花不掉的脚本，故障会拖到"提现时才炸"）。
   uint32 accepted = 1;                     // 本次新增条目数（已存在的计入 total，不计入 accepted）
   uint32 total = 2;                        // 登记后集合规模
   repeated DepositScriptEntry scripts = 3; // 侧车登记的**全部**条目（并集，供节点补齐）

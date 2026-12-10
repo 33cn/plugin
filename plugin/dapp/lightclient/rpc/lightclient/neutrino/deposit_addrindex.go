@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -358,18 +357,28 @@ func (n *neutrinoClient) registerDepositScript(userID string) error {
 	if len(pub) == 0 {
 		return fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
 	}
-	pkScript, err := rtypes.DeriveDepositPkScript(userID, pub)
+	btcEntry, rgbEntry, err := deriveUserDepositScripts(userID, pub)
 	if err != nil {
-		return fmt.Errorf("derive deposit pk script: %w", err)
+		return err
 	}
-	if n.deposits.watched(userID) {
+	var adds []depositScriptEntry
+	if !n.deposits.watchedKind(userID, depositScriptKindBtc) {
+		adds = append(adds, btcEntry)
+	}
+	if !n.deposits.watchedKind(userID, depositScriptKindRgbSeal) {
+		adds = append(adds, rgbEntry)
+	}
+	if len(adds) == 0 {
 		return nil
 	}
-	if err := n.saveDepositScripts([]depositScriptEntry{{userID: userID, pkScript: pkScript}}); err != nil {
-		return fmt.Errorf("persist deposit script: %w", err)
+	if err := n.saveDepositScripts(adds); err != nil {
+		return fmt.Errorf("persist deposit scripts: %w", err)
 	}
-	n.deposits.add(userID, pkScript)
-	log.Info("registerDepositScript registered", "userID", userID, "registeredScripts", n.deposits.size())
+	for _, entry := range adds {
+		n.deposits.addEntry(entry)
+	}
+	log.Info("registerDepositScript registered", "userID", userID,
+		"registeredScripts", n.deposits.totalSize())
 	return nil
 }
 
@@ -428,7 +437,9 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 		requiredConfs: int32(n.cfg.BlockConfirmations),
 		batchSize:     depositAddrIndexBatchSize,
 		scripts: func() []depositScriptEntry {
-			return n.deposits.entries()
+			// Address-index discovery is for **BTC deposits** only. RGB seal scripts carry RGB
+			// state; treating their BTC output as a deposit would double-mint it.
+			return n.deposits.btcEntries()
 		},
 		processed: func(txid chainhash.Hash) bool {
 			return bytes.Equal(n.getDepositState(txid[:]), depositStatusProcessed)

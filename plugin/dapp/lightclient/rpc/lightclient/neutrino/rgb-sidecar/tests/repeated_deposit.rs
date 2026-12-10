@@ -63,7 +63,7 @@ impl Harness {
     /// published on the mock node so the next deposit can use its outputs (a real node would have
     /// it on chain; the engine also caches it as a local anchor).
     fn deposit(&mut self, input: OutPoint, amount: i64) -> Result<(OutPoint, Txid)> {
-        let created = self.engine.create_receive(SYMBOL, amount, None)?;
+        let created = self.engine.create_receive(SYMBOL, amount, None, None)?;
         let (invoice, receive_id) = (created.invoice, created.receive_id);
         let pay = self.engine.build_transfer(
             SYMBOL,
@@ -102,7 +102,7 @@ fn second_deposit_of_a_different_amount_settles_its_own_amount() -> Result<()> {
     let (first_seal, _first_txid) = h.deposit(h.genesis, first_amount)?;
     // The second consignment carries the first deposit's transition; the fixture is only useful if
     // that history is really there.
-    let created = h.engine.create_receive(SYMBOL, second_amount, None)?;
+    let created = h.engine.create_receive(SYMBOL, second_amount, None, None)?;
     let (second_invoice, second_receive) = (created.invoice, created.receive_id);
     let pay = h.engine.build_transfer(
         SYMBOL,
@@ -161,7 +161,7 @@ fn second_deposit_of_the_same_amount_does_not_reuse_the_first_outpoint() -> Resu
     let amount = 44_000;
 
     let (first_seal, first_txid) = h.deposit(h.genesis, amount)?;
-    let created = h.engine.create_receive(SYMBOL, amount, None)?;
+    let created = h.engine.create_receive(SYMBOL, amount, None, None)?;
     let (second_invoice, second_receive) = (created.invoice, created.receive_id);
     let pay = h.engine.build_transfer(
         SYMBOL,
@@ -206,8 +206,8 @@ fn consignment_for_another_receive_is_a_typed_skip_not_a_rejection() -> Result<(
     let mut h = harness("wrong-receive")?;
     let (first_seal, _first_txid) = h.deposit(h.genesis, 1_000_000)?;
 
-    let stale = h.engine.create_receive(SYMBOL, 44_000, None)?;
-    let matching = h.engine.create_receive(SYMBOL, 55_000, None)?;
+    let stale = h.engine.create_receive(SYMBOL, 44_000, None, None)?;
+    let matching = h.engine.create_receive(SYMBOL, 55_000, None, None)?;
     let pay = h.engine.build_transfer(
         SYMBOL,
         &[first_seal],

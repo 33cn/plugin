@@ -247,13 +247,26 @@ type Chain33Bridge interface {
 	// BroadcastRawTx 广播一笔已定稿的原始交易（扫集用；提现走 BroadcastTx 是因为它还要登记
 	// txid↔chain33 提现哈希的映射与 pending 确认跟踪，扫集两者都不需要）。
 	BroadcastRawTx(rawTx []byte, txid string) error
-	// IsUserDepositScript 判断某个输出脚本是否为**已登记**的用户 P2WSH 充值脚本
-	// （桥发放过地址、且已纳入 watch 集），返回其 userID（= chain33 充值地址串）。
+	// IsUserDepositScript 判断某个输出脚本是否为**已登记**的用户 P2WSH 脚本（BTC 充值脚本
+	// 或每用户 RGB seal 脚本），返回其 userID（= chain33 充值地址串）。
 	//
 	// 这类脚本同样受桥（TSS 群钥）控制 —— 脚本里的 `<tssPub>` 就是群公钥，花费需要 CGGMP 组签名
 	// —— 因此签名节点交叉核对输入归属时必须接受它们；反过来，**未登记**的 P2WSH 一律不接受
 	// （登记与否是签名节点自己的判断，不采信协调者下发的 PSBT 自称）。
 	IsUserDepositScript(pkScript []byte) (string, bool)
+	// IsBtcDepositScript 判断某个输出脚本是否为已登记的 **BTC 充值**脚本（不含 RGB seal 脚本）。
+	// 扫集的输入只允许这类脚本：RGB seal 上的 UTXO 承载 RGB 状态，扫走它会直接丢状态。
+	IsBtcDepositScript(pkScript []byte) (string, bool)
+	// RgbSealPkScript 按 (userID, BTC TSS 群公钥) 派生该用户的 RGB seal pkScript
+	// （34 字节 v0 P2WSH program）。CreateReceive 用它作为 invoice beneficiary，
+	// ValidateDepositConsignment 用它独立核对 consignment 的收款 seal。
+	//
+	// 实现方取自本节点的 TSS 群公钥；该公钥在启动自检时已与链上 BTC CrossChainInfo.pubkey
+	// 对齐（见 client.checkTssShareAgainstChain），因此与链上执行器的派生同源。
+	RgbSealPkScript(userID string) ([]byte, error)
+	// RgbSealScriptUser 按脚本反解出登记的 RGB seal 归属；未登记或类别不是 RGB seal 时 ok=false。
+	// 充值路径用它把侧车报的 recipient_seal_script 反查回 userID，再与 DepositAddress 绑定。
+	RgbSealScriptUser(pkScript []byte) (string, bool)
 }
 
 // RGB20Adapter 是 neutrino 主包使用的适配器接口。
@@ -271,6 +284,9 @@ type RGB20Adapter interface {
 	// 合约没声明精度 / 侧车不认识它时以 ErrContractPrecisionUnusable 拒绝。
 	// 调用方（neutrino 主包）拿它与链上 crossChainInfo.precision 比对，并把值回填上链。
 	ContractPrecisions(ctx context.Context) (map[string]uint32, error)
+	// ContractAssets 返回每个已注册合约的身份（contractId / schemaId）与声明精度；
+	// 链上 crossChainAssetMeta 回填需要这三项一起提交。
+	ContractAssets(ctx context.Context) (map[string]ContractAsset, error)
 	// IsKnownRgbTxid 判断 txid 是否为已知 RGB 交易（充值收款 / 提现交易），
 	// btcwallet.analyzeTransaction 分类排除用。
 	IsKnownRgbTxid(txid string) bool

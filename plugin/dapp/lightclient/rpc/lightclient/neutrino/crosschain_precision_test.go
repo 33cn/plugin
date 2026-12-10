@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/require"
 )
@@ -69,7 +71,34 @@ func (c *fakePrecisionChain) submit(_ string, _ string, payload types.Message) (
 	default:
 		return "", errors.New("cross chain asset precision already set")
 	}
+	if len(meta.GetContractId()) > 0 {
+		if len(info.ContractId) > 0 && !bytes.Equal(info.ContractId, meta.GetContractId()) {
+			return "", errors.New("cross chain asset identity conflict")
+		}
+		info.ContractId = append([]byte(nil), meta.GetContractId()...)
+	}
+	if len(meta.GetSchemaId()) > 0 {
+		if len(info.SchemaId) > 0 && !bytes.Equal(info.SchemaId, meta.GetSchemaId()) {
+			return "", errors.New("cross chain asset identity conflict")
+		}
+		info.SchemaId = append([]byte(nil), meta.GetSchemaId()...)
+	}
+	if meta.GetRgbSealScriptVersion() != 0 {
+		if info.RgbSealScriptVersion != 0 && info.RgbSealScriptVersion != meta.GetRgbSealScriptVersion() {
+			return "", errors.New("cross chain asset identity conflict")
+		}
+		info.RgbSealScriptVersion = meta.GetRgbSealScriptVersion()
+	}
 	return "fake-meta-tx", nil
+}
+
+const (
+	testMetaContractID = "rgb:test-contract"
+	testMetaSchemaID   = "rgb:sch:test"
+)
+
+func testContractAsset(precision uint32) rgb20.ContractAsset {
+	return rgb20.ContractAsset{Precision: precision, AssetID: testMetaContractID, SchemaID: testMetaSchemaID}
 }
 
 func (c *fakePrecisionChain) set(info *rtypes.CrossChainInfo) {
@@ -93,11 +122,14 @@ func (c *fakePrecisionChain) submitCount(symbol string) int {
 // rgb20Record 一条"已由 CommitDKG 建好、精度尚未回填"的 RGB20 资产记录。
 func rgb20Record(symbol string, precision uint32) *rtypes.CrossChainInfo {
 	return &rtypes.CrossChainInfo{
-		AssetSymbol: symbol,
-		TssAddress:  "tb1qtestdkgaddress",
-		Pubkey:      []byte{0x02, 0x01},
-		AssetKind:   uint32(rtypes.CrossChainAssetRgb20),
-		Precision:   precision,
+		AssetSymbol:          symbol,
+		TssAddress:           "tb1qtestdkgaddress",
+		Pubkey:               []byte{0x02, 0x01},
+		AssetKind:            uint32(rtypes.CrossChainAssetRgb20),
+		Precision:            precision,
+		ContractId:           []byte(testMetaContractID),
+		SchemaId:             []byte(testMetaSchemaID),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1,
 	}
 }
 
@@ -111,7 +143,7 @@ func TestEnsureCrossChainAssetPrecisions_backfillsTheSentinel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*crossChainPrecisionVerifyInterval)
 	defer cancel()
 	n := &neutrinoClient{}
-	n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]uint32{symbol: 6},
+	n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]rgb20.ContractAsset{symbol: testContractAsset(6)},
 		chain.query, chain.submit)
 
 	require.Equal(t, uint32(6), chain.precision(symbol), "链上精度必须被回填成合约声明的值")
@@ -127,7 +159,7 @@ func TestEnsureCrossChainAssetPrecisions_idempotentWhenAlreadyAligned(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 4*crossChainPrecisionVerifyInterval)
 	defer cancel()
 	n := &neutrinoClient{}
-	n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]uint32{symbol: 6},
+	n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]rgb20.ContractAsset{symbol: testContractAsset(6)},
 		chain.query, chain.submit)
 
 	require.Equal(t, 0, chain.submitCount(symbol), "已经一致就不该再提交")
@@ -146,7 +178,7 @@ func TestEnsureCrossChainAssetPrecisions_mismatchRefusesToStart(t *testing.T) {
 			"(amounts would be off by 10^2)",
 	}}).Error(), func() {
 		n.ensureCrossChainAssetPrecisionsWith(context.Background(), []string{symbol},
-			map[string]uint32{symbol: 6}, chain.query, chain.submit)
+			map[string]rgb20.ContractAsset{symbol: testContractAsset(6)}, chain.query, chain.submit)
 	})
 }
 
@@ -163,7 +195,7 @@ func TestEnsureCrossChainAssetPrecisions_kindMismatchRefusesToStart(t *testing.T
 	n := &neutrinoClient{}
 	require.Panics(t, func() {
 		n.ensureCrossChainAssetPrecisionsWith(context.Background(), []string{symbol},
-			map[string]uint32{symbol: 6}, chain.query, chain.submit)
+			map[string]rgb20.ContractAsset{symbol: testContractAsset(6)}, chain.query, chain.submit)
 	})
 }
 
@@ -179,7 +211,7 @@ func TestEnsureCrossChainAssetPrecisions_waitsForTheRecord(t *testing.T) {
 	n := &neutrinoClient{}
 	go func() {
 		defer close(done)
-		n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]uint32{symbol: 6},
+		n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]rgb20.ContractAsset{symbol: testContractAsset(6)},
 			chain.query, chain.submit)
 	}()
 	select {
@@ -202,7 +234,7 @@ func TestEnsureCrossChainAssetPrecisions_submitFailureStaysRetryable(t *testing.
 	defer cancel()
 	n := &neutrinoClient{}
 	require.NotPanics(t, func() {
-		n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]uint32{symbol: 6},
+		n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]rgb20.ContractAsset{symbol: testContractAsset(6)},
 			chain.query, chain.submit)
 	})
 	require.Equal(t, uint32(rtypes.PrecisionUnknown), chain.precision(symbol))

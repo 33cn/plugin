@@ -56,7 +56,32 @@ var ErrContractPrecisionUnusable = errors.New("rgb20 contract precision unusable
 // 所有不通过的项会**一次性全部返回**（不是碰到第一个就返回）：运维一次就能看到所有要改的配置，
 // 而不是改一个重启一次。这是"合约精度是否可用"的**本地**判定；把它与"链上记录的精度是否相等"
 // （neutrino 包里的 ensureCrossChainAssetPrecisions）叠加起来，才是完整的启动自检。
+// ContractAsset 一个已注册合约的链上身份与精度（chain33 侧符号为键）。
+//
+// ContractID / SchemaID 与 precision 一起由 crossChainAssetMeta 一次性回填到链上：RGB20 充值
+// 在链上要求 contractId、schemaId 与 seal 版本都非空/已设置，否则 fail closed。
+type ContractAsset struct {
+	Precision uint32
+	AssetID   string // rgb:... 合约 id（来自配置，并与侧车 ListAssets 的 asset_id 匹配）
+	SchemaID  string // rgb:sch:... schema id（侧车从合约 genesis 读出）
+}
+
+// ContractPrecisions 返回每个已注册合约声明精度（兼容既有调用）。
 func (a *Adapter) ContractPrecisions(ctx context.Context) (map[string]uint32, error) {
+	assets, err := a.ContractAssets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]uint32, len(assets))
+	for symbol, asset := range assets {
+		out[symbol] = asset.Precision
+	}
+	return out, nil
+}
+
+// ContractAssets 读取每个已注册合约的身份（contractId / schemaId）与声明精度（侧车 ListAssets），
+// 并逐个校验精度可用。返回 chain33 侧符号 → 合约身份。
+func (a *Adapter) ContractAssets(ctx context.Context) (map[string]ContractAsset, error) {
 	if len(a.cfg.Contracts) == 0 {
 		return nil, nil
 	}
@@ -76,7 +101,7 @@ func (a *Adapter) ContractPrecisions(ctx context.Context) (map[string]uint32, er
 		}
 	}
 
-	precisions := make(map[string]uint32, len(a.cfg.Contracts))
+	assets := make(map[string]ContractAsset, len(a.cfg.Contracts))
 	var problems []string
 	for i := range a.cfg.Contracts {
 		c := a.cfg.Contracts[i]
@@ -109,7 +134,13 @@ func (a *Adapter) ContractPrecisions(ctx context.Context) (map[string]uint32, er
 				"symbol=%s assetId=%s: the contract reports precision=%d, above this chain's maximum of %d",
 				c.Symbol, wantID, got, rtypes.MaxPrecision))
 		default:
-			precisions[c.Symbol] = got
+			schemaID := strings.TrimSpace(ai.GetSchemaId())
+			if schemaID == "" {
+				log.Warn("ContractAssets: the sidecar reports no schemaId for this contract; the on-chain "+
+					"crossChainAssetMeta backfill will leave it unset and RGB20 deposits for this symbol "+
+					"will fail closed until the sidecar is upgraded", "symbol", c.Symbol, "assetId", wantID)
+			}
+			assets[c.Symbol] = ContractAsset{Precision: got, AssetID: wantID, SchemaID: schemaID}
 		}
 	}
 	if len(problems) > 0 {
@@ -118,5 +149,5 @@ func (a *Adapter) ContractPrecisions(ctx context.Context) (map[string]uint32, er
 		return nil, fmt.Errorf("%w: %d contract(s) cannot be served: %s",
 			ErrContractPrecisionUnusable, len(problems), strings.Join(problems, "; "))
 	}
-	return precisions, nil
+	return assets, nil
 }

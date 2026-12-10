@@ -40,6 +40,10 @@ pub struct AssetRec {
     pub asset_id: String,
     pub symbol: String,
     pub schema: String,
+    /// The contract's schema id (`rgb:sch:...`), recorded from its genesis so the bridge can
+    /// backfill it on chain (the RGB20 deposit path requires it).
+    #[serde(default)]
+    pub schema_id: String,
     /// The precision the **contract** declares, or `None` when it declares none.
     ///
     /// `None` is not `0`: `0` is a real precision (indivisible), `None` is "the contract's schema
@@ -73,6 +77,11 @@ pub struct ReceiveRec {
     pub vout: u32,
     /// Hex of the `SecretSeal` used for a blinded receive (None for witness receives).
     pub secret_seal_hex: Option<String>,
+    /// Hex of the P2WSH program this receive's invoice pays (the per-user RGB seal script).
+    /// Missing on receives created before per-user seal scripts; such deliveries are matched by
+    /// the registered-script fallback.
+    #[serde(default)]
+    pub seal_script_hex: Option<String>,
 }
 
 /// A withdrawal whose RGB transition has already been merged into the Stock.

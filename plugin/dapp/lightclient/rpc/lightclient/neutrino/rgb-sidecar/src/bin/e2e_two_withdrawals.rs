@@ -275,7 +275,7 @@ fn main() -> Result<()> {
         &CompressedPublicKey::from_slice(&hex_decode(&pubkey_hex(&USER_SECRET)?)?)?,
         network,
     );
-    let created = engine.create_receive("USDT", DEPOSIT_AMOUNT, None)?;
+    let created = engine.create_receive("USDT", DEPOSIT_AMOUNT, None, None)?;
     let (invoice, receive_id) = (created.invoice, created.receive_id);
     let genesis = engine
         .ledger

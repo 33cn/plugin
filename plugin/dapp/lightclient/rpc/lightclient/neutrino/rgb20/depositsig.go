@@ -21,7 +21,7 @@ import (
  *
  * 注意这只是**性能缓存**，不是重试的唯一依据：产物丢了（落盘失败后重启、数据目录被清、从旧快照
  * 恢复）就再签一轮 —— 充值重签是逐字节幂等的（签的是 C = sha256(Encode(DepositAsset{thresholdSig:nil}))，
- * 只有金额/地址/符号 + SPV 证明，没有 nonce、时间戳或 UTXO 选择），链上还按 txid 去重兜底。
+ * 只有金额/地址/符号/sealScript + SPV 证明，没有 nonce、时间戳或 UTXO 选择），链上还按 txid 去重兜底。
  *
  * 粒度选"完整 DepositAsset"而不是只存 thresholdSig 字节：链上验签的消息是
  * C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))（与 tss.computeRgb20DepositMsg、

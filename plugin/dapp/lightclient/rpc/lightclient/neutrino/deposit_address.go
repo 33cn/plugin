@@ -52,8 +52,15 @@ const (
 	//     一次提交（O6）；
 	//   - 没有钱包的节点：neutrino.db —— 它们不 watch，只需持有登记供签名核对。旧版本写在
 	//     neutrino.db 的条目在启动时迁移到主库。
-	// key = userID（chain33 地址串原始字节），value = pkScript（34 字节）。
+	// key = "<kind>:<userID>"（chain33 地址串原始字节），value = pkScript（34 字节）。
+	// 旧记录没有 kind 前缀，按 BTC 充值脚本读取。
 	depositScriptBucket = "rgbx-deposit-scripts"
+
+	// depositScriptKindBtc 用户 BTC 充值脚本（扫集/watch 对象）。
+	depositScriptKindBtc uint32 = 0
+	// depositScriptKindRgbSeal 每用户 RGB seal 脚本（承载 RGB 状态，**不参与扫集**）。
+	// 与链上 rgbx/types.RgbSealScriptVersionV1 的语义对应。
+	depositScriptKindRgbSeal uint32 = 1
 	// waddrmgrNamespaceKey 与 btcwallet wallet 包内同名常量一致（那边是私有的），
 	// 导入脚本必须写进同一个命名空间。
 	waddrmgrNamespaceKey = "waddrmgr"
@@ -64,47 +71,106 @@ const (
 	depositScriptSyncInterval = 30 * time.Second
 )
 
-// depositScriptSet 用户充值脚本的 watch 集：program(pkScript) ↔ userID 双向索引。
-// 读多写少（每条钱包通知读、发放地址时写），自持锁。
+// depositScriptSet 用户脚本登记集：program(pkScript) ↔ (userID, kind) 双向索引。
+//
+// 每个用户有两条脚本（kind=BTC 充值 / kind=RGB seal），它们都是 TSS 群钥控制的 P2WSH，但用途
+// 不同：BTC 充值脚本是扫集对象，RGB seal 脚本承载 RGB 状态、花它必须走 RGB 转移。读多写少
+// （每条钱包通知读、发放地址时写），自持锁。
 type depositScriptSet struct {
 	mu        sync.RWMutex
-	byProgram map[string]string // pkScript hex → userID
-	byUser    map[string]string // userID → pkScript hex
+	byProgram map[string]depositScriptEntry // pkScript hex → entry
+	byUser    map[depositScriptKey]string   // (userID, kind) → pkScript hex
+}
+
+// depositScriptKey 一个用户在某一类别下的登记键。
+type depositScriptKey struct {
+	userID string
+	kind   uint32
 }
 
 func newDepositScriptSet() *depositScriptSet {
 	return &depositScriptSet{
-		byProgram: make(map[string]string),
-		byUser:    make(map[string]string),
+		byProgram: make(map[string]depositScriptEntry),
+		byUser:    make(map[depositScriptKey]string),
 	}
 }
 
-// lookupUser 按输出脚本反解充值归属：返回该 program 对应的 userID（= chain33 充值地址串）。
-// **这是充值归因的唯一判据**（不再依赖 OP_RETURN）：能反解出 userID，说明这笔输出付给了
-// 按 (userID, tssPub) 派生出的充值脚本，链上执行器会用同一份派生认定同一笔归属。
-func (s *depositScriptSet) lookupUser(pkScript []byte) (string, bool) {
+// lookupScript 按输出脚本与类别反解 userID。
+func (s *depositScriptSet) lookupScript(pkScript []byte, kind uint32) (string, bool) {
 	if s == nil {
 		return "", false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	userID, ok := s.byProgram[hex.EncodeToString(pkScript)]
-	return userID, ok
+	entry, ok := s.byProgram[hex.EncodeToString(pkScript)]
+	if !ok || entry.kind != kind {
+		return "", false
+	}
+	return entry.userID, true
 }
 
-// watched 该 userID 是否已经在 watch 集里。
-func (s *depositScriptSet) watched(userID string) bool {
+// lookupUser 按输出脚本反解 **BTC 充值**归属（= chain33 充值地址串）。
+// **这是 BTC 充值归因的唯一判据**：能反解出 userID，说明这笔输出付给了按
+// (userID, tssPub) 派生出的充值脚本。RGB seal 脚本不会在这里命中 —— 打到它上面的普通
+// BTC 不是充值。
+func (s *depositScriptSet) lookupUser(pkScript []byte) (string, bool) {
+	return s.lookupScript(pkScript, depositScriptKindBtc)
+}
+
+// lookupRgbSealUser 按输出脚本反解 **RGB seal** 归属。
+func (s *depositScriptSet) lookupRgbSealUser(pkScript []byte) (string, bool) {
+	return s.lookupScript(pkScript, depositScriptKindRgbSeal)
+}
+
+// lookupAnyUser 按输出脚本反解归属（任意类别），返回 userID 与类别。
+func (s *depositScriptSet) lookupAnyUser(pkScript []byte) (string, uint32, bool) {
+	if s == nil {
+		return "", 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.byProgram[hex.EncodeToString(pkScript)]
+	if !ok {
+		return "", 0, false
+	}
+	return entry.userID, entry.kind, true
+}
+
+// watchedKind 该 userID 的某一类别脚本是否已经登记。
+func (s *depositScriptSet) watchedKind(userID string, kind uint32) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.byUser[userID]
+	_, ok := s.byUser[depositScriptKey{userID: userID, kind: kind}]
 	return ok
 }
 
-// size watch 集当前条目数。
+// watched 该 userID 的 BTC 充值脚本是否已经在 watch 集里。
+func (s *depositScriptSet) watched(userID string) bool {
+	return s.watchedKind(userID, depositScriptKindBtc)
+}
+
+// size watch 集里 **BTC 充值脚本**的条目数（= 受 maxWatchedDepositScripts 约束的用户数）。
+// RGB seal 脚本不 import 钱包、也不触发 rescan，不占这个上限。
 func (s *depositScriptSet) size() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for key := range s.byUser {
+		if key.kind == depositScriptKindBtc {
+			n++
+		}
+	}
+	return n
+}
+
+// totalSize 登记的总条目数（两类脚本合计，仅用于日志/对账）。
+func (s *depositScriptSet) totalSize() int {
 	if s == nil {
 		return 0
 	}
@@ -113,46 +179,75 @@ func (s *depositScriptSet) size() int {
 	return len(s.byUser)
 }
 
-// add 记入 watch 集（幂等）。
-func (s *depositScriptSet) add(userID string, pkScript []byte) {
+// addEntry 记入一条登记（幂等）。
+func (s *depositScriptSet) addEntry(entry depositScriptEntry) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.byProgram == nil {
-		s.byProgram = make(map[string]string)
+		s.byProgram = make(map[string]depositScriptEntry)
 	}
 	if s.byUser == nil {
-		s.byUser = make(map[string]string)
+		s.byUser = make(map[depositScriptKey]string)
 	}
-	program := hex.EncodeToString(pkScript)
-	s.byProgram[program] = userID
-	s.byUser[userID] = program
+	program := hex.EncodeToString(entry.pkScript)
+	s.byProgram[program] = entry
+	s.byUser[depositScriptKey{userID: entry.userID, kind: entry.kind}] = program
 }
 
-// entries 返回 watch 集的全部条目（userID ↔ pkScript），供下发/对账用。
+// add 记入一条 BTC 充值脚本（兼容既有调用）。
+func (s *depositScriptSet) add(userID string, pkScript []byte) {
+	s.addEntry(depositScriptEntry{userID: userID, kind: depositScriptKindBtc, pkScript: pkScript})
+}
+
+// entries 返回登记集的全部条目（两类脚本），供下发/对账用。
 func (s *depositScriptSet) entries() []depositScriptEntry {
 	if s == nil {
 		return nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]depositScriptEntry, 0, len(s.byUser))
-	for userID, program := range s.byUser {
-		pkScript, err := hex.DecodeString(program)
-		if err != nil {
-			continue
-		}
-		out = append(out, depositScriptEntry{userID: userID, pkScript: pkScript})
+	out := make([]depositScriptEntry, 0, len(s.byProgram))
+	for _, entry := range s.byProgram {
+		out = append(out, entry)
 	}
 	return out
 }
 
-// depositScriptEntry watch 集的一条（userID + 该用户的 34 字节 P2WSH program）。
+// btcEntries 返回 BTC 充值脚本条目（地址索引发现用；RGB seal 绝不能当充值扫进来）。
+func (s *depositScriptSet) btcEntries() []depositScriptEntry {
+	all := s.entries()
+	out := make([]depositScriptEntry, 0, len(all))
+	for _, entry := range all {
+		if entry.kind == depositScriptKindBtc {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// depositScriptEntry 登记集的一条（userID + 类别 + 该用户的 34 字节 P2WSH program）。
 type depositScriptEntry struct {
-	userID   string
-	pkScript []byte
+	userID        string
+	kind          uint32
+	pkScript      []byte
+	witnessScript []byte
+}
+
+// depositScriptStorageKey 持久化键："<kind>:<userID>"。旧记录没有前缀，按 BTC 读取。
+func depositScriptStorageKey(userID string, kind uint32) []byte {
+	return []byte(fmt.Sprintf("%d:%s", kind, userID))
+}
+
+// parseDepositScriptStorageKey 解析持久化键；没有 kind 前缀的旧记录 = BTC 充值脚本。
+func parseDepositScriptStorageKey(key []byte) (userID string, kind uint32, ok bool) {
+	s := string(key)
+	if len(s) >= 2 && s[1] == ':' && (s[0] == '0' || s[0] == '1') {
+		return s[2:], uint32(s[0] - '0'), s[2:] != ""
+	}
+	return s, depositScriptKindBtc, s != ""
 }
 
 // depositTssPubKey 本地 DKG 群公钥（33 字节压缩）。取不到（DKG 还没完成）返回 nil。
@@ -187,37 +282,108 @@ func (b *btcWallet) ensureUserDepositScript(userID string) (string, error) {
 	if len(pub) == 0 {
 		return "", fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
 	}
-	// 先算地址：派生失败（userID 超长 / pubkey 非法）就没有必要动 watch 集。
+	// 先算地址与两条脚本：派生失败（userID 超长 / pubkey 非法）就没有必要动 watch 集。
 	addr, err := rtypes.DeriveDepositAddress(userID, pub, &b.chainParams)
 	if err != nil {
 		return "", fmt.Errorf("derive deposit address: %w", err)
 	}
-	witnessScript, err := rtypes.DeriveDepositWitnessScript(userID, pub)
+	btcEntry, rgbEntry, err := deriveUserDepositScripts(userID, pub)
 	if err != nil {
-		return "", fmt.Errorf("derive deposit witness script: %w", err)
-	}
-	pkScript, err := rtypes.DeriveDepositPkScript(userID, pub)
-	if err != nil {
-		return "", fmt.Errorf("derive deposit pk script: %w", err)
-	}
-	if b.client.deposits.watched(userID) {
-		return addr, nil
-	}
-	if size, limit := b.client.deposits.size(), b.client.maxWatchedDepositScripts(); size >= limit {
-		return "", fmt.Errorf("deposit watch set is full (%d >= maxWatchedDepositScripts %d), "+
-			"refusing to hand out a new deposit address: a script the wallet does not watch would make the "+
-			"user's BTC invisible to the bridge", size, limit)
-	}
-	if _, err := b.importAndSaveDepositScript(userID, witnessScript, pkScript); err != nil {
 		return "", err
 	}
-	b.client.deposits.add(userID, pkScript)
+	needBtc := !b.client.deposits.watchedKind(userID, depositScriptKindBtc)
+	needRgb := !b.client.deposits.watchedKind(userID, depositScriptKindRgbSeal)
+	if !needBtc && !needRgb {
+		return addr, nil
+	}
+	// 只有新增 BTC 充值脚本才占 watch 集上限：它会被导入钱包并触发一次 rescan。RGB seal 脚本
+	// 只登记给侧车（PSBT 填充用），不 import 钱包。
+	if needBtc {
+		if size, limit := b.client.deposits.size(), b.client.maxWatchedDepositScripts(); size >= limit {
+			return "", fmt.Errorf("deposit watch set is full (%d >= maxWatchedDepositScripts %d), "+
+				"refusing to hand out a new deposit address: a script the wallet does not watch would make the "+
+				"user's BTC invisible to the bridge", size, limit)
+		}
+		entries := []depositScriptEntry{btcEntry}
+		if needRgb {
+			entries = append(entries, rgbEntry)
+		}
+		if _, err := b.importAndSaveDepositScripts(userID, entries); err != nil {
+			return "", err
+		}
+	} else if needRgb {
+		// 老记录只有 BTC 脚本：补登记 RGB seal 脚本（不 import 钱包）。
+		if err := b.client.saveDepositScripts([]depositScriptEntry{rgbEntry}); err != nil {
+			return "", fmt.Errorf("persist rgb seal script: %w", err)
+		}
+	}
+	if needBtc {
+		b.client.deposits.addEntry(btcEntry)
+	}
+	if needRgb {
+		b.client.deposits.addEntry(rgbEntry)
+	}
 	log.Info("ensureUserDepositScript watch set grown", "userID", userID, "address", addr,
-		"watchSetSize", b.client.deposits.size(), "limit", b.client.maxWatchedDepositScripts())
+		"btcAdded", needBtc, "rgbSealAdded", needRgb,
+		"watchSetSize", b.client.deposits.size(), "totalScripts", b.client.deposits.totalSize(),
+		"limit", b.client.maxWatchedDepositScripts())
 	// 立刻下发（不等下一轮轮询）：地址已经发给用户了，签名节点/侧车越早拿到登记，
 	// 那笔充值上账后能立刻被花掉。
 	b.client.syncDepositScriptsWithSidecar()
 	return addr, nil
+}
+
+// deriveUserDepositScripts 从 (userID, tssPub) 派生用户的 BTC 充值脚本与 RGB seal 脚本。
+// 两者都是 TSS 控制的 v0 P2WSH，但脚本标签不同（RGB 带 "rgb-seal:" 域前缀），地址必然不同。
+func deriveUserDepositScripts(userID string, pub []byte) (depositScriptEntry, depositScriptEntry, error) {
+	btcWitness, err := rtypes.DeriveDepositWitnessScript(userID, pub)
+	if err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive deposit witness script: %w", err)
+	}
+	btcPk, err := rtypes.DeriveDepositPkScript(userID, pub)
+	if err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive deposit pk script: %w", err)
+	}
+	rgbWitness, err := rtypes.DeriveRgbSealWitnessScript(userID, pub)
+	if err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive rgb seal witness script: %w", err)
+	}
+	rgbPk, err := rtypes.DeriveRgbSealPkScript(userID, pub)
+	if err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive rgb seal pk script: %w", err)
+	}
+	return depositScriptEntry{userID: userID, kind: depositScriptKindBtc, pkScript: btcPk, witnessScript: btcWitness},
+		depositScriptEntry{userID: userID, kind: depositScriptKindRgbSeal, pkScript: rgbPk, witnessScript: rgbWitness},
+		nil
+}
+
+// deriveDepositEntry 按类别派生一条登记（witnessScript + pkScript）。
+func deriveDepositEntry(userID string, kind uint32, pub []byte) (depositScriptEntry, error) {
+	var witnessScript, pkScript []byte
+	var err error
+	switch kind {
+	case depositScriptKindBtc:
+		witnessScript, err = rtypes.DeriveDepositWitnessScript(userID, pub)
+		if err != nil {
+			return depositScriptEntry{}, fmt.Errorf("derive deposit witness script: %w", err)
+		}
+		pkScript, err = rtypes.DeriveDepositPkScript(userID, pub)
+		if err != nil {
+			return depositScriptEntry{}, fmt.Errorf("derive deposit pk script: %w", err)
+		}
+	case depositScriptKindRgbSeal:
+		witnessScript, err = rtypes.DeriveRgbSealWitnessScript(userID, pub)
+		if err != nil {
+			return depositScriptEntry{}, fmt.Errorf("derive rgb seal witness script: %w", err)
+		}
+		pkScript, err = rtypes.DeriveRgbSealPkScript(userID, pub)
+		if err != nil {
+			return depositScriptEntry{}, fmt.Errorf("derive rgb seal pk script: %w", err)
+		}
+	default:
+		return depositScriptEntry{}, fmt.Errorf("unknown deposit script kind %d", kind)
+	}
+	return depositScriptEntry{userID: userID, kind: kind, pkScript: pkScript, witnessScript: witnessScript}, nil
 }
 
 // validateDepositUserID 校验充值 userID：必须是 chain33 地址串（它同时是 P2WSH 派生里的 userID）。
@@ -244,6 +410,17 @@ func validateDepositUserID(userID string) error {
 // 订阅（NotifyReceived）在事务提交之后：它不在磁盘上，失败时返回错误、地址不发放，重启后由
 // loadDepositScripts 重新导入并订阅。
 func (b *btcWallet) importAndSaveDepositScript(userID string, witnessScript, pkScript []byte) (btcutil.Address, error) {
+	return b.importAndSaveDepositScripts(userID, []depositScriptEntry{{
+		userID: userID, kind: depositScriptKindBtc, pkScript: pkScript, witnessScript: witnessScript,
+	}})
+}
+
+// importAndSaveDepositScripts 导入该用户的 BTC 充值脚本（kind=BTC，其余类别只登记），并在同一
+// bolt 事务里写入全部登记。地址由 BTC 脚本的 witnessScript 重新算出来返回。
+func (b *btcWallet) importAndSaveDepositScripts(userID string, entries []depositScriptEntry) (btcutil.Address, error) {
+	if err := validateDepositUserID(userID); err != nil {
+		return nil, err
+	}
 	manager, err := b.ensureScopedKeyManager(waddrmgr.KeyScopeBIP0084)
 	if err != nil {
 		return nil, fmt.Errorf("fetch bip84 scoped key manager: %w", err)
@@ -261,25 +438,33 @@ func (b *btcWallet) importAndSaveDepositScript(userID string, witnessScript, pkS
 		if berr != nil {
 			return berr
 		}
-		if berr := bucket.Put([]byte(userID), pkScript); berr != nil {
-			return berr
-		}
-		// witnessVersion=0（v0 P2WSH）、isSecretScript=false：watch-only 钱包只能以非机密脚本
-		// 导入（脚本用公开密钥加密存储；watching-only 下 waddrmgr 不保留 witnessScript 原文，
-		// 需要时由 (userID, tssPub) 重新派生，见本文件开头）。
-		managed, ierr := manager.ImportWitnessScript(ns, witnessScript, &bs, 0, false)
-		switch {
-		case ierr == nil:
-			addr = managed.Address()
-		case waddrmgr.IsError(ierr, waddrmgr.ErrDuplicateAddress):
-			// 已导入过：重新算出地址（P2WSH 地址 = bech32(sha256(witnessScript))，与派生同源）。
-			derived, derr := btcutil.NewAddressWitnessScriptHash(sha256Sum(witnessScript), &b.chainParams)
-			if derr != nil {
-				return fmt.Errorf("rebuild deposit address after duplicate import: %w", derr)
+		for _, entry := range entries {
+			if berr := bucket.Put(depositScriptStorageKey(entry.userID, entry.kind), entry.pkScript); berr != nil {
+				return berr
 			}
-			addr = derived
-		default:
-			return ierr
+			if entry.kind != depositScriptKindBtc {
+				continue
+			}
+			// witnessVersion=0（v0 P2WSH）、isSecretScript=false：watch-only 钱包只能以非机密脚本
+			// 导入（脚本用公开密钥加密存储；watching-only 下 waddrmgr 不保留 witnessScript 原文，
+			// 需要时由 (userID, tssPub) 重新派生，见本文件开头）。
+			managed, ierr := manager.ImportWitnessScript(ns, entry.witnessScript, &bs, 0, false)
+			switch {
+			case ierr == nil:
+				addr = managed.Address()
+			case waddrmgr.IsError(ierr, waddrmgr.ErrDuplicateAddress):
+				// 已导入过：重新算出地址（P2WSH 地址 = bech32(sha256(witnessScript))，与派生同源）。
+				derived, derr := btcutil.NewAddressWitnessScriptHash(sha256Sum(entry.witnessScript), &b.chainParams)
+				if derr != nil {
+					return fmt.Errorf("rebuild deposit address after duplicate import: %w", derr)
+				}
+				addr = derived
+			default:
+				return ierr
+			}
+		}
+		if addr == nil {
+			return fmt.Errorf("no BTC deposit entry to import for %s", userID)
 		}
 		return nil
 	})
@@ -383,26 +568,20 @@ func (n *neutrinoClient) loadDepositScripts() {
 	var adds []depositScriptEntry
 	for _, e := range entries {
 		program := hex.EncodeToString(e.pkScript)
-		pkScript, derr := rtypes.DeriveDepositPkScript(e.userID, pub)
-		if derr != nil || hex.EncodeToString(pkScript) != program {
+		derived, derr := deriveDepositEntry(e.userID, e.kind, pub)
+		if derr != nil || hex.EncodeToString(derived.pkScript) != program {
 			skipped++
 			log.Warn("loadDepositScripts stale watch entry (derivation mismatch), skip",
-				"userID", e.userID, "storedProgram", program, "err", derr)
+				"userID", e.userID, "kind", e.kind, "storedProgram", program, "err", derr)
 			continue
 		}
-		// 只有真的在 watch 的节点才需要把脚本导入钱包：非官方节点不跑交易监听，导入了也看不见
-		// 东西（而且它的链客户端没启动，NotifyReceived 会失败）。它只需要"知道这个脚本是充值
-		// 脚本"来给签名做归属核对。
-		if n.depositImporter != nil {
-			witnessScript, werr := rtypes.DeriveDepositWitnessScript(e.userID, pub)
-			if werr != nil {
-				skipped++
-				log.Error("loadDepositScripts derive witness script failed, skip", "userID", e.userID, "err", werr)
-				continue
-			}
-			loaded = append(loaded, witnessScript)
+		// 只有真的在 watch 的节点才需要把 **BTC 充值脚本**导入钱包：非官方节点不跑交易监听，
+		// 导入了也看不见东西（而且它的链客户端没启动，NotifyReceived 会失败）。RGB seal 脚本
+		// 只用于 PSBT 的 witnessScript，不 import 钱包。
+		if n.depositImporter != nil && e.kind == depositScriptKindBtc {
+			loaded = append(loaded, derived.witnessScript)
 		}
-		adds = append(adds, depositScriptEntry{userID: e.userID, pkScript: pkScript})
+		adds = append(adds, derived)
 	}
 	// 一次导入 + 一次订阅（见 importDepositWitnessScripts 的注释：逐条调用 = 逐条 rescan）。
 	if len(loaded) > 0 {
@@ -413,10 +592,10 @@ func (n *neutrinoClient) loadDepositScripts() {
 		}
 	}
 	for _, a := range adds {
-		n.deposits.add(a.userID, a.pkScript)
+		n.deposits.addEntry(a)
 	}
-	log.Info("loadDepositScripts done", "loaded", n.deposits.size(), "skipped", skipped,
-		"walletWatching", n.depositImporter != nil)
+	log.Info("loadDepositScripts done", "btcScripts", n.deposits.size(), "totalScripts", n.deposits.totalSize(),
+		"skipped", skipped, "walletWatching", n.depositImporter != nil)
 	// 标记载入完成（只在真的跑完这一轮时置位）：轮询那边据此避免重复导入（见 depositScriptSyncWorker）。
 	// 中途失败（读库/导入出错，上面已 return）不置位 —— 下一轮轮询会再试一次。
 	n.depositsLoaded.Store(true)
@@ -446,7 +625,22 @@ func (n *neutrinoClient) syncDepositScriptsWithSidecar() {
 	local := n.deposits.entries()
 	req := &pb.RegisterDepositScriptsRequest{Scripts: make([]*pb.DepositScriptEntry, 0, len(local))}
 	for _, e := range local {
-		req.Scripts = append(req.Scripts, &pb.DepositScriptEntry{UserId: e.userID, PkScript: e.pkScript})
+		witnessScript := e.witnessScript
+		if len(witnessScript) == 0 {
+			derived, derr := deriveDepositEntry(e.userID, e.kind, n.depositTssPubKey())
+			if derr != nil {
+				log.Warn("syncDepositScriptsWithSidecar derive witness script, skip",
+					"userID", e.userID, "kind", e.kind, "err", derr)
+				continue
+			}
+			witnessScript = derived.witnessScript
+		}
+		req.Scripts = append(req.Scripts, &pb.DepositScriptEntry{
+			UserId:        e.userID,
+			PkScript:      e.pkScript,
+			Kind:          e.kind,
+			WitnessScript: witnessScript,
+		})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), depositScriptSyncTimeout)
 	defer cancel()
@@ -509,7 +703,13 @@ func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEn
 			skipped++
 			continue
 		}
-		if n.deposits.watched(e.GetUserId()) {
+		kind := e.GetKind()
+		if kind != depositScriptKindBtc && kind != depositScriptKindRgbSeal {
+			skipped++
+			log.Warn("mergeRemoteDepositScripts unknown script kind, skip", "userID", e.GetUserId(), "kind", kind)
+			continue
+		}
+		if n.deposits.watchedKind(e.GetUserId(), kind) {
 			continue
 		}
 		if err := validateDepositUserID(e.GetUserId()); err != nil {
@@ -517,25 +717,30 @@ func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEn
 			log.Warn("mergeRemoteDepositScripts invalid user id, skip", "userID", e.GetUserId(), "err", err)
 			continue
 		}
-		pkScript, err := rtypes.DeriveDepositPkScript(e.GetUserId(), pub)
-		if err != nil || !bytes.Equal(pkScript, e.GetPkScript()) {
+		derived, err := deriveDepositEntry(e.GetUserId(), kind, pub)
+		if err != nil || !bytes.Equal(derived.pkScript, e.GetPkScript()) {
 			skipped++
 			log.Warn("mergeRemoteDepositScripts derivation mismatch, skip", "userID", e.GetUserId(),
-				"remotePkScript", hex.EncodeToString(e.GetPkScript()), "err", err)
+				"kind", kind, "remotePkScript", hex.EncodeToString(e.GetPkScript()), "err", err)
 			continue
 		}
-		if size, limit := n.deposits.size(), n.maxWatchedDepositScripts(); size >= limit {
-			full = true
-			break
-		}
-		witnessScript, err := rtypes.DeriveDepositWitnessScript(e.GetUserId(), pub)
-		if err != nil {
+		if len(e.GetWitnessScript()) > 0 && !bytes.Equal(derived.witnessScript, e.GetWitnessScript()) {
 			skipped++
-			log.Warn("mergeRemoteDepositScripts derive witness script, skip", "userID", e.GetUserId(), "err", err)
+			log.Warn("mergeRemoteDepositScripts witnessScript mismatch, skip", "userID", e.GetUserId(),
+				"kind", kind, "remoteWitnessScript", hex.EncodeToString(e.GetWitnessScript()))
 			continue
 		}
-		witnessScripts = append(witnessScripts, witnessScript)
-		adds = append(adds, depositScriptEntry{userID: e.GetUserId(), pkScript: pkScript})
+		// 只有新增 BTC 充值脚本才占 watch 集上限（它会被导入钱包并触发一次 rescan）。
+		if kind == depositScriptKindBtc {
+			if size, limit := n.deposits.size(), n.maxWatchedDepositScripts(); size >= limit {
+				full = true
+				break
+			}
+			if n.depositImporter != nil {
+				witnessScripts = append(witnessScripts, derived.witnessScript)
+			}
+		}
+		adds = append(adds, derived)
 	}
 	if full {
 		log.Error("mergeRemoteDepositScripts watch set is full, stopping the merge "+
@@ -560,10 +765,11 @@ func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEn
 		log.Error("mergeRemoteDepositScripts persist watch entries failed", "count", len(adds), "err", err)
 	}
 	for _, a := range adds {
-		n.deposits.add(a.userID, a.pkScript)
+		n.deposits.addEntry(a)
 	}
 	log.Info("mergeRemoteDepositScripts merged remote deposit scripts", "merged", len(adds),
-		"watchSetSize", n.deposits.size(), "skipped", skipped, "walletWatching", n.depositImporter != nil)
+		"btcScripts", n.deposits.size(), "totalScripts", n.deposits.totalSize(),
+		"skipped", skipped, "walletWatching", n.depositImporter != nil)
 }
 
 // depositRegistryDB 返回本节点持久化 watch 集所用的库。
@@ -592,7 +798,11 @@ func readDepositScriptEntries(db walletdb.DB) ([]depositScriptEntry, error) {
 			return nil
 		}
 		return bucket.ForEach(func(k, v []byte) error {
-			out = append(out, depositScriptEntry{userID: string(k), pkScript: append([]byte(nil), v...)})
+			userID, kind, ok := parseDepositScriptStorageKey(k)
+			if !ok {
+				return nil
+			}
+			out = append(out, depositScriptEntry{userID: userID, kind: kind, pkScript: append([]byte(nil), v...)})
 			return nil
 		})
 	})
@@ -613,7 +823,7 @@ func writeDepositScriptEntries(db walletdb.DB, entries []depositScriptEntry) err
 			return err
 		}
 		for _, e := range entries {
-			if err := bucket.Put([]byte(e.userID), e.pkScript); err != nil {
+			if err := bucket.Put(depositScriptStorageKey(e.userID, e.kind), e.pkScript); err != nil {
 				return err
 			}
 		}
@@ -626,9 +836,46 @@ func (n *neutrinoClient) saveDepositScripts(entries []depositScriptEntry) error 
 	return writeDepositScriptEntries(n.depositRegistryDB(), entries)
 }
 
-// isWatchedDepositScript 目标脚本是不是已发放的用户充值脚本（提现/扫集的输入归属核对用）。
+// isWatchedDepositScript 目标脚本是不是已发放的 **BTC 充值**脚本（BTC 充值归因与提现护栏用）。
+// RGB seal 脚本不会在这里命中。
 func (n *neutrinoClient) isWatchedDepositScript(pkScript []byte) (string, bool) {
 	return n.deposits.lookupUser(pkScript)
+}
+
+// isRegisteredControlledScript 目标脚本是不是本桥登记过的任一类别脚本（BTC 充值或 RGB seal）。
+// 签名节点交叉核对 PSBT 输入归属时用它：两类脚本里的 <tssPub> 都是群公钥，花费都需要 CGGMP 签名。
+func (n *neutrinoClient) isRegisteredControlledScript(pkScript []byte) (string, uint32, bool) {
+	if n == nil {
+		return "", 0, false
+	}
+	return n.deposits.lookupAnyUser(pkScript)
+}
+
+// rgbSealScriptUser 按脚本反解出该用户的 RGB seal 归属（充值路径的 sealScript 绑定用）。
+func (n *neutrinoClient) rgbSealScriptUser(pkScript []byte) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	return n.deposits.lookupRgbSealUser(pkScript)
+}
+
+// RgbSealPkScript 实现 rgb20.Chain33Bridge：按 (userID, 本节点 TSS 群公钥) 派生每用户 RGB
+// seal 的 34 字节 P2WSH program。CreateReceive 用它作为 invoice beneficiary，签名节点用它独立
+// 核对 consignment 的收款脚本。
+func (n *neutrinoClient) RgbSealPkScript(userID string) ([]byte, error) {
+	if err := validateDepositUserID(userID); err != nil {
+		return nil, err
+	}
+	pub := n.depositTssPubKey()
+	if len(pub) == 0 {
+		return nil, fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
+	}
+	return rtypes.DeriveRgbSealPkScript(userID, pub)
+}
+
+// RgbSealScriptUser 实现 rgb20.Chain33Bridge：按脚本反解登记的 RGB seal 归属。
+func (n *neutrinoClient) RgbSealScriptUser(pkScript []byte) (string, bool) {
+	return n.rgbSealScriptUser(pkScript)
 }
 
 // mustPkScript 仅供日志/派生用：把地址转成 pkScript；失败返回 nil（调用方只用于日志）。

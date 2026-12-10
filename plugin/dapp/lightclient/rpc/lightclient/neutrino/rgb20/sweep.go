@@ -110,6 +110,15 @@ func (a *Adapter) Sweep(ctx context.Context, req *SweepRequest) (*SweepResult, e
 	}, nil
 }
 
+// resolveBtcDepositScript 判断某个输入脚本是否为已登记的 **BTC 充值**脚本。
+// 无桥（测试 mock）/未登记一律 false（fail-closed）。RGB seal 脚本明确不接受：扫走它等于丢 RGB 状态。
+func (a *Adapter) resolveBtcDepositScript(pkScript []byte) (string, bool) {
+	if a.bridge == nil || len(pkScript) == 0 {
+		return "", false
+	}
+	return a.bridge.IsBtcDepositScript(pkScript)
+}
+
 // ValidateSweepPsbt 签名节点对一笔扫集 PSBT 的**全部判定**（不签名、不落盘、不广播）：
 // 见文件头。任一环节失败即拒签。
 //
@@ -159,9 +168,10 @@ func (a *Adapter) ValidateSweepPsbt(req *ValidateSweepRequest) error {
 		default:
 			return fmt.Errorf("input %d missing witness/non-witness utxo", i)
 		}
-		userID, ok := a.resolveUserDepositScript(prevScript)
+		userID, ok := a.resolveBtcDepositScript(prevScript)
 		if !ok {
-			return fmt.Errorf("sweep input %d (%s) is not a registered user deposit script",
+			return fmt.Errorf("sweep input %d (%s) is not a registered BTC deposit script "+
+				"(RGB seal scripts carry RGB state and must never be swept)",
 				i, p.UnsignedTx.TxIn[i].PreviousOutPoint.String())
 		}
 		// 原生 P2WSH 的 witnessScript = BIP143 scriptCode，缺了就没有正确的 scriptCode。

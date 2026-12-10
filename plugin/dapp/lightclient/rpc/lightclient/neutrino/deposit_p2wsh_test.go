@@ -213,14 +213,23 @@ func TestEnsureUserDepositScript_oneCommitForWalletAndRegistry(t *testing.T) {
 	_, err = b.Wallet.AddressInfo(mustWitnessAddr(t, addr))
 	require.NoError(t, err, "地址必须已导入钱包地址管理器")
 
-	// 登记侧：主库（钱包库）里能按 userID 读到该 program，且旧库不再增长。
+	// 登记侧：主库（钱包库）里能按 userID 读到**两条** program（BTC 充值 + RGB seal），且旧库不再增长。
 	pkScript, err := hex.DecodeString(v.PkScript)
+	require.NoError(t, err)
+	rgbPkScript, err := rtypes.DeriveRgbSealPkScript(v.UserID, pub.SerializeCompressed())
 	require.NoError(t, err)
 	primary, err := readDepositScriptEntries(b.db)
 	require.NoError(t, err)
-	require.Len(t, primary, 1, "发放一次只应写一条登记")
-	assert.Equal(t, v.UserID, primary[0].userID)
-	assert.Equal(t, pkScript, primary[0].pkScript)
+	require.Len(t, primary, 2, "发放一次应写 BTC 充值脚本与 RGB seal 脚本各一条")
+	byKind := map[uint32]depositScriptEntry{}
+	for _, e := range primary {
+		byKind[e.kind] = e
+	}
+	require.Contains(t, byKind, depositScriptKindBtc)
+	require.Contains(t, byKind, depositScriptKindRgbSeal)
+	assert.Equal(t, v.UserID, byKind[depositScriptKindBtc].userID)
+	assert.Equal(t, pkScript, byKind[depositScriptKindBtc].pkScript)
+	assert.Equal(t, rgbPkScript, byKind[depositScriptKindRgbSeal].pkScript)
 
 	legacy, err := readDepositScriptEntries(neutrinoDB)
 	require.NoError(t, err)

@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 use crate::engine::{
-    ConsignmentInspection, ConsignmentRejected, FeeInputCandidate, FeeInputsInsufficient,
-    NotForReceive, PermanentError, RgbEngine,
+    ConsignmentInspection, ConsignmentRejected, DepositScriptRequest, FeeInputCandidate,
+    FeeInputsInsufficient, NotForReceive, PermanentError, RgbEngine,
 };
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
@@ -109,6 +109,7 @@ fn asset_info(a: crate::ledger::AssetRec) -> AssetInfo {
         asset_id: a.asset_id,
         asset_symbol: a.symbol,
         schema: a.schema,
+        schema_id: a.schema_id,
         precision: a.precision.map(u32::from).unwrap_or(PRECISION_UNKNOWN),
     }
 }
@@ -127,7 +128,7 @@ fn psbt_to_bytes(psbt: &Psbt) -> Vec<u8> {
 }
 
 /// watch 集登记的可观测性：只打"变了多少"，不打全量（1e4 条会把日志淹掉）。
-fn log_registered(entries: &[(String, Vec<u8>)], accepted: u32, total: usize) {
+fn log_registered(entries: &[DepositScriptRequest], accepted: u32, total: usize) {
     if accepted > 0 || entries.is_empty() {
         eprintln!(
             "deposit scripts registered: pushed={} accepted={} total={}",
@@ -150,15 +151,33 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<CreateReceiveRequest>,
     ) -> Result<Response<ReceiveData>, Status> {
         let req = request.into_inner();
+        // RGB20 deposits must name the user's per-user RGB seal script. The invoice's beneficiary
+        // is exactly this script; accepting an empty or non-P2WSH value would hand out an invoice
+        // the chain can never bind to DeriveRgbSealPkScript, so fail closed here.
+        if req.seal_script.is_empty() {
+            return Err(Status::invalid_argument(
+                "create_receive: seal_script is required for RGB20 receives (the per-user RGB seal \
+                 P2WSH program, 34 bytes); refusing to fall back to the shared TSS script",
+            ));
+        }
+        let seal_script = ScriptBuf::from_bytes(req.seal_script);
+        let bytes = seal_script.as_bytes();
+        if bytes.len() != 34 || bytes[0] != 0x00 || bytes[1] != 0x20 {
+            return Err(Status::invalid_argument(format!(
+                "create_receive: seal_script must be a 34-byte v0 P2WSH program (OP_0 <32-byte sha256>), \
+                 got {} bytes",
+                bytes.len()
+            )));
+        }
         let mut engine = self.engine.lock().await;
         let endpoint = (!req.transport_endpoint.is_empty()).then_some(req.transport_endpoint.as_str());
         let created = engine
-            .create_receive(&req.asset_symbol, req.amount, endpoint)
+            .create_receive(&req.asset_symbol, req.amount, endpoint, Some(&seal_script))
             .map_err(err)?;
         Ok(Response::new(ReceiveData {
             invoice: created.invoice,
             receive_id: created.receive_id,
-            seal_script: engine.tss_script().to_bytes(),
+            seal_script: created.seal_script,
             recipient_id: created.recipient_id,
         }))
     }
@@ -241,6 +260,7 @@ impl RgbSidecar for RgbSidecarService {
                 .collect(),
             recipient_seal: insp.recipient_seal.unwrap_or_default(),
             synced_height,
+            recipient_seal_script: insp.recipient_seal_script.unwrap_or_default(),
         };
         Ok(Response::new(resp))
     }
@@ -371,10 +391,15 @@ impl RgbSidecar for RgbSidecarService {
     ) -> Result<Response<RegisterDepositScriptsResponse>, Status> {
         let req = request.into_inner();
         let mut engine = self.engine.lock().await;
-        let entries: Vec<(String, Vec<u8>)> = req
+        let entries: Vec<DepositScriptRequest> = req
             .scripts
             .iter()
-            .map(|e| (e.user_id.clone(), e.pk_script.clone()))
+            .map(|e| DepositScriptRequest {
+                user_id: e.user_id.clone(),
+                kind: e.kind,
+                pk_script: e.pk_script.clone(),
+                witness_script: e.witness_script.clone(),
+            })
             .collect();
         let (accepted, all) = engine.register_deposit_scripts(&entries).map_err(err)?;
         log_registered(&entries, accepted, all.len());
@@ -383,7 +408,12 @@ impl RgbSidecar for RgbSidecarService {
             total: all.len() as u32,
             scripts: all
                 .into_iter()
-                .map(|(user_id, pk_script)| DepositScriptEntry { user_id, pk_script })
+                .map(|e| DepositScriptEntry {
+                    user_id: e.user_id,
+                    kind: e.kind,
+                    pk_script: e.pk_script,
+                    witness_script: e.witness_script,
+                })
                 .collect(),
         }))
     }
@@ -496,6 +526,7 @@ mod tests {
             asset_id: "rgb:test-contract".to_string(),
             symbol: "USDT".to_string(),
             schema: "InflatableFungibleAsset".to_string(),
+            schema_id: "rgb:sch:test-ifa".to_string(),
             precision,
             issued_supply: 1,
             genesis_consignment_hex: "00".to_string(),

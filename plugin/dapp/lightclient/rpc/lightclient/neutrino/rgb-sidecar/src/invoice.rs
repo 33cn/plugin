@@ -206,6 +206,30 @@ mod tests {
         .unwrap()
     }
 
+    fn p2wsh_script() -> bitcoin::ScriptBuf {
+        // OP_0 <32-byte program>：34 字节的 v0 P2WSH program（与每用户 RGB seal 同形态）。
+        let mut bytes = vec![0x00u8, 0x20];
+        bytes.extend([9u8; 32]);
+        bitcoin::ScriptBuf::from_bytes(bytes)
+    }
+
+    #[test]
+    fn address_invoice_uses_the_supplied_p2wsh_beneficiary() {
+        // RGB20 receive 的 invoice beneficiary 就是桥下发的每用户 RGB seal 脚本（不是共享 TSS 脚本）。
+        let script = p2wsh_script();
+        let s = build_address_invoice(
+            Network::Regtest,
+            &script,
+            ContractId::from([1u8; 32]),
+            SchemaId::from([2u8; 32]),
+            42,
+            None,
+        )
+        .unwrap();
+        let parsed = parse_invoice(&s).unwrap();
+        assert_eq!(parsed.witness_script, Some(script));
+    }
+
     #[test]
     fn endpoint_is_embedded_in_transports_and_parses_back() {
         let endpoint = "rpcs://gw.example.com/0.2/json-rpc";

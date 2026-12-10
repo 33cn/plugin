@@ -107,10 +107,17 @@ func (n *neutrinoClient) ReleaseWithdrawFeeInputs(candidates []*rgb20.FeeInputCa
 	log.Debug("ReleaseWithdrawFeeInputs", "count", len(utxos))
 }
 
-// IsUserDepositScript 判断某个输入脚本是否为桥已登记（发放过地址 + 在 watch 集里）的用户
-// P2WSH 充值脚本，返回其 userID。签名节点交叉核对提现 PSBT 输入归属时用（C3）：
-// 这类脚本的 program 也是 TSS 群钥的脚本，只有 CGGMP 组签名才能花，因此必须被认作"受桥控制"。
+// IsUserDepositScript 判断某个输入脚本是否为桥已登记的用户 P2WSH 脚本（BTC 充值脚本 **或**
+// 每用户 RGB seal 脚本），返回其 userID。签名节点交叉核对提现 PSBT 输入归属时用（C3）：
+// 两类脚本的 program 都由 TSS 群钥控制，只有 CGGMP 组签名才能花，因此都必须被认作"受桥控制"。
 func (n *neutrinoClient) IsUserDepositScript(pkScript []byte) (string, bool) {
+	userID, _, ok := n.isRegisteredControlledScript(pkScript)
+	return userID, ok
+}
+
+// IsBtcDepositScript 判断某个输入脚本是否为已登记的 **BTC 充值**脚本（扫集签名核对用）。
+// RGB seal 脚本不在这里命中：它承载 RGB 状态，花它必须走 RGB 转移，不能当普通充值扫走。
+func (n *neutrinoClient) IsBtcDepositScript(pkScript []byte) (string, bool) {
 	if n == nil {
 		return "", false
 	}

@@ -103,8 +103,10 @@ type fakeBridge struct {
 	rawBroadcasts []string
 	// withdrawState 该笔提现落盘的本地状态（E9-A 的状态门；空 = 从未处理到广播）。
 	withdrawState []byte
-	// depositScripts 已登记的用户 P2WSH 充值脚本（pkScript hex → userID，C3 输入归属核对用）。
+	// depositScripts 已登记的用户 P2WSH 脚本（pkScript hex → userID，C3 输入归属核对用）。
 	depositScripts map[string]string
+	// rgbSealScripts 已登记的 RGB seal 脚本（pkScript hex → userID，充值路径反查用）。
+	rgbSealScripts map[string]string
 	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
 	reserveFeeFn func(feeRate int64) ([]*FeeInputCandidate, error)
 	// reserveCalls 预留调用次数（断言"构建前先预留、失败即释放"）。
@@ -123,12 +125,74 @@ func (f *fakeBridge) registerDepositScript(pkScript []byte, userID string) {
 	f.depositScripts[hex.EncodeToString(pkScript)] = userID
 }
 
-// IsUserDepositScript 已登记的用户 P2WSH 充值脚本（见 Chain33Bridge 注释）。
+// IsUserDepositScript 已登记的用户 P2WSH 脚本（见 Chain33Bridge 注释）。
 func (f *fakeBridge) IsUserDepositScript(pkScript []byte) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := hex.EncodeToString(pkScript)
+	if userID, ok := f.depositScripts[key]; ok {
+		return userID, true
+	}
+	userID, ok := f.rgbSealScripts[key]
+	return userID, ok
+}
+
+// testRgbSealTssPub 单测用的 33 字节压缩群公钥（secp256k1 generator）。
+var testRgbSealTssPub = mustHex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+
+func mustHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// IsBtcDepositScript 只认 BTC 充值脚本（扫集输入核对）。
+func (f *fakeBridge) IsBtcDepositScript(pkScript []byte) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	userID, ok := f.depositScripts[hex.EncodeToString(pkScript)]
 	return userID, ok
+}
+
+// RgbSealPkScript 用固定测试群公钥派生每用户 RGB seal 脚本（测试不关心具体密钥）。
+// 派生即视为登记：测试里的 RgbSealScriptUser 反查因此总能命中同一个脚本。
+func (f *fakeBridge) RgbSealPkScript(userID string) ([]byte, error) {
+	pkScript, err := rtypes.DeriveRgbSealPkScript(userID, testRgbSealTssPub)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	if f.rgbSealScripts == nil {
+		f.rgbSealScripts = make(map[string]string)
+	}
+	f.rgbSealScripts[hex.EncodeToString(pkScript)] = userID
+	f.mu.Unlock()
+	return pkScript, nil
+}
+
+// RgbSealScriptUser 只认已登记的 RGB seal 脚本（与生产同一 fail-closed 口径）。
+func (f *fakeBridge) RgbSealScriptUser(pkScript []byte) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	userID, ok := f.rgbSealScripts[hex.EncodeToString(pkScript)]
+	return userID, ok
+}
+
+// registerRgbSealScript 派生并登记一个用户的 RGB seal 脚本，返回脚本。
+func (f *fakeBridge) registerRgbSealScript(userID string) []byte {
+	pkScript, err := f.RgbSealPkScript(userID)
+	if err != nil {
+		panic(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rgbSealScripts == nil {
+		f.rgbSealScripts = make(map[string]string)
+	}
+	f.rgbSealScripts[hex.EncodeToString(pkScript)] = userID
+	return pkScript
 }
 
 // 深度门控的测试默认值：未显式配置时"永远够深"，不让门控干扰与它无关的用例。
@@ -476,6 +540,11 @@ func Test_Deposit_Attribution(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "settled", st.Status)
 
+	// 侧车只读校验返回该 receive 的收款 seal 脚本（与 invoice 同源）。
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: rec.Amount, AssetId: mockSidecarAssetID, SyncedHeight: 1_000_000,
+		RecipientSealScript: rec.RgbSealScript,
+	}}
 	// 轮询归因（首次归因即应完成铸造：submitDeposit 用的是 Settle 之后的最新记录）
 	adapter.pollTransfersOnce()
 
@@ -520,14 +589,20 @@ func Test_Deposit_FirstAttribution_SubmitsFreshTxid(t *testing.T) {
 	require.Equal(t, "settled", settled.Status)
 	require.NotEmpty(t, settled.Txid)
 
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: rec.Amount, AssetId: mockSidecarAssetID, SyncedHeight: 1_000_000,
+		RecipientSealScript: rec.RgbSealScript,
+	}}
 	// 只驱动一轮归因（不等 30s ticker）：首次就必须成功
 	adapter.pollTransfersOnce()
 
 	// 1. SPV 证明请求拿到的是结算后的付款 txid（陈旧副本会传空串，被桥以 empty txid 拒绝）
 	require.Equal(t, []string{settled.Txid}, bridge.spvTxids)
-	// 2. 充值已提交给链上（首次即成功，无需重试）
+	// 2. 充值已提交给链上（首次即成功，无需重试），且 DepositAsset 带上了 invoice 的 RGB seal 脚本。
 	require.Len(t, bridge.submitted, 1)
 	require.Equal(t, int64(1000), bridge.submitted[0].GetAmount())
+	require.NotEmpty(t, bridge.submitted[0].GetSealScript(), "RGB20 充值必须带上 sealScript")
+	require.Equal(t, rec.RgbSealScript, bridge.submitted[0].GetSealScript())
 	require.NotNil(t, bridge.submitted[0].GetTxProof())
 	require.NotEmpty(t, bridge.submitted[0].GetTxProof().GetTxData())
 
@@ -545,8 +620,14 @@ func Test_Deposit_FirstAttribution_SubmitsFreshTxid(t *testing.T) {
 
 func Test_ValidateDepositConsignment(t *testing.T) {
 	mock := NewMockSidecar()
-	mock.ValidateResp = []*pb.ConsignmentValidation{validValidation(200)}
-	adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+	bridge := &fakeBridge{}
+	expectedSeal, err := bridge.RgbSealPkScript("addr")
+	require.NoError(t, err)
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSealScript: expectedSeal,
+	}}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
 	rec := &ReceiveRecord{
@@ -564,6 +645,7 @@ func Test_ValidateDepositConsignment(t *testing.T) {
 			Amount:         1000,
 			DepositAddress: "addr",
 			AssetSymbol:    "RGB20_USDT",
+			SealScript:     expectedSeal,
 			// SPV 校验要求一笔规范编码的付款交易（A3：reader 必须恰好消费完）。
 			TxProof: &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
 		},
@@ -584,6 +666,62 @@ func Test_ValidateDepositConsignment(t *testing.T) {
 	rec.Status = ReceiveStatusMinted
 	require.NoError(t, adapter.receives.Put(rec))
 	require.Error(t, adapter.ValidateDepositConsignment(payload))
+}
+
+// Test_ValidateDepositConsignment_RejectsWrongOrEmptySeal 签名节点必须独立核对两件事：
+//   - 侧车报的 recipient_seal_script 等于 (DepositAddress, TSS pubkey) 的派生；
+//   - 被签名覆盖的 DepositAsset.sealScript 也等于同一个值。
+//
+// 任一为空/不符都拒签（链上同样会拒，但签名节点不能只信协调者填的字段）。
+func Test_ValidateDepositConsignment_RejectsWrongOrEmptySeal(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	expectedSeal, err := bridge.RgbSealPkScript("addr")
+	require.NoError(t, err)
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	wrongSeal := append([]byte(nil), expectedSeal...)
+	wrongSeal[2] ^= 0x01
+	basePayload := func() *DepositSignPayload {
+		return &DepositSignPayload{
+			Deposit: &rtypes.DepositAsset{
+				Amount:         1000,
+				DepositAddress: "addr",
+				AssetSymbol:    "RGB20_USDT",
+				SealScript:     expectedSeal,
+				TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+			},
+			Consignment:    []byte("consignment"),
+			ReceiveID:      "recv-1",
+			Chain33Addr:    "addr",
+			BtcBlockHeight: 100,
+		}
+	}
+	validResp := func(recipient []byte) []*pb.ConsignmentValidation {
+		return []*pb.ConsignmentValidation{{
+			Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+			RecipientSealScript: recipient,
+		}}
+	}
+
+	require.NoError(t, adapter.ValidateDepositConsignment(func() *DepositSignPayload {
+		mock.ValidateResp = validResp(expectedSeal)
+		return basePayload()
+	}()))
+
+	mock.ValidateResp = validResp(expectedSeal)
+	emptySeal := basePayload()
+	emptySeal.Deposit.SealScript = nil
+	require.Error(t, adapter.ValidateDepositConsignment(emptySeal))
+
+	mock.ValidateResp = validResp(expectedSeal)
+	wrongPayload := basePayload()
+	wrongPayload.Deposit.SealScript = wrongSeal
+	require.Error(t, adapter.ValidateDepositConsignment(wrongPayload))
+
+	mock.ValidateResp = validResp(wrongSeal)
+	require.Error(t, adapter.ValidateDepositConsignment(basePayload()))
 }
 
 // Test_DepositSignPayload_JSONRoundTrip rgb20-deposit 消息经 JSON 在 P2P 通知中传输，

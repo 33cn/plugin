@@ -110,6 +110,16 @@ func seedSettledReceiveWithAsset(t *testing.T, a *Adapter, receiveID, txid strin
 		Vout:                0,
 		Seal:                seal,
 	}
+	// The invoice's per-user RGB seal script is derived up front; submitDeposit re-checks it
+	// against the sidecar validation result (and against this derivation).
+	if a.bridge != nil {
+		script, err := a.bridge.RgbSealPkScript(rec.Chain33Addr)
+		require.NoError(t, err)
+		rec.RgbSealScript = script
+		if fb, ok := a.bridge.(*fakeBridge); ok {
+			fb.registerRgbSealScript(rec.Chain33Addr)
+		}
+	}
 	require.NoError(t, a.receives.Put(rec))
 	require.NoError(t, a.seals.Add(&Seal{
 		Outpoint: seal, AssetID: assetID, AssetSymbol: rec.AssetSymbol,
@@ -193,6 +203,10 @@ func TestDepositAssetIdentity_AcceptsConsignmentForTheRegisteredContract(t *test
 	require.NoError(t, err)
 	require.Equal(t, "settled", settled.Status)
 
+	mock.ValidateResp = []*pb.ConsignmentValidation{{
+		Valid: true, Amount: rec.Amount, AssetId: mockSidecarAssetID, SyncedHeight: 1_000_000,
+		RecipientSealScript: rec.RgbSealScript,
+	}}
 	adapter.pollTransfersOnce()
 	require.Equal(t, ReceiveStatusMinted, mustReceiveStatus(t, adapter, rec.ReceiveID))
 	require.Equal(t, 1, bridge.submitCallCount())
@@ -241,8 +255,12 @@ func TestDepositAssetIdentity_RejectsForeignContractBeforeMinting(t *testing.T) 
 // 铸造必须带 threshold sig、且每个签名节点各自校验 ⇒ 协调者侧代码路径怎么变都签不出来。
 func TestDepositAssetIdentity_SigningNodeRejectsForeignContract(t *testing.T) {
 	mock := NewMockSidecar()
-	adapter, cleanup := newAssetIdentityTestAdapter(t, mock, &fakeBridge{}, testRegisteredAssetID)
+	bridge := &fakeBridge{}
+	adapter, cleanup := newAssetIdentityTestAdapter(t, mock, bridge, testRegisteredAssetID)
 	defer cleanup()
+
+	expectedSeal, err := bridge.RgbSealPkScript("addr")
+	require.NoError(t, err)
 
 	rec := &ReceiveRecord{
 		ReceiveID:   "recv-1",
@@ -259,6 +277,7 @@ func TestDepositAssetIdentity_SigningNodeRejectsForeignContract(t *testing.T) {
 			Amount:         1000,
 			DepositAddress: "addr",
 			AssetSymbol:    "RGB20_USDT",
+			SealScript:     expectedSeal,
 			TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
 		},
 		Consignment:    []byte("consignment"),
@@ -269,15 +288,15 @@ func TestDepositAssetIdentity_SigningNodeRejectsForeignContract(t *testing.T) {
 
 	// 侧车校验通过、但 consignment 属于另一个合约 ⇒ 拒签，且错误可识别。
 	mock.ValidateResp = []*pb.ConsignmentValidation{
-		{Valid: true, Amount: 1000, AssetId: testForeignAssetID, SyncedHeight: 200},
+		{Valid: true, Amount: 1000, AssetId: testForeignAssetID, SyncedHeight: 200, RecipientSealScript: expectedSeal},
 	}
-	err := adapter.ValidateDepositConsignment(payload)
+	err = adapter.ValidateDepositConsignment(payload)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errAssetContractMismatch), "应报合约身份不符, got %v", err)
 
 	// 同一份消息换成配置里声明的合约 ⇒ 放行（不回归）。
 	mock.ValidateResp = []*pb.ConsignmentValidation{
-		{Valid: true, Amount: 1000, AssetId: testRegisteredAssetID, SyncedHeight: 200},
+		{Valid: true, Amount: 1000, AssetId: testRegisteredAssetID, SyncedHeight: 200, RecipientSealScript: expectedSeal},
 	}
 	require.NoError(t, adapter.ValidateDepositConsignment(payload))
 }

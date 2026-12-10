@@ -167,7 +167,26 @@ func Test_SweepValidate_MainPoolInputRejected(t *testing.T) {
 
 	err := adapter.ValidateSweepPsbt(&ValidateSweepRequest{Psbt: psbtBytes, FeeRate: 2})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "not a registered user deposit script")
+	require.Contains(t, err.Error(), "not a registered BTC deposit script")
+}
+
+// Test_SweepValidate_RejectsRgbSealInput RGB seal 脚本虽然也是已登记的、TSS 控制的 P2WSH，但它的
+// UTXO 承载 RGB 状态，扫走它会直接丢状态 —— 签名节点必须只认 BTC 充值脚本。
+func Test_SweepValidate_RejectsRgbSealInput(t *testing.T) {
+	const userID = "1JnYYeefMhWsXvZyvjCKPZK7eYQdFpzDsk"
+	bridge := &fakeBridge{}
+	rgbPk := bridge.registerRgbSealScript(userID)
+	rgbWs, err := rtypes.DeriveRgbSealWitnessScript(userID, testRgbSealTssPub)
+	require.NoError(t, err)
+	adapter, cleanup := newTestAdapter(t, NewMockSidecar(), bridge)
+	defer cleanup()
+
+	psbtBytes := buildSweepPSBT(t, []sweepInput{
+		{outpoint: sweepOutpoint(t, "sweep-rgb", 0), pkScript: rgbPk, value: 20_000, witnessScript: rgbWs},
+	}, nil)
+	err = adapter.ValidateSweepPsbt(&ValidateSweepRequest{Psbt: psbtBytes, FeeRate: 2})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not a registered BTC deposit script")
 }
 
 // Test_SweepValidate_UnregisteredAndWitnessScriptMissingRejected 两条 fail-closed：
@@ -185,7 +204,7 @@ func Test_SweepValidate_UnregisteredAndWitnessScriptMissingRejected(t *testing.T
 	adapter, cleanup := sweepAdapter(t)
 	err := adapter.ValidateSweepPsbt(&ValidateSweepRequest{Psbt: unregistered, FeeRate: 2})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "not a registered user deposit script")
+	require.Contains(t, err.Error(), "not a registered BTC deposit script")
 	cleanup()
 
 	// (b) 登记了，但 PSBT 里没有 witnessScript。

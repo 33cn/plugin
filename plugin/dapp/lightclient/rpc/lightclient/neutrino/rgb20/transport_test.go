@@ -83,6 +83,7 @@ func newTransportTestAdapter(t *testing.T, mock *MockSidecar, cfg func(*Config))
 	}
 	adapter, err := NewAdapter(conf, NewMemStore())
 	require.NoError(t, err)
+	adapter.SetBridge(&fakeBridge{})
 	require.NoError(t, adapter.Connect(context.Background()))
 	return adapter, cleanup
 }

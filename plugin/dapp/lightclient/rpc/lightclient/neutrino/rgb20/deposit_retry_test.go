@@ -101,6 +101,16 @@ func seedSettledReceive(t *testing.T, a *Adapter, receiveID, txid string, amount
 		Vout:                0,
 		Seal:                seal,
 	}
+	// The invoice's per-user RGB seal script is derived up front; submitDeposit re-checks it
+	// against the sidecar validation result (and against this derivation).
+	if a.bridge != nil {
+		script, err := a.bridge.RgbSealPkScript(rec.Chain33Addr)
+		require.NoError(t, err)
+		rec.RgbSealScript = script
+		if fb, ok := a.bridge.(*fakeBridge); ok {
+			fb.registerRgbSealScript(rec.Chain33Addr)
+		}
+	}
 	require.NoError(t, a.receives.Put(rec))
 	require.NoError(t, a.seals.Add(&Seal{
 		Outpoint: seal, AssetID: mockSidecarAssetID, AssetSymbol: rec.AssetSymbol,
@@ -273,7 +283,7 @@ func TestSubmitDeposit_DuplicateProofTreatedAsMinted(t *testing.T) {
 //
 // 场景：签名成功、产物落盘，提交失败；随后进程重启且数据目录被清 / 从旧快照恢复 —— 本地只剩一条
 // settled 的 receive，产物没了。重签之所以安全：签的是 C = sha256(Encode(DepositAsset{thresholdSig:nil}))，
-// 内容只有金额/目标地址/资产符号 + SPV 证明，没有 nonce、时间戳或 UTXO 选择 —— 同一笔充值每次重签
+// 内容只有金额/目标地址/资产符号/sealScript + SPV 证明，没有 nonce、时间戳或 UTXO 选择 —— 同一笔充值每次重签
 // 得到的 C 逐字节相同，链上还按 txid 去重（formatDepositUsedTxIDKey）兜底。
 func TestSubmitDeposit_ResignsWhenArtifactLost(t *testing.T) {
 	store := NewMemStore()

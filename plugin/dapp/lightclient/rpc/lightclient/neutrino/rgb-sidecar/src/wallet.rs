@@ -24,6 +24,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::BtcdRpc;
 
+/// 用户脚本类别：BTC 充值的 P2WSH 脚本（扫集对象）。
+pub const DEPOSIT_SCRIPT_KIND_BTC: u32 = 0;
+/// 用户脚本类别：每用户 RGB seal 的 P2WSH 脚本（承载 RGB 状态，**不得**参与扫集）。
+pub const DEPOSIT_SCRIPT_KIND_RGB_SEAL: u32 = 1;
+
+/// RGB seal 脚本里 push 的域前缀，与 Go 侧 `rgbSealDomainPrefix` 逐字节一致。
+const RGB_SEAL_DOMAIN_PREFIX: &str = "rgb-seal:";
+
 /// 派生 `witnessScript = <push userID> OP_DROP <push tssPub> OP_CHECKSIG`（规格 §1.2 冻结形态）。
 ///
 /// 与 Go 侧 `rgbx/types/p2wsh_deposit.go` 的那份实现必须**逐字节相同**（同一组冻结向量
@@ -33,24 +41,61 @@ use crate::rpc::BtcdRpc;
 ///
 /// userID 只影响 program（脚本自推后立刻 `OP_DROP`），花费时的 witness 栈只需
 /// `[sig||sighashType, witnessScript]`，不需要花费方提供 userID。
-pub fn deposit_witness_script(user_id: &str, tss_pubkey: &CompressedPublicKey) -> Result<ScriptBuf> {
+pub fn deposit_witness_script(
+    user_id: &str,
+    tss_pubkey: &CompressedPublicKey,
+) -> Result<ScriptBuf> {
+    push_label_witness_script(user_id, tss_pubkey)
+}
+
+/// 派生每用户 **RGB seal** 的 witnessScript：
+/// `push("rgb-seal:" || userID) OP_DROP push(tssPub) OP_CHECKSIG`。
+///
+/// 与 Go 侧 `DeriveRgbSealWitnessScript` 逐字节一致。域前缀让同一 `(userID, tssPub)` 的
+/// RGB seal 脚本与 BTC 充值脚本必然不同，避免两类脚本/地址互相认领。
+pub fn rgb_seal_witness_script(
+    user_id: &str,
+    tss_pubkey: &CompressedPublicKey,
+) -> Result<ScriptBuf> {
     if user_id.is_empty() {
-        return Err(anyhow!("deposit witness script: empty user id"));
+        return Err(anyhow!("rgb seal witness script: empty user id"));
     }
-    // 与 Go 侧 `DeriveDepositWitnessScript` 同界：>75 字节的 push 不再是单字节长度前缀的最小 push，
-    // 两边对"超长 userID"必须同样拒绝（否则一方产出的脚本另一方重建不出来）。
     if user_id.len() > 75 {
         return Err(anyhow!(
-            "deposit witness script: user id is {} bytes (max 75)",
+            "rgb seal witness script: user id is {} bytes (max 75)",
             user_id.len()
+        ));
+    }
+    let label = format!("{RGB_SEAL_DOMAIN_PREFIX}{user_id}");
+    push_label_witness_script(&label, tss_pubkey).map_err(|e| {
+        anyhow!(
+            "rgb seal witness script: user id is {} bytes, too long once the \"{RGB_SEAL_DOMAIN_PREFIX}\" \
+             domain prefix is included: {e}",
+            user_id.len()
+        )
+    })
+}
+
+/// 构造 `push(label) OP_DROP push(tssPub) OP_CHECKSIG`。`label` 必须落在最小 push 的
+/// 单字节长度前缀范围内（≤75 字节），否则两边派生会分叉。
+fn push_label_witness_script(label: &str, tss_pubkey: &CompressedPublicKey) -> Result<ScriptBuf> {
+    if label.is_empty() {
+        return Err(anyhow!("deposit witness script: empty label"));
+    }
+    // 与 Go 侧同界：>75 字节的 push 不再是单字节长度前缀的最小 push，两边对"超长 userID"
+    // 必须同样拒绝（否则一方产出的脚本另一方重建不出来）。
+    if label.len() > 75 {
+        return Err(anyhow!(
+            "deposit witness script: label is {} bytes (max 75)",
+            label.len()
         ));
     }
     // push_slice 只接受 ≤75 字节的 PushBytes（正是上面那条界）；它负责最小 push 编码，
     // 手写长度前缀是被规格明令禁止的（错一个字节 = 地址静默指向无人能签的脚本）。
-    let user_push = PushBytesBuf::try_from(user_id.as_bytes().to_vec())
-        .map_err(|e| anyhow!("deposit witness script: user id push: {e}"))?;
+    let label_push = PushBytesBuf::try_from(label.as_bytes().to_vec())
+        .map_err(|e| anyhow!("deposit witness script: label push: {e}"))?;
     Ok(Builder::new()
-        .push_slice(user_push)
+        .push_slice(label_push)
         .push_opcode(OP_DROP)
         .push_slice(tss_pubkey.to_bytes())
         .push_opcode(OP_CHECKSIG)
@@ -87,7 +132,10 @@ pub struct WalletUtxo {
 pub struct UserDepositScript {
     /// The chain33 address string that is the derivation's `userID` (the `OP_DROP` label in the script).
     pub user_id: String,
-    /// `<push userID> OP_DROP <push tssPub> OP_CHECKSIG`, byte for byte as the Go side derives it.
+    /// [`DEPOSIT_SCRIPT_KIND_BTC`] or [`DEPOSIT_SCRIPT_KIND_RGB_SEAL`].
+    pub kind: u32,
+    /// `<push label> OP_DROP <push tssPub> OP_CHECKSIG`, byte for byte as the Go side derives it.
+    /// `label` is the raw userID for BTC or `rgb-seal:<userID>` for the RGB seal.
     pub witness_script: ScriptBuf,
 }
 
@@ -101,14 +149,25 @@ struct UserScriptsFile {
 #[derive(Serialize, Deserialize)]
 struct UserScriptRec {
     user_id: String,
+    /// 0 = BTC deposit script, 1 = RGB seal script. Missing on records written before the
+    /// distinction existed; those are BTC deposit scripts.
+    #[serde(default)]
+    kind: u32,
     pk_script: String,
     witness_script: String,
 }
 
 /// Name of the per-user registry file. `sha256(userID)` keeps the name fixed-size and independent
 /// of the user ID's length / characters; the user ID itself is stored in the file body.
+#[cfg(test)]
 fn user_script_file_name(user_id: &str) -> String {
-    let digest = sha256::Hash::hash(user_id.as_bytes());
+    user_script_file_name_for(user_id, DEPOSIT_SCRIPT_KIND_BTC)
+}
+
+/// Per-(kind, userID) registry file name. The kind is part of the hash so a user's BTC and
+/// RGB seal scripts (two independent programs) never overwrite each other.
+fn user_script_file_name_for(user_id: &str, kind: u32) -> String {
+    let digest = sha256::Hash::hash(format!("{kind}:{user_id}").as_bytes());
     format!("{}.json", hex_of(&digest.to_byte_array()))
 }
 
@@ -155,9 +214,20 @@ impl BtcWallet {
         &self.tss_pubkey
     }
 
-    /// 按 `(userID, 本侧车的 tssPub)` 重新派生某个 userID 的充值脚本原文。
+    /// 按 `(userID, 本侧车的 tssPub)` 重新派生某个 userID 的 BTC 充值脚本原文。
     pub fn derive_user_witness_script(&self, user_id: &str) -> Result<ScriptBuf> {
         deposit_witness_script(user_id, &self.tss_pubkey)
+    }
+
+    /// 按类别派生该 userID 的脚本原文（BTC 充值 / RGB seal）。
+    pub fn derive_user_witness_script_kind(&self, user_id: &str, kind: u32) -> Result<ScriptBuf> {
+        match kind {
+            DEPOSIT_SCRIPT_KIND_BTC => deposit_witness_script(user_id, &self.tss_pubkey),
+            DEPOSIT_SCRIPT_KIND_RGB_SEAL => rgb_seal_witness_script(user_id, &self.tss_pubkey),
+            other => Err(anyhow!(
+                "unknown deposit script kind {other} (expected 0 or 1)"
+            )),
+        }
     }
 
     /// 指定用户充值脚本注册表的落盘路径（`data_dir/user_scripts.json`）。
@@ -193,8 +263,22 @@ impl BtcWallet {
         user_id: String,
         witness_script: ScriptBuf,
     ) -> Result<()> {
+        self.register_user_script_kind(pk_script, user_id, DEPOSIT_SCRIPT_KIND_BTC, witness_script)
+    }
+
+    /// Kind-aware form of [`Self::register_user_script`] (BTC deposit or RGB seal).
+    pub fn register_user_script_kind(
+        &mut self,
+        pk_script: ScriptBuf,
+        user_id: String,
+        kind: u32,
+        witness_script: ScriptBuf,
+    ) -> Result<()> {
         if user_id.is_empty() {
             return Err(anyhow!("user deposit script: empty user id"));
+        }
+        if kind != DEPOSIT_SCRIPT_KIND_BTC && kind != DEPOSIT_SCRIPT_KIND_RGB_SEAL {
+            return Err(anyhow!("user deposit script: unknown kind {kind}"));
         }
         if pk_script != ScriptBuf::new_p2wsh(&witness_script.wscript_hash()) {
             return Err(anyhow!(
@@ -204,6 +288,7 @@ impl BtcWallet {
         }
         let entry = UserDepositScript {
             user_id,
+            kind,
             witness_script,
         };
         if self.user_scripts.get(&pk_script) == Some(&entry) {
@@ -226,23 +311,76 @@ impl BtcWallet {
     /// 直接对不上就报错，把不一致顶到登记那一刻。
     ///
     /// 返回 `true` = 本次新增，`false` = 已在集合里（幂等）。
-    pub fn register_deposit_script(&mut self, user_id: &str, pk_script: &ScriptBuf) -> Result<bool> {
-        let witness_script = self.derive_user_witness_script(user_id)?;
-        let expected = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    pub fn register_deposit_script(
+        &mut self,
+        user_id: &str,
+        pk_script: &ScriptBuf,
+    ) -> Result<bool> {
+        self.register_deposit_script_kind(user_id, DEPOSIT_SCRIPT_KIND_BTC, pk_script, None)
+    }
+
+    /// 登记桥下发的一条脚本（BTC 充值或 RGB seal）。`kind` 选择派生模板；`witness_script`
+    /// 是桥随条目下发的原文，可选，但**只要非空就必须与侧车自己的派生逐字节一致**。
+    ///
+    /// 返回 `true` = 本次新增，`false` = 已在集合里（幂等）。
+    pub fn register_deposit_script_kind(
+        &mut self,
+        user_id: &str,
+        kind: u32,
+        pk_script: &ScriptBuf,
+        witness_script: Option<&[u8]>,
+    ) -> Result<bool> {
+        let derived = self.derive_user_witness_script_kind(user_id, kind)?;
+        let expected = ScriptBuf::new_p2wsh(&derived.wscript_hash());
         if expected != *pk_script {
             return Err(anyhow!(
-                "deposit script for {user_id}: bridge pkScript {} is not the p2wsh program of the script \
-                 this sidecar derives from (userID, its own tss pubkey {}); the two derivations disagree \
-                 (different group key, or the frozen template drifted on one side)",
+                "deposit script (kind {kind}) for {user_id}: bridge pkScript {} is not the p2wsh program \
+                 of the script this sidecar derives from (userID, its own tss pubkey {}); the two \
+                 derivations disagree (different group key, or the frozen template drifted on one side)",
                 hex_of(pk_script.as_bytes()),
                 hex_of(&self.tss_pubkey.to_bytes())
             ));
         }
-        if self.user_scripts.contains_key(pk_script) {
+        if let Some(provided) = witness_script.filter(|ws| !ws.is_empty()) {
+            let provided = ScriptBuf::from_bytes(provided.to_vec());
+            if provided != derived {
+                return Err(anyhow!(
+                    "deposit script (kind {kind}) for {user_id}: bridge witnessScript {} does not match \
+                     the one this sidecar derives",
+                    hex_of(provided.as_bytes())
+                ));
+            }
+        }
+        if let Some(existing) = self.user_scripts.get(pk_script) {
+            if existing.user_id != user_id || existing.kind != kind {
+                return Err(anyhow!(
+                    "deposit script {} is already registered as user {} kind {}, refusing to \
+                     re-register it as user {user_id} kind {kind}",
+                    hex_of(pk_script.as_bytes()),
+                    existing.user_id,
+                    existing.kind
+                ));
+            }
             return Ok(false);
         }
-        self.register_user_script(pk_script.clone(), user_id.to_string(), witness_script)?;
+        self.register_user_script_kind(pk_script.clone(), user_id.to_string(), kind, derived)?;
         Ok(true)
+    }
+
+    /// 该脚本是否为已登记的 **RGB seal** 脚本（收款输出识别用）。
+    pub fn is_rgb_seal_script(&self, script: &ScriptBuf) -> bool {
+        self.user_scripts
+            .get(script)
+            .map(|e| e.kind == DEPOSIT_SCRIPT_KIND_RGB_SEAL)
+            .unwrap_or(false)
+    }
+
+    /// 该脚本是否为已登记的 **BTC 充值**脚本（扫集/充值归因用）。
+    pub fn is_btc_deposit_script(&self, script: &ScriptBuf) -> bool {
+        self.user_scripts
+            .get(script)
+            .map(|e| e.kind == DEPOSIT_SCRIPT_KIND_BTC)
+            .unwrap_or(false)
     }
 
     /// 该脚本的 witnessScript（= BIP143 scriptCode）。非注册的用户脚本返回 `None`
@@ -330,8 +468,17 @@ impl BtcWallet {
                     rec.user_id
                 ));
             }
+            if rec.kind != DEPOSIT_SCRIPT_KIND_BTC && rec.kind != DEPOSIT_SCRIPT_KIND_RGB_SEAL {
+                return Err(anyhow!(
+                    "user scripts {}: entry for {} has unknown kind {}",
+                    dir.display(),
+                    rec.user_id,
+                    rec.kind
+                ));
+            }
             let deposit = UserDepositScript {
                 user_id: rec.user_id.clone(),
+                kind: rec.kind,
                 witness_script,
             };
             if loaded
@@ -356,10 +503,10 @@ impl BtcWallet {
         // already has a per-user file keeps it: that file is the newer source (the legacy file
         // may be a leftover from a migration that crashed before the rename).
         if legacy_exists {
-            let per_user: std::collections::HashSet<&str> =
-                recs.iter().map(|r| r.user_id.as_str()).collect();
+            let per_user: std::collections::HashSet<(u32, &str)> =
+                recs.iter().map(|r| (r.kind, r.user_id.as_str())).collect();
             for rec in &legacy_recs {
-                if per_user.contains(rec.user_id.as_str()) {
+                if per_user.contains(&(rec.kind, rec.user_id.as_str())) {
                     continue;
                 }
                 self.write_user_script_rec(rec)?;
@@ -384,6 +531,7 @@ impl BtcWallet {
     fn save_user_script(&self, pk_script: &ScriptBuf, entry: &UserDepositScript) -> Result<()> {
         self.write_user_script_rec(&UserScriptRec {
             user_id: entry.user_id.clone(),
+            kind: entry.kind,
             pk_script: hex_of(pk_script.as_bytes()),
             witness_script: hex_of(entry.witness_script.as_bytes()),
         })
@@ -393,7 +541,8 @@ impl BtcWallet {
         let Some(path) = self.user_scripts_path.as_ref() else {
             return Ok(());
         };
-        let file = user_scripts_dir_for(path).join(user_script_file_name(&rec.user_id));
+        let file =
+            user_scripts_dir_for(path).join(user_script_file_name_for(&rec.user_id, rec.kind));
         // Atomic like the rest of the sidecar's state (tmp → fsync → rename): losing this registry
         // to a torn write means losing the `witnessScript` of every address already handed out,
         // i.e. BTC that can never be spent again.
@@ -416,6 +565,9 @@ impl BtcWallet {
     /// 构造交易时用它来解析**每个输入自己的脚本与面额**：用户 P2WSH 的充值 UTXO 可能被当作
     /// RGB seal 花掉（C4 的扫集），那时输入脚本不再是主池脚本，PSBT 必须带上它自己的
     /// witnessScript。O4-lite 之后，这一轮的 RPC 次数与注册脚本数近似无关（分块批量）。
+    ///
+    /// Includes **both** kinds: RGB seal UTXOs are P2WSH inputs the TSS must sign, so PSBT input
+    /// resolution (`witness_script_for`) has to know their witnessScript too.
     pub fn list_unspent_all(&self) -> Vec<WalletUtxo> {
         let mut scripts = Vec::with_capacity(self.user_scripts.len() + 1);
         scripts.push(self.script.clone());
@@ -427,9 +579,20 @@ impl BtcWallet {
     ///
     /// 与 `list_unspent_all` 分开：扫集要把这些 UTXO 归集回主池，不能把主池自己的 UTXO 当成
     /// 待归集对象（那笔交易等于自己花自己，白付手续费）。
+    ///
+    /// **只取 kind = BTC 充值脚本**。RGB seal 脚本上的 UTXO 承载 RGB 状态，花它必须走 RGB
+    /// 转移（consignment 关闭 seal）；把它的 BTC 当普通充值扫走会直接丢状态。
     pub fn list_unspent_user_deposits(&self) -> Vec<WalletUtxo> {
-        let scripts: Vec<ScriptBuf> = self.user_scripts.keys().cloned().collect();
-        self.list_unspent_many(&scripts)
+        self.list_unspent_many(&self.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC))
+    }
+
+    /// Registered scripts of one kind (watch-set bookkeeping / tests).
+    pub fn scripts_for_kind(&self, kind: u32) -> Vec<ScriptBuf> {
+        self.user_scripts
+            .iter()
+            .filter(|(_, e)| e.kind == kind)
+            .map(|(script, _)| script.clone())
+            .collect()
     }
 
     /// 单个脚本的 UTXO 集，通过 btcd 的地址索引发现。
@@ -605,6 +768,66 @@ mod tests {
         // 幂等：重复登记不新增、不报错。
         assert!(!w.register_deposit_script(VECTOR_USER_ID, &pk_script).unwrap());
         assert_eq!(w.user_scripts().len(), 1);
+    }
+
+    /// RGB seal 脚本与 BTC 充值脚本同时登记：前者供 PSBT 解析 witnessScript，后者才是扫集对象。
+    #[test]
+    fn rgb_seal_scripts_are_registered_but_never_swept() {
+        let mut w = test_wallet_with(VECTOR_TSS_PUB, None);
+        let pubkey = *w.tss_pubkey();
+        let btc_ws = deposit_witness_script(VECTOR_USER_ID, &pubkey).unwrap();
+        let btc_pk = ScriptBuf::new_p2wsh(&btc_ws.wscript_hash());
+        let rgb_ws = rgb_seal_witness_script(VECTOR_USER_ID, &pubkey).unwrap();
+        let rgb_pk = ScriptBuf::new_p2wsh(&rgb_ws.wscript_hash());
+        assert_ne!(btc_pk, rgb_pk, "域前缀必须让两类脚本不同");
+
+        assert!(w
+            .register_deposit_script_kind(
+                VECTOR_USER_ID,
+                DEPOSIT_SCRIPT_KIND_BTC,
+                &btc_pk,
+                Some(btc_ws.as_bytes()),
+            )
+            .unwrap());
+        assert!(w
+            .register_deposit_script_kind(
+                VECTOR_USER_ID,
+                DEPOSIT_SCRIPT_KIND_RGB_SEAL,
+                &rgb_pk,
+                Some(rgb_ws.as_bytes()),
+            )
+            .unwrap());
+
+        // 扫集只取 BTC 脚本；RGB seal 绝不出现在候选里。
+        assert_eq!(
+            w.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC),
+            vec![btc_pk.clone()]
+        );
+        assert_eq!(
+            w.scripts_for_kind(DEPOSIT_SCRIPT_KIND_RGB_SEAL),
+            vec![rgb_pk.clone()]
+        );
+        assert!(w.is_rgb_seal_script(&rgb_pk));
+        assert!(!w.is_rgb_seal_script(&btc_pk));
+
+        // PSBT 输入解析对 RGB seal 同样给得出它自己的 witnessScript（BIP143 scriptCode）。
+        assert_eq!(w.witness_script_for(&rgb_pk), Some(rgb_ws.clone()));
+        assert_eq!(w.witness_script_for(&btc_pk), Some(btc_ws.clone()));
+
+        // 随条目下发的 witnessScript 与派生不一致时整条拒绝。
+        let mut wrong = rgb_ws.as_bytes().to_vec();
+        wrong[0] ^= 0x01;
+        let fresh_user = "1NLHPEcbTWWxxU3dGUZBhayjrCHD3psX7k";
+        let fresh_ws = rgb_seal_witness_script(fresh_user, &pubkey).unwrap();
+        let fresh_pk = ScriptBuf::new_p2wsh(&fresh_ws.wscript_hash());
+        assert!(w
+            .register_deposit_script_kind(
+                fresh_user,
+                DEPOSIT_SCRIPT_KIND_RGB_SEAL,
+                &fresh_pk,
+                Some(&wrong),
+            )
+            .is_err());
     }
 
     #[test]
