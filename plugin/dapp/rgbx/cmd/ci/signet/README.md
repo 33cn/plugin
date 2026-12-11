@@ -19,8 +19,9 @@ It is deliberately isolated from the regtest CI harness one directory up:
 ```
 signet/
   docker-compose.yml  compose stack (no btcd); all values via env
+  docker-compose.monitoring.yml  opt-in monitoring overlay (used by `./run.sh monitoring`)
   Dockerfile          chain33 node image (built from ./bin)
-  run.sh              entry point: up / phase0..4 / all / status / down / reset
+  run.sh              entry point: up / phase0..4 / all / status / down / reset / monitoring up|down|check
   wait_block.sh       wait-until-height+N with success / timeout / invalidation exits
   .env.example        every knob, no real values
   .gitignore          bin/, data/, backups/, generated configs, RUNLOG.md
@@ -75,6 +76,25 @@ Phases (the runner stops at the first failure):
 Useful subcommands: `./run.sh status`, `./run.sh down`, `./run.sh reset` (reset also removes
 volumes; the next `up` runs a new DKG, which changes the TSS address and requires re-issuing
 the asset).
+
+### Monitoring (optional)
+
+The Prometheus/Alertmanager/Pushgateway/Grafana side-car in `monitoring/` is never started by
+`all` or a phase. When it is up, `phase2` additionally runs one three-way reconciliation after
+the RGB deposit/withdraw steps (exit 0 = no diff; exit 1 fails with the JSON diff; exit 2 is
+reported as a data-source failure, not a bridge mismatch).
+
+```bash
+./run.sh monitoring up       # render config + start, loopback ports 29090/29091/23000
+./run.sh monitoring check    # target UP, rules loaded, Grafana provisioning, queue gauge
+./run.sh monitoring down     # stop; data volumes retained
+```
+
+The compose project (`rgbx-signet-monitoring`) and volumes are separate from a standalone
+`monitoring/` deployment. Grafana keeps HTTPS; generate `monitoring/grafana/certs` with its
+`scripts/gen-cert.sh` (the harness does this on first `up`). The rendered Prometheus config is
+`data/monitoring/prometheus.signet.yml` and uses the dedicated job name
+`signet-consignment-gateway`.
 
 Everything that happens is appended to `RUNLOG.md` (untracked) with the exact commands,
 txids, asset ids and balances.

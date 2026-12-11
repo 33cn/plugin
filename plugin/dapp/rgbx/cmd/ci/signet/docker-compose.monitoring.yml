@@ -1,0 +1,16 @@
+# Signet monitoring overlay (opt-in).
+#
+# Used only by `./run.sh monitoring up|down|check`; the normal harness path never reads it.
+# It layers on top of monitoring/docker-compose.yml and only:
+#   * mounts the rendered Prometheus config, whose gateway job is dedicated to this stack and
+#     whose target is the gateway published on the Docker host,
+#   * publishes Prometheus on loopback so `monitoring check` can query its API. The standalone
+#     monitoring stack keeps Prometheus private.
+# Grafana/Pushgateway host ports come from GRAFANA_PORT / PUSHGATEWAY_PORT (set by run.sh); the
+# compose project name is passed with `-p` so this stack never touches `rgbx-monitoring`.
+services:
+  prometheus:
+    volumes:
+      - ${SIGNET_MONITORING_PROMETHEUS_CONFIG:?set SIGNET_MONITORING_PROMETHEUS_CONFIG}:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${SIGNET_MONITORING_PROMETHEUS_PORT:-29090}:9090"

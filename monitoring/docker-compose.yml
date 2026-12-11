@@ -41,7 +41,7 @@ services:
     networks: [monitoring]
 
   pushgateway:
-    image: prom/pushgateway:v1.9.1
+    image: prom/pushgateway:v1.9.0
     restart: unless-stopped
     # Loopback only: the reconcile job runs on the host and PUTs its short-lived results here.
     ports:

@@ -17,6 +17,8 @@
 #   all      up + phase0 + phase1 + phase2 + phase3 + phase4
 #   seed     install the neutrino header seed into empty para volumes / refresh it from a synced node
 #   status | down | reset
+#   monitoring up|down|check   opt-in Prometheus/Alertmanager/Pushgateway/Grafana side-car for this
+#            stack (never started by `all` or a phase; `check` also smokes the gateway metrics)
 #
 # Usage:
 #   cp .env.example .env && $EDITOR .env   # real values only ever live in .env / runtime.env
@@ -105,6 +107,17 @@ SIGNET_GOVERNANCE_RGB20_SYMBOL="${SIGNET_GOVERNANCE_RGB20_SYMBOL:-$SIGNET_RGB20_
 SIGNET_GOVERNANCE_MAX_PER_TX="${SIGNET_GOVERNANCE_MAX_PER_TX:-500000}"
 SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE="${SIGNET_GOVERNANCE_RGB20_WITHDRAW_FEE:-1000}"
 SIGNET_GOVERNANCE_FEE_RATE_CAP="${SIGNET_GOVERNANCE_FEE_RATE_CAP:-100}"
+# Optional monitoring side-car (./run.sh monitoring up|down|check). It is a separate compose
+# project from the standalone monitoring/ stack, with loopback-only ports, and a rendered
+# Prometheus config whose gateway job is named for signet. Nothing starts unless requested.
+SIGNET_MONITORING_PROJECT="${SIGNET_MONITORING_PROJECT:-rgbx-signet-monitoring}"
+SIGNET_MONITORING_PROMETHEUS_PORT="${SIGNET_MONITORING_PROMETHEUS_PORT:-29090}"
+SIGNET_MONITORING_PUSHGATEWAY_PORT="${SIGNET_MONITORING_PUSHGATEWAY_PORT:-29091}"
+SIGNET_MONITORING_GRAFANA_PORT="${SIGNET_MONITORING_GRAFANA_PORT:-23000}"
+SIGNET_MONITORING_JOB_NAME="${SIGNET_MONITORING_JOB_NAME:-signet-consignment-gateway}"
+SIGNET_MONITORING_CONFIG_DIR="${SIGNET_MONITORING_CONFIG_DIR:-$ENV_DIR/data/monitoring}"
+SIGNET_MONITORING_PROMETHEUS_CONFIG="${SIGNET_MONITORING_PROMETHEUS_CONFIG:-$SIGNET_MONITORING_CONFIG_DIR/prometheus.signet.yml}"
+SIGNET_RECONCILE_BIN="${SIGNET_RECONCILE_BIN:-$ENV_DIR/bin/rgbx-reconcile}"
 set +a
 
 # Local chain33 test fixtures (public constants of the local test chain, not deployment secrets).
@@ -1544,6 +1557,8 @@ cmd_phase2() {
     wait_bridge_http_ready
     deposit_rgb "phase2-rgb-deposit"
     withdraw_rgb "phase2-rgb-withdraw"
+    # Opt-in: only runs when the monitoring side-car is up, so the default path is unchanged.
+    reconcile_if_monitoring_up
     rl "**Phase 2 PASS**"
 }
 
@@ -2009,6 +2024,268 @@ cmd_phase4() {
     rl "**Phase 4 PASS** (governance: apply/approve, asymmetric timelock, limits/pause, RGB20 fee)"
 }
 
+# =====================================================================
+# optional monitoring side-car (./run.sh monitoring up|down|check)
+# =====================================================================
+MONITORING_DIR="$REPO_ROOT/monitoring"
+MONITORING_OVERLAY="$ENV_DIR/docker-compose.monitoring.yml"
+
+monitoring_compose() {
+    PUSHGATEWAY_PORT="$SIGNET_MONITORING_PUSHGATEWAY_PORT" \
+        GRAFANA_PORT="$SIGNET_MONITORING_GRAFANA_PORT" \
+        SIGNET_MONITORING_PROMETHEUS_CONFIG="$SIGNET_MONITORING_PROMETHEUS_CONFIG" \
+        SIGNET_MONITORING_PROMETHEUS_PORT="$SIGNET_MONITORING_PROMETHEUS_PORT" \
+        docker compose -p "$SIGNET_MONITORING_PROJECT" \
+        -f "$MONITORING_DIR/docker-compose.yml" \
+        -f "$MONITORING_OVERLAY" "$@"
+}
+
+monitoring_is_up() {
+    monitoring_compose ps --status running --services 2>/dev/null | grep -qx prometheus
+}
+
+monitoring_require() {
+    command -v docker >/dev/null || fail "docker is required"
+    command -v jq >/dev/null || fail "jq is required"
+    command -v curl >/dev/null || fail "curl is required"
+    [ -d "$MONITORING_DIR" ] || fail "monitoring directory not found: $MONITORING_DIR"
+    [ -f "$MONITORING_OVERLAY" ] || fail "monitoring overlay not found: $MONITORING_OVERLAY"
+}
+
+# The rendered config keeps the canonical scrape/alert wiring but points the gateway job at this
+# stack and gives it a dedicated job name, so it can never collide with a standalone deployment.
+render_monitoring_config() {
+    local src="$MONITORING_DIR/prometheus/prometheus.yml" dst="$SIGNET_MONITORING_PROMETHEUS_CONFIG"
+    [ -f "$src" ] || fail "monitoring source config not found: $src"
+    mkdir -p "$(dirname "$dst")"
+    sed -e "s|targets: \[\"host.docker.internal:8099\"\]|targets: [\"host.docker.internal:${SIGNET_GATEWAY_PORT}\"]|" \
+        -e "s|job_name: rgb-consignment-gateway|job_name: ${SIGNET_MONITORING_JOB_NAME}|" \
+        "$src" >"$dst"
+    grep -q "host.docker.internal:${SIGNET_GATEWAY_PORT}" "$dst" ||
+        fail "rendered Prometheus config: gateway target was not replaced (monitoring/prometheus/prometheus.yml changed?)"
+    grep -q "job_name: ${SIGNET_MONITORING_JOB_NAME}" "$dst" ||
+        fail "rendered Prometheus config: gateway job name was not replaced"
+    log "monitoring: rendered $dst (gateway host.docker.internal:${SIGNET_GATEWAY_PORT}, job ${SIGNET_MONITORING_JOB_NAME})"
+}
+
+# Grafana serves HTTPS and refuses to start without the certificate pair its compose file mounts.
+ensure_monitoring_cert() {
+    local dir="$MONITORING_DIR/grafana/certs"
+    [ -f "$dir/server.crt" ] && [ -f "$dir/server.key" ] && return 0
+    command -v openssl >/dev/null || fail "openssl is required to create the Grafana TLS certificate"
+    log "monitoring: generating the self-signed Grafana certificate"
+    "$MONITORING_DIR/scripts/gen-cert.sh" >/dev/null || fail "Grafana certificate generation failed"
+}
+
+wait_for_http() {
+    local url="$1" name="$2" timeout="${3:-120}" i
+    for ((i = 0; i < timeout; i++)); do
+        if curl -sfk --noproxy '*' --max-time 2 "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "$name not ready at $url after ${timeout}s"
+}
+
+# Grafana credentials as compose will resolve them: shell environment first, then monitoring/.env,
+# then the template. This mirrors compose interpolation (OS env wins over the .env file).
+monitoring_grafana_credentials() {
+    local user="${GRAFANA_ADMIN_USER:-}" pass="${GRAFANA_ADMIN_PASSWORD:-}" f v
+    for f in "$MONITORING_DIR/.env" "$MONITORING_DIR/.env.example"; do
+        [ -f "$f" ] || continue
+        if [ -z "$user" ]; then
+            v="$(sed -n 's/^GRAFANA_ADMIN_USER=//p' "$f" | tail -1)"
+            user="$v"
+        fi
+        if [ -z "$pass" ]; then
+            v="$(sed -n 's/^GRAFANA_ADMIN_PASSWORD=//p' "$f" | tail -1)"
+            pass="$v"
+        fi
+    done
+    GRAFANA_USER="${user:-admin}"
+    GRAFANA_PASS="${pass:-change-me}"
+}
+
+cmd_monitoring_up() {
+    monitoring_require
+    if [ ! -f "$MONITORING_DIR/.env" ]; then
+        log "monitoring: monitoring/.env is absent; compose defaults apply (Grafana admin/change-me)"
+    fi
+    ensure_monitoring_cert
+    render_monitoring_config
+    log "monitoring: start project ${SIGNET_MONITORING_PROJECT} (gateway target host.docker.internal:${SIGNET_GATEWAY_PORT})"
+    monitoring_compose up -d || fail "monitoring: compose up failed"
+    wait_for_http "http://127.0.0.1:${SIGNET_MONITORING_PROMETHEUS_PORT}/-/ready" "prometheus"
+    monitoring_compose exec -T alertmanager amtool check-config /etc/alertmanager/alertmanager.yml >/dev/null ||
+        fail "monitoring: alertmanager rejected its config"
+    wait_for_http "http://127.0.0.1:${SIGNET_MONITORING_PUSHGATEWAY_PORT}/-/ready" "pushgateway"
+    wait_for_http "https://127.0.0.1:${SIGNET_MONITORING_GRAFANA_PORT}/api/health" "grafana"
+    curl -sf --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_MONITORING_PROMETHEUS_PORT}/-/reload" >/dev/null ||
+        fail "monitoring: prometheus rejected the rendered config (see compose logs prometheus)"
+    log "monitoring up: prometheus=http://127.0.0.1:${SIGNET_MONITORING_PROMETHEUS_PORT} pushgateway=http://127.0.0.1:${SIGNET_MONITORING_PUSHGATEWAY_PORT} grafana=https://127.0.0.1:${SIGNET_MONITORING_GRAFANA_PORT}"
+    rl "monitoring up: project=\`${SIGNET_MONITORING_PROJECT}\`, gateway target=\`host.docker.internal:${SIGNET_GATEWAY_PORT}\`, job=\`${SIGNET_MONITORING_JOB_NAME}\`, grafana=https://127.0.0.1:${SIGNET_MONITORING_GRAFANA_PORT}"
+}
+
+cmd_monitoring_down() {
+    monitoring_require
+    monitoring_compose down || fail "monitoring: compose down failed"
+    log "monitoring stopped (project ${SIGNET_MONITORING_PROJECT}); data volumes retained"
+    rl "monitoring down: project=\`${SIGNET_MONITORING_PROJECT}\`"
+}
+
+cmd_monitoring_check() {
+    monitoring_require
+    monitoring_is_up || fail "monitoring is not running; run ./run.sh monitoring up first"
+    local prom="http://127.0.0.1:${SIGNET_MONITORING_PROMETHEUS_PORT}"
+    local grafana="https://127.0.0.1:${SIGNET_MONITORING_GRAFANA_PORT}"
+    local gateway_metrics="http://127.0.0.1:${SIGNET_GATEWAY_PORT}/metrics"
+    local i health targets rules_json expected loaded ds search metrics
+
+    wait_for_http "$prom/-/ready" "prometheus" 60
+    wait_for_http "http://127.0.0.1:${SIGNET_MONITORING_PUSHGATEWAY_PORT}/-/ready" "pushgateway" 60
+    monitoring_compose exec -T alertmanager amtool check-config /etc/alertmanager/alertmanager.yml >/dev/null ||
+        fail "alertmanager config check failed"
+    monitoring_compose exec -T alertmanager amtool --alertmanager.url=http://127.0.0.1:9093 alert query >/dev/null 2>&1 ||
+        fail "alertmanager is not answering"
+    wait_for_http "$grafana/api/health" "grafana" 60
+
+    # 1) The gateway scrape target is UP. A bounded wait covers the first scrape interval (30s).
+    for ((i = 0; i < 120; i++)); do
+        targets="$(curl -sf --noproxy '*' "$prom/api/v1/targets?state=active" 2>/dev/null || true)"
+        health="$(echo "$targets" | jq -r --arg job "$SIGNET_MONITORING_JOB_NAME" \
+            '[.data.activeTargets[]? | select(.labels.job == $job) | .health] | first // empty' 2>/dev/null || true)"
+        [ "$health" = "up" ] && break
+        sleep 2
+    done
+    [ "$health" = "up" ] ||
+        fail "Prometheus target job=${SIGNET_MONITORING_JOB_NAME} is '${health:-missing}' (want up); check the gateway at ${gateway_metrics} and the rendered config ${SIGNET_MONITORING_PROMETHEUS_CONFIG}"
+
+    # 2) Every alert rule in the shared rules file is loaded.
+    monitoring_compose exec -T prometheus promtool check rules /etc/prometheus/rules/rgbx.rules.yml >/dev/null ||
+        fail "promtool rejected monitoring/prometheus/rules/rgbx.rules.yml"
+    expected="$(grep -c -- '- alert:' "$MONITORING_DIR/prometheus/rules/rgbx.rules.yml" || true)"
+    rules_json="$(curl -sf --noproxy '*' "$prom/api/v1/rules?type=alert")" ||
+        fail "Prometheus rules API is unreachable"
+    loaded="$(echo "$rules_json" | jq '[.data.groups[].rules[]? | select(.type == "alerting")] | length')"
+    [ "$loaded" -ge "$expected" ] ||
+        fail "Prometheus loaded ${loaded} alert rules, want >= ${expected}"
+
+    # 3) Grafana provisioned the Prometheus datasource and the funds dashboard.
+    monitoring_grafana_credentials
+    for ((i = 0; i < 30; i++)); do
+        ds="$(curl -sfk -u "${GRAFANA_USER}:${GRAFANA_PASS}" "$grafana/api/datasources/uid/prometheus" 2>/dev/null || true)"
+        search="$(curl -sfk -u "${GRAFANA_USER}:${GRAFANA_PASS}" --get --data-urlencode "query=RGBX" --data-urlencode "type=dash-db" "$grafana/api/search" 2>/dev/null || true)"
+        if echo "$ds" | jq -e '.uid == "prometheus" and .type == "prometheus"' >/dev/null 2>&1 &&
+            echo "$search" | jq -e 'any(.[]; (.uid // "") == "rgbx-funds")' >/dev/null 2>&1; then
+            break
+        fi
+        sleep 2
+    done
+    echo "$ds" | jq -e '.uid == "prometheus" and .type == "prometheus"' >/dev/null 2>&1 ||
+        fail "Grafana did not provision the Prometheus datasource: $(echo "$ds" | head -c 300)"
+    echo "$search" | jq -e 'any(.[]; (.uid // "") == "rgbx-funds")' >/dev/null 2>&1 ||
+        fail "Grafana did not provision the rgbx-funds dashboard: $(echo "$search" | head -c 300)"
+
+    # 4) The gateway exposes the consignment queue gauge the queue alert depends on.
+    metrics="$(curl -sf --noproxy '*' "$gateway_metrics")" ||
+        fail "gateway /metrics is unreachable at $gateway_metrics (is the signet stack up?)"
+    echo "$metrics" | grep -q '^rgb_gateway_consignment_queue_pending ' ||
+        fail "gateway /metrics has no rgb_gateway_consignment_queue_pending sample"
+
+    log "monitoring check OK: target=${SIGNET_MONITORING_JOB_NAME}=up, rules=${loaded}/${expected}, alertmanager=ok, grafana=datasource+dashboard, gateway=queue gauge"
+    rl "monitoring check PASS: target \`${SIGNET_MONITORING_JOB_NAME}\`=up, alert rules ${loaded}/${expected} loaded, alertmanager config ok, grafana datasource+dashboard provisioned, gateway /metrics has \`rgb_gateway_consignment_queue_pending\`"
+}
+
+# The bridge fills the gateway's event ledger from an async outbox. Wait (bounded) for the last
+# withdrawal's terminal event: without it a just-settled withdrawal still counts as in-flight and
+# the reconcile run would report a diff that is not an accounting incident.
+wait_gateway_withdraw_terminal() {
+    local tx="${1#0x}" timeout="${2:-60}" deadline cursor ev has_more
+    [ -n "$tx" ] || return 0
+    deadline=$(( $(date +%s) + timeout ))
+    while :; do
+        cursor=0
+        while :; do
+            ev="$(curl -s --noproxy '*' -H "Authorization: Bearer ${SIGNET_GATEWAY_TOKEN}" \
+                "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/bridge/events?cursor=${cursor}&limit=1000" 2>/dev/null || true)"
+            if echo "$ev" | jq -e --arg h "$tx" \
+                '[.events[]? | select(.type == "withdraw.settled" or .type == "withdraw.unlocked") |
+                  select((.payload.chain33_tx_hash // "") | ascii_downcase == ($h | ascii_downcase))] | length > 0' \
+                >/dev/null 2>&1; then
+                return 0
+            fi
+            has_more="$(echo "$ev" | jq -r '.has_more // false' 2>/dev/null || echo false)"
+            [ "$has_more" = "true" ] || break
+            cursor="$(echo "$ev" | jq -r '.next_cursor // 0' 2>/dev/null || echo 0)"
+        done
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            log "WARN: gateway ledger has no terminal event for $tx after ${timeout}s; reconciling anyway"
+            return 0
+        fi
+        sleep 2
+    done
+}
+
+# Run once after the RGB deposit/withdraw steps, only when the monitoring side-car is up.
+# Exit 0 = no diff, 1 = mismatch (a bridge/ledger incident), 2 = a data source failed (report it;
+# a closed tunnel or a stopped sidecar is not a bridge bug).
+reconcile_if_monitoring_up() {
+    if ! monitoring_is_up; then
+        log "monitoring: side-car not running; skipping the reconcile check (./run.sh monitoring up enables it)"
+        return 0
+    fi
+    command -v go >/dev/null || fail "go is required to build the reconcile job"
+    (cd "$REPO_ROOT" && go build -o "$SIGNET_RECONCILE_BIN" ./plugin/dapp/rgbx/cmd/reconcile) ||
+        fail "reconcile build failed"
+    wait_gateway_withdraw_terminal "${RGB_LAST_WITHDRAW_TX:-}"
+
+    mkdir -p "$SIGNET_MONITORING_CONFIG_DIR"
+    local report json err_file rc=0 diff errors
+    report="$SIGNET_MONITORING_CONFIG_DIR/reconcile-$(date +%Y%m%d-%H%M%S).json"
+    err_file="$(mktemp "${TMPDIR:-/tmp}/signet-reconcile.XXXXXX")"
+    local -a args=(
+        -asset BTC
+        -asset "${SIGNET_RGB20_SYMBOL}=${SIGNET_SIDECAR_SYMBOL}"
+        -chain33-rpc "http://127.0.0.1:${SIGNET_MAIN_JRPC_PORT}"
+        -sidecar-grpc "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}"
+        -gateway-url "http://127.0.0.1:${SIGNET_GATEWAY_PORT}"
+        -gateway-token "${SIGNET_GATEWAY_TOKEN:-}"
+        -metrics-push "http://127.0.0.1:${SIGNET_MONITORING_PUSHGATEWAY_PORT}"
+        -instance signet
+        -json
+        -report "$report"
+    )
+    if [ -n "${SIGNET_BTC_RPC_HOST_LOCAL:-}" ] && [ -n "${SIGNET_BTC_RPC_USER:-}" ]; then
+        args+=(-btc-rpc "https://${SIGNET_BTC_RPC_HOST_LOCAL}" -btc-user "$SIGNET_BTC_RPC_USER" \
+            -btc-pass "${SIGNET_BTC_RPC_PASS:-}" -btc-insecure)
+    fi
+    json="$("$SIGNET_RECONCILE_BIN" "${args[@]}" 2>"$err_file")" || rc=$?
+    case "$rc" in
+    0)
+        log "reconcile: no diff; report $report"
+        rl "reconcile: PASS (no diff, exit 0; report \`$report\`)"
+        ;;
+    1)
+        diff="$(echo "$json" | jq -c '[.assets[] | {asset, diffs: [.diffs[] | select((.ok // false) | not)]}]' 2>/dev/null || true)"
+        [ -n "$diff" ] && [ "$diff" != "null" ] || diff="$(head -c 2000 "$report" 2>/dev/null || true)"
+        fail "reconcile: accounting mismatch (exit 1); diff: ${diff:-see $report}"
+        ;;
+    2)
+        errors="$(echo "$json" | jq -c '.errors' 2>/dev/null || true)"
+        if [ -z "$errors" ] || [ "$errors" = "null" ]; then
+            errors="$(tail -3 "$err_file" 2>/dev/null | tr '\n' ' ' || true)"
+        fi
+        log "WARN: reconcile could not read a data source (exit 2; not a bridge mismatch): ${errors:-see $report}"
+        rl "**WARN** reconcile data-source failure (exit 2, not a bridge mismatch): ${errors:-see \`$report\`}"
+        ;;
+    *)
+        fail "reconcile: unexpected exit $rc: $(head -c 1000 "$err_file" 2>/dev/null || true)"
+        ;;
+    esac
+    rm -f "$err_file"
+}
+
 cmd_status() {
     compose ps
     echo "--- runtime ---"
@@ -2054,5 +2331,13 @@ status) cmd_status ;;
 down) cmd_down ;;
 reset) cmd_reset ;;
 seed) cmd_seed ;;
-*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset|seed)" ;;
+monitoring)
+    case "${2:-}" in
+    up) cmd_monitoring_up ;;
+    down | stop) cmd_monitoring_down ;;
+    check) cmd_monitoring_check ;;
+    *) fail "usage: ./run.sh monitoring up|down|check" ;;
+    esac
+    ;;
+*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset|seed|monitoring)" ;;
 esac

@@ -2089,6 +2089,16 @@ function scenario_bridge_metrics() {
     echo "${metrics}" | grep -qE '^rgb_gateway_data_dir_writable (0|1)$' ||
         fail "gateway /metrics is missing rgb_gateway_data_dir_writable"
 
+    # #109: the consignment queue gauges back the queue alerts; they must be exported even when
+    # the queue is empty (the sample is the zero value, not an absent series).
+    local gauge
+    for gauge in rgb_gateway_consignment_queue_pending rgb_gateway_consignment_acked rgb_gateway_consignment_nacked; do
+        echo "${metrics}" | grep -qE "^# TYPE ${gauge} gauge$" ||
+            fail "gateway /metrics is missing the TYPE line for ${gauge}"
+        echo "${metrics}" | grep -qE "^${gauge} [0-9]+$" ||
+            fail "gateway /metrics is missing a sample for ${gauge}"
+    done
+
     log_step "PASS: bridge metrics: latest count=${count}, deposit.minted > 0 and rgbx_bridge_up=1 in /metrics"
 }
 
