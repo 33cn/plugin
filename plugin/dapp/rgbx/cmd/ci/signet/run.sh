@@ -15,6 +15,7 @@
 #   phase4   on-chain bridge governance: apply/approve through autonomy (main chain), asymmetric
 #            timelock, pause/limits enforcement, RGB20 withdrawal fee + fee-rate cap
 #   all      up + phase0 + phase1 + phase2 + phase3 + phase4
+#   seed     install the neutrino header seed into empty para volumes / refresh it from a synced node
 #   status | down | reset
 #
 # Usage:
@@ -65,6 +66,15 @@ SIGNET_SIDECAR_GRPC_PORT="${SIGNET_SIDECAR_GRPC_PORT:-28061}"
 SIGNET_SIDECAR_TEST_PORT="${SIGNET_SIDECAR_TEST_PORT:-28064}"
 SIGNET_SIDECAR_DATA_DIR="${SIGNET_SIDECAR_DATA_DIR:-$ENV_DIR/data/sidecar}"
 SIGNET_SIDECAR_IMAGE="${SIGNET_SIDECAR_IMAGE:-rgbx-signet-rgb-sidecar:local}"
+# Neutrino header seed: block_headers.bin + reg_filter_headers.bin + seed.json. It saves the
+# hours-long header/filter download after a reset; neutrino.db/btcwallet.db are never seeded.
+SIGNET_NEUTRINO_SEED_DIR="${SIGNET_NEUTRINO_SEED_DIR:-$ENV_DIR/data/neutrino-seed}"
+SIGNET_SEED_IMAGE="${SIGNET_SEED_IMAGE:-alpine:3.20}"
+# Volume names and the network tip bound are overridable so the seed paths can be exercised on a
+# throwaway volume without a synced signet node.
+SIGNET_SEED_VOLUMES="${SIGNET_SEED_VOLUMES:-}"
+SIGNET_SEED_REFRESH_VOLUME="${SIGNET_SEED_REFRESH_VOLUME:-}"
+SIGNET_SEED_NETWORK_TIP="${SIGNET_SEED_NETWORK_TIP:-}"
 SIGNET_RGB20_SYMBOL="${SIGNET_RGB20_SYMBOL:-RGB20_USDT}"
 SIGNET_SIDECAR_SYMBOL="${SIGNET_SIDECAR_SYMBOL:-USDT}"
 SIGNET_RGB20_PRECISION="${SIGNET_RGB20_PRECISION:-8}"
@@ -127,6 +137,10 @@ GOV_TIGHT_MAX=0
 
 RUNLOG="$ENV_DIR/RUNLOG.md"
 RUNTIME_ENV="$ENV_DIR/runtime.env"
+SIGNET_SEED_BIN="$ENV_DIR/bin/signet-seed"
+# The para containers mount their datadir volume at this path; the lightclient data (neutrino
+# flat files + neutrino.db) is the "lightclient" subdirectory of the volume.
+PARA_DATA_MOUNT="/root/paradatadir"
 
 # ----- logging / assertions -----
 log() { echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*"; }
@@ -519,6 +533,18 @@ build_binaries() {
         CGO_ENABLED=0 go build -o "$ENV_DIR/bin/signet-grpc" ./plugin/dapp/rgbx/cmd/ci/signet/_grpc
         CGO_ENABLED=0 go build -o "$ENV_DIR/bin/rgb-deposit-sign" ./plugin/dapp/rgbx/cmd/rgb-deposit-sign
     ) || fail "chain33/gateway build failed"
+    build_seed_helper
+}
+
+# Static helper that installs/exports the neutrino header seed inside a throwaway container.
+build_seed_helper() {
+    local goarch
+    goarch="${SIGNET_GOARCH:-$(cd "$REPO_ROOT" && go env GOARCH)}"
+    (
+        cd "$REPO_ROOT"
+        CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -o "$SIGNET_SEED_BIN" \
+            ./plugin/dapp/rgbx/cmd/ci/signet/_seed
+    ) || fail "seed helper build failed"
 }
 
 build_sidecar_image() {
@@ -526,6 +552,112 @@ build_sidecar_image() {
     [ -f "$src/Dockerfile" ] || fail "sidecar source not found: $src"
     log "build sidecar image ${SIGNET_SIDECAR_IMAGE} from $src"
     docker build -t "$SIGNET_SIDECAR_IMAGE" "$src" || fail "sidecar image build failed"
+}
+
+# ----- neutrino header seed -----
+# The seed directory holds block_headers.bin, reg_filter_headers.bin and seed.json. Installing it
+# into empty para volumes before the containers start replaces the hours-long BIP157 header/filter
+# download over the tunnel. The helper also rebuilds neutrino.db's header index from the flat
+# files: neutrino cannot open a populated flat-file pair with a fresh index (it panics), and the
+# index carries no TSS/wallet state, so the wallet stays fresh.
+
+# Para volume names; SIGNET_SEED_VOLUMES overrides the list (space-separated).
+seed_volume_names() {
+    if [ -n "${SIGNET_SEED_VOLUMES:-}" ]; then
+        echo "$SIGNET_SEED_VOLUMES"
+        return 0
+    fi
+    local i
+    for i in 1 2 3 4; do printf '%s ' "${COMPOSE_PROJECT_NAME}_signet-para${i}-data"; done
+}
+
+# Tip height the seed is allowed to reach. The live network tip when reachable, -1 otherwise
+# (SIGNET_SEED_NETWORK_TIP overrides, which also makes the bound testable offline).
+seed_network_tip() {
+    if [ -n "${SIGNET_SEED_NETWORK_TIP:-}" ]; then
+        echo "$SIGNET_SEED_NETWORK_TIP"
+        return 0
+    fi
+    # Standalone `seed` may run without the tunnel/BTC credentials; do not spend the RPC timeout.
+    if [ -n "${SIGNET_BTC_RPC_CERT:-}" ] && [ -r "${SIGNET_BTC_RPC_CERT}" ]; then
+        btc_height 2>/dev/null || true
+    fi
+}
+
+seed_run() {
+    local mode="$1" volume="$2" max_tip="${3:-}"
+    local mount="${volume}:/data"
+    [ "$mode" = "copy" ] || mount="${mount}:ro"
+    local -a args=(--rm --platform "$SIGNET_PLATFORM" \
+        -v "$mount" \
+        -v "${SIGNET_SEED_BIN}:/seed-index:ro" \
+        -v "${SIGNET_NEUTRINO_SEED_DIR}:/seed" \
+        "$SIGNET_SEED_IMAGE" /seed-index -mode "$mode" -net "$SIGNET_BTC_NETWORK")
+    if [ "$mode" = "copy" ]; then
+        args+=(-seed-dir /seed -data-dir /data/lightclient -max-tip "$max_tip")
+    else
+        args+=(-data-dir /data/lightclient -seed-dir /seed)
+    fi
+    docker run "${args[@]}"
+}
+
+# seed_copy [--no-create]: install the seed into every para volume that does not have it yet.
+# Creating an empty volume up front is what lets the copy run before `compose up` creates them.
+seed_copy() {
+    local create=1
+    [ "${1:-}" = "--no-create" ] && create=0
+    local seed_dir="$SIGNET_NEUTRINO_SEED_DIR"
+    if [ ! -s "$seed_dir/block_headers.bin" ] || [ ! -s "$seed_dir/reg_filter_headers.bin" ]; then
+        log "neutrino seed: none in $seed_dir; headers will sync from the network"
+        return 0
+    fi
+    [ -x "$SIGNET_SEED_BIN" ] || build_seed_helper
+    local net_tip out rc vol
+    log "neutrino seed: para lightclient data is ${PARA_DATA_MOUNT}/lightclient in-container"
+    net_tip="$(seed_network_tip)"
+    if [ -z "$net_tip" ]; then
+        log "neutrino seed: network tip unavailable; skipping the reorg bound"
+        net_tip=-1
+    fi
+    for vol in $(seed_volume_names); do
+        if ! docker volume inspect "$vol" >/dev/null 2>&1; then
+            if [ "$create" = "1" ]; then
+                docker volume create "$vol" >/dev/null || fail "cannot create volume $vol"
+            else
+                log "neutrino seed: volume $vol absent; skip"
+                continue
+            fi
+        fi
+        rc=0
+        out="$(seed_run copy "$vol" "$net_tip" 2>&1)" || rc=$?
+        case "$rc" in
+        0) log "neutrino seed -> $vol: $out" ;;
+        2) log "WARN: neutrino seed refused for $vol: $(echo "$out" | tail -2); headers will sync from the network" ;;
+        # Never make the seed a hard dependency: a failed install only costs the network sync.
+        *) log "WARN: neutrino seed install into $vol failed: $(echo "$out" | tail -5); headers will sync from the network" ;;
+        esac
+    done
+}
+
+# seed_refresh: export the (current) node's flat files back into the seed directory.
+seed_refresh() {
+    local vol="${SIGNET_SEED_REFRESH_VOLUME:-${COMPOSE_PROJECT_NAME}_signet-para1-data}"
+    local seed_dir="$SIGNET_NEUTRINO_SEED_DIR"
+    if ! docker volume inspect "$vol" >/dev/null 2>&1; then
+        log "neutrino seed refresh: volume $vol absent; skip"
+        return 0
+    fi
+    [ -x "$SIGNET_SEED_BIN" ] || build_seed_helper
+    mkdir -p "$seed_dir"
+    local out rc
+    rc=0
+    out="$(seed_run export "$vol" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log "WARN: neutrino seed refresh skipped: $(echo "$out" | tail -3)"
+        return 0
+    fi
+    log "neutrino seed refreshed: $out"
+    rl "neutrino seed refreshed from ${vol}: $out"
 }
 
 # ----- wallet / accounts / DKG -----
@@ -660,6 +792,9 @@ cmd_up() {
     render_configs
     build_binaries
     build_sidecar_image
+    # Install the header seed into the (not yet started) para volumes: neutrino cannot start
+    # usefully without it and the sync over the tunnel takes hours.
+    seed_copy
     log "start stack (main + para1..4 + gateway)"
     compose up -d --build --remove-orphans main para1 para2 para3 para4 gateway
     wait_container signet-main 60
@@ -1393,6 +1528,9 @@ cmd_phase1() {
         save_runtime
     fi
     wait_header_sync
+    # Both the neutrino header/filter view (wait_wallet_sync) and the relay (wait_header_sync) are
+    # current now: refresh the seed so the next reset starts from the same tip.
+    seed_refresh
     deposit_btc "phase1-btc-deposit"
     withdraw_btc "phase1-btc-withdraw"
     rl "**Phase 1 PASS**"
@@ -1883,8 +2021,17 @@ cmd_status() {
 cmd_down() { compose down --remove-orphans; }
 cmd_reset() { compose down -v --remove-orphans; }
 
+# Standalone seed maintenance: install the seed into existing para volumes that lack it and, when
+# a synced node volume is present, refresh the seed from it. No BTC RPC/sync is needed.
+cmd_seed() {
+    command -v docker >/dev/null || fail "docker is required"
+    mkdir -p "$SIGNET_NEUTRINO_SEED_DIR"
+    seed_copy --no-create
+    seed_refresh
+}
+
 ACTION="${1:-all}"
-mkdir -p "$ENV_DIR/backups" "$SIGNET_SIDECAR_DATA_DIR"
+mkdir -p "$ENV_DIR/backups" "$SIGNET_SIDECAR_DATA_DIR" "$SIGNET_NEUTRINO_SEED_DIR"
 case "$ACTION" in
 all)
     cmd_up
@@ -1906,5 +2053,6 @@ phase4) cmd_phase4 ;;
 status) cmd_status ;;
 down) cmd_down ;;
 reset) cmd_reset ;;
-*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset)" ;;
+seed) cmd_seed ;;
+*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset|seed)" ;;
 esac
