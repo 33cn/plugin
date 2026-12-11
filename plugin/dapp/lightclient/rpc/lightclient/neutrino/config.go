@@ -405,6 +405,12 @@ func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error
 
 	neutrino.MaxPeers = n.cfg.MaxPeer
 	neutrino.BanDuration = time.Hour * 48
+	// Give block/filter queries enough time to finish. The defaults (10s batch deadline, 2 tries)
+	// are shorter than a large signet block over a remote peer; a single timed-out query makes the
+	// wallet rescan exit, and btcwallet does not restart it (the stalled-height watchdog in
+	// btcwallet.go is the backstop). These package-level values are process-local to this node.
+	neutrino.QueryTimeout = 90 * time.Second
+	neutrino.QueryNumRetries = 5
 
 	n.neutrinoCfg = neutrino.Config{
 		DataDir:      dbPath,

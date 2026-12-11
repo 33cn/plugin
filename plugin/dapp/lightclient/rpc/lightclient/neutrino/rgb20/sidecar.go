@@ -82,11 +82,29 @@ func (s *Sidecar) Close() error {
 	return nil
 }
 
+// heavyCallTimeout bounds RGB calls that build or finalize a transition.
+// An RGB transition plus round-trips to a remote node can exceed the fast-fail
+// RPC default; this is a deadline, not a hang detector.
+const heavyCallTimeout = 2 * time.Minute
+
 func (s *Sidecar) ctx(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return context.WithTimeout(ctx, s.timeout)
+}
+
+// ctxHeavy is ctx for heavy RGB calls, using heavyCallTimeout unless the
+// configured timeout is longer (a config-supplied long timeout still wins).
+func (s *Sidecar) ctxHeavy(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := heavyCallTimeout
+	if s.timeout > timeout {
+		timeout = s.timeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // CreateReceive 创建充值 receive（witness_receive），返回 invoice 与 receive_id。
@@ -112,7 +130,7 @@ func (s *Sidecar) ListTransfers(ctx context.Context, req *pb.ListTransfersReques
 
 // ValidateConsignment 只读校验 consignment（签名节点使用），返回 closed/open seals 与 synced_height。
 func (s *Sidecar) ValidateConsignment(ctx context.Context, req *pb.ValidateConsignmentRequest) (*pb.ConsignmentValidation, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.ValidateConsignment(cctx, req)
 }
@@ -147,14 +165,14 @@ func (s *Sidecar) ListAssets(ctx context.Context, req *pb.ListAssetsRequest) (*p
 
 // BuildWithdrawal 构造提现（send_begin 阶段），返回未签 PSBT + consignment。
 func (s *Sidecar) BuildWithdrawal(ctx context.Context, req *pb.BuildWithdrawalRequest) (*pb.BuildWithdrawalResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.BuildWithdrawal(cctx, req)
 }
 
 // FinalizeWithdrawal 提交已签 PSBT（send_end 阶段），返回 txid 与打开的 seal。
 func (s *Sidecar) FinalizeWithdrawal(ctx context.Context, req *pb.FinalizeWithdrawalRequest) (*pb.FinalizeWithdrawalResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.FinalizeWithdrawal(cctx, req)
 }
@@ -162,14 +180,14 @@ func (s *Sidecar) FinalizeWithdrawal(ctx context.Context, req *pb.FinalizeWithdr
 // BuildConsolidation 请求侧车把同一资产的多枚 minted seal 合并成一枚（共享 seal 脚本）。
 // psbt 为空表示本轮未达阈值（no-op），不是错误。
 func (s *Sidecar) BuildConsolidation(ctx context.Context, req *pb.BuildConsolidationRequest) (*pb.BuildConsolidationResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.BuildConsolidation(cctx, req)
 }
 
 // FinalizeConsolidation 提交已签的合并 PSBT，返回 txid、新 seal outpoint 与交易字节。
 func (s *Sidecar) FinalizeConsolidation(ctx context.Context, req *pb.FinalizeConsolidationRequest) (*pb.FinalizeConsolidationResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.FinalizeConsolidation(cctx, req)
 }
@@ -177,7 +195,7 @@ func (s *Sidecar) FinalizeConsolidation(ctx context.Context, req *pb.FinalizeCon
 // RegisterDepositScripts 把桥的用户 P2WSH 充值脚本登记下发给侧车（C4），返回侧车登记的**并集**
 // （含别的节点推来的条目）。侧车不采信下发内容：逐条按自己的 tssPub 重新派生核对。
 func (s *Sidecar) RegisterDepositScripts(ctx context.Context, req *pb.RegisterDepositScriptsRequest) (*pb.RegisterDepositScriptsResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.RegisterDepositScripts(cctx, req)
 }
@@ -185,14 +203,14 @@ func (s *Sidecar) RegisterDepositScripts(ctx context.Context, req *pb.RegisterDe
 // BuildSweep 请求侧车构造一笔扫集（把用户 P2WSH 上的充值 UTXO 归集回主池）。
 // `input_count == 0` 表示当前没有值得扫的（未达阈值/确认数），不是错误。
 func (s *Sidecar) BuildSweep(ctx context.Context, req *pb.BuildSweepRequest) (*pb.BuildSweepResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.BuildSweep(cctx, req)
 }
 
 // FinalizeSweep 提交已签的扫集 PSBT：侧车重新核对不变式（输出必须全回主池）后返回交易字节。
 func (s *Sidecar) FinalizeSweep(ctx context.Context, req *pb.FinalizeSweepRequest) (*pb.FinalizeSweepResponse, error) {
-	cctx, cancel := s.ctx(ctx)
+	cctx, cancel := s.ctxHeavy(ctx)
 	defer cancel()
 	return s.client.FinalizeSweep(cctx, req)
 }

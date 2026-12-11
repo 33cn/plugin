@@ -46,6 +46,20 @@ const (
 )
 
 const (
+	// walletRescanWatchInterval is how often the wallet checks whether its rescan is still
+	// making progress.
+	walletRescanWatchInterval = 20 * time.Second
+	// walletRescanStallTimeout is how long the wallet's synced height may stay unchanged while
+	// the chain tip is ahead before the rescan is considered dead.
+	walletRescanStallTimeout = 90 * time.Second
+	// walletRescanRestartCooldown keeps a restart loop from hammering a rescan that is merely slow.
+	walletRescanRestartCooldown = 3 * time.Minute
+	// walletRescanReorgDepth bounds how far the restart steps back to find a canonical block when
+	// the persisted synced hash is no longer on the chain.
+	walletRescanReorgDepth = 6
+)
+
+const (
 	withdrawOpReturnPrefix    = "rgbx:" + transactionTypeWithdraw + ":"
 	withdrawOpReturnDataLen   = len(withdrawOpReturnPrefix) + 32
 	withdrawOpReturnScriptLen = 1 + 1 + withdrawOpReturnDataLen
@@ -182,6 +196,48 @@ type btcWallet struct {
 	// birthdayOnce makes the birthday alert fire at most once, whether it is detected at
 	// startup from the persisted header tip or on the first block notification.
 	birthdayOnce sync.Once
+
+	// rescanWatchdog tracks whether the wallet's block-notification rescan is making progress.
+	// It is only touched from the monitorTransactions goroutine.
+	rescanWatchdog rescanWatchdog
+	// 以下三个函数**仅测试注入**：钱包同步高度、链 tip 高度、重启发起的动作。
+	// 生产默认分别走 Manager.SyncedTo / chainClient.GetBestBlock / restartWalletRescan。
+	walletSyncedHeightFn func() int32
+	chainTipHeightFn     func() int32
+	restartRescanFn      func()
+}
+
+// rescanWatchdog decides when a stalled wallet rescan must be restarted.
+//
+// btcwallet's neutrino rescan is the only path that feeds externally received transactions into
+// wtxmgr. If that goroutine exits on a transient query error, btcwallet does not restart it: the
+// wallet's synced height freezes while the chain moves on, external deposits never get credited,
+// and ListUnspent silently under-reports the main pool. The rescan stays silently dead, so the
+// wallet has to notice the frozen height itself.
+type rescanWatchdog struct {
+	height      int32
+	since       time.Time
+	lastRestart time.Time
+}
+
+// observe records the current wallet/chain heights and reports whether the rescan should be
+// restarted. The caller is expected to act on a true return (restart the rescan); this function
+// records the restart so a slow rescan gets the cooldown before it is restarted again.
+func (w *rescanWatchdog) observe(synced, best int32, now time.Time) bool {
+	// Progress, or a wallet that is already at the tip, starts a fresh stall window.
+	if synced != w.height || best <= synced {
+		w.height = synced
+		w.since = now
+	}
+	if best <= synced || now.Sub(w.since) < walletRescanStallTimeout {
+		return false
+	}
+	if !w.lastRestart.IsZero() && now.Sub(w.lastRestart) < walletRescanRestartCooldown {
+		return false
+	}
+	w.lastRestart = now
+	w.since = now
+	return true
 }
 
 type btcPendingTx struct {
@@ -481,6 +537,147 @@ func (b *btcWallet) rescanWalletTxs(start, end int32, rescanChan chan *wallet.Ge
 
 }
 
+// walletSyncedHeight reports the block height the wallet store has processed.
+func (b *btcWallet) walletSyncedHeight() int32 {
+	if b.walletSyncedHeightFn != nil {
+		return b.walletSyncedHeightFn()
+	}
+	if b.Manager == nil {
+		return 0
+	}
+	return b.Manager.SyncedTo().Height
+}
+
+// chainTipHeight reports the best block height known to the chain backend.
+func (b *btcWallet) chainTipHeight() int32 {
+	if b.chainTipHeightFn != nil {
+		return b.chainTipHeightFn()
+	}
+	if b.chainClient == nil {
+		return 0
+	}
+	_, height, err := b.chainClient.GetBestBlock()
+	if err != nil {
+		return 0
+	}
+	return height
+}
+
+// maybeRestartWalletRescan restarts a wallet rescan that has stopped advancing. See
+// rescanWatchdog for why this is needed. Only called from monitorTransactions.
+func (b *btcWallet) maybeRestartWalletRescan(now time.Time) {
+	synced, best := b.walletSyncedHeight(), b.chainTipHeight()
+	if !b.rescanWatchdog.observe(synced, best, now) {
+		return
+	}
+	log.Warn("wallet rescan stopped advancing; restarting from the wallet's synced tip",
+		"walletSynced", synced, "chainTip", best)
+	if b.restartRescanFn != nil {
+		go b.restartRescanFn()
+		return
+	}
+	go b.restartWalletRescan()
+}
+
+// restartWalletRescan re-creates the neutrino rescan from the wallet's persisted synced height.
+//
+// It deliberately calls the chain client directly instead of wallet.Wallet.Rescan: the wallet's
+// rescan batch manager only submits its next batch when it sees a RescanFinished for the current
+// one, and a rescan that died with a query error never produces one. Calling Wallet.Rescan after
+// such a death would block forever. The chain client call replaces the dead rescan and the wallet
+// still receives the rescan's notifications, so external transactions flow into wtxmgr again.
+func (b *btcWallet) restartWalletRescan() {
+	if b.chainClient == nil || b.Manager == nil {
+		return
+	}
+	addrs, outpoints, err := b.rescanWatchData()
+	if err != nil {
+		log.Error("restartWalletRescan read wallet watch data", "err", err)
+		return
+	}
+	if len(addrs) == 0 {
+		log.Error("restartWalletRescan no watched addresses; refusing to restart")
+		return
+	}
+
+	synced := b.Manager.SyncedTo()
+	startHeight := synced.Height
+	startHash := synced.Hash
+	// If the persisted stamp was reorged out, the rescan must start from a canonical block.
+	// Otherwise neutrino starts at genesis: a full-history rescan instead of a short catch-up.
+	if _, err := b.chainClient.GetBlockHeader(&startHash); err != nil {
+		var canonical *chainhash.Hash
+		var hashErr error
+		for tries := int32(0); tries <= walletRescanReorgDepth && startHeight > 0; tries++ {
+			canonical, hashErr = b.chainClient.GetBlockHash(int64(startHeight))
+			if hashErr == nil {
+				break
+			}
+			startHeight--
+		}
+		if hashErr != nil {
+			log.Error("restartWalletRescan synced block is not canonical and no replacement was found",
+				"height", synced.Height, "hash", synced.Hash.String(), "err", err)
+			return
+		}
+		startHash = *canonical
+	}
+	if err := b.chainClient.Rescan(&startHash, addrs, outpoints); err != nil {
+		log.Error("restartWalletRescan chain rescan failed", "startHash", startHash.String(), "err", err)
+		return
+	}
+	log.Info("wallet rescan restarted", "startHeight", startHeight,
+		"startHash", startHash.String(), "addrs", len(addrs), "outpoints", len(outpoints))
+}
+
+// rescanWatchData returns the addresses and unspent outpoints the restarted rescan must watch.
+// Missing them would only make the rescan late to notice future transactions, so errors are
+// returned to the caller (which then skips the restart) rather than silently narrowing the watch
+// set.
+func (b *btcWallet) rescanWatchData() ([]btcutil.Address, map[wire.OutPoint]btcutil.Address, error) {
+	if b.db == nil || b.Manager == nil || b.TxStore == nil {
+		return nil, nil, fmt.Errorf("wallet database is not ready")
+	}
+	var addrs []btcutil.Address
+	outpoints := make(map[wire.OutPoint]btcutil.Address)
+	err := walletdb.View(b.db, func(tx walletdb.ReadTx) error {
+		addrmgrNs := tx.ReadBucket([]byte(waddrmgrNamespaceKey))
+		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
+		if addrmgrNs == nil || txmgrNs == nil {
+			return fmt.Errorf("wallet namespaces are missing")
+		}
+		if err := b.Manager.ForEachRelevantActiveAddress(addrmgrNs, func(addr btcutil.Address) error {
+			addrs = append(addrs, addr)
+			return nil
+		}); err != nil {
+			return err
+		}
+		credits, err := b.TxStore.OutputsToWatch(txmgrNs)
+		if err != nil {
+			return err
+		}
+		for _, credit := range credits {
+			addr := b.tssAddress
+			if _, creditAddrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, &b.chainParams); err == nil && len(creditAddrs) > 0 {
+				addr = creditAddrs[0]
+			}
+			if addr != nil {
+				outpoints[credit.OutPoint] = addr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	// The TSS address is the main pool. Keep it in the watch set even if waddrmgr temporarily has
+	// no active addresses, so the fee pool cannot silently stop growing.
+	if len(addrs) == 0 && b.tssAddress != nil {
+		addrs = append(addrs, b.tssAddress)
+	}
+	return addrs, outpoints, nil
+}
+
 func (b *btcWallet) handleNotify(attachedBlocks []wallet.Block, unminedTxs []wallet.TransactionSummary) {
 
 	log.Debug("handleNotify", "attachedBlocks", len(attachedBlocks), "unminedTxs", len(unminedTxs))
@@ -532,6 +729,10 @@ func (b *btcWallet) monitorTransactions() {
 	// restarted process still replays.
 	replayTicker := time.NewTicker(signedTxReplayInterval)
 	defer replayTicker.Stop()
+	// Watch the wallet's rescan progress separately from the (much slower) block-interval ticker:
+	// a dead rescan must be noticed in under a minute, not after the next block interval.
+	rescanTicker := time.NewTicker(walletRescanWatchInterval)
+	defer rescanTicker.Stop()
 	rescanChan := make(chan *wallet.GetTransactionsResult, 1)
 	firstProcessFlag := true
 	for {
@@ -593,6 +794,8 @@ func (b *btcWallet) monitorTransactions() {
 			b.warnIfNotifyStreamStalled()
 		case <-replayTicker.C:
 			b.replaySignedWithdrawTxs()
+		case <-rescanTicker.C:
+			b.maybeRestartWalletRescan(time.Now())
 		}
 	}
 }
