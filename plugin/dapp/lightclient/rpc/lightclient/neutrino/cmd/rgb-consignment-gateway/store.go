@@ -366,6 +366,43 @@ func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
 	return true, nil
 }
 
+// queueStats is a snapshot of the live consignment queue: how many entries are waiting in
+// total, how many were accepted, and how many were rejected (NACKed) but are still pending.
+type queueStats struct {
+	Pending int
+	Acked   int
+	Nacked  int
+}
+
+// queueStats counts live entries. Expired entries are ignored, matching what a consumer can
+// actually receive.
+func (s *store) queueStats() queueStats {
+	if s == nil {
+		return queueStats{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var out queueStats
+	for _, queue := range s.entries {
+		for _, e := range queue {
+			if s.expired(e, now) {
+				continue
+			}
+			out.Pending++
+			if e.Ack == nil {
+				continue
+			}
+			if *e.Ack {
+				out.Acked++
+			} else {
+				out.Nacked++
+			}
+		}
+	}
+	return out
+}
+
 // pruneLocked drops expired entries for one recipient and returns the live
 // queue. Callers must hold the mutex.
 func (s *store) pruneLocked(recipientID string, now time.Time) []*entry {

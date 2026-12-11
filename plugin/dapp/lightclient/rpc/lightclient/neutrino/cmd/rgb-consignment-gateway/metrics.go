@@ -299,6 +299,20 @@ func (g *gateway) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"Highest sequence number assigned by the gateway's audit ledger.")
 	writePromSample(&b, "rgb_gateway_event_last_seq", nil, float64(lastSeq))
 
+	// Consignment queue: live entries waiting for a consumer, split by ACK verdict. A NACK
+	// is not final (the entry is deferred, not dropped), so a growing NACK count means a
+	// consumer keeps rejecting what it receives.
+	qs := g.store.queueStats()
+	writePromFamily(&b, "rgb_gateway_consignment_queue_pending", "gauge",
+		"Consignments waiting in the gateway queue (live, not yet expired).")
+	writePromSample(&b, "rgb_gateway_consignment_queue_pending", nil, float64(qs.Pending))
+	writePromFamily(&b, "rgb_gateway_consignment_acked", "gauge",
+		"Live consignments accepted (ACKed) but not yet expired or consumed.")
+	writePromSample(&b, "rgb_gateway_consignment_acked", nil, float64(qs.Acked))
+	writePromFamily(&b, "rgb_gateway_consignment_nacked", "gauge",
+		"Live consignments rejected (NACKed) and still pending delivery.")
+	writePromSample(&b, "rgb_gateway_consignment_nacked", nil, float64(qs.Nacked))
+
 	writePromFamily(&b, "rgb_gateway_uptime_seconds", "gauge",
 		"Seconds since the gateway process started.")
 	writePromSample(&b, "rgb_gateway_uptime_seconds", nil, time.Since(g.started).Seconds())

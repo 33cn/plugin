@@ -1,0 +1,97 @@
+# RGB bridge monitoring stack (optional side-car).
+#
+# The bridge runs normally with this stack absent. Bring it up only when an operator wants
+# metrics, alerts and dashboards:
+#
+#   cd monitoring
+#   cp .env.example .env          # set GRAFANA_ADMIN_PASSWORD
+#   ./scripts/gen-cert.sh         # create a self-signed HTTPS cert for Grafana
+#   docker compose up -d
+#
+# Only Grafana is published. Prometheus, Alertmanager and Loki stay on the private compose
+# network. Pushgateway is bound to loopback because the reconcile job runs on this host.
+
+name: rgbx-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring]
+    depends_on: [alertmanager]
+    extra_hosts:
+      # Lets Prometheus scrape a gateway running on the Docker host. See prometheus.yml.
+      - "host.docker.internal:host-gateway"
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    networks: [monitoring]
+
+  pushgateway:
+    image: prom/pushgateway:v1.9.1
+    restart: unless-stopped
+    # Loopback only: the reconcile job runs on the host and PUTs its short-lived results here.
+    ports:
+      - "127.0.0.1:${PUSHGATEWAY_PORT:-9091}:9091"
+    networks: [monitoring]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    restart: unless-stopped
+    environment:
+      # HTTPS + login only. No anonymous access.
+      GF_SERVER_PROTOCOL: https
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SERVER_CERT_FILE: /etc/grafana/certs/server.crt
+      GF_SERVER_CERT_KEY: /etc/grafana/certs/server.key
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_INSTALL_PLUGINS: ""
+    ports:
+      # Bind to loopback by default. Set GRAFANA_BIND=0.0.0.0 only behind a firewall.
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/certs:/etc/grafana/certs:ro
+      - grafana-data:/var/lib/grafana
+    networks: [monitoring]
+    depends_on: [prometheus]
+
+  # Optional log aggregation. Disabled by default; enable with:
+  #   docker compose --profile loki up -d
+  loki:
+    image: grafana/loki:3.1.0
+    profiles: ["loki"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - loki-data:/loki
+    networks: [monitoring]
+
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
+  loki-data:
