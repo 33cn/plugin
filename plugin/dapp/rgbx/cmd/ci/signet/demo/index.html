@@ -191,6 +191,21 @@
 
   <section class="card">
     <div class="row">
+      <h2>Monitoring</h2>
+      <button id="ops-monitoring-refresh">Refresh</button>
+    </div>
+    <p class="hint">Optional. Alerts come from Alertmanager; the reconcile card and target health come from Prometheus. Both are proxied by the backend and configured with <code>monitoring.alertmanagerUrl</code> / <code>monitoring.prometheusUrl</code> in <code>config.json</code>. When monitoring is off, this panel says so instead of showing data.</p>
+    <div id="ops-monitoring-status" class="hint"></div>
+    <h3>Active alerts</h3>
+    <div id="ops-monitoring-alerts"></div>
+    <h3>Last reconciliation</h3>
+    <div id="ops-monitoring-reconcile"></div>
+    <h3>Gateway / reconcile targets</h3>
+    <div id="ops-monitoring-targets"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
       <h2>Gateway /metrics</h2>
       <button id="ops-metrics-load">Load /metrics</button>
     </div>
@@ -300,6 +315,12 @@
     <div id="finance-coverage"></div>
     <h3>Treasury</h3>
     <div id="finance-treasury"></div>
+  </section>
+
+  <section class="card">
+    <h2>Grafana dashboard</h2>
+    <p class="hint">Optional. Set <code>monitoring.grafanaUrl</code> in <code>config.json</code>; the console only links to it and never embeds it.</p>
+    <div id="finance-grafana">monitoring not enabled</div>
   </section>
 </div>
 

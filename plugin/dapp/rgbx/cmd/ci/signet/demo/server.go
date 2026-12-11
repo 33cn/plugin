@@ -22,13 +22,14 @@ import (
 )
 
 type app struct {
-	cfg     *Config
-	chain   *Chain33
-	gateway *Gateway
-	sidecar *Sidecar
-	btc     *btcNode
-	ledger  ledgerStore
-	fees    feeCache
+	cfg        *Config
+	chain      *Chain33
+	gateway    *Gateway
+	sidecar    *Sidecar
+	btc        *btcNode
+	ledger     ledgerStore
+	fees       feeCache
+	monitoring *monitoringClient
 }
 
 func (a *app) routes(mux *http.ServeMux) {
@@ -76,6 +77,11 @@ func (a *app) routes(mux *http.ServeMux) {
 
 	// Finance (read-only, derived from the ledger / BTC txs).
 	mux.HandleFunc("GET /api/finance/summary", a.handleFinanceSummary)
+
+	// Monitoring (optional side-car; every endpoint degrades to a not-configured payload).
+	mux.HandleFunc("GET /api/monitoring/alerts", a.handleMonitoringAlerts)
+	mux.HandleFunc("GET /api/monitoring/reconcile", a.handleMonitoringReconcile)
+	mux.HandleFunc("GET /api/monitoring/targets", a.handleMonitoringTargets)
 
 	// Developer / integration.
 	mux.HandleFunc("POST /api/dev/query", a.handleDevQuery)

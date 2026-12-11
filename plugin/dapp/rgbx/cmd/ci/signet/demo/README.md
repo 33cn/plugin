@@ -26,6 +26,7 @@ demo/
   btc.go               signet BTC node: faucet send, PSBT broadcast, received total
   ledger.go            append-only event ledger cache, filters, withdraw lifecycle pairing
   ops.go               ops health / para heights / metrics / snapshots / events / sweep
+  monitoring.go        optional Alertmanager/Prometheus proxy for the Ops/Finance panels
   treasury.go          main-pool balance, seal dust, fee-reserve estimate, BTC tx fee derivation
   finance.go           fee revenue, bridge costs, coverage (derived, labelled estimates)
   gov.go               BridgeConfig read/apply/approve + TSS/seal derivation
@@ -89,6 +90,28 @@ uses different users.
 
 No harness change is required: the demo uses ports the stack already publishes. The sign-psbt
 endpoint stays on the container loopback and is reached with `docker exec`; it is not exposed.
+
+## Monitoring (optional)
+
+The console can read the optional monitoring stack at the repository root (`monitoring/`). It is
+off by default: with these keys empty the Ops/Finance panels say "monitoring not enabled" and
+nothing else changes. Alertmanager and Prometheus stay backend-only; the browser calls the demo,
+which proxies them.
+
+| Key | Meaning | Endpoint it enables |
+| --- | --- | --- |
+| `monitoring.alertmanagerUrl` | Alertmanager base URL (e.g. `http://127.0.0.1:9093`) | `GET /api/monitoring/alerts` |
+| `monitoring.prometheusUrl` | Prometheus base URL (e.g. `http://127.0.0.1:9090`) | `GET /api/monitoring/reconcile`, `GET /api/monitoring/targets` |
+| `monitoring.grafanaUrl` | plain link shown on the Finance tab; never embedded | — |
+
+The Ops **Monitoring** panel lists active alerts (severity/state) and the last reconcile result.
+`/api/monitoring/reconcile` reads `rgbx_reconcile_ok`, `sum(rgbx_reconcile_diff_count)` and the
+last-run timestamp pushed by `rgbx-reconcile`; `/api/monitoring/targets` keeps only the
+`component=gateway` and `component=reconcile` scrape targets. Every monitoring endpoint returns
+HTTP 200 with `configured:false` when its URL is empty, and `available:false` with the real error
+when the upstream is unreachable, so an absent monitoring stack never breaks the console. In the
+reference stack Prometheus/Alertmanager are not published to the host; expose them (or point the
+URLs at a reachable reverse proxy) before enabling these panels.
 
 ## Flows and the APIs they call
 
@@ -154,6 +177,11 @@ POST /api/gov/approve               # BridgeConfigApprove (applyConfigId + auton
 
 # Finance (read-only, derived)
 GET  /api/finance/summary           # revenue, costs, coverage, treasury, ledger status
+
+# Monitoring (optional; 200 + configured:false when off)
+GET  /api/monitoring/alerts         # Alertmanager /api/v2/alerts, compact alert list
+GET  /api/monitoring/reconcile      # Prometheus rgbx_reconcile_ok / diff_count / last run
+GET  /api/monitoring/targets        # Prometheus targets filtered to gateway / reconcile
 
 # Developer / Integration
 POST /api/dev/query                 # allowlisted {target,name,params}; never a browser-supplied URL

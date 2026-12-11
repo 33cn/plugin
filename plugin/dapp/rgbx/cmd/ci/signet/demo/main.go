@@ -53,11 +53,12 @@ func main() {
 	defer btc.close()
 
 	a := &app{
-		cfg:     cfg,
-		chain:   chain,
-		gateway: gateway,
-		sidecar: sidecar,
-		btc:     btc,
+		cfg:        cfg,
+		chain:      chain,
+		gateway:    gateway,
+		sidecar:    sidecar,
+		btc:        btc,
+		monitoring: newMonitoringClient(cfg),
 	}
 
 	mux := http.NewServeMux()

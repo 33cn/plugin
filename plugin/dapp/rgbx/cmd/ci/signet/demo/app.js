@@ -955,6 +955,7 @@ async function loadOps() {
   }
   await loadOpsMetrics();
   await loadOpsEvents();
+  await loadOpsMonitoring();
 }
 
 function renderOpsOverview(ov) {
@@ -1087,6 +1088,159 @@ async function loadOpsEvents() {
     meta.textContent = 'events error: ' + e.message;
     el.innerHTML = '';
   }
+}
+
+// ---------- Monitoring (optional Alertmanager / Prometheus proxy) ----------
+
+async function loadOpsMonitoring() {
+  const statusEl = $('ops-monitoring-status');
+  const alertsEl = $('ops-monitoring-alerts');
+  const recEl = $('ops-monitoring-reconcile');
+  const tgtEl = $('ops-monitoring-targets');
+  alertsEl.innerHTML = '';
+  recEl.innerHTML = '';
+  tgtEl.innerHTML = '';
+
+  const m = state.cfg && state.cfg.monitoring;
+  if (!m || !m.configured) {
+    statusEl.textContent = 'monitoring not enabled (set monitoring.alertmanagerUrl and/or monitoring.prometheusUrl in config.json)';
+    return;
+  }
+  statusEl.textContent = 'loading monitoring…';
+  const notes = [];
+
+  if (!m.alerts) {
+    alertsEl.textContent = 'monitoring not enabled (monitoring.alertmanagerUrl is empty)';
+  } else {
+    try {
+      const r = await api('/api/monitoring/alerts');
+      if (!r.available) {
+        alertsEl.textContent = 'alerts unavailable: ' + (r.error || r.message || '');
+      } else {
+        renderMonitoringAlerts(alertsEl, r.alerts || []);
+        notes.push((r.alerts || []).length + ' alert(s)');
+      }
+    } catch (e) {
+      alertsEl.textContent = 'alerts error: ' + e.message;
+    }
+  }
+
+  if (!m.reconcile) {
+    recEl.textContent = 'monitoring not enabled (monitoring.prometheusUrl is empty)';
+  } else {
+    try {
+      const r = await api('/api/monitoring/reconcile');
+      renderMonitoringReconcile(recEl, r);
+      if (r.available) notes.push('reconcile ' + (r.ok ? 'ok' : 'MISMATCH'));
+    } catch (e) {
+      recEl.textContent = 'reconcile error: ' + e.message;
+    }
+  }
+
+  if (!m.targets) {
+    tgtEl.textContent = 'monitoring not enabled (monitoring.prometheusUrl is empty)';
+  } else {
+    try {
+      const r = await api('/api/monitoring/targets');
+      if (!r.available) {
+        tgtEl.textContent = 'targets unavailable: ' + (r.error || r.message || '');
+      } else {
+        renderMonitoringTargets(tgtEl, r.targets || []);
+        notes.push((r.targets || []).length + ' target(s)');
+      }
+    } catch (e) {
+      tgtEl.textContent = 'targets error: ' + e.message;
+    }
+  }
+
+  statusEl.textContent = notes.length
+    ? 'monitoring: ' + notes.join(' · ')
+    : 'monitoring enabled; no data returned';
+}
+
+function severityClass(severity) {
+  const s = String(severity || '').toLowerCase();
+  if (s === 'critical') return 'sev-critical';
+  if (s === 'warning') return 'sev-warning';
+  return 'sev-info';
+}
+
+function renderMonitoringAlerts(el, alerts) {
+  el.innerHTML = '';
+  if (!alerts.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'no active alerts';
+    el.appendChild(p);
+    return;
+  }
+  renderTable(el, ['alert', 'severity', 'state', 'active since', 'summary'], alerts.map((a) => [
+    a.alertname || '—',
+    { text: a.severity || 'unknown', cls: severityClass(a.severity) },
+    { text: a.state || '', cls: a.state === 'active' ? 'sev-critical' : 'sev-warning' },
+    a.activeSince ? new Date(a.activeSince).toLocaleString() : '',
+    a.summary || '',
+  ]));
+}
+
+function renderMonitoringReconcile(el, r) {
+  el.innerHTML = '';
+  if (!r.available) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'reconcile unavailable: ' + (r.error || r.message || 'no data');
+    el.appendChild(p);
+    return;
+  }
+  const ok = r.ok === true;
+  const bad = r.ok === false;
+  renderTable(el, ['metric', 'value'], [
+    ['reconcile ok', { text: r.ok == null ? 'unknown' : (ok ? 'ok' : 'MISMATCH'), cls: bad ? 'reconcile-bad' : (ok ? 'reconcile-ok' : '') }],
+    ['diff count', { text: r.diffs == null ? '—' : String(r.diffs), cls: bad ? 'reconcile-bad' : '' }],
+    ['last run', r.lastRun ? new Date(r.lastRun).toLocaleString() : '—'],
+  ]);
+  if (bad) {
+    const p = document.createElement('p');
+    p.className = 'result bad';
+    p.textContent = 'reconciliation is NOT ok: ' +
+      (r.diffs == null ? 'diff count unknown' : r.diffs + ' comparison(s) outside tolerance') +
+      '. Treat as an accounting incident until explained.';
+    el.appendChild(p);
+  }
+}
+
+function renderMonitoringTargets(el, targets) {
+  el.innerHTML = '';
+  if (!targets.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'no gateway/reconcile targets reported';
+    el.appendChild(p);
+    return;
+  }
+  renderTable(el, ['target', 'job', 'instance', 'health', 'last error'], targets.map((t) => [
+    t.name || '',
+    t.job || '',
+    t.instance || '',
+    { text: t.health || '', cls: t.health === 'up' ? 'reconcile-ok' : 'reconcile-bad' },
+    t.lastError || '',
+  ]));
+}
+
+function renderGrafanaLink() {
+  const el = $('finance-grafana');
+  el.innerHTML = '';
+  const url = state.cfg && state.cfg.monitoring && state.cfg.monitoring.grafanaUrl;
+  if (!url) {
+    el.textContent = 'monitoring not enabled (set monitoring.grafanaUrl in config.json)';
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.textContent = 'Open Grafana dashboard';
+  el.appendChild(a);
 }
 
 // ---------- Governance ----------
@@ -1499,6 +1653,7 @@ async function init() {
     ' · gateway: ' + cfg.gatewayUrl;
   $('seal-source').textContent = cfg.expectedSealSource;
   $('btc-withdraw-dest').value = cfg.btc.fundingAddress || '';
+  renderGrafanaLink();
 
   const sel = $('user-select');
   sel.innerHTML = '';
@@ -1545,6 +1700,7 @@ async function init() {
   $('ops-refresh').addEventListener('click', loadOps);
   $('ops-metrics-load').addEventListener('click', loadOpsMetrics);
   $('ops-events-load').addEventListener('click', loadOpsEvents);
+  $('ops-monitoring-refresh').addEventListener('click', loadOpsMonitoring);
 
   $('gov-refresh').addEventListener('click', loadGov);
   $('gov-asset').addEventListener('change', loadGov);

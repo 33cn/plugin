@@ -279,6 +279,13 @@ details {
 }
 details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 
+/* monitoring (optional Alertmanager / Prometheus panels) */
+a { color: var(--accent); }
+.sev-critical, .reconcile-bad { color: var(--bad); font-weight: 600; }
+.sev-warning { color: var(--warn); font-weight: 600; }
+.sev-info { color: var(--muted); }
+.reconcile-ok { color: var(--ok); font-weight: 600; }
+
 @media (max-width: 520px) {
   .tabs { padding-left: 10px; padding-right: 10px; }
   .tab { font-size: 12px; padding: 6px 9px; }

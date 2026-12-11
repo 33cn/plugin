@@ -80,6 +80,17 @@ type Config struct {
 		// browser WASM parser is loaded. The UI labels the fallback explicitly.
 		AllowSidecarFallback bool `json:"allowSidecarFallback"`
 	} `json:"localCompute"`
+
+	// Monitoring is optional. With every URL empty the demo runs unchanged and the Ops/Finance
+	// panels report that monitoring is not configured.
+	Monitoring struct {
+		// AlertmanagerURL enables GET /api/monitoring/alerts (proxied /api/v2/alerts).
+		AlertmanagerURL string `json:"alertmanagerUrl"`
+		// PrometheusURL enables GET /api/monitoring/reconcile and /api/monitoring/targets.
+		PrometheusURL string `json:"prometheusUrl"`
+		// GrafanaURL is a plain link shown on the Finance tab; it is never embedded.
+		GrafanaURL string `json:"grafanaUrl"`
+	} `json:"monitoring"`
 }
 
 // AssetConfig identifies one bridged asset.
@@ -254,6 +265,17 @@ type safeConfig struct {
 	LocalCompute     safeLocalCompute `json:"localCompute"`
 	BTC              safeBTC          `json:"btc"`
 	Capabilities     safeCapabilities `json:"capabilities"`
+	Monitoring       safeMonitoring   `json:"monitoring"`
+}
+
+// safeMonitoring tells the browser which optional panels are configured. The Alertmanager and
+// Prometheus URLs stay backend-only; only the Grafana link is exposed.
+type safeMonitoring struct {
+	Configured bool   `json:"configured"`
+	Alerts     bool   `json:"alerts"`
+	Reconcile  bool   `json:"reconcile"`
+	Targets    bool   `json:"targets"`
+	GrafanaURL string `json:"grafanaUrl,omitempty"`
 }
 
 type safeCapabilities struct {
@@ -317,6 +339,15 @@ func (c *Config) safe() safeConfig {
 		EventLedger:     c.Gateway.EventsToken != "" || c.Gateway.BridgeToken != "",
 		DepositSSE:      c.Gateway.BridgeToken != "",
 		BridgeSnapshots: c.Gateway.EventsToken != "" || c.Gateway.BridgeToken != "",
+	}
+	alerts := strings.TrimSpace(c.Monitoring.AlertmanagerURL) != ""
+	prometheus := strings.TrimSpace(c.Monitoring.PrometheusURL) != ""
+	out.Monitoring = safeMonitoring{
+		Configured: alerts || prometheus,
+		Alerts:     alerts,
+		Reconcile:  prometheus,
+		Targets:    prometheus,
+		GrafanaURL: strings.TrimSpace(c.Monitoring.GrafanaURL),
 	}
 	return out
 }
