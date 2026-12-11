@@ -847,6 +847,29 @@ function scenario_rgb20_two_withdrawals() {
         "change seal amount mismatch"
     log_step "  change seal of withdrawal #1: ${change_seal} (amount=${expect_change_min_unit})"
 
+    # ---- 第一笔的 BTC 费池/找零：费输入余额必须回到主池，不能熔进 RGB change seal ----
+    # signet 故障形态：提现把费输入的全部 BTC 都塞进 RGB change seal（vout2），主池被抽干，
+    # 下一笔连 carrier fee 都付不出（"insufficient main-pool BTC ... have 1216 sat"）。
+    local main_pool_addr first_tx change_vout change_out plain_change_sats
+    main_pool_addr=$(rgbx_main_pool_address)
+    assert_non_empty "${main_pool_addr}" "rgb20 main pool (TSS) address empty"
+    first_tx="${change_seal%%:*}"
+    change_vout="${change_seal##*:}"
+    change_out=$(${BTC_CTL} --"${BTC_NETWORK}" getrawtransaction "${first_tx}" 1 |
+        jq -c --argjson v "${change_vout}" '.vout[$v]')
+    assert_eq "$(echo "${change_out}" | jq -r '.scriptPubKey.address // (.scriptPubKey.addresses[0] // empty)')" \
+        "${main_pool_addr}" "RGB change seal output does not pay the main pool (change) script"
+    assert_eq "$(echo "${change_out}" | jq -r '(.value * 100000000 | floor)')" "546" \
+        "RGB change seal must carry only dust; a larger amount means the fee input was melted into RGB state"
+    plain_change_sats=$(${BTC_CTL} --"${BTC_NETWORK}" getrawtransaction "${first_tx}" 1 |
+        jq -r --arg a "${main_pool_addr}" --argjson v "${change_vout}" '
+          [.vout[] | select(.n != $v)
+            | select((.scriptPubKey.address? == $a) or (((.scriptPubKey.addresses? // []) | index($a)) != null))
+            | (.value * 100000000 | floor)] | add // 0')
+    assert_true "$([ "${plain_change_sats}" -gt 0 ] && echo true || echo false)" \
+        "first withdrawal ${first_tx} returned no plain BTC change to the main pool: fee-input BTC was merged into the RGB change seal, so the next withdrawal has no fee pool"
+    log_step "  withdrawal #1 fee pool: RGB change seal vout=${change_vout} (dust 546), plain change back to main pool=${plain_change_sats} sats"
+
     # ---- 第二笔提现：必须花掉第一笔的 change seal ----
     rgb20_withdraw_once "${RGB20_TWO_WITHDRAW_AMOUNT}" "two-withdrawals #2"
 
@@ -865,7 +888,26 @@ function scenario_rgb20_two_withdrawals() {
     assert_eq "${first_in}" "${change_seal}" \
         "second withdrawal tx ${spender} does not spend the change seal as its first (RGB) input"
 
-    log_step "RGB20 two withdrawals OK: ${change_seal} created by #1, spent by #2 (tx ${spender}), ledger=consumed"
+    # 断言 3：第二笔仍能负担 carrier fee —— 输入里有一笔**不是**那个 RGB change seal 的主池 UTXO。
+    # 这是"第一笔消耗了费输入、并把找零送回主池"之后，第二笔还能继续提现的直接证据；缺了它，
+    # 第二笔只证明 RGB change seal 被花掉，证明不了主池还有 BTC 可付矿工费。
+    local main_pool_fee_inputs in_txid in_vout prev_addr
+    main_pool_fee_inputs=0
+    while read -r in_txid in_vout; do
+        [ -n "${in_txid}" ] || continue
+        [ "${in_txid}:${in_vout}" = "${change_seal}" ] && continue
+        prev_addr=$(${BTC_CTL} --"${BTC_NETWORK}" getrawtransaction "${in_txid}" 1 |
+            jq -r --argjson v "${in_vout}" '.vout[$v].scriptPubKey.address // (.vout[$v].scriptPubKey.addresses[0] // empty)')
+        if [ "${prev_addr}" = "${main_pool_addr}" ]; then
+            main_pool_fee_inputs=$((main_pool_fee_inputs + 1))
+        fi
+    done < <(${BTC_CTL} --"${BTC_NETWORK}" getrawtransaction "${spender}" 1 |
+        jq -r '.vin[] | .txid + " " + (.vout | tostring)')
+    assert_true "$([ "${main_pool_fee_inputs}" -ge 1 ] && echo true || echo false)" \
+        "second withdrawal ${spender} has no main-pool fee input (besides the RGB change seal): the pool could not fund the carrier fee after the first withdrawal consumed fee inputs"
+
+    log_step "RGB20 two withdrawals OK: ${change_seal} created by #1, spent by #2 (tx ${spender}), ledger=consumed," \
+        "main-pool fee inputs in #2=${main_pool_fee_inputs}"
 }
 
 # =====================================================================
