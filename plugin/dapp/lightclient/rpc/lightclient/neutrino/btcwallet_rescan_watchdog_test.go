@@ -24,6 +24,10 @@ func TestRescanWatchdogRestartsStalledWallet(t *testing.T) {
 	// The restart itself gets the cooldown before another one is allowed.
 	require.False(t, w.observe(100, 200, trigger.Add(time.Second)),
 		"cooldown must suppress an immediate second restart")
+	// Past the stall window but still inside the cooldown: only the cooldown keeps this from
+	// restarting again, so this assertion fails if the cooldown check is removed.
+	require.False(t, w.observe(100, 200, trigger.Add(walletRescanStallTimeout).Add(time.Second)),
+		"the restart cooldown must suppress a restart even after the stall window has elapsed")
 	require.True(t, w.observe(100, 200, trigger.Add(walletRescanRestartCooldown).Add(time.Second)),
 		"a rescan that is still stalled after the cooldown must be restarted again")
 }
@@ -79,5 +83,15 @@ func TestMaybeRestartWalletRescanWiresPolicyToAction(t *testing.T) {
 	case <-restarts:
 		t.Fatal("restart cooldown did not suppress a second restart")
 	default:
+	}
+
+	// Past the stall window but still inside the cooldown: the policy must still decline.
+	// The restart is dispatched on its own goroutine, so give it a moment to run before
+	// asserting that nothing arrived.
+	b.maybeRestartWalletRescan(t0.Add(2*walletRescanStallTimeout + 2*time.Second))
+	select {
+	case <-restarts:
+		t.Fatal("restart cooldown did not suppress a restart after the stall window elapsed")
+	case <-time.After(250 * time.Millisecond):
 	}
 }

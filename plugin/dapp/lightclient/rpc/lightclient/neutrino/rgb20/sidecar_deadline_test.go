@@ -144,3 +144,22 @@ func TestSidecar_HeavyCallsUseTheHeavyDeadline(t *testing.T) {
 			"%s must fail fast, got %s", name, got)
 	}
 }
+
+// TestSidecar_HeavyCallsHonorLongerConfiguredTimeout covers the other arm of ctxHeavy: a
+// config-supplied timeout longer than heavyCallTimeout must win over the built-in default.
+func TestSidecar_HeavyCallsHonorLongerConfiguredTimeout(t *testing.T) {
+	const longTimeout = 5 * time.Minute
+	rec := &deadlineClient{remaining: make(map[string]time.Duration)}
+	sc := &Sidecar{client: rec, timeout: longTimeout}
+
+	_, _ = sc.BuildWithdrawal(context.Background(), &pb.BuildWithdrawalRequest{})
+
+	got, ok := rec.remaining["BuildWithdrawal"]
+	require.True(t, ok, "BuildWithdrawal did not reach the sidecar client")
+	require.Greater(t, got, heavyCallTimeout,
+		"a configured timeout past %s must win over the heavy default, got %s", heavyCallTimeout, got)
+	require.GreaterOrEqual(t, got, longTimeout-2*time.Second,
+		"the heavy call must get the configured timeout, got %s", got)
+	require.LessOrEqual(t, got, longTimeout,
+		"the heavy call must not extend past the configured timeout, got %s", got)
+}

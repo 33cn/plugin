@@ -130,6 +130,39 @@ func TestComputeDiffsTolerance(t *testing.T) {
 	}
 }
 
+// TestComputeDiffsSidecarExceedsChain covers the other side of the tolerance band: the sidecar
+// books more than the chain has minted. A negative delta outside tolerance is as much an
+// incident as a shortfall, so the check must fail only if both halves of |delta| <= tolerance
+// are enforced.
+func TestComputeDiffsSidecarExceedsChain(t *testing.T) {
+	snap := Snapshot{
+		Asset: "RGB20_USDT",
+		Chain: ChainView{AssetKind: uint32(rtypes.CrossChainAssetRgb20), AssetTotal: 1100, Minted: 1100, Outstanding: 1000},
+		Sidecar: SidecarView{
+			Available:          true,
+			Settled:            1100,
+			SealAmountByStatus: map[string]int64{SealStatusMinted: 1100},
+		},
+	}
+	diffs := ComputeDiffs(snap, 0)
+
+	var found bool
+	for _, d := range diffs {
+		if d.Check == CheckChainSupplyVsSidecar {
+			found = true
+			if d.Delta != -100 || d.OK {
+				t.Fatalf("%s: delta=%d ok=%t, want delta=-100 ok=false", d.Check, d.Delta, d.OK)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("chain-supply check missing")
+	}
+	if DiffsOK(diffs) {
+		t.Fatalf("a sidecar balance above the chain outstanding must not reconcile: %+v", diffs)
+	}
+}
+
 func TestComputeEventView(t *testing.T) {
 	now := time.Unix(10000, 0)
 	events := []LedgerEvent{
@@ -193,16 +226,25 @@ func TestParseAssetSpec(t *testing.T) {
 func TestRenderMetrics(t *testing.T) {
 	report := Report{
 		GeneratedAt: time.Unix(123, 0),
-		Assets: []AssetReport{{
-			Asset: "RGB20_USDT",
-			Chain: ChainView{Minted: 1000, Outstanding: 1000},
-			Sidecar: SidecarView{Available: true, Settled: 900, Pending: 100,
-				SealAmountByStatus: map[string]int64{SealStatusMinted: 900, SealStatusPendingMint: 100},
-				SealCountByStatus:  map[string]int64{SealStatusMinted: 2, SealStatusPendingMint: 1}},
-			BTC:    BTCView{Available: true, Sats: 5000000, UTXOs: 2},
-			Events: EventView{Available: true, PendingWithdrawAgeSeconds: 42, SignLatencySamples: 1, SignLatencyP50Seconds: 10, SignLatencyP95Seconds: 10, SignLatencyMaxSeconds: 10},
-			Diffs:  []Diff{newDiff(CheckChainSupplyVsSidecar, "l", "r", 1000, 1000, 0)},
-		}},
+		Assets: []AssetReport{
+			{
+				Asset: "RGB20_USDT",
+				Chain: ChainView{Minted: 1000, Outstanding: 1000},
+				Sidecar: SidecarView{Available: true, Settled: 900, Pending: 100,
+					SealAmountByStatus: map[string]int64{SealStatusMinted: 900, SealStatusPendingMint: 100},
+					SealCountByStatus:  map[string]int64{SealStatusMinted: 2, SealStatusPendingMint: 1}},
+				BTC:    BTCView{Available: true, Sats: 5000000, UTXOs: 2},
+				Events: EventView{Available: true, PendingWithdrawAgeSeconds: 42, SignLatencySamples: 1, SignLatencyP50Seconds: 10, SignLatencyP95Seconds: 10, SignLatencyMaxSeconds: 10},
+				Diffs:  []Diff{newDiff(CheckChainSupplyVsSidecar, "l", "r", 1000, 1000, 0)},
+			},
+			{
+				// A second asset also reads the same shared BTC main pool. The float gauges
+				// are bridge-wide, so they must still be emitted once (the first asset wins).
+				Asset: "BTC",
+				Chain: ChainView{Minted: 100, Outstanding: 100},
+				BTC:   BTCView{Available: true, Sats: 7000000, UTXOs: 3},
+			},
+		},
 	}
 	body := RenderMetrics(report)
 	for _, want := range []string{
@@ -215,7 +257,7 @@ func TestRenderMetrics(t *testing.T) {
 			t.Fatalf("metrics missing %q\n%s", want, body)
 		}
 	}
-	if strings.Count(body, "\nrgbx_bridge_float_sats ") != 1 {
-		t.Fatalf("float must be emitted exactly once:\n%s", body)
+	if got := strings.Count(body, "\nrgbx_bridge_float_sats "); got != 1 {
+		t.Fatalf("float must be emitted exactly once, got %d:\n%s", got, body)
 	}
 }
