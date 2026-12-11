@@ -222,6 +222,30 @@ btc_rpc() {
 
 btc_height() { btc_rpc getblockcount 2>/dev/null | jq -r '.result // empty'; }
 
+# confirmed UTXO count for an address (0 on any error)
+btc_utxo_count() {
+    "$ENV_DIR/bin/signet-btc" utxos --rpc-host "$SIGNET_BTC_RPC_HOST_LOCAL" \
+        --rpc-user "$SIGNET_BTC_RPC_USER" --rpc-pass "$SIGNET_BTC_RPC_PASS" \
+        --rpc-cert "$SIGNET_BTC_RPC_CERT" --address "$1" 2>/dev/null |
+        sed -n 's/^total=.*utxos=//p'
+}
+
+# wait_btc_tx_confirmed <txid> [timeout]: wait until the tx itself has >=1 confirmation.
+# A height bump alone does not mean the tx was included in that block.
+wait_btc_tx_confirmed() {
+    local txid="$1" timeout="${2:-$SIGNET_WAIT_BLOCK_TIMEOUT_SEC}" deadline conf
+    deadline=$(( $(date +%s) + timeout ))
+    while :; do
+        conf="$(btc_rpc getrawtransaction "[\"$txid\",1]" 2>/dev/null | jq -r '.result.confirmations // 0')"
+        if [ "${conf:-0}" -ge 1 ]; then
+            log "tx confirmed: $txid (confirmations=$conf)"
+            return 0
+        fi
+        [ "$(date +%s)" -ge "$deadline" ] && fail "tx not confirmed within ${timeout}s: $txid"
+        sleep 10
+    done
+}
+
 # Wait until the tunnel-backed BTC RPC answers. Callers use it before an operation that would
 # otherwise fail fast on a flapping tunnel (the sidecar treats an RPC failure as "no UTXOs").
 await_btc_rpc() {
@@ -972,25 +996,27 @@ issue_asset() {
     log "TSS address: $tss_addr"
 
     # Fund two separate outputs so one becomes the RGB genesis seal and the other stays a plain
-    # BTC pool UTXO (RGB seals are excluded from the withdrawal fee pool).
-    local outs h0 txout count
-    outs="$(echo "$SIGNET_TSS_FUND_OUTPUTS" | awk -F, -v a="$tss_addr" '{for(i=1;i<=NF;i++) printf "%s%s:%s", (i>1?",":""), a, $i}')"
-    h0="$(btc_height)"
-    [ -n "$h0" ] || fail "cannot read BTC height before funding the TSS address"
-    txout="$("$ENV_DIR/bin/signet-btc" send --net "$SIGNET_BTC_NETWORK" \
-        --rpc-host "$SIGNET_BTC_RPC_HOST_LOCAL" --rpc-user "$SIGNET_BTC_RPC_USER" \
-        --rpc-pass "$SIGNET_BTC_RPC_PASS" --rpc-cert "$SIGNET_BTC_RPC_CERT" \
-        --wif "$SIGNET_FUNDING_WIF" --outputs "$outs" --fee-sats "$SIGNET_BTC_MIN_FEE_SATS")"
-    local txid
-    txid="$(echo "$txout" | sed -n 's/^txid=//p')"
-    [ -n "$txid" ] || fail "TSS funding tx failed: $txout"
-    log "TSS funding tx=$txid outputs=$outs; waiting 1 block"
-    rl "TSS funding: tx \`$txid\` -> ${outs} (fee ${SIGNET_BTC_MIN_FEE_SATS} sats)"
-    wait_btc_blocks "$h0" 1 "TSS funding confirm"
-
-    count="$("$ENV_DIR/bin/signet-btc" utxos --rpc-host "$SIGNET_BTC_RPC_HOST_LOCAL" \
-        --rpc-user "$SIGNET_BTC_RPC_USER" --rpc-pass "$SIGNET_BTC_RPC_PASS" \
-        --rpc-cert "$SIGNET_BTC_RPC_CERT" --address "$tss_addr" | sed -n 's/^total=.*utxos=//p')"
+    # BTC pool UTXO (RGB seals are excluded from the withdrawal fee pool). On a resume the address
+    # may already be funded: skip a second funding tx and reuse those UTXOs.
+    local outs h0 txout count txid
+    count="$(btc_utxo_count "$tss_addr")"
+    if [ "${count:-0}" -ge 2 ]; then
+        log "TSS address already has ${count} confirmed UTXO(s); skip funding"
+    else
+        outs="$(echo "$SIGNET_TSS_FUND_OUTPUTS" | awk -F, -v a="$tss_addr" '{for(i=1;i<=NF;i++) printf "%s%s:%s", (i>1?",":""), a, $i}')"
+        h0="$(btc_height)"
+        [ -n "$h0" ] || fail "cannot read BTC height before funding the TSS address"
+        txout="$("$ENV_DIR/bin/signet-btc" send --net "$SIGNET_BTC_NETWORK" \
+            --rpc-host "$SIGNET_BTC_RPC_HOST_LOCAL" --rpc-user "$SIGNET_BTC_RPC_USER" \
+            --rpc-pass "$SIGNET_BTC_RPC_PASS" --rpc-cert "$SIGNET_BTC_RPC_CERT" \
+            --wif "$SIGNET_FUNDING_WIF" --outputs "$outs" --fee-sats "$SIGNET_BTC_MIN_FEE_SATS")"
+        txid="$(echo "$txout" | sed -n 's/^txid=//p')"
+        [ -n "$txid" ] || fail "TSS funding tx failed: $txout"
+        log "TSS funding tx=$txid outputs=$outs; waiting for confirmation"
+        rl "TSS funding: tx \`$txid\` -> ${outs} (fee ${SIGNET_BTC_MIN_FEE_SATS} sats)"
+        wait_btc_tx_confirmed "$txid"
+        count="$(btc_utxo_count "$tss_addr")"
+    fi
     [ "${count:-0}" -ge 2 ] || fail "TSS address has fewer than 2 UTXOs after funding (got ${count:-0})"
 
     # Stop the sidecar (it may be running from phase 0) so issue_usdt gets exclusive DB access.
@@ -1434,6 +1460,9 @@ wait_main_height() {
         fi
         [ "$(date +%s)" -le "$deadline" ] ||
             fail "main height did not reach $target within ${timeout}s (current $h)"
+        # chain33's solo consensus only mines when the mempool has a transaction, so an idle
+        # main chain never advances. Nudge it forward with a small transfer.
+        main_cli send coins transfer -t "$USER_B_ADDR" -a 1 -k "$USER_MAIN_KEY" >/dev/null 2>&1 || true
         sleep 1
     done
 }
@@ -1492,7 +1521,13 @@ send_and_wait_ok() {
 expect_send_failure() {
     local label="$1" pattern="$2" out
     shift 2
+    # chain33-cli's `send` exits 0 even when the node rejects the tx at CheckTx (it prints the
+    # node's error and no tx hash), so the expected error text, not the exit code, decides.
     if out="$("$@" 2>&1)"; then
+        echo "$out" | grep -qi -- "$pattern" && {
+            log "$label: rejected as expected ('$pattern')"
+            return 0
+        }
         fail "$label: expected rejection matching '$pattern', but the tx was accepted: $(echo "$out" | tail -3)"
     fi
     echo "$out" | grep -qi -- "$pattern" ||
@@ -1572,13 +1607,19 @@ ensure_autonomy_exec_funds() {
 # one vote at ticketPrice=10000 in [mver.autonomy].
 ensure_ticket_vote_power() {
     local ticket_exec payload tx_hash frozen
+    frozen="$(query_exec_frozen_raw "$USER_MAIN_ADDR" "ticket")"
+    if awk -v f="${frozen:-0}" 'BEGIN{exit !(f+0 >= 1000000000000)}'; then
+        log "ticket vote power already present (frozen=${frozen} min units); skip ticket open"
+        return 0
+    fi
     ticket_exec="$(main_cli exec addr -e ticket 2>/dev/null | tr -d '\r' | tail -1)"
     [ -n "$ticket_exec" ] || fail "cannot resolve the ticket exec address"
     send_and_wait_ok "deposit to the ticket exec account" \
         main_cli send coins send_exec -e ticket -a 10100 -k "$USER_MAIN_KEY" >/dev/null
-    # pubHashes is repeated bytes, so the JSON payload uses base64 (32 zero bytes).
-    payload="$(printf '{"minerAddress":"%s","count":1,"returnAddress":"%s","randSeed":1,"pubHashes":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]}' \
-        "$USER_MAIN_ADDR" "$USER_MAIN_ADDR")"
+    # pubHashes is repeated bytes. chain33's jsonpb parser accepts hex (0x...) or str://, not
+    # base64, so use 32 zero bytes in hex.
+    payload="$(printf '{"minerAddress":"%s","count":1,"returnAddress":"%s","randSeed":1,"pubHashes":["0x%s"]}' \
+        "$USER_MAIN_ADDR" "$USER_MAIN_ADDR" "$(printf '0%.0s' $(seq 1 64))")"
     tx_hash="$(send_main_exec_action "ticket" "Topen" "$payload" "$USER_MAIN_KEY")"
     wait_main_tx_ok "$(normalize_tx_hash "$tx_hash")" >/dev/null
     frozen="$(query_exec_frozen_raw "$USER_MAIN_ADDR" "ticket")"
