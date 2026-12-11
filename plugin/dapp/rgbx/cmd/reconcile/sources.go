@@ -239,22 +239,117 @@ func newBTCClient(base, user, pass string, insecureSkipVerify bool, timeout time
 	}
 }
 
-// listUnspent sums the unspent outputs at addr. It uses listunspent rather than getbalance
-// so the count of UTXOs is available too.
+// listUnspent sums the unspent outputs at addr. btcd has no wallet and does not implement the
+// wallet RPC listunspent, so use the address index (searchrawtransactions) and confirm each
+// candidate output with gettxout.
 func (b *btcClient) listUnspent(ctx context.Context, addr string) (BTCView, error) {
 	view := BTCView{}
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "1.0",
-		"id":      "rgbx-reconcile",
-		"method":  "listunspent",
-		"params":  []any{0, 9999999, []string{addr}},
-	})
+	txs, err := b.searchAddressTxs(ctx, addr)
 	if err != nil {
 		return view, err
 	}
+	for _, tx := range txs {
+		for _, v := range tx.Vout {
+			if v.ScriptPubKey.Address != addr {
+				matched := false
+				for _, a := range v.ScriptPubKey.Addresses {
+					if a == addr {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			spent, err := b.txOutSpent(ctx, tx.TxID, v.N)
+			if err != nil {
+				return view, err
+			}
+			if !spent {
+				view.Sats += int64(v.Value*1e8 + 0.5)
+				view.UTXOs++
+			}
+		}
+	}
+	view.Available = true
+	return view, nil
+}
+
+type btcRawTx struct {
+	TxID          string `json:"txid"`
+	Confirmations int64  `json:"confirmations"`
+	Vout          []struct {
+		N            uint32  `json:"n"`
+		Value        float64 `json:"value"`
+		ScriptPubKey struct {
+			Address   string   `json:"address"`
+			Addresses []string `json:"addresses"`
+		} `json:"scriptPubKey"`
+	} `json:"vout"`
+}
+
+func (b *btcClient) searchAddressTxs(ctx context.Context, addr string) ([]btcRawTx, error) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "1.0",
+		"id":      "rgbx-reconcile",
+		"method":  "searchrawtransactions",
+		"params":  []any{addr, 1, 0, 100000},
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := b.call(ctx, body)
+	if err != nil {
+		return nil, fmt.Errorf("btc searchrawtransactions: %w", err)
+	}
+	var out struct {
+		Result []btcRawTx      `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("btc searchrawtransactions: decode: %w", err)
+	}
+	if len(out.Error) > 0 && string(out.Error) != "null" {
+		return nil, fmt.Errorf("btc searchrawtransactions: %s", rpcErrorText(out.Error))
+	}
+	return out.Result, nil
+}
+
+// txOutSpent reports whether the output is spent (or unknown) according to gettxout.
+func (b *btcClient) txOutSpent(ctx context.Context, txid string, n uint32) (bool, error) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "1.0",
+		"id":      "rgbx-reconcile",
+		"method":  "gettxout",
+		"params":  []any{txid, n, true},
+	})
+	if err != nil {
+		return true, err
+	}
+	raw, err := b.call(ctx, body)
+	if err != nil {
+		return true, fmt.Errorf("btc gettxout: %w", err)
+	}
+	var out struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return true, fmt.Errorf("btc gettxout: decode: %w", err)
+	}
+	if len(out.Error) > 0 && string(out.Error) != "null" {
+		return true, fmt.Errorf("btc gettxout: %s", rpcErrorText(out.Error))
+	}
+	trimmed := strings.TrimSpace(string(out.Result))
+	return trimmed == "" || trimmed == "null", nil
+}
+
+// call posts one JSON-RPC request and returns the raw response body.
+func (b *btcClient) call(ctx context.Context, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
 	if err != nil {
-		return view, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if b.user != "" || b.pass != "" {
@@ -262,31 +357,10 @@ func (b *btcClient) listUnspent(ctx context.Context, addr string) (BTCView, erro
 	}
 	resp, err := b.hc.Do(req)
 	if err != nil {
-		return view, fmt.Errorf("btc listunspent: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return view, err
-	}
-	var out struct {
-		Result []struct {
-			Amount float64 `json:"amount"`
-		} `json:"result"`
-		Error json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return view, fmt.Errorf("btc listunspent: decode: %w", err)
-	}
-	if len(out.Error) > 0 && string(out.Error) != "null" {
-		return view, fmt.Errorf("btc listunspent: %s", rpcErrorText(out.Error))
-	}
-	view.Available = true
-	for _, u := range out.Result {
-		view.Sats += int64(u.Amount*1e8 + 0.5)
-		view.UTXOs++
-	}
-	return view, nil
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
 // parseBTCRPCURL splits an http(s) URL into the form the JSON-RPC client needs. It is kept
