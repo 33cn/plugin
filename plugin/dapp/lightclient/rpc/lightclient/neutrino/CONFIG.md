@@ -245,6 +245,18 @@ best >= H + B + N - 1          （等价于：提交后链上可见深度 >= N�
   - 说明：与 BTC 的 `blockConfirmations` 是两个独立旋钮。BTC 一块约 10 分钟、本链一块数秒，
     一个值不可能同时合适；此前两者共用 `blockConfirmations`，按 BTC 配置会让本链白等。
   - 默认行为：未设置时为 6。
+- `btcWalletBirthday` (string, RFC3339)
+  - 含义：btcwallet 的**交易扫描基线**，通常配置为**统一部署起始时间**（如 `"2026-01-01T00:00:00Z"`）。
+  - 作用：新建 `btcwallet.db` 时用它作为钱包生日，钱包从该时刻起回扫 BTC 链，因此能看到部署以来的
+    全部历史充值。未配置时新建钱包从"现在"开始扫，部署之前的充值**永远看不到**（钱不会丢，但桥无法认领）。
+  - **生产必填**：未配置时创建钱包会退回"现在"并打印 `ALERT ... btcWalletBirthday is not configured`
+    的 ERROR 日志（fail-safe，不静默取默认）。配置值不是合法 RFC3339 时**启动直接报错**。
+  - 启动自检：已存在的钱包，其持久化生日（= 配置值 − 48h，btcwallet 的安全宽限）与配置基线不一致会告警：
+    钱包扫描起点晚于基线 → `ALERT wallet birthday does not cover ...`（危险，可能漏充值）；早于基线
+    → WARN（安全，只是配置与钱包不一致）。该自检**不替代** G7 探针：后者专管"本进程新建的钱包落在
+    非空 BTC 链上"，二者各覆盖一种情形。
+  - 注意：这**不是**已删除的 `btcHeaderStartHeight`（头链提交起点，见 4.1.1）；本项只约束钱包交易扫描。
+  - 已有钱包改这项**不会**改变它的生日：只能从备份还原 `btcwallet.db`，或触发一次从基线开始的重扫。
 
 **确认深度分层（S5）**：三层各自独立配置，各管一件事，不要互相替代：
 
@@ -279,7 +291,8 @@ best >= H + B + N - 1          （等价于：提交后链上可见深度 >= N�
   - 查询不被支持（主链是旧版执行器，`ErrActionNotSupport`）或查询失败 → WARN 一次后照常提交，
     **不做硬依赖**（升级主链后自动生效）；
   - 本网络没有锚点 → 跳过断言（那种网络只能从创世起，由执行器的锚点校验兜底）。
-- **不是钱包重扫的下限**：钱包能看见哪些 BTC 交易由它自己的生日（`btcwallet.db` **创建时刻 − 48h**，waddrmgr 的安全宽限）决定，与起点
+- **不是钱包重扫的下限**：钱包能看见哪些 BTC 交易由它自己的生日（= `btcWalletBirthday` 配置值；未配置时用
+  `btcwallet.db` **创建时刻**；持久化时再减 48h，waddrmgr 的安全宽限）决定，与起点
   无关；中继的读/重放窗口是"有 watermark 用 watermark，没有就从钱包自己的最早点读起"，**不设最低高度**
   （理由见 4.1.2）。
 
@@ -290,13 +303,15 @@ best >= H + B + N - 1          （等价于：提交后链上可见深度 >= N�
   - **有水位线** → 从水位线重放（停机重启后补齐停机期间的交易）；
   - **没有水位线**（全新节点 / 只清了 `neutrino.db`）→ **从钱包自己的最早点读起（高度 0，不设下限）**。
     从 0 读不贵：tx store 按"有交易的块"走游标，成本与区间长度无关。
-- **为什么不留"最低高度"**：钱包能"看见"哪些 BTC 交易完全由它的生日决定（生日 = `btcwallet.db` 创建
-  时刻，neutrino 的 rescan 用 `StartTime=生日` 截断，生日之前的块根本不会被下载 filter），任何最小值都
-  扩大不了"发现历史充值"的能力；而生日 ≥ 桥启动 ≥ 锚点+1 意味着这类下限永远不会 binding（恒为常量的
-  下限没有信息量），钱包从备份恢复时（历史早于那个常量）反而会**截断本该重放的历史**。
-- **推论（重要）**：全新节点首启**看不到首启之前**的充值（生日 = 现在），这与任何配置无关；`btcwallet.db`
+- **为什么不留"最低高度"**：钱包能"看见"哪些 BTC 交易完全由它的生日决定（生日 = `btcWalletBirthday`
+  配置值，neutrino 的 rescan 用 `StartTime=生日` 截断，生日之前的块根本不会被下载 filter），任何最小值都
+  扩大不了"发现历史充值"的能力；把下限配成"桥部署时刻"还会在钱包从更早的备份恢复时**截断本该重放的历史**。
+  因此下限只应来自钱包自己的生日，而不是另一个独立配置。
+- **推论（重要）**：全新节点首启能看到的充值下限由 `btcWalletBirthday` 决定；**未配置**时生日 = 现在，
+  首启之前的充值看不到（启动会打 ALERT，见 4.1）。`btcwallet.db`
   被清/重建同样看不到（且旧 TSS UTXO 对钱包不可见，那部分 BTC 桥上花不出去），**只能从备份还原
-  `btcwallet.db`**。唯一靠重放能救的是"只清了 `neutrino.db`、钱包 DB 还在"。
+  `btcwallet.db`**；例外是重建时配置了正确的 `btcWalletBirthday`，新钱包会从该基线回扫。唯一靠重放能救的是
+  "只清了 `neutrino.db`、钱包 DB 还在"。
 
 #### 4.1.3 每用户 P2WSH 充值地址（充值发放与 watch 集）
 
@@ -1085,6 +1100,8 @@ peerblockfilters=1
 - 头链提交起点 = 本网络最高锚点 + 1，由中继与执行器各自由同一份 checkpoint 表本地推出，**不需要配置**；
   推导、启动期断言与不一致时的处置见 4.1.1
 - `blockConfirmations` 符合环境安全要求（测试可低，生产应高）
+- `btcWalletBirthday` 已配置为**统一部署起始时间**（RFC3339，**生产必填**）：未配置时新建
+  `btcwallet.db` 从"现在"开始扫，部署之前的充值看不到（启动会打 ALERT）
 - `mainChainConfirmations` 与本链的出块速度和重组风险匹配（默认 6）：它只影响本链 pending 的
   等待深度，与 BTC 的 `blockConfirmations` 无关
 - 链上 `[exec.sub.rgbx].minBtcConfirmations`（N）符合上线要求（默认 6）：它就是充值到账延迟
@@ -1139,6 +1156,7 @@ connectPeers=["127.0.0.1:18444"]
 btcBlockInterval=2
 blockConfirmations=1
 mainChainConfirmations=6
+btcWalletBirthday="2026-01-01T00:00:00Z" # 统一部署起始时间；生产必填，示例值需替换
 maxUtxoRescanTime=60
 
 [rpc.sub.light.neutrino.btcRPC]

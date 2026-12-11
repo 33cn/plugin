@@ -67,6 +67,16 @@ type config struct {
 	// 主链高度 − N + 1 之前的记录，给本链重组留出回退窗口。<=0 用默认值
 	// （defaultMainChainConfirmations）。
 	MainChainConfirmations uint32 `json:"mainChainConfirmations"`
+	// BtcWalletBirthday is the scan baseline of btcwallet as an RFC3339 timestamp (for example
+	// "2026-01-01T00:00:00Z"), normally the unified deployment start time. A newly created
+	// btcwallet.db uses it as its birthday, so the wallet rescans every deposit since deployment;
+	// without it the wallet starts scanning at "now" and deposits made earlier are invisible.
+	// **Required in production.** When empty, creation falls back to "now" and logs an ERROR
+	// (fail-safe: the default is loud, never silent).
+	//
+	// This is NOT the removed btcHeaderStartHeight (that was the header-chain submission start,
+	// see CONFIG.md 4.1.1); this bounds the wallet's transaction scan and the two are unrelated.
+	BtcWalletBirthday string `json:"btcWalletBirthday"`
 	// MaxUtxoRescanTime, utxo 检索最大时长，hour, 0为永不超时
 	MaxUtxoRescanTime int64 `json:"maxUtxoRescanTime"`
 	// BtcFullNodeRPC 可选，比特币全节点 RPC 配置，用于查询 block 构造SPV
@@ -305,6 +315,73 @@ func (c config) mainChainConfirmations() uint32 {
 	return c.MainChainConfirmations
 }
 
+// walletBirthdaySafetyMargin is the margin btcwallet applies when persisting a wallet birthday:
+// waddrmgr.Create stores birthday-48h as a safety net (see waddrmgr/manager.go). Manager.Birthday()
+// therefore reports the configured birthday minus this margin.
+const walletBirthdaySafetyMargin = 48 * time.Hour
+
+// walletBirthdayTolerance absorbs clock and sub-second differences when a persisted birthday is
+// compared with the value derived from configuration.
+const walletBirthdayTolerance = time.Minute
+
+// configuredWalletBirthday parses BtcWalletBirthday. The second result reports whether the key is
+// set at all. A malformed value is an error so startup fails instead of silently falling back to
+// the unsafe "now" default.
+func (c config) configuredWalletBirthday() (time.Time, bool, error) {
+	raw := strings.TrimSpace(c.BtcWalletBirthday)
+	if raw == "" {
+		return time.Time{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("neutrino.btcWalletBirthday %q is not an RFC3339 "+
+			"timestamp (e.g. \"2026-01-01T00:00:00Z\"): %w", raw, err)
+	}
+	return t.UTC(), true, nil
+}
+
+// walletBirthdayForCreate returns the birthday to pass to wallet.CreateWatchingOnly and an alert
+// to log when no baseline is configured. An unset baseline deliberately keeps the old "now"
+// behavior, but says so loudly: silently defaulting would reproduce the missed-history bug this
+// key exists to fix.
+func walletBirthdayForCreate(configured time.Time, configuredSet bool, now time.Time) (time.Time, string) {
+	if configuredSet {
+		return configured, ""
+	}
+	return now, "ALERT neutrino.btcWalletBirthday is not configured: creating btcwallet.db with " +
+		"birthday " + now.UTC().Format(time.RFC3339) + " (now), so deposits made before this moment " +
+		"are not in the wallet and cannot be replayed. Set neutrino.btcWalletBirthday to the unified " +
+		"deployment start time; it is required in production."
+}
+
+// checkWalletBirthdayBaseline compares the persisted wallet birthday with the configured
+// deployment baseline. btcwallet stores the passed birthday minus walletBirthdaySafetyMargin, so
+// the expected stored value is configured-walletBirthdaySafetyMargin. The later result is true
+// when the wallet starts scanning after that expected point: the dangerous direction, where
+// deposits between the baseline and the scan start are absent from the wallet store.
+// An unset baseline or a zero wallet birthday cannot be compared and reports nothing.
+func checkWalletBirthdayBaseline(walletBirthday, configured time.Time, configuredSet bool) (warning string, later bool) {
+	if !configuredSet || walletBirthday.IsZero() {
+		return "", false
+	}
+	expected := configured.Add(-walletBirthdaySafetyMargin)
+	if diff := walletBirthday.Sub(expected); diff < walletBirthdayTolerance && diff > -walletBirthdayTolerance {
+		return "", false
+	}
+	stamp := walletBirthday.UTC().Format(time.RFC3339)
+	expectedStamp := expected.UTC().Format(time.RFC3339)
+	if walletBirthday.After(expected) {
+		return "wallet scan starts at " + stamp + ", later than the configured btcWalletBirthday " +
+			"baseline minus the 48h safety margin (" + expectedStamp + "); deposits made between the " +
+			"baseline and the wallet's scan start are not in its store and cannot be replayed. Restore " +
+			"btcwallet.db from a backup taken before the loss, or rescan the wallet from the baseline.", true
+	}
+	return "wallet scan starts at " + stamp + ", earlier than the configured btcWalletBirthday " +
+		"baseline minus the 48h safety margin (" + expectedStamp + "); the wallet scans more history " +
+		"than required (safe), but configuration and wallet disagree. Align btcWalletBirthday with " +
+		"the wallet's actual creation time for a clean baseline.", false
+}
+
 // depositSourceMode returns the effective deposit discovery mode. Unknown values fall back to
 // "watch" here; validateDepositConfig rejects them at startup so this fallback is only reachable
 // from tests or from a config built without Init.
@@ -375,6 +452,11 @@ func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error
 	// Validate before touching the database: an unsupported deposit source would otherwise let
 	// the bridge start while silently not discovering deposits.
 	if err := n.cfg.validateDepositConfig(); err != nil {
+		return err
+	}
+	// Reject a malformed wallet baseline at startup rather than discovering it when the wallet is
+	// created (a silent fallback would scan from "now" and miss historical deposits).
+	if _, _, err := n.cfg.configuredWalletBirthday(); err != nil {
 		return err
 	}
 

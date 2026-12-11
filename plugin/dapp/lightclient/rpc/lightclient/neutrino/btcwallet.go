@@ -286,6 +286,14 @@ func newBtcWallet(n *neutrinoClient) (*btcWallet, error) {
 		bw.rpcClient = rpcCli
 	}
 
+	configuredBirthday, birthdayConfigured, err := n.cfg.configuredWalletBirthday()
+	if err != nil {
+		// Init already validated this; keep the guard so no code path can create a wallet with a
+		// silently wrong scan baseline.
+		log.Error("newBtcWallet invalid btcWalletBirthday", "err", err)
+		return nil, err
+	}
+
 	exist, db, err := openWalletDB(n.neutrinoCfg.DataDir, "btcwallet.db")
 	if err != nil {
 		log.Error("newBtcWallet open db error", "err", err)
@@ -294,7 +302,11 @@ func newBtcWallet(n *neutrinoClient) (*btcWallet, error) {
 
 	pubPass := []byte("hello")
 	if !exist {
-		err = wallet.CreateWatchingOnly(db, pubPass, &bw.chainParams, types.Now())
+		birthday, warning := walletBirthdayForCreate(configuredBirthday, birthdayConfigured, types.Now())
+		if warning != "" {
+			log.Error(warning)
+		}
+		err = wallet.CreateWatchingOnly(db, pubPass, &bw.chainParams, birthday)
 		if err != nil {
 			log.Error("newBtcWallet create wallet error", "err", err)
 			_ = db.Close()
@@ -314,6 +326,16 @@ func newBtcWallet(n *neutrinoClient) (*btcWallet, error) {
 	bw.Wallet = w
 	bw.walletBirthday = w.Manager.Birthday()
 	bw.walletFreshlyCreated = !exist
+	// Startup self-check for the unified deployment baseline: a wallet whose persisted birthday is
+	// later than configured expects will miss deposits between the two. The G7 probe in start()
+	// still covers the fresh-wallet-on-a-non-empty-chain case; this check covers existing wallets too.
+	if warning, later := checkWalletBirthdayBaseline(bw.walletBirthday, configuredBirthday, birthdayConfigured); warning != "" {
+		if later {
+			log.Error("ALERT wallet birthday does not cover the configured btcWalletBirthday baseline: " + warning)
+		} else {
+			log.Warn("wallet birthday differs from the configured btcWalletBirthday baseline: " + warning)
+		}
+	}
 	bw.chainClient = chain.NewNeutrinoClient(&bw.chainParams, n.neutrinoCS)
 	return bw, nil
 }
