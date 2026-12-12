@@ -27,8 +27,19 @@
   ],
   "panels": [
     {
+      "datasource": null,
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 0 },
+      "id": 90,
+      "options": {
+        "content": "- **回答的问题**：桥是否安全运行——还欠用户多少、桥持有的资产是否覆盖负债、桥/侧车（sidecar）/网关是否健康、治理开关是否正常。\n- **给谁看**：运维（Ops）值班与治理审核者，只读。\n- **各行内容**：资金与偿付能力 = 负债、资金池与对账差异；桥与网关健康 = 在线状态、队列与熔断；治理（只读） = 有效配置与跨链参数。\n- **原始 vs 派生**：资金池、健康与网关类来自 Prometheus 抓取网关 `/metrics`，是原始指标；对账差异、封存（seal）分布、待铸/待结算时长由周期对账任务推送，是快照或派生值。\n- **刷新**：网关指标按 Prometheus 抓取间隔更新；对账与治理只读类只在 `rgbx-reconcile` 任务运行后更新（通常每日一次），不是实时。\n- **无数据时**：先确认 `rgbx-reconcile` 任务是否运行、Pushgateway 是否有推送，再查 Prometheus 的抓取目标是否在线。",
+        "mode": "markdown"
+      },
+      "title": "看板导读",
+      "type": "text"
+    },
+    {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 8 },
       "id": 100,
       "panels": [],
       "title": "资金与偿付能力",
@@ -50,7 +61,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 9 },
       "id": 1,
       "options": {
         "colorMode": "value",
@@ -87,7 +98,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 9 },
       "id": 2,
       "options": {
         "colorMode": "value",
@@ -125,7 +136,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 9 },
       "id": 3,
       "options": {
         "colorMode": "value",
@@ -155,7 +166,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 9 },
       "id": 4,
       "options": {
         "colorMode": "value",
@@ -191,7 +202,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 5 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
       "id": 5,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -223,7 +234,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 5 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
       "id": 6,
       "options": {
         "legend": { "displayMode": "table", "placement": "right", "showLegend": true },
@@ -252,7 +263,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 20 },
       "id": 7,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -279,7 +290,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 20 },
       "id": 8,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -304,7 +315,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 19 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 },
       "id": 101,
       "panels": [],
       "title": "桥与网关健康",
@@ -326,7 +337,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 20 },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 28 },
       "id": 9,
       "options": {
         "colorMode": "value",
@@ -363,7 +374,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 20 },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 28 },
       "id": 10,
       "options": {
         "colorMode": "value",
@@ -400,7 +411,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 20 },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 28 },
       "id": 11,
       "options": {
         "colorMode": "value",
@@ -427,7 +438,7 @@
         "defaults": { "color": { "mode": "palette-classic" }, "unit": "s" },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 20 },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 28 },
       "id": 12,
       "options": {
         "colorMode": "value",
@@ -464,7 +475,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 20 },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 28 },
       "id": 13,
       "options": {
         "colorMode": "value",
@@ -495,7 +506,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 24 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
       "id": 14,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -534,7 +545,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 24 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
       "id": 15,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
@@ -588,7 +599,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 31
+        "y": 39
       },
       "id": 16,
       "options": {
@@ -653,7 +664,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 31
+        "y": 39
       },
       "id": 17,
       "options": {
@@ -690,7 +701,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 38
+        "y": 46
       },
       "id": 102,
       "panels": [],
@@ -729,7 +740,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 39
+        "y": 47
       },
       "id": 19,
       "options": {
@@ -792,7 +803,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 39
+        "y": 47
       },
       "id": 20,
       "options": {
@@ -855,7 +866,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 39
+        "y": 47
       },
       "id": 21,
       "options": {
@@ -914,7 +925,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 39
+        "y": 47
       },
       "id": 22,
       "options": {
@@ -970,7 +981,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 43
+        "y": 51
       },
       "id": 23,
       "options": {
@@ -1029,7 +1040,7 @@
         "h": 7,
         "w": 6,
         "x": 12,
-        "y": 43
+        "y": 51
       },
       "id": 24,
       "options": {
@@ -1088,7 +1099,7 @@
         "h": 7,
         "w": 6,
         "x": 18,
-        "y": 43
+        "y": 51
       },
       "id": 25,
       "options": {
@@ -1138,7 +1149,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 50
+        "y": 58
       },
       "id": 28,
       "options": {
@@ -1174,7 +1185,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 54
+        "y": 62
       },
       "id": 26,
       "options": {
@@ -1189,7 +1200,7 @@
         "h": 3,
         "w": 24,
         "x": 0,
-        "y": 58
+        "y": 66
       },
       "id": 27,
       "options": {

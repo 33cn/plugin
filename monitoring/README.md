@@ -235,7 +235,29 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ---
 
-## 8. 权限模型（后续）
+## 8. 看板导读
+
+| 看板 | uid | 受众 | 回答的问题 |
+|---|---|---|---|
+| 资金与运维 | `rgbx-funds` | 运维值班、治理审核（只读） | 桥是否安全：负债是否被覆盖、桥/侧车/网关是否健康、治理开关是否正常 |
+| 财务 | `rgbx-finance` | 财务（只读） | 手续费收入能否覆盖成本、资金池是否够付待付提现 |
+
+两个看板都按顶部“资产”变量过滤。`rgbx-funds` 同时承载治理只读行；`rgbx-finance` 只放财务派生视图。演示页原来的 Ops / Finance 只读页签已移除，内容以 Grafana 为准。
+
+**原始值与派生值**：`rgbx-funds` 的资金池、健康与网关面板来自 Prometheus 抓取网关 `/metrics`，是原始指标；对账差异、封存分布、待铸/待结算时长来自周期对账任务推送，是快照或派生值。`rgbx-finance` 的全部数值（收入、成本、覆盖率、储备估算）都是派生估算，**不是会计余额**；输入不可用时指标省略而不是填 0。
+
+**刷新模型**：
+
+- 网关指标：Prometheus 按抓取间隔拉取，接近实时。
+- 对账、财务与治理只读指标：由 `rgbx-reconcile` 任务推送到 Pushgateway，**任务不运行就不更新**（通常由 cron / systemd timer 每日一次）。不要用这些面板判断“刚刚发生”的事。
+
+**面板显示“无数据”时**：先确认 `rgbx-reconcile` 最近一次运行成功并已推送，再看 Pushgateway 是否有数据；网关类面板无数据则查 Prometheus 抓取目标（网关 `/metrics`）是否在线。告警与 runbook 见第 6 节。
+
+受众到文件夹/角色的完整对应见下一节「权限模型」；当前所有看板仍在同一个 `RGBX` 文件夹。
+
+---
+
+## 9. 权限模型（后续）
 
 - **粒度**：Grafana OSS 的权限在组织（org）、文件夹、看板上，配合团队（team）与 Viewer/Editor/Admin 角色；**没有面板级权限**。需要单独限制的面板只能拆成独立看板并放进受限文件夹。
 - **建议分文件夹**：`Ops`、`Finance`、`Governance`、`Shared`；只读受众给 Viewer 角色，Editor/Admin 只给维护者。当前 provisioning 仍把所有看板放在一个 `RGBX` 文件夹（`grafana/provisioning/dashboards/dashboards.yml`），分文件夹是后续步骤。
@@ -245,7 +267,7 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ---
 
-## 9. 已知边界
+## 10. 已知边界
 
 - **TSS participation 不在指标里**：桥的快照没有逐签名者字段，看板用 `withdraw.locked → withdraw.broadcast` 延迟近似“签名+构建”耗时；某个签名者掉线会体现为延迟升高，但无法指出是谁。
 - **deposit scanner watermark 不在指标里**：用 `rgbx_bridge_btc_header_tip` 是否前进作为代理；头链停滞时 scanner 同样无法前进。若后续在桥快照里加入真实 watermark，可直接替换该告警表达式。
@@ -257,7 +279,7 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ---
 
-## 10. 安全边界
+## 11. 安全边界
 
 - Grafana 仅 HTTPS + 登录，匿名注册关闭；证书由 `scripts/gen-cert.sh` 生成或换成正式证书。
 - Prometheus / Alertmanager 不发布宿主机端口，只在 compose 内网互通。
