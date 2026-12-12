@@ -95,9 +95,9 @@ endpoint stays on the container loopback and is reached with `docker exec`; it i
 
 The console links to the optional monitoring stack at the repository root (`monitoring/`). The
 header link **监控看板（Grafana）** opens `monitoring.grafanaUrl` in a new tab, falling back to
-`https://127.0.0.1:23000` when the key is empty. Read-only ops and finance views now live in the
+`https://127.0.0.1:23000` when the key is empty. Read-only ops and finance views live in the
 Grafana dashboards `rgbx-funds` and `rgbx-finance`. Alertmanager and Prometheus stay backend-only;
-the demo still proxies them for scripts, but the console no longer renders those panels.
+the demo proxies them for scripts.
 
 | Key | Meaning | Endpoint it enables |
 | --- | --- | --- |
@@ -153,18 +153,18 @@ GET  /api/user/history?user=
 | Tab | Scope | Read-only vs submits |
 | --- | --- | --- |
 | **User** | The original flows: bind/register the BTC deposit address (shows both the BTC deposit script and the per-user RGB seal script from the same registration), BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory per-user RGB seal verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
-| **Governance** | `BridgeConfigApply` form, `BridgeConfigApprove` form, and tx receipt check. The read-only effective-config view moved to Grafana. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
+| **Governance** | `BridgeConfigApply` form, `BridgeConfigApprove` form, and tx receipt check. The read-only effective-config view is in Grafana. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
 | **Developer / Integration** | Invoice parse/verify playground (sidecar parser + expected on-chain values; both modes), allowlisted API explorer for chain33/sidecar/gateway/BTC, gateway deposit-request SSE viewer, raw event ledger with type/contains/limit filters, TSS pubkey / pkScript and per-user P2WSH seal derivation. | Read-only except the playground's parsing (no transactions). |
 
 Read-only ops and finance views (component health and heights, treasury, sweep, gateway metrics,
 bridge snapshots, monitoring alerts/reconcile, withdrawal fee revenue, bridge costs and coverage)
-live in the Grafana dashboards `rgbx-funds` and `rgbx-finance`. The backend endpoints below are
-kept for them; the console no longer renders those panels.
+live in the Grafana dashboards `rgbx-funds` and `rgbx-finance`. The backend endpoints below serve
+those views.
 
 Additional endpoints kept for the role tabs and Grafana:
 
 ```
-# Ops (read-only backend; no console tab, used by Grafana)
+# Ops (read-only backend, used by Grafana)
 GET  /api/ops/overview              # chain33 + para heights, sidecar/gateway/BTC health, bridge summary
 GET  /api/ops/metrics               # gateway /metrics (raw + parsed rgbx_/rgb_gateway_ series)
 GET  /api/ops/bridge                # /bridge/metrics/latest snapshots, breaker, outbox
@@ -178,7 +178,7 @@ GET  /api/gov/seal?symbol=&user=    # TSS pubkey/pkScript + derived per-user P2W
 POST /api/gov/apply                 # BridgeConfigApply (returns applyConfigId = tx hash)
 POST /api/gov/approve               # BridgeConfigApprove (applyConfigId + autonomyItemId)
 
-# Finance (read-only backend; no console tab, used by Grafana)
+# Finance (read-only backend, used by Grafana)
 GET  /api/finance/summary           # revenue, costs, coverage, treasury, ledger status
 
 # Monitoring (optional; 200 + configured:false when off)
@@ -201,8 +201,8 @@ otherwise they show `ok:false` with the command error.
 
 The UI refuses to display an invoice until all of these hold in `app.js`:
 
-1. **Recipient seal / beneficiary script** equals the user's **per-user RGB seal script**. After
-   #104 `GetDepositAddress` returns `rgbPkScript` (34-byte P2WSH hex) and `rgbAddress` from the
+1. **Recipient seal / beneficiary script** equals the user's **per-user RGB seal script**.
+   `GetDepositAddress` returns `rgbPkScript` (34-byte P2WSH hex) and `rgbAddress` from the
    same registration as the BTC deposit script. The backend:
    - requires both fields (either missing => fail closed);
    - reads the on-chain TSS pubkey from `CrossChainInfo(BTC).pubkey` (and fails closed if the
@@ -231,19 +231,11 @@ be bound to the TSS script.
   (`POST /deposit/requests` → poll `GET /deposit/requests/{id}/status`). The invoice is parsed by
   the local sidecar's read-only `ParseInvoice` gRPC, then verified in the browser.
 - **Local-compute mode** accepts a pasted invoice and tries `window.RGBInvoiceParser.parse` in the
-  browser. The candidates named in the task were checked against the npm registry:
-
-  - `rgb-invoicing`: not published to npm (registry returns 404). It is the Rust crate the sidecar
-    links natively (`rgb-invoicing = 0.11.2-rc.2`, lib `rgbinvoice`, plus
-    `rgb-strict-encoding`/armor). There is no WASM target or wrapper in this repo.
-  - `rgb-sdk@1.3.0`: TypeScript/Node bindings for an **external RGB Node**. It declares browser
-    compatibility (with Node polyfills), but `decodeRGBInvoice` is an RGB Node HTTP call, and its
-    README says it is "not designed for untrusted clients" and assumes the RGB Node is in the same
-    trust domain. It is therefore not a local invoice verifier; using it would swap the gateway for
-    another trusted service.
-  - `rgb-lib@0.3.0-beta.7`: Node.js bindings, not a browser/WASM package.
-
-  Building a browser parser therefore requires a `wasm-bindgen` wrapper around
+  browser. No browser/WASM parser is implemented in this repo. The npm packages checked are not
+  local verifiers: `rgb-invoicing` is the Rust crate the sidecar links natively
+  (`rgb-invoicing = 0.11.2-rc.2`, lib `rgbinvoice`, no WASM target); `rgb-sdk` is
+  TypeScript/Node bindings that call an external RGB Node; `rgb-lib` is Node.js bindings, not a
+  browser/WASM package. Building a browser parser requires a `wasm-bindgen` wrapper around
   `RgbInvoice::from_str` / `Pay2Vout::to_script` compiled to wasm32.
   `assets/rgb-invoice-parser.example.js` documents the exact return shape and what is missing.
 
@@ -275,34 +267,12 @@ and for the bridge to pass its depth gate. The UI polls the gateway status and t
 balance. The helper is disabled with `simulatedPayment.enabled = false`; a real RGB wallet can
 pay the verified invoice instead.
 
-## What was tested
-
-The signet stack was **not running** while this console was built, so no flow was exercised
-against a live chain, gateway, sidecar or BTC node. What was verified locally:
-
-- `gofmt`, `go vet`, `go build`, `go test` and `node --check` on the demo package;
-- a unit test (`seal_test.go`) checks that a registered per-user RGB seal matches
-  `DeriveRgbSealPkScript`/`DeriveRgbSealAddress`, and that a missing/wrong script, wrong address
-  or another user's registration fails closed;
-- the server starts with a config, serves the three-tab `index.html` / `app.js` / `styles.css` /
-  QR asset, and `/api/config` contains no keys or tokens;
-- every new endpoint was called with chain33/gateway/sidecar/BTC down: ops, governance, finance,
-  monitoring, user history, developer explorer and the SSE proxy return per-component errors or
-  `available:false` instead of crashing or inventing numbers; para queries report the real
-  `docker exec` error; the SSE endpoint emits a `stream-error` event.
-
-Still to verify live: registration + dual script/address derivation (#104), the per-user RGB
-seal match between `GetDepositAddress` and `DeriveRgbSealPkScript`, faucet BTC deposit and mint,
-BTC withdraw settlement, gateway invoice issue and per-user seal verification, simulated RGB
-payment and mint, RGB withdraw settlement, gateway metrics/ledger snapshots, para heights via
-Docker, apply/approve against autonomy, and the derived finance numbers against real events.
-
 ## Known limits / gaps
 
 - Browser-local invoice parsing is not implemented (see above); the sidecar fallback is labeled.
 - The RGB contract id is not on chain; it comes from config or the sidecar and is cross-checked.
-- Registrations created before #104 have no `rgbPkScript`/`rgbAddress`; the console refuses their
-  RGB invoices (fail closed). Re-register on the current chain. The legacy shared-TSS fallback is
+- Registrations without `rgbPkScript`/`rgbAddress` are refused (fail closed). Re-register on the
+  current chain. The legacy shared-TSS fallback is
   disabled unless both `expectedSeal.source=crosschain-pkScript` and
   `expectedSeal.allowLegacyFallback=true` are set, and even then it is only used when the per-user
   fields are absent.

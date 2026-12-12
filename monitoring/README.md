@@ -70,7 +70,7 @@ docker compose --profile loki up -d
 
 ## 4. 必需端点与凭据
 
-Prometheus 只抓取网关的 `/metrics`（任务 #85 已实现：桥把运行时快照推到网关，网关聚合后以 Prometheus 文本暴露）。
+Prometheus 只抓取网关的 `/metrics`（桥把运行时快照推到网关，网关聚合后以 Prometheus 文本暴露）。
 
 | 端点 | 用途 | 配置位置 |
 |---|---|---|
@@ -128,7 +128,7 @@ go build -o monitoring/bin/rgbx-reconcile ./plugin/dapp/rgbx/cmd/reconcile/
 
 建议用 cron / systemd timer **每日跑一次**（告警 `RgbxReconcileStale` 监控 26 小时未运行）。日报就是每次运行写出的 JSON 文件；`-json` 可直接把同一份报告打到 stdout。
 
-财务派生指标和治理只读指标由**同一个对账任务**在推送时一并导出，不需要第二个 job。`rgbx_finance_*` 全部是派生值，HELP 文本以 `Derived` 标注；输入不可用时指标省略或标为不可用，不会填 0。提现/锚定矿工费推导需要 BTC RPC 与 `txindex`，最多推导 `-finance-max-txs` 笔（默认 50；0 关闭推导）。治理只读查询失败不会改变退出码，只影响对应指标是否出现。
+财务派生指标和治理只读指标由**同一个对账任务**在推送时一并导出。`rgbx_finance_*` 全部是派生值，HELP 文本以 `Derived` 标注；输入不可用时指标省略或标为不可用，不会填 0。提现/锚定矿工费推导需要 BTC RPC 与 `txindex`，最多推导 `-finance-max-txs` 笔（默认 50；0 关闭推导）。治理只读查询失败不会改变退出码，只影响对应指标是否出现。
 
 ```bash
 # 带财务派生 + 治理只读指标（需要 BTC RPC；txindex 用于推导矿工费）
@@ -169,12 +169,12 @@ go build -o monitoring/bin/rgbx-reconcile ./plugin/dapp/rgbx/cmd/reconcile/
 | `rgbx_governance_effective_config_available{scope}` | 对账任务 | 该范围的有效配置查询是否成功 |
 | `rgbx_governance_crosschain{asset,field}` / `_available` | 对账任务 | 跨链记录（cross-chain）的 `asset_kind`（0=BTC，1=RGB20）与 `precision`，以及查询是否成功 |
 | `rgbx_governance_crosschain_info{asset,asset_symbol,wrapped_symbol,tss_address}` | 对账任务 | 跨链记录只读 info 指标（值为 1，符号/TSS 地址在标签里） |
-| `rgbx_bridge_up` / `rgbx_bridge_sidecar_reachable` | 网关 #85 | 桥/侧车可达 |
-| `rgbx_bridge_btc_header_tip` | 网关 #85 | BTC 头链进度（deposit scanner 代理） |
-| `rgbx_bridge_outbox_pending` | 网关 #85 | 桥事件发件箱积压 |
-| `rgbx_bridge_events_total{type}` | 网关 #85 | 事件计数（含 `deposit.rejected`） |
-| `rgb_gateway_consignment_queue_pending` / `_nacked` | 网关 #85 | 网关 consignment 队列与 NACK |
-| `rgb_gateway_uptime_seconds` / `_data_dir_writable` | 网关 #85 | 网关健康 |
+| `rgbx_bridge_up` / `rgbx_bridge_sidecar_reachable` | 网关 | 桥/侧车可达 |
+| `rgbx_bridge_btc_header_tip` | 网关 | BTC 头链进度（deposit scanner 代理） |
+| `rgbx_bridge_outbox_pending` | 网关 | 桥事件发件箱积压 |
+| `rgbx_bridge_events_total{type}` | 网关 | 事件计数（含 `deposit.rejected`） |
+| `rgb_gateway_consignment_queue_pending` / `_nacked` | 网关 | 网关 consignment 队列与 NACK |
+| `rgb_gateway_uptime_seconds` / `_data_dir_writable` | 网关 | 网关健康 |
 
 ---
 
@@ -204,13 +204,13 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ## 7. 看板与演示页映射
 
-首批只做看板，不含团队/权限。演示页与 Grafana 的映射如下：
+只读视图由 Grafana 提供，交互动作留在演示页：
 
-| 演示页 | Grafana | 内容 |
+| 视图 | Grafana | 内容 |
 |---|---|---|
-| Ops（只读） | `rgbx-funds`（uid `rgbx-funds`） | 组件高度（chain33 / BTC 头链）、桥/侧车/网关健康、快照、熔断、扫集（sweep）事件、网关队列/NACK、发件箱（outbox）、对账新鲜度/差异（diff）、待结算提现/待铸（pending mint）时长 |
-| Finance（只读、派生） | `rgbx-finance`（uid `rgbx-finance`） | 收入、成本、覆盖率（coverage）、资金池（treasury）、事件账本 |
-| Governance（只读部分） | `rgbx-funds` 的“治理（只读）”行 | 有效配置（effective config）数值/布尔字段、待激活高度、跨链精度/资产类型、TSS 地址与符号 |
+| 运维（只读） | `rgbx-funds`（uid `rgbx-funds`） | 组件高度（chain33 / BTC 头链）、桥/侧车/网关健康、快照、熔断、扫集（sweep）事件、网关队列/NACK、发件箱（outbox）、对账新鲜度/差异（diff）、待结算提现/待铸（pending mint）时长 |
+| 财务（只读、派生） | `rgbx-finance`（uid `rgbx-finance`） | 收入、成本、覆盖率（coverage）、资金池（treasury）、事件账本 |
+| 治理（只读部分） | `rgbx-funds` 的“治理（只读）”行 | 有效配置（effective config）数值/布尔字段、待激活高度、跨链精度/资产类型、TSS 地址与符号 |
 | User、Developer，以及 Governance 的 apply/approve | 仍只在演示中 | 交互动作、原始逐范围配置记录、长字符串字段、封存脚本推导 |
 
 两个看板 JSON 放在 `grafana/dashboards/`，provisioning 每 30 秒扫描一次（`updateIntervalSeconds: 30`），新增或修改后**不需要重启 Grafana**；两个文件都归入 `RGBX` 文件夹。
@@ -242,7 +242,7 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 | 资金与运维 | `rgbx-funds` | 运维值班、治理审核（只读） | 桥是否安全：负债是否被覆盖、桥/侧车/网关是否健康、治理开关是否正常 |
 | 财务 | `rgbx-finance` | 财务（只读） | 手续费收入能否覆盖成本、资金池是否够付待付提现 |
 
-两个看板都按顶部“资产”变量过滤。`rgbx-funds` 同时承载治理只读行；`rgbx-finance` 只放财务派生视图。演示页原来的 Ops / Finance 只读页签已移除，内容以 Grafana 为准。
+两个看板都按顶部“资产”变量过滤。`rgbx-funds` 同时承载治理只读行；`rgbx-finance` 只放财务派生视图。只读视图以 Grafana 为准，交互动作留在演示页。
 
 **原始值与派生值**：`rgbx-funds` 的资金池、健康与网关面板来自 Prometheus 抓取网关 `/metrics`，是原始指标；对账差异、封存分布、待铸/待结算时长来自周期对账任务推送，是快照或派生值。`rgbx-finance` 的全部数值（收入、成本、覆盖率、储备估算）都是派生估算，**不是会计余额**；输入不可用时指标省略而不是填 0。
 
@@ -257,13 +257,13 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ---
 
-## 9. 权限模型（后续）
+## 9. 权限模型
 
 - **粒度**：Grafana OSS 的权限在组织（org）、文件夹、看板上，配合团队（team）与 Viewer/Editor/Admin 角色；**没有面板级权限**。需要单独限制的面板只能拆成独立看板并放进受限文件夹。
-- **建议分文件夹**：`Ops`、`Finance`、`Governance`、`Shared`；只读受众给 Viewer 角色，Editor/Admin 只给维护者。当前 provisioning 仍把所有看板放在一个 `RGBX` 文件夹（`grafana/provisioning/dashboards/dashboards.yml`），分文件夹是后续步骤。
+- **分文件夹**：按 `Ops`、`Finance`、`Governance`、`Shared` 划分；只读受众给 Viewer 角色，Editor/Admin 只给维护者。当前 provisioning 把所有看板放在一个 `RGBX` 文件夹（`grafana/provisioning/dashboards/dashboards.yml`）。
 - **数据源权限**：按角色限制能查询哪些数据源是 **Grafana Enterprise** 功能；Grafana OSS 没有。OSS 中能查看看板的人可以执行看板里的查询。
 - **OSS 的隔离替代**：独立 Grafana 组织（org）或独立实例。组织之间共享实例与部分配置，隔离弱于独立实例；需要强隔离时用独立实例。
-- **后续拆分方式**：permission 不落到面板上；先把 `rgbx-finance` 与 `rgbx-funds` 的治理行按受众拆成独立看板，再用文件夹权限/团队控制可见性。
+- **按受众拆分**：permission 不落到面板上；把 `rgbx-finance` 与 `rgbx-funds` 的治理行按受众拆成独立看板，再用文件夹权限/团队控制可见性。
 
 ---
 

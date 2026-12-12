@@ -49,7 +49,7 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 侧车支持"**adopt 外部合约**" | **已实现**（`AdoptContract`） | 侧车原先只能自己发行合约（即只能认识自己造的合约）；现已改造为**单一接入路径**：投喂任意合约的 genesis consignment → 解析 → 校验 → 登记。自身发行也走同一条路径，不存在特权后门。 |
+| 侧车支持"**adopt 外部合约**" | **已实现**（`AdoptContract`） | 侧车通过**单一接入路径**处理任意合约：投喂 genesis consignment → 解析 → 校验 → 登记。自身发行也走同一条路径，不存在特权后门。 |
 | 合约身份校验（充值路径） | 机制已有，**待配置真实合约** | 每笔充值在"落账前 / 提交铸造前 / 签名节点签名前"三处都比对资产身份；未配置合约标识时降级为显式告警。接入时把 USDT 的 contractId 写入配置即生效。 |
 | schema 适配 | **已实现 BFA 支持** | 验证信任集已纳入 BFA（`BridgedFungibleAsset`）；receive invoice 由合约 schema 驱动（BFA 的 invoice 声明 BFA schema），IFA 路径保留。若实际 interface / implementation 仍有差异，转账构造的 transition / assignment 名字可能仍需适配。 |
 | 精度与最小单位接线 | **已实现** | adopt 路径从合约自述读取精度（IFA 的 `spec` / BFA 的顶层 `precision`），不受我方发行路径的精度枚举限制；未知精度上报 `4294967295`，由桥拒绝服务，不静默取 0。桥侧配置需同步。 |

@@ -77,7 +77,7 @@ chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的文档总入口。按**读者�
 | --- | --- | --- | --- |
 | [07-密码学迁移预案.md](07-密码学迁移预案.md) | 架构评审、安全审计、运维 | 后量子迁移需要完成的动作、当前缺口与触发条件 | 计划中 |
 | [BACKUP_RECOVERY.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/BACKUP_RECOVERY.md) | 安全、运维 | 备份范围、状态丢失后果、恢复路径与已知缺口（带证据标记） | 现行 |
-| [WITHDRAW_LOCK_MODEL.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/WITHDRAW_LOCK_MODEL.md) | 架构、安全 | 提现锁定/解锁模型与决策记录（含实现状态说明） | 现行 |
+| [WITHDRAW_LOCK_MODEL.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/WITHDRAW_LOCK_MODEL.md) | 架构、安全 | 提现锁定/解锁模型、状态机与设计约束 | 现行 |
 
 平台级安全分析（`docs/security/`，非桥专属，但涉及桥所依赖的 EVM/共识行为）：
 

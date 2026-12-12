@@ -51,7 +51,7 @@
     拒绝是 **fail-closed**：本节点拒收依赖该高度的区块 / 充值证明，表现为**本节点掉队停机**
     （错误码 `ErrBtcLocalIndexMismatch` / `ErrBtcHeaderNotCanonical`），不是全网静默分叉。
     窗口里没有该高度（比窗口更老 / 窗口尚未写入的老链）**不做判定**，维持原有行为；节点在
-    该高度上**没有** localdb 数据时仍是原来的"取不到"语义（`ErrNotFound`），不报成不一致。
+    该高度上**没有** localdb 数据时仍是"取不到"语义（`ErrNotFound`），不报成不一致。
   - 打开（`true`）后：不一致只打一条 ERROR 日志，查询照原样返回。**只用于确认要做冷修
     （重建本地索引）时的临时手段**，修好后必须改回 `false` —— 打开期间"区块是否合法"重新变成
     依赖节点私有数据。
@@ -63,9 +63,7 @@
       以及 `[blockchain] enableReExecLocal=true` 配合 `StoreDBMeta` 大版本变化触发的 `ReExecBlock`
       （见 chain33 `blockchain/reindex.go`、`restore.go` 与 `blockstore.AddTxs`）。两个版本号都是
       chain33 二进制里的常量，运维无法自行触发。
-    - 因此：真发生 localdb 丢失，当前只能等一次带版本升级的发布（或临时打开本逃生阀让节点带病运行），
-      "扫链上 `BtcHeaders` 交易重建本地索引"的最小重建工具列为后续项（代价：全链区块扫描 + 复用
-      `btcHeadersLocalKV` 的同一套 KV 逻辑，需要一次 E2E 验证）。
+    - 因此：真发生 localdb 丢失，当前只能等一次带版本升级的发布（或临时打开本逃生阀让节点带病运行）。
     - 另注意 localdb 与 statedb 是**两次独立提交**（执行器先落 localdb、blockchain 后落 statedb），
       崩溃窗口内 localdb 可能领先于 statedb —— 那是正常形态（本校验只看共识 tip 高度那一条，
       不受影响）。
@@ -134,13 +132,13 @@ bootstrap（链上还没有任何 BTC 头）时，首个头的父块必须正好
     `GetRgbxMinBtcConfirmations` 直接读链上生效值（执行器读的就是本节这一段配置，取值口径一致）。
     中继不做本地副本 ⇒ 不存在"两处配置人肉配套"，改这里并重启主链即对中继生效。
 
-**本链重组（运营假设，#75）**：生产主链 bityuan 使用 ticket 共识，且平行链只用于桥，主链重组深度预期
+**本链重组（运营假设）**：生产主链 bityuan 使用 ticket 共识，且平行链只用于桥，主链重组深度预期
 远小于 `mainChainConfirmations`（默认 6）。因此**本链侧不做重组检测/自动暂停**，把
 `mainChainConfirmations` 当作回退窗口；BTC 侧重由 N/B 保护（见 2.2.1）。
 
 如果真的出现超过 `mainChainConfirmations` 的深重组，桥不会自动停：运维应立即用链上治理
 `pauseDeposit`/`pauseWithdraw`（或节点本地 `rgb20.safety.disable*`）急停，人工核对回滚后的 pending /
-confirm 与侧车账本，再按 `WITHDRAW_LOCK_MODEL.md` 处置受影响的提现。自动检测与自动暂停列为后续增强。
+confirm 与侧车账本，再按 `WITHDRAW_LOCK_MODEL.md` 处置受影响的提现。
     - 中继读不到 N（主链未就绪、或主链执行器还是旧版本、没有这个查询）→ **不提交充值**（fail-closed，
       限流 WARN，下个轮询周期重试）：算不出深度就不提交，绝不用猜测值凑门控。
     - CI 里把 N 配成 `1`（`rgbx/cmd/ci/docker-compose.sh`）：那是为了让 E2E 的"1 个后续块即确认"时序
@@ -358,7 +356,7 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
   - 含义：`depositSource="addrindex"` 的轮询间隔，Go duration 字符串（如 `"30s"`、`"5m"`）。
   - 默认行为：未设置时为 `"30s"`；`watch` 模式忽略该项。
   - 说明：每个脚本有一个落盘的"已扫到高度"水位线；重启后从 `水位线 - 6` 个块重扫（重组重叠区，
-    重复处理由 txid 去重兜底）。水位线只在该脚本本轮所有候选交易都处理成功后才推进，失败项下一轮重试。
+    重复处理由 txid 去重兜底）。水位线只在该脚本这一轮所有候选交易都处理成功后才推进，失败项下一轮重试。
 - 运维要点
   - 换群公钥（re-DKG）会让**所有**已有充值地址作废：watch 集里对不上当前群公钥的条目在启动载入时
     会被跳过并告警（见 `deposit_address.go` 的 `loadDepositScripts`），旧地址上的 BTC 桥也花不了。
@@ -393,7 +391,7 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
 - 费率上限（不在本地配置里）
   - 来源：链上 rgbx 治理配置的 `withdrawMaxFeeRateSatPerVbyte`（查询入口
     `GetBridgeConfig`，全局记录）。BTC 提现与 RGB20 的 BTC 付费通道共用这个上限。
-  - 行为：动态估算值**超过**上限时**本轮跳过扫集**（日志 INFO 给出估算值与上限），不降级到上限继续扫，
+  - 行为：动态估算值**超过**上限时**这一轮跳过扫集**（日志 INFO 给出估算值与上限），不降级到上限继续扫，
     下一轮再重新估算；估算值不超过上限时取 `max(估算值, feeRate)`。
   - 签名核对：上限同时是签名节点核对扫集手续费区间的上界参考值。协调者与签名节点读的是**同一条
     链上记录**，因此各节点天然一致，不再要求本地配置对齐。
@@ -432,7 +430,7 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
     program，因此扫集与用户脚本的花费路径都不会碰它；它仍由 TSS 群钥控制，可以继续合并。
 - 费输入与费
   - 合并的 BTC 费输入只从桥预留的主池候选中取（与提现同一条约束：侧车绝不自己挑主池 UTXO）。
-    候选覆盖不了新 seal 的 dust + 矿工费时，本轮跳过，下一轮重试。
+    候选覆盖不了新 seal 的 dust + 矿工费时，这一轮跳过，下一轮重试。
   - 矿工费由桥承担（不向用户收），费率与提现同一套估算并夹到 `[1, withdrawMaxFeeRateSatPerVbyte]`。
 - 签名核对
   - 协调者与签名节点用同一套判据：输入是声明的 seal 集合（PSBT 里的 RGB seal 输入必须与声明
@@ -646,7 +644,7 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 - 拒绝启动的理由是同一个：精度算错会让金额整体差 `10^n` 倍且**全程静默**（用户以为在提 1 USDT，
   链上烧掉的是 100 USDT 对应的最小单位）。日志里会一次列出**所有**对不上的合约。
 - `contracts[].assetId` 为空时**跳过**（此时无法确定是哪个合约）并打 WARN：空 assetId 本身
-  已经在充值路径上 fail-closed（§4.3 的 #58 合约身份校验），这里再拦一次只会让"先起节点、后回填
+  已经在充值路径上 fail-closed（合约身份校验），这里再拦一次只会让"先起节点、后回填
   assetId"的部署起不来。E2E 就是这个形状：发行合约 → 回填 `assetId` → 重启 → 桥在同一轮启动里
   读合约精度并把它回填上链。
 - 精度的**未知与 0 是两件事**：`0` 是真实精度（不可分割资产），"未知"表示合约从未声明过精度。

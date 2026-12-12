@@ -42,11 +42,8 @@ TSS 协议层一切寻址都用 peer id：`pm.SelfID()` / `pm.PeerIDs()`（`cggm
 **风险分级一句话**：B1 丢 = 完蛋（资金锁死，不可逆）；B2 丢 = 完蛋（资产认知与 consignment 消失，
 不可逆）；B3 丢 = 麻烦（可自愈 + 需重扫，服务降级）；B4 丢 = **完蛋**（单主节点时 `main-data` 是主链唯一样本）。
 
-**主要缺口**（第 4 节展开；其中 stock 一项已由 G2 修复）：
+**主要缺口**（第 4 节展开）：
 
-- ~~侧车 `stock/*.dat` 的写不是原子的，`Stock::load` 失败会静默降级成空 Stock~~ —— **已修复
-  （缺口 G2，2026-10-24）**：三份文件改为 tmp → `fsync` → `rename` → 目录 `fsync` 原子写入，
-  载入失败或文件集不完整会**拒绝启动**并报出路径、大小与原因（`store.rs`、`engine.rs`）。见 §4 G2。
 - `AssetRec.genesis_consignment_hex` **只写不读**（写：`engine.rs:728`；读：只有测试），
   且 `issue_usdt` 只打印 `asset_id` 不打印 genesis hex（`bin/issue_usdt.rs:196`）。
 
@@ -156,7 +153,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 - **能救**：揪出「share 与链不是同一代」（re-DKG 后、从别的环境恢复后）——避免节点「参与签名但不被认」的静默失灵。
 - **救不了**：它读的是 `cggmp-dkg-result` 里的**组公钥**（✅ `client.go:473-491` `loadTssGroupPubKeyFromDB`），
   并**不校验 share 本身是否完好**。⇒ 一条 `cggmp-dkg-result` 记录**JSON 可解析、share 字段被截断/改坏**，
-  自检会放过（⚠️ 推断：`groupPubKeyFromDKG` 只解群公钥字段）。**没有「share 可用性」的自检**（不属于 G2；share 可用性至今无自动检查）。
+  自检会放过（⚠️ 推断：`groupPubKeyFromDKG` 只解群公钥字段）。**没有「share 可用性」的自检**（share 可用性没有自动检查）。
 
 ### 2.2 B2 · 侧车 `/data`（全桥唯一一份）
 
@@ -189,7 +186,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
   `genesisConsignmentFile`，✅ `config.rs:39-60`）：genesis 在**运维的配置文件**里还有一份。
   该文件本身**不在 `/data` 里**，但已通过 `cold_backup.sh` 的 `BACKUP_EXTRA_FILES` 纳入备份清单
   （按 `extra/<label>` 打包并校验，恢复时用 `RESTORE_EXTRA_TARGETS` 放回；运维口径见
-  `docs/rgbx-bridge/02-2-备份与恢复.md` §1/§3）。G3 已按此关闭。
+  `docs/rgbx-bridge/02-2-备份与恢复.md` §1/§3）。
 
 ### 2.3 B3 · 中继业务 bucket（每节点一份，都在同一个 `neutrino.db` 里）
 
@@ -269,25 +266,19 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 
 ---
 
-## 4. 缺口清单
+## 4. 缺口与处置
 
-按「会不会导致资金不可逆损失」排序。工作量是**粗估**（人日，含测试与一次 E2E 验证）。
-
-| # | 缺口 | 后果 | 粗估 | 依赖 |
-|---|---|---|---|---|
-| **G0** | **`genesis_consignment_hex` 只写不读 + 无 Stock 导出入口**；自发行资产的 genesis 无处可寻 | 侧车 `/data` 全丢 = **合约认知永久丢失**，不可逆 | **1–2 人日**（加一个 `ExportContract` RPC 或 CLI：`Stock::export_contract` 已有库函数）+ 0.5 人日（`issue_usdt` 把 genesis hex 落盘 / 打印） | 侧车 proto 改动 |
-| ~~G1~~ | ~~**没有「从 `neutrino.db` 单独导出/导入 `rgbx-tss`」的工具**~~ —— **已落地（2026-10-24）**：`cmd/rgb-tss-tool export/import` 在节点停止时只导出 `rgbx-tss` bucket（JSON、0600），导入前写回滚副本、无 `--force` 时拒绝覆盖，并校验群公钥/rid；用法见该目录 `README.md` | 备份不再必须整库拷贝；恢复仍要求 ≥3/4 份且同代 | 已完成 | — |
-| ~~G2~~ | ~~**`stock/*.dat` 写非原子 + 载入失败静默降级成空 Stock**~~ —— **已落地（2026-10-24）**：三份文件改为 tmp → `fsync` → `rename` → 目录 `fsync`；载入/完整性失败一律**拒绝启动**，不再有 in-memory 空 Stock（`store.rs`、`engine.rs`） | 现在损坏的 `stock/*.dat` 或残缺的文件集会让启动**带路径、大小与原因失败**；`ledger` 有资产而 Stock 没有时也拒启（除非该合约已声明，可重新 adopt 修复）。写失败在持久化边界上报为错误，ledger 不会先于 Stock 前进 | 已完成 | 已修复 |
-| ~~G3~~ | ~~**`RGB_SIDECAR_CONTRACTS` 声明文件不在 `/data`、无备份约定**~~ —— **已关闭（纳入备份清单）**：`cold_backup.sh` 的 `BACKUP_EXTRA_FILES` 把它按 `extra/<label>` 打包并计入清单校验，`restore_backup.sh` 用 `RESTORE_EXTRA_TARGETS` 放回；运维口径见 `docs/rgbx-bridge/02-2-备份与恢复.md` §1/§3 | 声明文件随包保存，风险降到与其它备份成员相同 | 已完成 | — |
-| ~~G4~~ | ~~**`/data` 无一致性快照点**~~ —— **已按最小方案关闭**：冷备流程是「停 → 打包 → 起」，侧车在打包期间不写；`docs/rgbx-bridge/02-2-备份与恢复.md` §3 已明确「备份前必须停侧车」。**注意**：`Snapshot` RPC / 在线一致性快照**未实现**，在线热备仍不可用 | 一致性由停机窗口保证；在线快照仍缺失 | 已完成（文档方案，0.5 人日） | 侧车 |
-| **G5** | **dapp localdb 无重建入口** | localdb 丢 ⇒ 掉队停机，只能等一次带版本升级的发布或临时开逃生阀 | （已在 `CONFIG.md:56-66` 记为后续项） | — |
-| **G6** | **生产主链拓扑**（单主节点或多节点） | 单主节点时 `main-data` 丢 = 链丢 = 全部合约状态丢，**与 B1/B2 同级、必须备份**；多节点时可从 P2P 同步 | 拓扑要求 | — |
-| ~~G7~~ | ~~**`btcwallet.db` 生日没有自检**~~ —— **已落地**：启动时 `checkWalletBirthday` 比对钱包生日与头链起点，覆盖不到历史时打印 `ALERT wallet birthday cannot cover chain history`；E2E 探针会删除 `btcwallet.db` 并断言告警出现（`backup_test.sh` 的 `scenario_wallet_birthday_guard`）。触发条件是「`btcwallet.db` 丢了/被重建」，**不是**「从旧备份恢复」。 | 重建钱包会被立即发现，不再静默漏充值 | 已完成 | — |
-| ~~G8~~ | ~~**无恢复演练**~~ —— **已落地**：`rgbx/cmd/ci/scripts/backup_test.sh`（备 → 真的销毁卷 → 还原 → 起 → 断言 → 跑业务）。覆盖面与不模拟的场景见 `docs/rgbx-bridge/02-2-备份与恢复.md` §4.2 | 每次 E2E 都执行完整恢复链路 | 已完成 | — |
-
-**合计**：G0 ≈ **1.5–2.5 人日**（G1/G2/G3/G4/G7 已关闭；G5 为后续项）；G8 的恢复演练已落地为 E2E 场景。
-G4 若要做在线快照（`Snapshot` RPC），仍需另计 2–3 人日。
-→ 与 `docs/rgbx-bridge/02-运维手册.md` 的备份章节是同一批工作。
+| # | 项 | 现状 |
+| --- | --- | --- |
+| **G0** | `genesis_consignment_hex` 只写不读 + 无 Stock 导出入口 | 自发行资产的 genesis 无处可寻；侧车 `/data` 全丢 = 合约认知永久丢失，不可逆。 |
+| **G1** | TSS bucket 单独导出/导入 | `cmd/rgb-tss-tool export/import` 在节点停止时只导出 `rgbx-tss` bucket（JSON、0600），导入前写回滚副本、无 `--force` 时拒绝覆盖，并校验群公钥/rid；用法见该目录 `README.md`。备份不再必须整库拷贝；恢复仍要求 ≥3/4 份且同代。 |
+| **G2** | `stock/*.dat` 原子写 + 载入失败拒绝启动 | 三份文件按 tmp → `fsync` → `rename` → 目录 `fsync` 原子写入；载入/完整性失败一律拒绝启动，不再有 in-memory 空 Stock。损坏的文件集会让启动带路径、大小与原因失败；`ledger` 有资产而 Stock 没有时也拒启（除非该合约已声明，可重新 adopt 修复）。 |
+| **G3** | `RGB_SIDECAR_CONTRACTS` 声明文件纳入备份 | `cold_backup.sh` 的 `BACKUP_EXTRA_FILES` 把它按 `extra/<label>` 打包并计入清单校验，`restore_backup.sh` 用 `RESTORE_EXTRA_TARGETS` 放回。 |
+| **G4** | `/data` 一致性快照 | 冷备流程是「停 → 打包 → 起」，侧车在打包期间不写；备份前必须停侧车。`Snapshot` RPC / 在线一致性快照未实现，在线热备不可用。 |
+| **G5** | dapp localdb 无重建入口 | localdb 丢 ⇒ 掉队停机，只能等一次带版本升级的发布或临时开逃生阀。 |
+| **G6** | 生产主链拓扑 | 单主节点时 `main-data` 丢 = 链丢 = 全部合约状态丢，必须备份；多节点时可从 P2P 同步。 |
+| **G7** | `btcwallet.db` 生日自检 | 启动时 `checkWalletBirthday` 比对钱包生日与头链起点，覆盖不到历史时打印 `ALERT wallet birthday cannot cover chain history`。触发条件是「`btcwallet.db` 丢了/被重建」，**不是**「从旧备份恢复」。 |
+| **G8** | 恢复演练 | `rgbx/cmd/ci/scripts/backup_test.sh` 每次 E2E 执行完整链路：备 → 销毁卷 → 还原 → 起 → 断言 → 跑业务。覆盖面与不模拟的场景见 `docs/rgbx-bridge/02-2-备份与恢复.md` §4.2。 |
 
 ---
 
@@ -331,14 +322,12 @@ G4 若要做在线快照（`Snapshot` RPC），仍需另计 2–3 人日。
 
 | # | 未确认的事 | 影响 |
 |---|---|---|
-| ❓1 | **门限语义**：`threshold=3` + 4 节点的**确切数学含义**。历史清单已指出「rank 决定插值结构，不是必需性」，且 alice 只校验「参与方个数 ≥ threshold」。⇒ 「丢 1 份是否仍可签」「哪几份组合能签」**我没有独立验证**（其中引用的 `crypto/birkhoffinterpolation/birkhoffinterpolation.go:188` **不在本地 chain33 检出里** —— 本文未复核到源码） | 若「任意 3 份即可签」，则**3 份备份同处 = 单点**（🔴）；若语义更严，分级会变 |
+| ❓1 | **门限语义**：`threshold=3` + 4 节点的**确切数学含义**。「rank 决定插值结构，不是必需性」，且 alice 只校验「参与方个数 ≥ threshold」。⇒ 「丢 1 份是否仍可签」「哪几份组合能签」**未经独立验证**（其中引用的 `crypto/birkhoffinterpolation/birkhoffinterpolation.go:188` **不在本地 chain33 检出里**，未复核到源码） | 若「任意 3 份即可签」，则**3 份备份同处 = 单点**（🔴）；若语义更严，分级会变 |
 | ❓2 | 「权重 0 表示必须参与」的说法来自哪一版设计 | 同上；本文按**最保守假设**（任意份额丢失都可能致命）设计 |
 | ❓3 | 生产拓扑（几个主链节点？侧车是否单实例？是否共用一个 btcd？） | 直接决定 B4 / B2 的风险等级 |
-| ❓4 | ~~`adopt_contract` 在「Stock 空但 ledger 有 asset」时的最终可操作状态~~ —— **已随 G2 解决（2026-10-24）**：合约缺失时从 genesis consignment 重新 import；未声明则启动拒启（启动自检 `verify_stock_matches_ledger`） | 已不影响分级 |
 | ❓5 | `MemState`/`MemStash` 各字段对「哪些操作会因此失效」的精确映射 | 只影响表述精度，不影响分级 |
 | ❓6 | `user_scripts.json` 的写是否原子 | 只影响它自己的损坏概率 |
-| ❓7 | 侧车 `stock.store()` 是否在**全局 engine 锁**内（若在，快照 RPC 的实现风险更低） | 影响 G4 的实现方式 |
-| ❓8 | ~~`Stock::load` 对「文件不存在」与「文件损坏」是否返回同一种 `Err`~~ —— **已随 G2 解决（2026-10-24）**：三份文件全缺 = 首次启动；任何一份缺失或损坏 = 启动失败（`StockDirState`） | 已不影响分级 |
+| ❓7 | 侧车 `stock.store()` 是否在**全局 engine 锁**内（若在，在线快照的实现风险更低） | 影响 G4 的实现方式 |
 
 ---
 
