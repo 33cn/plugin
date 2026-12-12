@@ -48,6 +48,10 @@ make
 为了解决包依赖翻墙下载问题，我们提供了阿里云代理。
 
 
+## RGB 跨链桥（XBTC / RGB20）
+
+`rgbx` 跨链桥的文档入口见 [docs/rgbx-bridge/README.md](docs/rgbx-bridge/README.md)，包含系统设计、部署与运维、监控对账、前端对接、演示联调与后续规划。
+
 ## 贡献代码：
 
 详细的细节步骤可以见 https://github.com/33cn/chain33
