@@ -222,7 +222,7 @@
 ### 4.1 排序（按 ROI）
 
 > 下表是 #48 评估时的**原始排序**。其中 #3/#4/#5/#6 已分别由 O3/O4/O5/O6 处理，
-> 当前仍开放的是 #1（O2，等上游发版）、#2（O1）与 #7（O7）；状态以 §4.2 为准。
+> 当前仍开放的是 #1（O2，等上游发版）与 #7（O7）；#2（O1）**已决定不采纳**（见 §4.2）；状态以 §4.2 为准。
 
 | # | 瓶颈 | 量级 | 为什么 ROI 最高 |
 |---|---|---|---|
@@ -239,7 +239,7 @@
 
 | 项 | 做法（一句话） | 收益 | 状态 |
 |---|---|---|---|
-| **O1** watch 集回收 | 只 watch「已发放且未归零」的地址；归零即从持久化集合 + 内存集移除，配合重启重建（**上游无 remove，进程内缩不了**） | 把 M 从「历史用户数」降回「活跃用户数」 | **未做**（#52）；开放决策：继续做回收，还是让生产切 `depositSource=addrindex`（见下方「当前排期」） |
+| **O1** watch 集回收 | 只 watch「已发放且未归零」的地址；归零即从持久化集合 + 内存集移除，配合重启重建（**上游无 remove，进程内缩不了**） | 把 M 从「历史用户数」降回「活跃用户数」 | **不采纳**（#52）：生产走 `depositSource=addrindex`，用户脚本不进 Go btcwallet，watch 集本就不增长，没有收益；“只 watch 活跃地址”定义不清，且用在侧车扫集路径上会漏扫（见下方「当前排期」） |
 | **O2** 命中块匹配 O(输出×M) → O(输出) | (a) 上游打补丁：`ro.watchAddrs` 换 map 结构；(b) 绕开上游：本仓自己消费区块做 program 匹配（`depositScriptSet` 已是 O(1)） | (a) M=1e4：**3.78 s → ~0.1 ms（~4×10⁴ 倍）** [实测对照] | **上游已修、等发版**（见下方状态） |
 | **O3** 侧车账本分层 + 压缩 + 裁剪 | `withdrawal_builds` 拆成每笔一文件（`builds/<sha256(seal集合)>.json`）+ 大字段压缩 + 已 finalize 且确认 ≥144 块才裁（留墓碑）+ 注册表 append | 1e4 save **384.4→22.0 ms**、文件 **208→8.65 MB**；状态变更速率 **2.6/s → ~45/s** | **已完成**：`rgb-sidecar/src/build_store.rs` + `ledger.rs:12`（本分支 commit `83fd4ddf0`；同变更历史记录为 `e8d24558b`） |
 | **O4** 侧车 UTXO 发现（原方案：逐块扫输出 + 本地索引） | 原方案是主路径读块做 program 匹配；**实际落地换了机制**：JSON-RPC 批处理 + addrindex 源 | 一次 `build_sweep` **~30,000 RPC（144 s）→ ~0** 的目标已达成（批处理 30,002→168 RT） | **功能目标已达成（机制不同）**：`rgb-sidecar/src/rpc.rs` 批处理（commit `c725288ab`）+ `deposit_addrindex.go` 地址索引源；未实现原方案的“逐块扫输出 + 本地索引” |
@@ -249,10 +249,22 @@
 | **O8** 禁止“提现目标 = 发起人自己的充值脚本” | `checktx.go:619-640`：链上只能判定自循环（自己的充值 program），一般 P2WSH/P2TR 必须放行；**非性能**（资金安全） | 防止“充值再提现”的自循环 | **已完成（修订口径）**：只拒自循环，不拒一般 P2WSH/P2TR（测试见 `checktx_test.go:680+`） |
 
 **当前排期（按本分支代码重基线）**：O3/O5/O6/O8 已完成；O4 的功能目标已由 JSON-RPC 批处理 + addrindex 达成（不是原方案）。
-仍开放的是 **O1** 与 **O7**，其中 O1 有一个**待定决策**：继续做 watch 集回收，还是让生产切到
-`depositSource=addrindex`（官方节点无需 watch 集，`config.go:94-106`）从而不需要回收；本文件不预设结论。
+仍开放的是 **O7**；**O1 决定不采纳**。理由有二：
+
+1. 生产用 `depositSource=addrindex`（官方节点，`config.go:94-106`），用户脚本不导入 Go btcwallet，
+   O1 想压低的 watch 集**根本不会被填充**，没有收益。
+2. “只 watch 活跃地址”本身定义不清（余额归零的地址仍可能再次收款）；若把同样思路用到侧车扫集路径上，
+   侧车看不到该 UTXO 就不会扫集。要保证安全，就得在 addrindex 发现入账后重新注册脚本，不值得。
+   另外侧车钱包是 Rust（bdk_wallet/bdk_chain），UTXO 发现走 btcd 的 `searchrawtransactions` + `gettxout`
+   （按脚本批处理），**从未使用 neutrino 的 watch 流**——O1 只涉及 Go 侧 neutrino 的 watch 集。
+
 O2 仍等上游发版（见下方状态）。O7 只在充值吞吐成为目标时再做。
 来源：`reactive-brewing-sedgewick.md:352`（#52 最初推迟到系统开发完成后；本段为按当前代码的重基线）。
+
+**后续项 #122（addrindex 轮询成本，待评估）**：Go 充值扫描器每 30 s 对每个已注册脚本轮询一次
+`searchrawtransactions`（`plugin/dapp/lightclient/rpc/lightclient/neutrino/deposit_addrindex.go`），
+侧车同样按脚本查询。用户规模到 1e4/1e5 时需要评估 RPC 请求量/带宽、能否批处理、以及对长期闲置脚本降频。
+这是 addrindex 路径（O4 的落地机制）自身的扩展性问题，**与 O1 无关**。
 
 **O2 上游状态（2026-10-29）**：lightninglabs/neutrino#396 已由 PR #340 以 completed 关闭，其中
 `rescan: cache watched address scripts`（commit `206618cb`）在地址注册时缓存脚本、按集合查找，正是这里的修法 (a)。
