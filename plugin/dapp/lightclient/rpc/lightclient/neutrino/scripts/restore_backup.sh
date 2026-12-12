@@ -51,21 +51,20 @@
 # 注意：解开时按 tar 默认保留 uid/gid/mode（chain33 与侧车在生产都以该数据目录的属主身份跑；
 # 跨机器恢复且属主不同时，自行 chown 后再起进程）。
 #
-# 恢复后**推荐的收尾步骤：跑一轮 refresh**（运维动作，本脚本不自动做 —— 它牵扯密钥生命周期）
+# 恢复后**不能重跑 refresh**：唯一可用的恢复路径是还原**同一代**的离线备份。
 #
-# 为什么：旧 share 在服役期间可能已经暴露过（备份本身就是它离开原机的证据之一）；恢复旧代等于把
-# 这份可能暴露过的材料**重新激活**。refresh 是 CGGMP 里唯一的「换材料、不换群公钥」机制
-# （CONFIG.md §4.3.2：链上 CrossChainInfo 每个 symbol 只写一份、不可改，所以 re-DKG 修不了任何东西），
-# 跑一轮就把可能暴露过的旧份额/旧 Paillier 材料作废，而地址与链上登记都不变。
+# 为什么：refresh 是 CGGMP 里「换材料、不换群公钥」的机制，但本桥每把钥只在 DKG 之后跑**一次**；
+# 首次 refresh 成功并落盘后，DKG 根 share 会被刻意抹掉（`stripDKGShare`）。`ProcessRefresh` 需要
+# 根 share 参与，所以此后 refresh **无法重跑**（见 `tss.go` 的 `errTssKeyMaterialLost`）。
 #
-# 怎么做：删掉**所有**签名节点（本拓扑 para1-4）的 `cggmp-refresh-result` 记录后**一起重启**，
-# 它们会补跑一轮 refresh（单节点删没用：refresh 是多方协议；缺记录的节点必须与其余节点落在同一轮，
-# 会话名由 DKG rid 派生所以天然对齐）。做完看启动日志 `ensureRefresh refresh round done`，并按
-# BACKUP_RECOVERY.md §3.4 的自检清单核一遍（share↔链同代 / 侧车账 ↔ 链上供应量）。
+# **不要删除 `cggmp-refresh-result`**：删掉它而 DKG 记录里又没有根 share 时，节点会以
+# `errTssKeyMaterialLost` 拒绝启动。任何一份 share / refresh 记录丢失或损坏，唯一处置是从
+# **同一代**离线备份还原；不同代的包不能混用。
 #
-# **闭环**：refresh 换的是材料、**不是 rid**（rid 标识的是这把钥 / 这轮 DKG），所以刷完之后
-# **这份包就"过代"了** —— 此时应当重新冷备一次。判据就在包里/日志里：manifest 的 tss.* 与
-# 节点现状不符（或你刚跑过一轮 refresh），就该重备。
+# 代次判据就在包里：manifest 的 `tss.generation`（DKG rid）与各 label 的
+# `tss.<label>.refreshRecord` 必须一致（`tss.generation.distinct=1`）；不一致的包按坏包处理。
+# 恢复完成后按 BACKUP_RECOVERY.md §3.4 的自检清单核一遍（share↔链同代 / 侧车账 ↔ 链上供应量），
+# 并重新冷备一次。
 #
 # 退出码：0 = 目标目录已回到包里的状态且复核通过；非 0 = 未完成（已尽力把服务起回来）。
 
@@ -543,5 +542,5 @@ _ensure_started
 trap - EXIT
 log_info "DONE  tag=${_backup_tag}  tssGeneration=${_tss_gen:-unknown}"
 log_info "      起进程后的自检清单见 BACKUP_RECOVERY.md §3.4（share↔链同代 / 侧车账↔链上供应量）"
-log_info "      **建议再跑一轮 refresh**（做法与本脚本头部说明）：旧 share 可能已暴露，refresh 把它作废；"
-log_info "      刷完材料变了而 rid 不变 ⇒ 这份包即告过代，应重新冷备一次。"
+log_info "      refresh 无法重跑（首次 refresh 后根 share 已抹掉）；恢复只能依赖同一代离线备份。"
+log_info "      不要删除 cggmp-refresh-result：删除会让节点以 errTssKeyMaterialLost 拒启。"

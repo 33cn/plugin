@@ -250,13 +250,14 @@ done
     printf 'TSS 代次: dkgRid=%s (distinct=%s)  ← 恢复时先核一眼"这份包是哪一代"（详见 manifest 的 tss.* 行）\n' \
         "$(manifest_header "${MANIFEST}" tss.generation)" \
         "$(manifest_header "${MANIFEST}" tss.generation.distinct)"
-    printf '\n%s\n' "恢复（restore_backup.sh）之后**建议再跑一轮 refresh**，理由与做法："
-    printf '%s\n' "  - 旧 share 在服役期间可能已经暴露过；恢复旧代等于把它重新激活。refresh 是唯一"
-    printf '%s\n' "    「换材料、不换群公钥」的机制（CONFIG.md §4.3.2），跑一轮就把可能暴露过的旧材料作废。"
-    printf '%s\n' "  - 做法（运维动作，脚本不自动做）：删掉**所有**签名节点的 cggmp-refresh-result 后一起重启，"
-    printf '%s\n' "    让它们补跑一轮 refresh（单节点删没用：refresh 是多方协议）。"
-    printf '%s\n' "  - 闭环：refresh 换的是材料而不是 rid（rid 标识这把钥），所以刷完之后**这份包就过代了** ——"
-    printf '%s\n' "    此时应当重新冷备一次；手里包里的 tss.* 与你链上/节点的现状不符时就说明该重备了。"
+    printf '\n%s\n' "恢复（restore_backup.sh）只能依赖**同一代**的离线备份；refresh 无法重跑："
+    printf '%s\n' "  - 本桥每把钥只在 DKG 之后跑一次 refresh；首次 refresh 成功并落盘后，DKG 根 share 会被"
+    printf '%s\n' "    刻意抹掉（stripDKGShare）。ProcessRefresh 需要根 share，所以此后无法再跑一轮 refresh"
+    printf '%s\n' "    （见 tss.go 的 errTssKeyMaterialLost）。"
+    printf '%s\n' "  - **不要删除 cggmp-refresh-result**：DKG 记录里没有根 share 时，删除它会让节点以"
+    printf '%s\n' "    errTssKeyMaterialLost 拒绝启动。"
+    printf '%s\n' "  - 不同代的包不能混用：manifest 的 tss.generation 与各 label 的 refreshRecord 必须一致"
+    printf '%s\n' "    （tss.generation.distinct=1）；恢复完成后按 BACKUP_RECOVERY.md §3.4 自检并重新冷备一次。"
     printf 'restore:  restore_backup.sh --archive <本文件>（见 BACKUP_RECOVERY.md §3）\n'
 } >"${STAGING_DIR}/README.txt"
 

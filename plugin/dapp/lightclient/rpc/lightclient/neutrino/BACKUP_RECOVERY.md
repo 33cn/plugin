@@ -138,7 +138,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 | **丢失后果** | **不可逆**。丢 1–3 份：剩余 ≥ `threshold=3` 仍能签（可用性下降）；**丢到只剩 2 份 ⇒ 旧 TSS 地址下的 BTC 与 RGB20 的 `threshold_sig` 永久无法产出**。re-DKG 换群公钥，而链上 `CrossChainInfo` 每 symbol 一份、写死不可改（`ErrDuplicateDKGCommit`，✅ `rgbx/executor/checktx.go:327-330`、`:78`）⇒ **资金永久锁死** |
 | **能否靠重跑修复** | ❌ **不能**。首次 refresh 成功后根 share 已被抹掉（`stripDKGShare`），重跑 `ProcessRefresh` 缺少协议输入 ⇒ **"删掉 `cggmp-refresh-result` 再全员重启补跑"已不是恢复手段**。任何一份记录丢失/损坏，唯一处置是从**同一代**离线备份还原 |
 | **必须备份** | **P0，最高优先级** |
-| **建议方式 / 频率** | DKG+refresh 落盘后**立刻一次**（这是一次性关键资产；首次 refresh 后根 share 被抹掉，记录不再变化）；变更（走 refresh）后重做一次 |
+| **建议方式 / 频率** | DKG+refresh 落盘后**立刻一次**（这是一次性关键资产；首次 refresh 后根 share 被抹掉，记录不再变化，refresh 无法重跑）；之后只有从同代备份恢复才会改变本地状态，恢复后应重新冷备一次 |
 | **由谁持有** | **每个 para 的运维方各自持有自己的那份**，且**不得三份同处**（`threshold=3`，3 份 = 直接可花）。⚠️ 建议至少一份离线冷备 |
 
 > ✅ **链上不含 share**：`CrossChainInfo` 只写 `tssAddress` / `pubkey`（✅ `rgbx/executor/crosschain.go:52-62`），
