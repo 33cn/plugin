@@ -37,7 +37,7 @@ func testP2WSHDepositScript(seed string) []byte {
 }
 
 // testP2WSHDepositAddress is the bech32 address the scanner must query for a script.
-func testP2WSHDepositAddress(t *testing.T, script []byte) string {
+func testP2WSHDepositAddress(t testing.TB, script []byte) string {
 	t.Helper()
 	addr, err := btcutil.NewAddressWitnessScriptHash(script[2:], &chaincfg.RegressionNetParams)
 	require.NoError(t, err)
@@ -58,7 +58,7 @@ func testDepositTx(seed byte, outputs ...*wire.TxOut) *wire.MsgTx {
 	return tx
 }
 
-func testSearchResult(t *testing.T, tx *wire.MsgTx, blockHash string) *btcjson.SearchRawTransactionsResult {
+func testSearchResult(t testing.TB, tx *wire.MsgTx, blockHash string) *btcjson.SearchRawTransactionsResult {
 	t.Helper()
 	var buf bytes.Buffer
 	require.NoError(t, tx.Serialize(&buf))
@@ -77,9 +77,14 @@ func testBlockHash(seed string) chainhash.Hash {
 type fakeDepositAddrIndexRPC struct {
 	bestHeight int64
 	bestErr    error
-	results    map[string][]*btcjson.SearchRawTransactionsResult
-	searchErr  map[string]error
-	headers    map[string]*btcjson.GetBlockHeaderVerboseResult
+	// bestHash overrides the hash returned by GetBestBlockHash (used to model a same-height
+	// reorg). When nil, the hash is derived from bestHeight so a tip advance changes it.
+	bestHash    *chainhash.Hash
+	results     map[string][]*btcjson.SearchRawTransactionsResult
+	searchErr   map[string]error
+	headers     map[string]*btcjson.GetBlockHeaderVerboseResult
+	searchCalls int
+	headerCalls int
 }
 
 func newFakeDepositAddrIndexRPC(bestHeight int64) *fakeDepositAddrIndexRPC {
@@ -91,11 +96,21 @@ func newFakeDepositAddrIndexRPC(bestHeight int64) *fakeDepositAddrIndexRPC {
 	}
 }
 
+func (f *fakeDepositAddrIndexRPC) GetBestBlockHash() (*chainhash.Hash, error) {
+	if f.bestHash != nil {
+		hash := *f.bestHash
+		return &hash, nil
+	}
+	hash := chainhash.HashH([]byte(fmt.Sprintf("best/%d", f.bestHeight)))
+	return &hash, nil
+}
+
 func (f *fakeDepositAddrIndexRPC) GetBlockCount() (int64, error) {
 	return f.bestHeight, f.bestErr
 }
 
 func (f *fakeDepositAddrIndexRPC) GetBlockHeaderVerbose(hash *chainhash.Hash) (*btcjson.GetBlockHeaderVerboseResult, error) {
+	f.headerCalls++
 	header, ok := f.headers[hash.String()]
 	if !ok {
 		return nil, fmt.Errorf("no header for %s", hash)
@@ -105,12 +120,17 @@ func (f *fakeDepositAddrIndexRPC) GetBlockHeaderVerbose(hash *chainhash.Hash) (*
 
 func (f *fakeDepositAddrIndexRPC) SearchRawTransactionsVerbose(addr btcutil.Address, skip, count int,
 	_ bool, _ bool, _ []string) ([]*btcjson.SearchRawTransactionsResult, error) {
+	f.searchCalls++
 	if err := f.searchErr[addr.String()]; err != nil {
 		return nil, err
 	}
 	all := f.results[addr.String()]
 	if skip >= len(all) {
-		return nil, nil
+		// Mirror btcd: an address with no (more) history is JSON-RPC error -5.
+		return nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCNoTxInfo,
+			Message: "No information available about address",
+		}
 	}
 	end := skip + count
 	if end > len(all) {
@@ -140,8 +160,10 @@ func newTestDepositAddrIndexScanner(rpc depositAddrIndexRPC, scripts []depositSc
 		validate:      validatePendingDeposit,
 		commit:        func(p *btcPendingTx) error { *commits = append(*commits, p); return nil },
 		loadWatermark: func(userID string) int64 { return watermarks[userID] },
-		saveWatermark: func(userID string, height int64) error {
-			watermarks[userID] = height
+		saveWatermarks: func(updates map[string]int64) error {
+			for userID, height := range updates {
+				watermarks[userID] = height
+			}
 			return nil
 		},
 	}
@@ -391,6 +413,204 @@ func Test_depositAddrIndexScanner_skipsInvalidRegisteredScript(t *testing.T) {
 	require.Equal(t, testDepositUserB, commits[0].chain33DepositAddress)
 	require.Zero(t, watermarks[testDepositUserA])
 	require.Equal(t, int64(5), watermarks[testDepositUserB])
+}
+
+// Test_depositAddrIndexScanner_noHistoryAdvancesWatermark checks that btcd's -5 ("no information
+// about address") is treated as an empty, fully scanned range: the scanner commits nothing but
+// advances the script's watermark instead of retrying forever.
+func Test_depositAddrIndexScanner_noHistoryAdvancesWatermark(t *testing.T) {
+	scriptA := testP2WSHDepositScript(testDepositUserA)
+
+	rpc := newFakeDepositAddrIndexRPC(10) // ceiling = 5
+	// No entry for the address: the fake answers JSON-RPC -5 for a never-used script.
+	require.Empty(t, rpc.results[testP2WSHDepositAddress(t, scriptA)])
+
+	var commits []*btcPendingTx
+	watermarks := make(map[string]int64)
+	scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
+		{userID: testDepositUserA, pkScript: scriptA},
+	}, watermarks, &commits)
+
+	scanner.scanOnce(context.Background())
+
+	require.Empty(t, commits)
+	require.Equal(t, 1, rpc.searchCalls)
+	require.Equal(t, int64(5), watermarks[testDepositUserA],
+		"a no-history address is a completed scan and advances the watermark")
+}
+
+// Test_depositAddrIndexScanner_tipGate checks that an unchanged tip skips the round entirely, while
+// a same-height reorg (same height, different hash) still scans.
+func Test_depositAddrIndexScanner_tipGate(t *testing.T) {
+	newRound := func(t *testing.T) (*fakeDepositAddrIndexRPC, *depositAddrIndexScanner, map[string]int64) {
+		t.Helper()
+		scriptA := testP2WSHDepositScript(testDepositUserA)
+		tx := testDepositTx(20, wire.NewTxOut(1000, scriptA))
+		blockHash := testBlockHash("gate")
+		rpc := newFakeDepositAddrIndexRPC(10)
+		rpc.results[testP2WSHDepositAddress(t, scriptA)] = []*btcjson.SearchRawTransactionsResult{
+			testSearchResult(t, tx, blockHash.String()),
+		}
+		rpc.addHeader(blockHash, 5, 6)
+		watermarks := make(map[string]int64)
+		var commits []*btcPendingTx
+		scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
+			{userID: testDepositUserA, pkScript: scriptA},
+		}, watermarks, &commits)
+		scanner.scanOnce(context.Background())
+		require.Equal(t, 1, rpc.searchCalls)
+		return rpc, scanner, watermarks
+	}
+
+	t.Run("unchanged tip is skipped", func(t *testing.T) {
+		rpc, scanner, _ := newRound(t)
+		scanner.scanOnce(context.Background())
+		require.Equal(t, 1, rpc.searchCalls, "an unchanged best block hash must issue no searches")
+	})
+
+	t.Run("same-height reorg still scans", func(t *testing.T) {
+		rpc, scanner, _ := newRound(t)
+		reorged := chainhash.HashH([]byte("reorged-at-the-same-height"))
+		rpc.bestHash = &reorged
+		scanner.scanOnce(context.Background())
+		require.Equal(t, 2, rpc.searchCalls, "a new hash at the same height must still scan")
+	})
+}
+
+// Test_depositAddrIndexScanner_headerCacheAcrossRounds checks that a block hash's height is cached
+// across rounds: a new tip reusing already-seen blocks does not refetch their headers.
+func Test_depositAddrIndexScanner_headerCacheAcrossRounds(t *testing.T) {
+	scriptA := testP2WSHDepositScript(testDepositUserA)
+	tx := testDepositTx(21, wire.NewTxOut(1000, scriptA))
+	blockHash := testBlockHash("cached")
+
+	rpc := newFakeDepositAddrIndexRPC(10)
+	rpc.results[testP2WSHDepositAddress(t, scriptA)] = []*btcjson.SearchRawTransactionsResult{
+		testSearchResult(t, tx, blockHash.String()),
+	}
+	rpc.addHeader(blockHash, 5, 6)
+
+	var commits []*btcPendingTx
+	watermarks := make(map[string]int64)
+	scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
+		{userID: testDepositUserA, pkScript: scriptA},
+	}, watermarks, &commits)
+
+	scanner.scanOnce(context.Background())
+	require.Equal(t, 1, rpc.headerCalls)
+	require.Len(t, commits, 1)
+
+	// New tip, same already-seen block: the height comes from the cross-round cache.
+	rpc.bestHeight = 11
+	scanner.scanOnce(context.Background())
+	require.Equal(t, 2, rpc.searchCalls, "the new tip must be scanned")
+	require.Equal(t, 1, rpc.headerCalls, "the cached height avoids a second getblockheader")
+	require.Equal(t, int64(6), watermarks[testDepositUserA])
+}
+
+// Test_depositAddrIndexScanner_batchesWatermarks checks that all watermark updates of a round are
+// applied through one batch call. Production maps that call to a single walletdb.Update; the test
+// fake is the observable boundary.
+func Test_depositAddrIndexScanner_batchesWatermarks(t *testing.T) {
+	// Three scripts must all commit successfully to observe a full batch; testDepositUserC is a
+	// Bitcoin-form address that deliberately fails chain33 validation and is not usable here.
+	users := []string{testDepositUserA, testDepositUserB, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"}
+	scripts := make([]depositScriptEntry, 0, len(users))
+	for _, userID := range users {
+		scripts = append(scripts, depositScriptEntry{userID: userID, pkScript: testP2WSHDepositScript(userID)})
+	}
+	blockHash := testBlockHash("batch")
+
+	newScanner := func(t *testing.T) (*fakeDepositAddrIndexRPC, *depositAddrIndexScanner,
+		map[string]int64, *int) {
+		t.Helper()
+		rpc := newFakeDepositAddrIndexRPC(10)
+		var commits []*btcPendingTx
+		watermarks := make(map[string]int64)
+		scanner := newTestDepositAddrIndexScanner(rpc, scripts, watermarks, &commits)
+		for i, e := range scripts {
+			tx := testDepositTx(byte(30+i), wire.NewTxOut(1000, e.pkScript))
+			rpc.results[testP2WSHDepositAddress(t, e.pkScript)] = []*btcjson.SearchRawTransactionsResult{
+				testSearchResult(t, tx, blockHash.String()),
+			}
+		}
+		rpc.addHeader(blockHash, 5, 6)
+		batchCalls := 0
+		save := scanner.saveWatermarks
+		scanner.saveWatermarks = func(updates map[string]int64) error {
+			batchCalls++
+			return save(updates)
+		}
+		return rpc, scanner, watermarks, &batchCalls
+	}
+
+	t.Run("one batch per round", func(t *testing.T) {
+		_, scanner, watermarks, batchCalls := newScanner(t)
+		scanner.scanOnce(context.Background())
+		require.Equal(t, 1, *batchCalls, "several scripts still commit through one batch call")
+		for _, userID := range users {
+			require.Equal(t, int64(5), watermarks[userID])
+		}
+	})
+
+	t.Run("failed batch advances nothing and retries", func(t *testing.T) {
+		rpc, scanner, watermarks, batchCalls := newScanner(t)
+		scanner.saveWatermarks = func(map[string]int64) error {
+			*batchCalls++
+			return errors.New("walletdb unavailable")
+		}
+
+		scanner.scanOnce(context.Background())
+		require.Equal(t, 1, *batchCalls)
+		for _, userID := range users {
+			require.Zero(t, watermarks[userID], "a failed batch must not partially apply")
+		}
+
+		// A failed round does not update the tip gate, so the unchanged tip is retried: every
+		// script is searched again and the batch is retried.
+		scanner.scanOnce(context.Background())
+		require.Equal(t, len(users)*2, rpc.searchCalls, "each of two rounds searches each script once")
+		require.Equal(t, 2, *batchCalls)
+	})
+}
+
+// BenchmarkDepositAddrIndexScanRound measures one full round over N registered scripts with one
+// deposit result each. The tip advances on every iteration so the gate does not skip the round.
+func BenchmarkDepositAddrIndexScanRound(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			blockHash := testBlockHash("bench")
+			rpc := newFakeDepositAddrIndexRPC(10)
+			rpc.addHeader(blockHash, 5, 6)
+
+			scripts := make([]depositScriptEntry, 0, n)
+			for i := 0; i < n; i++ {
+				userID := fmt.Sprintf("bench-user-%06d", i)
+				script := testP2WSHDepositScript(userID)
+				scripts = append(scripts, depositScriptEntry{userID: userID, pkScript: script})
+				tx := testDepositTx(byte(i), wire.NewTxOut(1000, script))
+				rpc.results[testP2WSHDepositAddress(b, script)] = []*btcjson.SearchRawTransactionsResult{
+					testSearchResult(b, tx, blockHash.String()),
+				}
+			}
+			watermarks := make(map[string]int64, n)
+			var commits []*btcPendingTx
+			scanner := newTestDepositAddrIndexScanner(rpc, scripts, watermarks, &commits)
+			// The generated user IDs are not chain33 addresses; the benchmark measures scanning,
+			// not address validation, so bypass validation like the commit sink.
+			scanner.validate = func(*btcPendingTx) error { return nil }
+			scanner.commit = func(*btcPendingTx) error { return nil }
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rpc.bestHeight++ // force a new best hash so the round is not gated
+				scanner.scanOnce(context.Background())
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(rpc.searchCalls)/float64(b.N), "search/op")
+			b.ReportMetric(float64(rpc.headerCalls)/float64(b.N), "header/op")
+		})
+	}
 }
 
 // Test_config_depositSource verifies normalization/validation and that the default "watch" mode is

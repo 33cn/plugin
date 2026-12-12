@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -35,7 +36,12 @@ import (
  * resumes from watermark - depositAddrIndexReorgDepth (6 blocks); transactions in that overlap are
  * re-examined, which is safe because getDepositState dedupes by txid. The watermark only advances
  * after every eligible transaction of that script was handled successfully; a failed commit or RPC
- * leaves it in place so the transaction is retried (and, after a restart, rescanned).
+ * leaves it in place so the transaction is retried (and, after a restart, rescanned). All updates of
+ * one round are applied in a single walletdb.Update, so either the whole batch lands or none does.
+ *
+ * Cost controls: a round is skipped when the best block hash is unchanged since the last successful
+ * round, block hashes are cached to heights across rounds, and btcd's "no history" reply (-5) is
+ * treated as an empty scan rather than a failure.
  */
 
 const (
@@ -52,6 +58,9 @@ const (
 	// boundaries. btcd has no multi-address search RPC, so a "batch" is a bounded group of scripts
 	// queried one by one; a failure in one script never stops the rest of the batch or the round.
 	depositAddrIndexBatchSize = 64
+	// depositAddrIndexHeaderCacheLimit bounds the persistent blockHash -> height cache. Heights are
+	// immutable per hash, so entries never go stale; the cap only bounds memory on long uptimes.
+	depositAddrIndexHeaderCacheLimit = 4096
 )
 
 // depositAddrIndexWatermarkBucket persists userID -> last fully scanned height (decimal string).
@@ -62,6 +71,7 @@ var depositAddrIndexWatermarkBucket = []byte("rgbx-deposit-addrindex-watermark")
 type depositAddrIndexRPC interface {
 	SearchRawTransactionsVerbose(address btcutil.Address, skip, count int, includePrevOut, reverse bool,
 		filterAddrs []string) ([]*btcjson.SearchRawTransactionsResult, error)
+	GetBestBlockHash() (*chainhash.Hash, error)
 	GetBlockCount() (int64, error)
 	GetBlockHeaderVerbose(blockHash *chainhash.Hash) (*btcjson.GetBlockHeaderVerboseResult, error)
 }
@@ -83,13 +93,18 @@ type depositAddrIndexScanner struct {
 	// validate and commit are the same checks the wallet-notification path (depositWatcher) runs.
 	validate func(*btcPendingTx) error
 	commit   func(*btcPendingTx) error
-	// loadWatermark / saveWatermark persist the last fully scanned height per userID.
-	loadWatermark func(userID string) int64
-	saveWatermark func(userID string, height int64) error
+	// loadWatermark reads the last fully scanned height per userID. saveWatermarks applies a whole
+	// round's updates as one atomic batch (production uses a single walletdb.Update).
+	loadWatermark  func(userID string) int64
+	saveWatermarks func(updates map[string]int64) error
+
+	// Cross-round state. lastBestHash is the tip of the last fully successful round; a round whose
+	// hash matches it is skipped. headerHeights caches immutable blockHash -> height lookups.
+	lastBestHash  *chainhash.Hash
+	headerHeights map[chainhash.Hash]int32
 
 	// Per-round state, reset by scanOnce.
-	seen    map[chainhash.Hash]struct{}
-	headers map[chainhash.Hash]*btcjson.GetBlockHeaderVerboseResult
+	seen map[chainhash.Hash]struct{}
 }
 
 // scanOnce runs one discovery round over the current registry snapshot.
@@ -99,6 +114,16 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 	}
 	entries := s.scripts()
 	if len(entries) == 0 {
+		return
+	}
+	// Skip the round when the tip is unchanged. Compare hashes, not heights: a same-height reorg
+	// changes the hash and must still be scanned.
+	bestHash, err := s.rpc.GetBestBlockHash()
+	if err != nil {
+		// A transient failure must not stall discovery, so scan without gating this round.
+		log.Warn("depositAddrIndex get best block hash failed, scanning anyway", "err", err)
+		bestHash = nil
+	} else if bestHash != nil && s.lastBestHash != nil && *s.lastBestHash == *bestHash {
 		return
 	}
 	bestHeight, err := s.rpc.GetBlockCount()
@@ -117,12 +142,17 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 		owners[hex.EncodeToString(e.pkScript)] = e.userID
 	}
 	s.seen = make(map[chainhash.Hash]struct{}, len(entries))
-	s.headers = make(map[chainhash.Hash]*btcjson.GetBlockHeaderVerboseResult)
 
 	batchSize := s.batchSize
 	if batchSize <= 0 {
 		batchSize = depositAddrIndexBatchSize
 	}
+	// Stage every watermark update for the round and persist them in a single batch at the end.
+	// A script is only staged when its own scan completed, and a failed batch commit persists
+	// nothing, so the same range is retried next round.
+	pendingWatermarks := make(map[string]int64)
+	roundOK := true
+outer:
 	for start := 0; start < len(entries); start += batchSize {
 		end := start + batchSize
 		if end > len(entries) {
@@ -130,21 +160,38 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 		}
 		for _, e := range entries[start:end] {
 			if ctx.Err() != nil {
-				return
+				break outer
 			}
-			s.scanScript(ctx, e, owners, ceiling)
+			if !s.scanScript(ctx, e, owners, bestHeight, ceiling, pendingWatermarks) {
+				roundOK = false
+			}
 		}
+	}
+	if len(pendingWatermarks) > 0 {
+		if err := s.saveWatermarks(pendingWatermarks); err != nil {
+			log.Error("depositAddrIndex persist watermarks failed, retry next round", "err", err)
+			roundOK = false
+		}
+	}
+	// Only remember the tip once the whole round succeeded, so a failed round (including a failed
+	// watermark batch) is retried even when no new block arrives.
+	if roundOK && bestHash != nil {
+		hash := *bestHash
+		s.lastBestHash = &hash
 	}
 }
 
-// scanScript discovers deposits for one registered script.
+// scanScript discovers deposits for one registered script. It reports whether the scan completed:
+// on true, the script's watermark advance is staged in pending; on false (a transient RPC or
+// handling failure) nothing is staged and the same range is retried next round.
 func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScriptEntry,
-	owners map[string]string, ceiling int64) {
+	owners map[string]string, bestHeight, ceiling int64, pending map[string]int64) bool {
 	addr, err := depositPkScriptAddress(e.pkScript, s.chainParams)
 	if err != nil {
 		log.Warn("depositAddrIndex registered script is not a v0 P2WSH script, skip",
 			"userID", e.userID, "err", err)
-		return
+		// A structurally invalid registry entry will never succeed; it is not a retryable failure.
+		return true
 	}
 	watermark := s.loadWatermark(e.userID)
 	lowerBound := watermark - depositAddrIndexReorgDepth
@@ -154,27 +201,32 @@ func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScrip
 	failed := false
 	for skip := 0; ; skip += depositAddrIndexSearchPageSize {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		// Reverse order returns the newest transactions first, so once a whole page lies below the
 		// reorg overlap the watermark bounds the RPC work as well, not only the processing.
 		results, err := s.rpc.SearchRawTransactionsVerbose(addr, skip, depositAddrIndexSearchPageSize,
 			false, true, nil)
 		if err != nil {
+			if isNoHistoryError(err) {
+				// btcd answers -5 for an address with no history at all. That is an empty, fully
+				// scanned range, not a failure: the watermark may advance like a completed scan.
+				break
+			}
 			// Do not advance the watermark: the same range is retried next round.
 			log.Warn("depositAddrIndex search raw transactions failed, retry next round",
 				"userID", e.userID, "skip", skip, "err", err)
-			return
+			return false
 		}
 		pageMaxHeight := int64(-1)
 		for _, result := range results {
 			if ctx.Err() != nil {
-				return
+				return false
 			}
 			if height, ok := s.resultHeight(result); ok && height > pageMaxHeight {
 				pageMaxHeight = height
 			}
-			if err := s.handleResult(result, owners, ceiling, lowerBound); err != nil {
+			if err := s.handleResult(result, owners, bestHeight, ceiling, lowerBound); err != nil {
 				log.Warn("depositAddrIndex handle transaction failed, retry next round",
 					"userID", e.userID, "txid", result.Txid, "err", err)
 				failed = true
@@ -190,14 +242,20 @@ func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScrip
 		}
 	}
 	if failed {
-		return
+		return false
 	}
 	if ceiling > watermark {
-		if err := s.saveWatermark(e.userID, ceiling); err != nil {
-			log.Error("depositAddrIndex persist watermark failed", "userID", e.userID,
-				"height", ceiling, "err", err)
-		}
+		pending[e.userID] = ceiling
 	}
+	return true
+}
+
+// isNoHistoryError reports whether err is btcd's JSON-RPC error code -5, which
+// searchrawtransactions returns ("No information available about address") for an address that has
+// never appeared on chain.
+func isNoHistoryError(err error) bool {
+	var rpcErr *btcjson.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == btcjson.ErrRPCNoTxInfo
 }
 
 // handleResult turns one searchrawtransactions result into a deposit notification when it pays a
@@ -205,7 +263,7 @@ func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScrip
 // registered scripts are summed per userID, and a transaction paying several users claims only the
 // largest share because the chain dedups deposits by btc txid.
 func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransactionsResult,
-	owners map[string]string, ceiling, lowerBound int64) error {
+	owners map[string]string, bestHeight, ceiling, lowerBound int64) error {
 	if result == nil || result.Hex == "" {
 		return nil
 	}
@@ -244,14 +302,11 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 	if err != nil {
 		return fmt.Errorf("invalid block hash %q: %w", result.BlockHash, err)
 	}
-	header, err := s.blockHeader(*blockHash)
+	headerHeight, err := s.blockHeight(*blockHash)
 	if err != nil {
 		return err
 	}
-	if header == nil || header.Height <= 0 {
-		return fmt.Errorf("missing block header for %s", result.BlockHash)
-	}
-	height := int64(header.Height)
+	height := int64(headerHeight)
 	if height > ceiling {
 		// Not confirmed enough yet. It is above the watermark ceiling, so it is not skipped forever.
 		return nil
@@ -260,7 +315,10 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 		// Inside the already-scanned range (allowing for the reorg overlap).
 		return nil
 	}
-	if int64(s.requiredConfs) > 0 && header.Confirmations < int64(s.requiredConfs) {
+	// Confirmations are derived from the round's best height rather than the cached header, so a
+	// cached (immutable) height keeps working as the tip advances.
+	confirmations := bestHeight - height + 1
+	if int64(s.requiredConfs) > 0 && confirmations < int64(s.requiredConfs) {
 		return nil
 	}
 
@@ -273,7 +331,7 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 		depositAmount:         amount,
 		chain33DepositAddress: userID,
 		txType:                transactionTypeDeposit,
-		confirmations:         int32(header.Confirmations),
+		confirmations:         int32(confirmations),
 	}
 	if s.validate != nil {
 		if err := s.validate(pending); err != nil {
@@ -288,17 +346,36 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 	return nil
 }
 
-// blockHeader fetches (and caches per round) a verbose block header.
-func (s *depositAddrIndexScanner) blockHeader(hash chainhash.Hash) (*btcjson.GetBlockHeaderVerboseResult, error) {
-	if header, ok := s.headers[hash]; ok {
-		return header, nil
+// blockHeight returns a block hash's height, fetching and caching it on a miss. A block hash's
+// height never changes, so entries stay valid across rounds and reorgs; only the confirmation count
+// (derived from the current tip) moves.
+func (s *depositAddrIndexScanner) blockHeight(hash chainhash.Hash) (int32, error) {
+	if height, ok := s.headerHeights[hash]; ok {
+		return height, nil
 	}
 	header, err := s.rpc.GetBlockHeaderVerbose(&hash)
 	if err != nil {
-		return nil, fmt.Errorf("get block header %s: %w", hash.String(), err)
+		return 0, fmt.Errorf("get block header %s: %w", hash.String(), err)
 	}
-	s.headers[hash] = header
-	return header, nil
+	if header == nil || header.Height <= 0 {
+		return 0, fmt.Errorf("missing block header for %s", hash.String())
+	}
+	s.cacheBlockHeight(hash, header.Height)
+	return header.Height, nil
+}
+
+// cacheBlockHeight stores a hash -> height entry, evicting an arbitrary entry when at the cap.
+func (s *depositAddrIndexScanner) cacheBlockHeight(hash chainhash.Hash, height int32) {
+	if s.headerHeights == nil {
+		s.headerHeights = make(map[chainhash.Hash]int32)
+	}
+	if len(s.headerHeights) >= depositAddrIndexHeaderCacheLimit {
+		for evict := range s.headerHeights {
+			delete(s.headerHeights, evict)
+			break
+		}
+	}
+	s.headerHeights[hash] = height
 }
 
 // resultHeight returns the block height of a search result, if it is already mined.
@@ -310,11 +387,11 @@ func (s *depositAddrIndexScanner) resultHeight(result *btcjson.SearchRawTransact
 	if err != nil {
 		return 0, false
 	}
-	header, err := s.blockHeader(*hash)
-	if err != nil || header == nil || header.Height <= 0 {
+	height, err := s.blockHeight(*hash)
+	if err != nil {
 		return 0, false
 	}
-	return int64(header.Height), true
+	return int64(height), true
 }
 
 // depositPkScriptAddress converts a registered v0 P2WSH pkScript to its bech32 P2WSH address for
@@ -415,9 +492,10 @@ func (n *neutrinoClient) loadDepositAddrIndexWatermark(userID string) int64 {
 	return height
 }
 
-// saveDepositAddrIndexWatermark persists the last fully scanned height for a userID.
-func (n *neutrinoClient) saveDepositAddrIndexWatermark(userID string, height int64) error {
-	if n == nil || n.neutrinoCfg.Database == nil {
+// saveDepositAddrIndexWatermarks persists a round's watermark updates in a single walletdb.Update.
+// If the transaction fails, nothing is applied, so the next round retries the same range.
+func (n *neutrinoClient) saveDepositAddrIndexWatermarks(updates map[string]int64) error {
+	if n == nil || n.neutrinoCfg.Database == nil || len(updates) == 0 {
 		return nil
 	}
 	return walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
@@ -425,7 +503,12 @@ func (n *neutrinoClient) saveDepositAddrIndexWatermark(userID string, height int
 		if err != nil {
 			return err
 		}
-		return bucket.Put([]byte(userID), []byte(strconv.FormatInt(height, 10)))
+		for userID, height := range updates {
+			if err := bucket.Put([]byte(userID), []byte(strconv.FormatInt(height, 10))); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -447,10 +530,10 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 		knownRgbTxid: func(txid string) bool {
 			return n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(txid)
 		},
-		validate:      validatePendingDeposit,
-		commit:        n.commitDepositTx,
-		loadWatermark: n.loadDepositAddrIndexWatermark,
-		saveWatermark: n.saveDepositAddrIndexWatermark,
+		validate:       validatePendingDeposit,
+		commit:         n.commitDepositTx,
+		loadWatermark:  n.loadDepositAddrIndexWatermark,
+		saveWatermarks: n.saveDepositAddrIndexWatermarks,
 	}
 }
 
