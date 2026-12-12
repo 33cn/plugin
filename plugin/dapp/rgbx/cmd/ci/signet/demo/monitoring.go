@@ -106,7 +106,7 @@ func (a *app) handleMonitoringAlerts(w http.ResponseWriter, r *http.Request) {
 	if !mc.alertsConfigured() {
 		writeJSON(w, http.StatusOK, alertsResponse{
 			Configured: false,
-			Message:    "monitoring is not configured (set monitoring.alertmanagerUrl in config.json)",
+			Message:    "未启用监控（monitoring）：monitoring is not configured；请在 config.json 设置 monitoring.alertmanagerUrl",
 			Alerts:     []monitoringAlert{},
 		})
 		return
@@ -147,7 +147,7 @@ func (mc *monitoringClient) fetchAlerts(ctx context.Context, query url.Values) (
 		params.Set("silenced", "true")
 		params.Set("inhibited", "true")
 	default:
-		return nil, fmt.Errorf("unsupported state %q (want active or suppressed)", state)
+		return nil, fmt.Errorf("不支持的状态 %q（want active or suppressed）", state)
 	}
 
 	endpoint := mc.alertmanager + "/api/v2/alerts"
@@ -219,7 +219,7 @@ func (a *app) handleMonitoringReconcile(w http.ResponseWriter, r *http.Request) 
 	if !mc.prometheusConfigured() {
 		writeJSON(w, http.StatusOK, reconcileResponse{
 			Configured: false,
-			Message:    "monitoring is not configured (set monitoring.prometheusUrl in config.json)",
+			Message:    "未启用监控（monitoring）：monitoring is not configured；请在 config.json 设置 monitoring.prometheusUrl",
 		})
 		return
 	}
@@ -244,7 +244,7 @@ func (a *app) handleMonitoringReconcile(w http.ResponseWriter, r *http.Request) 
 	if !okFound && !diffsFound && !lastFound {
 		writeJSON(w, http.StatusOK, reconcileResponse{
 			Configured: true,
-			Message:    "no reconcile metrics found in Prometheus (run rgbx-reconcile with -metrics-push and scrape the Pushgateway)",
+			Message:    "Prometheus 中未找到对账指标（no reconcile metrics found）；请用 -metrics-push 运行 rgbx-reconcile 并让 Pushgateway 被抓取",
 		})
 		return
 	}
@@ -271,7 +271,7 @@ func (a *app) handleMonitoringTargets(w http.ResponseWriter, r *http.Request) {
 	if !mc.prometheusConfigured() {
 		writeJSON(w, http.StatusOK, targetsResponse{
 			Configured: false,
-			Message:    "monitoring is not configured (set monitoring.prometheusUrl in config.json)",
+			Message:    "未启用监控（monitoring）：monitoring is not configured；请在 config.json 设置 monitoring.prometheusUrl",
 			Targets:    []monitoringTarget{},
 		})
 		return
@@ -294,7 +294,7 @@ func (mc *monitoringClient) fetchTargets(ctx context.Context) ([]monitoringTarge
 		return nil, fmt.Errorf("prometheus targets: %w", err)
 	}
 	if raw.Status != "success" {
-		return nil, fmt.Errorf("prometheus targets: %s", defaultString(raw.Error, "query failed"))
+		return nil, fmt.Errorf("prometheus targets: %s", defaultString(raw.Error, "查询失败（query failed）"))
 	}
 	out := make([]monitoringTarget, 0, len(raw.Data.ActiveTargets))
 	for _, t := range raw.Data.ActiveTargets {
@@ -365,7 +365,7 @@ func (mc *monitoringClient) query(ctx context.Context, expr string) (value float
 		return 0, time.Time{}, false, fmt.Errorf("prometheus query: %w", err)
 	}
 	if raw.Status != "success" {
-		return 0, time.Time{}, false, fmt.Errorf("prometheus query: %s", defaultString(raw.Error, "query failed"))
+		return 0, time.Time{}, false, fmt.Errorf("prometheus query: %s", defaultString(raw.Error, "查询失败（query failed）"))
 	}
 	if len(raw.Data.Result) == 0 {
 		return 0, time.Time{}, false, nil

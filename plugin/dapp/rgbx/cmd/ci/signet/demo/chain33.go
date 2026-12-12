@@ -161,7 +161,7 @@ func (c *Chain33) query(funcName string, payload types.Message, out types.Messag
 		return err
 	}
 	if len(raw) == 0 || string(raw) == "null" {
-		return fmt.Errorf("%s: empty result", funcName)
+		return fmt.Errorf("%s：空结果（empty result）", funcName)
 	}
 	if err := types.JSONToPB(raw, out); err != nil {
 		return fmt.Errorf("decode %s reply: %w (body: %s)", funcName, err, truncate(raw, 300))
@@ -175,7 +175,7 @@ func (c *Chain33) crossChainInfo(symbol string) (*rtypes.CrossChainInfo, error) 
 		return nil, err
 	}
 	if out.AssetSymbol == "" {
-		return nil, fmt.Errorf("asset %s has no cross-chain record", symbol)
+		return nil, fmt.Errorf("资产 %s 没有跨链记录", symbol)
 	}
 	return out, nil
 }

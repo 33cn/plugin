@@ -44,7 +44,7 @@ func newBTCNode(cfg BTCConfig) (*btcNode, error) {
 	if cfg.RPCCert != "" {
 		b, err := os.ReadFile(cfg.RPCCert)
 		if err != nil {
-			return nil, fmt.Errorf("read BTC RPC cert: %w", err)
+			return nil, fmt.Errorf("读取 BTC RPC 证书失败：%w", err)
 		}
 		rc.Certificates = b
 	} else {
@@ -52,7 +52,7 @@ func newBTCNode(cfg BTCConfig) (*btcNode, error) {
 	}
 	client, err := rpcclient.New(rc, nil)
 	if err != nil {
-		return nil, fmt.Errorf("connect BTC RPC: %w", err)
+		return nil, fmt.Errorf("连接 BTC RPC 失败：%w", err)
 	}
 	return &btcNode{cfg: cfg, net: net, c: client}, nil
 }
@@ -80,14 +80,14 @@ func btcNetParams(name string) (*chaincfg.Params, error) {
 	case "simnet":
 		return &chaincfg.SimNetParams, nil
 	}
-	return nil, fmt.Errorf("unsupported BTC network %q", name)
+	return nil, fmt.Errorf("不支持的 BTC 网络 %q", name)
 }
 
 // btcFundingAddress derives the P2WPKH address of the faucet WIF. It is safe to expose: it is
 // a signet test address, not a secret.
 func btcFundingAddress(cfg BTCConfig) (string, error) {
 	if strings.TrimSpace(cfg.FundingWIF) == "" {
-		return "", fmt.Errorf("btc.fundingWif is not configured")
+		return "", fmt.Errorf("未配置 btc.fundingWif")
 	}
 	net, err := btcNetParams(cfg.Network)
 	if err != nil {
@@ -95,10 +95,10 @@ func btcFundingAddress(cfg BTCConfig) (string, error) {
 	}
 	wif, err := btcutil.DecodeWIF(strings.TrimSpace(cfg.FundingWIF))
 	if err != nil {
-		return "", fmt.Errorf("decode funding WIF: %w", err)
+		return "", fmt.Errorf("解码水龙头 WIF 失败：%w", err)
 	}
 	if !wif.IsForNet(net) {
-		return "", fmt.Errorf("funding WIF is for a different network")
+		return "", fmt.Errorf("水龙头 WIF 属于其他网络")
 	}
 	addr, err := btcutil.NewAddressWitnessPubKeyHash(btcutil.Hash160(wif.PrivKey.PubKey().SerializeCompressed()), net)
 	if err != nil {
@@ -149,7 +149,7 @@ func btcMustJSON(v any) json.RawMessage {
 
 func (b *btcNode) searchTxs(addr string) ([]btcRawTx, error) {
 	if b.c == nil {
-		return nil, fmt.Errorf("BTC RPC is not configured")
+		return nil, fmt.Errorf("BTC RPC 未配置")
 	}
 	raw, err := b.c.RawRequest("searchrawtransactions", []json.RawMessage{
 		btcMustJSON(addr), btcMustJSON(1), btcMustJSON(0), btcMustJSON(200), btcMustJSON(0), btcMustJSON(true),
@@ -216,20 +216,20 @@ func (b *btcNode) receivedTotal(addr string) (int64, error) {
 // sendFromFaucet pays `sats` to `to` from the configured faucet WIF and returns the txid.
 func (b *btcNode) sendFromFaucet(to string, sats, feeSats int64) (string, error) {
 	if b.c == nil {
-		return "", fmt.Errorf("BTC RPC is not configured")
+		return "", fmt.Errorf("BTC RPC 未配置")
 	}
 	if sats <= 0 {
-		return "", fmt.Errorf("deposit amount must be positive")
+		return "", fmt.Errorf("充值金额必须为正数")
 	}
 	if feeSats <= 0 {
 		feeSats = 1000
 	}
 	wif, err := btcutil.DecodeWIF(strings.TrimSpace(b.cfg.FundingWIF))
 	if err != nil {
-		return "", fmt.Errorf("decode funding WIF: %w", err)
+		return "", fmt.Errorf("解码水龙头 WIF 失败：%w", err)
 	}
 	if !wif.IsForNet(b.net) {
-		return "", fmt.Errorf("funding WIF is for a different network")
+		return "", fmt.Errorf("水龙头 WIF 属于其他网络")
 	}
 	srcAddr, srcScript, err := p2wpkhOf(wif, b.net)
 	if err != nil {
@@ -237,7 +237,7 @@ func (b *btcNode) sendFromFaucet(to string, sats, feeSats int64) (string, error)
 	}
 	dstAddr, err := btcutil.DecodeAddress(to, b.net)
 	if err != nil {
-		return "", fmt.Errorf("decode deposit address %q: %w", to, err)
+		return "", fmt.Errorf("解码充值地址失败 %q：%w", to, err)
 	}
 	dstScript, err := txscript.PayToAddrScript(dstAddr)
 	if err != nil {
@@ -260,7 +260,7 @@ func (b *btcNode) sendFromFaucet(to string, sats, feeSats int64) (string, error)
 		total += u.Amount
 	}
 	if total < need {
-		return "", fmt.Errorf("faucet %s has %d sats, need %d", srcAddr.EncodeAddress(), total, need)
+		return "", fmt.Errorf("水龙头（faucet）%s 只有 %d 聪（sats），需要 %d", srcAddr.EncodeAddress(), total, need)
 	}
 
 	tx := wire.NewMsgTx(wire.TxVersion)
@@ -280,13 +280,13 @@ func (b *btcNode) sendFromFaucet(to string, sats, feeSats int64) (string, error)
 	for i, u := range picked {
 		witness, err := txscript.WitnessSignature(tx, sigHashes, i, u.Amount, u.PkScript, txscript.SigHashAll, wif.PrivKey, true)
 		if err != nil {
-			return "", fmt.Errorf("sign input %d: %w", i, err)
+			return "", fmt.Errorf("签名输入 %d 失败：%w", i, err)
 		}
 		tx.TxIn[i].Witness = witness
 	}
 	hash, err := b.c.SendRawTransaction(tx, false)
 	if err != nil {
-		return "", fmt.Errorf("broadcast deposit: %w", err)
+		return "", fmt.Errorf("广播充值交易失败：%w", err)
 	}
 	return hash.String(), nil
 }
@@ -303,30 +303,30 @@ func p2wpkhOf(wif *btcutil.WIF, net *chaincfg.Params) (btcutil.Address, []byte, 
 // broadcastPSBT extracts and broadcasts a fully signed PSBT (hex).
 func (b *btcNode) broadcastPSBT(psbtHex string) (string, error) {
 	if b.c == nil {
-		return "", fmt.Errorf("BTC RPC is not configured")
+		return "", fmt.Errorf("BTC RPC 未配置")
 	}
 	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(psbtHex), "0x"))
 	if err != nil {
-		return "", fmt.Errorf("decode PSBT: %w", err)
+		return "", fmt.Errorf("解码 PSBT 失败：%w", err)
 	}
 	packet, err := psbt.NewFromRawBytes(bytes.NewReader(raw), false)
 	if err != nil {
-		return "", fmt.Errorf("parse PSBT: %w", err)
+		return "", fmt.Errorf("解析 PSBT 失败：%w", err)
 	}
 	tx, err := psbt.Extract(packet)
 	if err != nil {
-		return "", fmt.Errorf("extract PSBT (not fully signed?): %w", err)
+		return "", fmt.Errorf("提取 PSBT 失败（是否尚未完整签名？）：%w", err)
 	}
 	hash, err := b.c.SendRawTransaction(tx, false)
 	if err != nil {
-		return "", fmt.Errorf("sendrawtransaction: %w", err)
+		return "", fmt.Errorf("sendrawtransaction 失败：%w", err)
 	}
 	return hash.String(), nil
 }
 
 func (b *btcNode) height() (int64, error) {
 	if b.c == nil {
-		return 0, fmt.Errorf("BTC RPC is not configured")
+		return 0, fmt.Errorf("BTC RPC 未配置")
 	}
 	return b.c.GetBlockCount()
 }

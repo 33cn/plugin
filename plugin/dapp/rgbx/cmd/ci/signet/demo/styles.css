@@ -146,6 +146,19 @@ code, .mono {
 .result .bad { color: var(--bad); }
 .result .warn { color: var(--warn); }
 
+/* collapsible raw-error detail rendered by setError() */
+.result details.error-detail, .status details.error-detail {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+}
+.result details.error-detail pre, .status details.error-detail pre {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  color: #c9d6e2;
+}
+
 .qr {
   margin: 12px 0;
   background: #fff;
@@ -218,6 +231,7 @@ footer {
 }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
+.tab-intro { margin: 12px 24px 0; font-size: 13px; }
 
 .table-wrap {
   overflow: auto;
@@ -289,4 +303,5 @@ a { color: var(--accent); }
 @media (max-width: 520px) {
   .tabs { padding-left: 10px; padding-right: 10px; }
   .tab { font-size: 12px; padding: 6px 9px; }
+  .tab-intro { margin-left: 14px; margin-right: 14px; }
 }

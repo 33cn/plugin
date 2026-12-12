@@ -244,12 +244,12 @@ func (a *app) handleBTCSendTestDeposit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Sats <= 0 {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("sats must be positive"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("sats 必须为正数"))
 		return
 	}
 	item, err := a.chain.depositAddress(user.Address)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("read deposit address (register first): %w", err))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("读取充值地址失败（请先注册）：%w", err))
 		return
 	}
 	if a.cfg.Sidecar.DataDir != "" {
@@ -275,7 +275,7 @@ func (a *app) handleBTCSendTestDeposit(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleBTCReceived(w http.ResponseWriter, r *http.Request) {
 	addr := r.URL.Query().Get("address")
 	if addr == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("address is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少地址（address）"))
 		return
 	}
 	total, err := a.btc.receivedTotal(addr)
@@ -305,15 +305,15 @@ func (a *app) handleWithdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	asset := a.assetConfig(in.Symbol)
 	if asset == nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown asset %q", in.Symbol))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("未知资产 %q", in.Symbol))
 		return
 	}
 	if in.Amount <= 0 || in.Amount > rtypes.MaxAssetAmount {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("amount must be in [1, %d] min units", int64(rtypes.MaxAssetAmount)))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("数量必须在 [1, %d] 最小单位之间", int64(rtypes.MaxAssetAmount)))
 		return
 	}
 	if strings.TrimSpace(in.Destination) == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("destination is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少目标地址（destination）"))
 		return
 	}
 	if strings.EqualFold(asset.Kind, "RGB20") {
@@ -346,7 +346,7 @@ func (a *app) handleWithdraw(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleWithdrawStatus(w http.ResponseWriter, r *http.Request) {
 	hash := r.URL.Query().Get("txHash")
 	if hash == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("txHash is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少交易哈希（txHash）"))
 		return
 	}
 	status, err := a.chain.withdrawStatus(hash)
@@ -360,7 +360,7 @@ func (a *app) handleWithdrawStatus(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleTx(w http.ResponseWriter, r *http.Request) {
 	hash := r.URL.Query().Get("hash")
 	if hash == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("hash is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少哈希（hash）"))
 		return
 	}
 	detail, err := a.chain.txDetail(hash)
@@ -387,7 +387,7 @@ func (a *app) handleDepositRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	asset := a.cfg.Assets.RGB20
 	if in.Amount <= 0 || in.Amount > rtypes.MaxAssetAmount {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("amount must be in [1, %d] min units", int64(rtypes.MaxAssetAmount)))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("数量必须在 [1, %d] 最小单位之间", int64(rtypes.MaxAssetAmount)))
 		return
 	}
 	req := depositrequest.Request{
@@ -435,7 +435,7 @@ func (a *app) handleDepositRequest(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleDepositRequestGet(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("id is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少 id"))
 		return
 	}
 	out, err := a.gateway.getDepositRequest(r.Context(), id)
@@ -449,7 +449,7 @@ func (a *app) handleDepositRequestGet(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleDepositStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("id is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少 id"))
 		return
 	}
 	out, err := a.gateway.getDepositStatus(r.Context(), id)
@@ -484,7 +484,7 @@ func (a *app) handleInvoiceParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(in.Invoice) == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invoice is required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少发票（invoice）"))
 		return
 	}
 	parsed, err := a.parseInvoice(r.Context(), in.Invoice)
@@ -508,7 +508,7 @@ func (a *app) handleSidecarAssets(w http.ResponseWriter, r *http.Request) {
 // in-container TSS sign-psbt -> broadcast -> provide_consignment -> consignment.post.
 func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 	if !a.cfg.SimulatedPayment.Enabled {
-		writeErr(w, http.StatusForbidden, fmt.Errorf("simulated payment is disabled in config"))
+		writeErr(w, http.StatusForbidden, fmt.Errorf("配置中已禁用模拟支付（simulated payment）"))
 		return
 	}
 	var in struct {
@@ -521,7 +521,7 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Invoice == "" || in.ReceiveID == "" || in.RecipientID == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invoice, receiveId and recipientId are required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invoice、receiveId 和 recipientId 为必填项"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
@@ -530,7 +530,7 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 	steps := []string{}
 	// Promote pending-mint seals so user_pay can select them.
 	if err := a.sidecar.sync(ctx); err == nil {
-		steps = append(steps, "sidecar sync")
+		steps = append(steps, "侧车同步（sidecar sync）")
 	}
 	var psbtHex, consignmentHex string
 	var err error
@@ -547,7 +547,7 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		if !transient || attempt == 3 {
 			break
 		}
-		steps = append(steps, fmt.Sprintf("user_pay attempt %d failed; retrying: %v", attempt, err))
+		steps = append(steps, fmt.Sprintf("user_pay 第 %d 次尝试失败，正在重试：%v", attempt, err))
 		select {
 		case <-ctx.Done():
 			writeErr(w, http.StatusGatewayTimeout, ctx.Err())
@@ -556,44 +556,44 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("user_pay: %w (steps: %s)", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("user_pay 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "user_pay built psbt+consignment")
+	steps = append(steps, "user_pay 已生成 psbt 与交割凭证（consignment）")
 	signed, err := a.signPSBTInContainer(ctx, psbtHex)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("sign-psbt: %w (steps: %s)", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("sign-psbt 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "signed psbt with TSS")
+	steps = append(steps, "已用 TSS 签名 psbt")
 	txid, err := a.btc.broadcastPSBT(signed)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("broadcast psbt: %w (steps: %s)", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("广播 psbt 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "broadcast BTC tx "+txid)
+	steps = append(steps, "已广播 BTC 交易（tx）："+txid)
 	settle, err := a.sidecar.provideConsignment(ctx, consignmentHex, in.ReceiveID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("provide_consignment: %w (steps: %s)", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("provide_consignment 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "sidecar settled receive: "+settle)
+	steps = append(steps, "侧车已完成接收（settled receive）："+settle)
 	if _, err := a.gateway.postConsignment(ctx, in.RecipientID, txid, 1, consignmentHex); err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("consignment.post: %w (steps: %s)", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("consignment.post 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "consignment posted to gateway")
+	steps = append(steps, "交割凭证已提交到网关（gateway）")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"txid":   txid,
 		"settle": settle,
 		"steps":  steps,
-		"note":   "the mint still needs the BTC tx to reach minBtcConfirmations on signet",
+		"note":   "铸币仍需等待该 BTC 交易在 signet 上达到 minBtcConfirmations 确认数",
 	})
 }
 
 func (a *app) handleRGBUserInvoice(w http.ResponseWriter, r *http.Request) {
 	if !a.cfg.SimulatedPayment.Enabled {
-		writeErr(w, http.StatusForbidden, fmt.Errorf("simulated payment is disabled in config"))
+		writeErr(w, http.StatusForbidden, fmt.Errorf("配置中已禁用模拟支付（simulated payment）"))
 		return
 	}
 	var in struct {
@@ -631,10 +631,10 @@ func (a *app) signPSBTInContainer(ctx context.Context, psbtHex string) (string, 
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
-		return "", fmt.Errorf("decode sign-psbt reply: %w (body: %s)", err, truncate(out, 300))
+		return "", fmt.Errorf("解码 sign-psbt 响应失败：%w（响应体：%s）", err, truncate(out, 300))
 	}
 	if resp.Data.PSBT == "" {
-		return "", fmt.Errorf("sign-psbt returned an empty psbt")
+		return "", fmt.Errorf("sign-psbt 返回了空的 psbt")
 	}
 	return resp.Data.PSBT, nil
 }
@@ -670,7 +670,7 @@ func waitForScriptImport(ctx context.Context, dataDir, userAddr string, timeout 
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("official node did not import the deposit script for %s within %s", userAddr, timeout)
+			return fmt.Errorf("官方节点未在 %s 内导入用户 %s 的充值脚本", timeout, userAddr)
 		}
 		select {
 		case <-ctx.Done():
@@ -694,7 +694,7 @@ func isNotFound(err error) bool {
 func parsePriv(privHex string) (*btcec.PrivateKey, error) {
 	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(privHex), "0x"))
 	if err != nil || len(raw) != 32 {
-		return nil, fmt.Errorf("invalid private key")
+		return nil, fmt.Errorf("私钥无效（invalid private key）")
 	}
 	priv, _ := btcec.PrivKeyFromBytes(raw)
 	return priv, nil
@@ -729,10 +729,10 @@ func readJSON(r *http.Request, out any) error {
 		return err
 	}
 	if len(body) == 0 {
-		return fmt.Errorf("empty request body")
+		return fmt.Errorf("请求体为空（empty request body）")
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
+		return fmt.Errorf("JSON 无效：%w", err)
 	}
 	return nil
 }

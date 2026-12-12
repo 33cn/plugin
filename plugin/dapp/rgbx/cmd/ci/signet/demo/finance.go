@@ -34,7 +34,7 @@ func (a *app) handleFinanceSummary(w http.ResponseWriter, r *http.Request) {
 	for _, lc := range lifecycles {
 		asset := lc.Asset
 		if asset == "" {
-			asset = "(unknown)"
+			asset = "（未知）"
 		}
 		fa := byAsset[asset]
 		if fa == nil {
@@ -56,7 +56,7 @@ func (a *app) handleFinanceSummary(w http.ResponseWriter, r *http.Request) {
 	out["revenue"] = map[string]any{
 		"available": true,
 		"assets":    assets,
-		"note":      "fee revenue counts withdraw.locked.fee only for withdrawals with a withdraw.settled terminal event; refunded (withdraw.unlocked) ones are excluded",
+		"note":      "手续费收入只统计带有 withdraw.settled 终态事件的提现所对应的 withdraw.locked.fee；已退回（withdraw.unlocked）的提现不计入",
 	}
 
 	// Sweep costs come straight from sweep.completed events.
@@ -129,11 +129,11 @@ func (a *app) handleFinanceSummary(w http.ResponseWriter, r *http.Request) {
 			"rgbFeeSats":   rgbAnchorFee,
 			"truncated":    len(txids) > maxDerive,
 			"errors":       deriveErrors,
-			"note":         "derived from withdraw.broadcast BTC txs (sum of prevout values - outputs); capped at " + strconv.Itoa(maxDerive) + " txs",
+			"note":         "由 withdraw.broadcast 的 BTC 交易推导（前置输出金额合计 − 输出金额合计，估算 / derived）；最多推导 " + strconv.Itoa(maxDerive) + " 笔交易",
 		},
 	}
 	if derivedCount == 0 && failedCount > 0 && len(txids) > 0 {
-		costs["withdrawMiner"].(map[string]any)["error"] = "no BTC tx fee could be derived (BTC RPC/txindex unavailable)"
+		costs["withdrawMiner"].(map[string]any)["error"] = "无法推导任何 BTC 交易手续费（BTC RPC / txindex 不可用）"
 	}
 	out["costs"] = costs
 
@@ -146,13 +146,13 @@ func (a *app) handleFinanceSummary(w http.ResponseWriter, r *http.Request) {
 		if isBTCSymbol(fa.AssetSymbol) {
 			cov["costsSats"] = btcWithdrawFee + rgbAnchorFee + sweepFee
 			cov["comparable"] = true
-			cov["note"] = "indicative: sweep costs are bridge-wide; withdraw/anchor fees are derived from BTC txs"
+			cov["note"] = "仅供参考（indicative）：扫集成本是桥级别的；提现 / 锚定手续费由 BTC 交易推导（估算 / derived）"
 			if cost, ok := cov["costsSats"].(int64); ok && cost > 0 {
 				cov["coverageRatio"] = float64(fa.FeeRevenue) / float64(cost)
 			}
 		} else {
 			cov["comparable"] = false
-			cov["note"] = "fee revenue is in RGB asset min units; bridge costs are in BTC sats — not directly comparable"
+			cov["note"] = "手续费收入以 RGB 资产最小单位计，桥成本以 BTC 聪（sats）计 —— 不能直接比较"
 		}
 		coverage = append(coverage, cov)
 	}

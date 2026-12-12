@@ -28,7 +28,7 @@ func (a *app) handleUserHistory(w http.ResponseWriter, r *http.Request) {
 		for _, kind := range []int32{rtypes.OperationKindMint, rtypes.OperationKindBurn} {
 			records, err := a.chain.listOperations(symbol, kind, 0, 200)
 			if err != nil {
-				opErrors = append(opErrors, fmt.Sprintf("%s kind=%d: %v", symbol, kind, err))
+				opErrors = append(opErrors, fmt.Sprintf("%s（kind=%d）：%v", symbol, kind, err))
 				continue
 			}
 			for _, rec := range records.GetRecords() {

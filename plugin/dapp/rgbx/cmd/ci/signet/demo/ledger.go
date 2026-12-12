@@ -20,7 +20,7 @@ type ledgerStore struct {
 	err        error
 }
 
-var errLedgerUnavailable = fmt.Errorf("gateway event ledger is not configured (set gateway.eventsToken or gateway.bridgeToken)")
+var errLedgerUnavailable = fmt.Errorf("未配置网关事件账本（gateway event ledger；请设置 gateway.eventsToken 或 gateway.bridgeToken）")
 
 func (c *Config) ledgerToken() string {
 	if strings.TrimSpace(c.Gateway.EventsToken) != "" {

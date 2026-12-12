@@ -1,43 +1,45 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RGB / BTC Bridge — Signet Console</title>
+<title>RGB / BTC 跨链桥 — Signet 测试控制台</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <header>
   <div>
-    <h1>RGB / BTC Bridge — Signet Console</h1>
-    <div class="warn">TEST ENVIRONMENT ONLY · signet test keys · not for production</div>
+    <h1>RGB / BTC 跨链桥 — Signet 测试控制台</h1>
+    <div class="warn">仅限测试环境（TEST ENVIRONMENT ONLY）· signet 测试密钥 · 禁止用于生产</div>
   </div>
-  <div class="env" id="env-line">loading config…</div>
+  <div class="env" id="env-line">正在加载配置…</div>
 </header>
 
 <nav class="tabs" id="tabs">
-  <button class="tab active" data-tab="user">User</button>
-  <button class="tab" data-tab="ops">Ops</button>
-  <button class="tab" data-tab="gov">Governance</button>
-  <button class="tab" data-tab="finance">Finance</button>
-  <button class="tab" data-tab="dev">Developer / Integration</button>
+  <button class="tab active" data-tab="user">用户</button>
+  <button class="tab" data-tab="ops">运维</button>
+  <button class="tab" data-tab="gov">治理</button>
+  <button class="tab" data-tab="finance">财务</button>
+  <button class="tab" data-tab="dev">开发者集成</button>
 </nav>
 
 <section class="status" id="status-grid"></section>
 
 <!-- ============================ USER ============================ -->
 <div id="tab-user" class="tab-panel active">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来演练一笔完整的跨链流程——把 BTC 充值（deposit）成 XBTC、把 USDT（RGB20）充值成 XRGB20_USDT，以及反向提现（withdraw）。你会看到当前用户的地址、余额、充值地址、发票（invoice）校验结果和操作历史。下一步：先选择一个演示用户并刷新余额；首次充值 BTC 前先点“注册充值脚本”，其余按卡片中标注的 1、2 步操作。</p>
+
   <section class="account card">
     <div class="row">
-      <label>Demo user
+      <label>演示用户（demo user）
         <select id="user-select"></select>
       </label>
-      <button id="refresh-all">Refresh balances</button>
+      <button id="refresh-all">刷新余额</button>
     </div>
     <div class="account-line">
-      <span>chain33 address: <code id="account-address">—</code></span>
-      <span class="balance">XBTC: <strong id="bal-xbtc">—</strong></span>
-      <span class="balance">XRGB20_USDT: <strong id="bal-rgb20">—</strong></span>
+      <span>chain33 地址（address）：<code id="account-address">—</code></span>
+      <span class="balance">XBTC 余额：<strong id="bal-xbtc">—</strong></span>
+      <span class="balance">XRGB20_USDT 余额：<strong id="bal-rgb20">—</strong></span>
     </div>
   </section>
 
@@ -45,109 +47,108 @@
     <section class="card">
       <h2>BTC → XBTC</h2>
 
-      <h3>Deposit</h3>
-      <p class="hint">Register a per-user P2WSH deposit address on chain, then pay BTC to it. The bridge mints XBTC after the chain confirms it.</p>
-      <button id="btc-register">1. Register deposit script</button>
+      <h3>充值（deposit）</h3>
+      <p class="hint">在链上为该用户注册一个 P2WSH（Pay-to-Witness-Script-Hash，隔离见证脚本地址）充值地址，然后向它支付 BTC。链上达到所需确认数（confirmations）后，桥会铸造 XBTC。</p>
+      <button id="btc-register">1. 注册充值脚本（RegisterDepositScript）</button>
       <div class="result" id="btc-register-result"></div>
 
       <div id="btc-address-box" hidden>
         <div class="qr" id="btc-qr"></div>
         <div class="copy-row">
           <code id="btc-address" class="mono"></code>
-          <button id="btc-copy">Copy</button>
+          <button id="btc-copy">复制</button>
         </div>
         <div id="btc-address-meta"></div>
       </div>
 
       <div class="row">
-        <label>Sats to send <input id="btc-deposit-sats" type="number" min="1" value="2500"></label>
-        <button id="btc-send-deposit">2. Send test BTC deposit</button>
+        <label>发送金额（聪 / sats）<input id="btc-deposit-sats" type="number" min="1" value="2500" title="以聪（sats）为单位，1 BTC = 100,000,000 聪"></label>
+        <button id="btc-send-deposit">2. 发送测试 BTC 充值</button>
       </div>
-      <p class="hint">Uses the configured signet faucet WIF. A real wallet can pay the address above instead.</p>
+      <p class="hint">使用配置中的 signet 水龙头（faucet）WIF（Wallet Import Format，钱包导入格式私钥）。真实钱包也可以直接向上面的地址付款。</p>
       <div class="result" id="btc-deposit-status"></div>
 
-      <h3>Withdraw</h3>
+      <h3>提现（withdraw）</h3>
       <div class="row">
-        <label>Sats <input id="btc-withdraw-sats" type="number" min="1" value="2000"></label>
-        <label>Fee rate (sat/vB) <input id="btc-withdraw-feerate" type="number" min="1" value="1"></label>
+        <label>数量（聪 / sats）<input id="btc-withdraw-sats" type="number" min="1" value="2000"></label>
+        <label>费率（sat/vB，每虚拟字节聪数）<input id="btc-withdraw-feerate" type="number" min="1" value="1" title="每虚拟字节支付的聪数；费率越高，确认通常越快"></label>
       </div>
-      <label>BTC destination <input id="btc-withdraw-dest" placeholder="tb1…"></label>
-      <button id="btc-withdraw-submit">Submit BTC withdraw</button>
+      <label>BTC 目标地址（destination）<input id="btc-withdraw-dest" placeholder="tb1…"></label>
+      <button id="btc-withdraw-submit">提交 BTC 提现</button>
       <div class="result" id="btc-withdraw-status"></div>
     </section>
 
     <section class="card">
       <h2>USDT / RGB20 → XRGB20_USDT</h2>
 
-      <h3>Deposit</h3>
+      <h3>充值（deposit）</h3>
       <div class="row">
-        <label>Amount (min units) <input id="rgb-deposit-amount" type="number" min="1" value="100000"></label>
-        <label>Invoice mode
+        <label>数量（最小单位 / minimum units）<input id="rgb-deposit-amount" type="number" min="1" value="100000" title="以资产最小单位计；精度（precision）为 8 时，1 USDT = 100,000,000 最小单位"></label>
+        <label>发票模式（invoice）
           <select id="rgb-deposit-mode">
-            <option value="api">API (gateway deposit request)</option>
-            <option value="local">Local-compute (verify in browser / local parser)</option>
+            <option value="api">API 模式（网关充值请求）</option>
+            <option value="local">本地计算模式（浏览器 / 本地解析器校验）</option>
           </select>
         </label>
       </div>
 
       <div id="rgb-api-controls">
-        <button id="rgb-request-invoice">1. Request invoice via gateway</button>
+        <button id="rgb-request-invoice">1. 通过网关申请发票（invoice）</button>
         <div class="result" id="rgb-request-status"></div>
       </div>
 
       <div id="rgb-local-controls" hidden>
-        <label>Paste an RGB invoice <textarea id="rgb-local-invoice" rows="3" placeholder="rgb:…"></textarea></label>
-        <button id="rgb-local-verify">Verify pasted invoice</button>
+        <label>粘贴 RGB 发票（invoice）<textarea id="rgb-local-invoice" rows="3" placeholder="rgb:…"></textarea></label>
+        <button id="rgb-local-verify">校验粘贴的发票</button>
         <div class="result" id="rgb-local-status"></div>
       </div>
 
       <div id="rgb-invoice-box" hidden>
-        <h4>Verified invoice</h4>
+        <h4>已通过校验的发票</h4>
         <div class="verify" id="rgb-verify-result"></div>
         <div class="qr" id="rgb-qr"></div>
         <div class="copy-row">
           <textarea id="rgb-invoice" rows="3" readonly></textarea>
-          <button id="rgb-copy">Copy</button>
+          <button id="rgb-copy">复制</button>
         </div>
-        <button id="rgb-pay-test">Simulate payment (test-only)</button>
+        <button id="rgb-pay-test">模拟支付（仅测试）</button>
         <div class="result" id="rgb-pay-status"></div>
       </div>
 
       <div class="result" id="rgb-deposit-status"></div>
 
-      <h3>Withdraw</h3>
+      <h3>提现（withdraw）</h3>
       <div class="row">
-        <label>Amount (min units) <input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
-        <span class="hint">Miner fee rate: selected by the bridge (RGB20 withdrawals do not take a user fee rate).</span>
+        <label>数量（最小单位 / minimum units）<input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
+        <span class="hint">矿工费率（miner fee rate）：由桥自动选择；RGB20 提现不接受用户指定的费率。</span>
       </div>
-      <div class="result" id="rgb-fee-info">reading withdrawal fee…</div>
-      <label>Recipient invoice (payout amount must equal amount − fee)
-        <textarea id="rgb-withdraw-invoice" rows="3" placeholder="rgb:…"></textarea>
+      <div class="result" id="rgb-fee-info">正在读取提现手续费…</div>
+      <label>收款发票（invoice；到账金额必须等于 提现数量 − 手续费）
+        <textarea id="rgb-withdraw-invoice" rows="3" placeholder="rgb:…" title="这里填写或生成一张收款发票；发票金额需等于提现数量减手续费"></textarea>
       </label>
       <div class="row">
-        <button id="rgb-gen-invoice">Generate test invoice</button>
-        <button id="rgb-withdraw-verify">Verify invoice</button>
+        <button id="rgb-gen-invoice">生成测试发票</button>
+        <button id="rgb-withdraw-verify">校验发票</button>
       </div>
       <div class="verify" id="rgb-withdraw-verify-result"></div>
-      <button id="rgb-withdraw-submit" disabled>Submit USDT withdraw</button>
+      <button id="rgb-withdraw-submit" disabled>提交 USDT 提现</button>
       <div class="result" id="rgb-withdraw-status"></div>
     </section>
   </main>
 
   <section class="card" id="verification-panel">
-    <h2>Invoice verification (mandatory)</h2>
+    <h2>发票校验（强制）</h2>
     <p class="hint">
-      An invoice is shown only after its beneficiary script, contract and amount match the expected
-      values read from this environment. Expected seal source: <code id="seal-source">—</code>.
-      After #104 the expected beneficiary is the user's dedicated RGB seal script
-      (<code>GetDepositAddress.rgbPkScript</code>), independently re-derived from the on-chain TSS
-      pubkey with <code>DeriveRgbSealPkScript</code>. The old shared
-      <code>CrossChainInfo.pkScript</code> is only a documented legacy fallback and is disabled by
-      default.
+      只有当发票的收款脚本、合约（contract）与金额都与本环境读到的期望值一致时，发票才会显示。
+      期望的封存来源（seal source）：<code id="seal-source">—</code>。
+      #104 之后，期望的收款方是该用户专属的 RGB 封存（seal）脚本
+      （<code>GetDepositAddress.rgbPkScript</code>），它由链上 TSS（Threshold Signature Scheme，门限签名）公钥通过
+      <code>DeriveRgbSealPkScript</code> 独立重新推导。旧的共享
+      <code>CrossChainInfo.pkScript</code> 仅作为有文档记录的兼容回退（legacy fallback），默认关闭。
     </p>
     <label class="checkbox">
       <input type="checkbox" id="prefer-wasm" checked>
-      Prefer a browser WASM invoice parser if <code>window.RGBInvoiceParser</code> is loaded
+      如果已加载 <code>window.RGBInvoiceParser</code>，优先使用浏览器 WASM 解析器
     </label>
     <div class="result" id="parser-status"></div>
     <div class="verify" id="verify-details"></div>
@@ -155,73 +156,75 @@
 
   <section class="card">
     <div class="row">
-      <h2>History / status</h2>
-      <button id="user-history-refresh">Refresh history</button>
+      <h2>历史 / 状态</h2>
+      <button id="user-history-refresh">刷新历史</button>
     </div>
-    <p class="hint">On-chain mint/burn operation records, pending withdrawals, and the gateway audit events that can be tied to this user.</p>
+    <p class="hint">链上铸币 / 销毁操作记录、待处理提现，以及能关联到该用户的网关（gateway）审计事件。</p>
     <div id="user-history"></div>
   </section>
 </div>
 
 <!-- ============================ OPS ============================ -->
 <div id="tab-ops" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来查看桥及周边组件的运行状况——各组件高度、资金池（treasury）、扫集（sweep）、熔断器（breaker）、发件箱（outbox）和事件账本（event ledger）。你会看到只读的健康数据和可展开的原始输出。下一步：先点“刷新”拉取最新状态；某块显示“不可用”时，展开“详情”查看原始错误并交给运维排查。</p>
+
   <section class="card">
     <div class="row">
-      <h2>Component health & heights</h2>
-      <button id="ops-refresh">Refresh</button>
+      <h2>组件健康与区块高度</h2>
+      <button id="ops-refresh">刷新</button>
     </div>
-    <p class="hint">Read-only. Parallel-chain nodes are queried with <code>docker exec … chain33-cli</code> because the signet compose file publishes no para RPC ports.</p>
+    <p class="hint">只读。平行链节点通过 <code>docker exec … chain33-cli</code> 查询，因为 signet compose 文件没有暴露平行链 RPC 端口。</p>
     <div id="ops-overview"></div>
   </section>
 
   <section class="card">
-    <h2>Treasury / TSS main pool / fee reserve</h2>
+    <h2>资金池（treasury）/ TSS 主池 / 手续费储备</h2>
     <div id="ops-treasury"></div>
   </section>
 
   <section class="card">
-    <h2>Sweep status</h2>
+    <h2>扫集（sweep）状态</h2>
     <div id="ops-sweep"></div>
   </section>
 
   <section class="card">
-    <h2>Bridge snapshots / breaker / outbox</h2>
+    <h2>桥快照 / 熔断器（breaker）/ 发件箱（outbox）</h2>
     <div id="ops-bridge"></div>
   </section>
 
   <section class="card">
     <div class="row">
-      <h2>Monitoring</h2>
-      <button id="ops-monitoring-refresh">Refresh</button>
+      <h2>监控（monitoring）</h2>
+      <button id="ops-monitoring-refresh">刷新</button>
     </div>
-    <p class="hint">Optional. Alerts come from Alertmanager; the reconcile card and target health come from Prometheus. Both are proxied by the backend and configured with <code>monitoring.alertmanagerUrl</code> / <code>monitoring.prometheusUrl</code> in <code>config.json</code>. When monitoring is off, this panel says so instead of showing data.</p>
+    <p class="hint">可选。告警来自 Alertmanager；对账（reconcile）卡片与目标健康来自 Prometheus。两者都由后端代理，并在 <code>config.json</code> 的 <code>monitoring.alertmanagerUrl</code> / <code>monitoring.prometheusUrl</code> 中配置。未开启监控时，这里会直接说明，而不是显示数据。</p>
     <div id="ops-monitoring-status" class="hint"></div>
-    <h3>Active alerts</h3>
+    <h3>当前告警</h3>
     <div id="ops-monitoring-alerts"></div>
-    <h3>Last reconciliation</h3>
+    <h3>最近一次对账（reconcile）</h3>
     <div id="ops-monitoring-reconcile"></div>
-    <h3>Gateway / reconcile targets</h3>
+    <h3>网关 / 对账目标</h3>
     <div id="ops-monitoring-targets"></div>
   </section>
 
   <section class="card">
     <div class="row">
-      <h2>Gateway /metrics</h2>
-      <button id="ops-metrics-load">Load /metrics</button>
+      <h2>网关 /metrics 指标</h2>
+      <button id="ops-metrics-load">加载 /metrics</button>
     </div>
     <div id="ops-metrics-summary"></div>
-    <details><summary>Raw Prometheus text</summary><pre id="ops-metrics-raw" class="result-pre"></pre></details>
+    <details><summary>原始 Prometheus 文本</summary><pre id="ops-metrics-raw" class="result-pre"></pre></details>
   </section>
 
   <section class="card">
-    <h2>Event ledger</h2>
+    <h2>事件账本（event ledger）</h2>
     <div class="row">
-      <label>Type filter <input id="ops-events-type" placeholder="withdraw.settled"></label>
-      <label>Contains <input id="ops-events-contains" placeholder="address / txid"></label>
-      <label>Limit <input id="ops-events-limit" type="number" value="100" min="1" max="1000"></label>
-      <button id="ops-events-load">Load events</button>
+      <label>类型过滤（type）<input id="ops-events-type" placeholder="withdraw.settled" title="精确匹配事件类型，例如 withdraw.settled"></label>
+      <label>包含内容（contains）<input id="ops-events-contains" placeholder="地址 / 交易哈希（txid）" title="在事件载荷中做子串匹配"></label>
+      <label>数量上限（limit）<input id="ops-events-limit" type="number" value="100" min="1" max="1000" title="最多返回多少条匹配事件（1–1000）"></label>
+      <button id="ops-events-load">加载事件</button>
     </div>
-    <p class="hint">Recent events from the gateway append-only ledger (oldest first; the latest <code>limit</code> matching events are shown). Requires <code>gateway.eventsToken</code> or <code>gateway.bridgeToken</code>.</p>
+    <p class="hint">来自网关只追加事件账本的最近事件（从旧到新；显示匹配过滤条件的最后 <code>limit</code> 条）。需要配置 <code>gateway.eventsToken</code> 或 <code>gateway.bridgeToken</code>。</p>
     <div id="ops-events-meta"></div>
     <div id="ops-events-table" class="table-wrap"></div>
   </section>
@@ -229,70 +232,72 @@
 
 <!-- ========================= GOVERNANCE ========================= -->
 <div id="tab-gov" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来查看并修改桥的治理（governance）配置 BridgeConfig——例如暂停充值 / 提现、限额、提现手续费，以及 TSS 公钥与封存脚本的推导。你会看到当前生效的配置、链上原始记录和待生效高度。下一步：先选择资产并“加载”；修改配置时先提交 BridgeConfigApply，再用自治提案 id 提交 BridgeConfigApprove，最后用交易哈希检查回执。</p>
+
   <section class="card">
     <div class="row">
-      <h2>Effective BridgeConfig</h2>
-      <label>Asset
+      <h2>生效中的 BridgeConfig</h2>
+      <label>资产（asset）
         <select id="gov-asset"></select>
       </label>
-      <button id="gov-refresh">Load</button>
+      <button id="gov-refresh">加载</button>
     </div>
-    <p class="hint">Read-only until you submit an apply/approve transaction below. Timelocked loosening shows its activation height; tightenings apply immediately after approval.</p>
+    <p class="hint">在你于下方提交 apply / approve 交易之前，这里都是只读的。限时（timelocked）放宽会显示生效高度；收紧在批准后立即生效。</p>
     <div id="gov-status"></div>
     <div id="gov-effective"></div>
-    <details><summary>Raw governance records</summary><pre id="gov-raw" class="result-pre"></pre></details>
+    <details><summary>原始治理记录</summary><pre id="gov-raw" class="result-pre"></pre></details>
     <div id="gov-crosschain"></div>
   </section>
 
   <section class="card">
-    <h2>Apply BridgeConfig (submits a real transaction)</h2>
-    <p class="hint">This builds and sends a <code>BridgeConfigApply</code>. It is only a pending snapshot until an autonomy proposal approves it and a <code>BridgeConfigApprove</code> executes. Empty <code>fields</code> = full replace; otherwise only the listed fields are updated. Global config (empty asset symbol) must leave numeric limits at 0.</p>
+    <h2>申请 BridgeConfig（会提交真实交易）</h2>
+    <p class="hint">这里会构建并发送一笔 <code>BridgeConfigApply</code>。在自治提案（autonomy proposal）批准并且 <code>BridgeConfigApprove</code> 执行之前，它只是一份待生效快照。空的 <code>fields</code> 表示整份替换；否则只更新列出的字段。全局配置（资产符号留空）必须把数值限额保持为 0。</p>
     <div class="row">
-      <label>Signing user <select class="gov-user" id="gov-apply-user"></select></label>
-      <label>Asset symbol (empty = global) <input id="gov-apply-asset" placeholder="RGB20_USDT"></label>
+      <label>签名用户（signing user）<select class="gov-user" id="gov-apply-user"></select></label>
+      <label>资产符号（asset symbol，留空 = 全局）<input id="gov-apply-asset" placeholder="RGB20_USDT"></label>
     </div>
-    <label>Fields mask (comma-separated, e.g. pauseWithdraw,rgb20WithdrawFee) <input id="gov-apply-fields"></label>
+    <label>字段掩码（fields，逗号分隔，例如 pauseWithdraw,rgb20WithdrawFee）<input id="gov-apply-fields" title="只更新列出的字段；留空表示整份替换"></label>
     <div class="form-grid">
-      <label class="checkbox"><input type="checkbox" id="gov-apply-limits"> limitsEnabled</label>
-      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-deposit"> pauseDeposit</label>
-      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-withdraw"> pauseWithdraw</label>
-      <label>maxPerTx <input id="gov-apply-max-per-tx" type="number" value="0"></label>
-      <label>maxPerWindow1h <input id="gov-apply-max-1h" type="number" value="0"></label>
-      <label>maxPerWindow24h <input id="gov-apply-max-24h" type="number" value="0"></label>
-      <label>maxMintPerWindow <input id="gov-apply-max-mint" type="number" value="0"></label>
-      <label>largeDepositThreshold <input id="gov-apply-large-threshold" type="number" value="0"></label>
-      <label>largeDepositExtraConfirmations <input id="gov-apply-large-extra" type="number" value="0"></label>
-      <label>withdrawMaxFeeRateSatPerVbyte <input id="gov-apply-max-fee-rate" type="number" value="0"></label>
-      <label>rgb20WithdrawFeeLockVbytes <input id="gov-apply-lock-vbytes" type="number" value="0"></label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-limits"> limitsEnabled（启用限额）</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-deposit"> pauseDeposit（暂停充值）</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-withdraw"> pauseWithdraw（暂停提现）</label>
+      <label>maxPerTx（单笔上限，最小单位）<input id="gov-apply-max-per-tx" type="number" value="0"></label>
+      <label>maxPerWindow1h（1 小时窗口上限，最小单位）<input id="gov-apply-max-1h" type="number" value="0"></label>
+      <label>maxPerWindow24h（24 小时窗口上限，最小单位）<input id="gov-apply-max-24h" type="number" value="0"></label>
+      <label>maxMintPerWindow（窗口内铸币上限，最小单位）<input id="gov-apply-max-mint" type="number" value="0"></label>
+      <label>largeDepositThreshold（大额充值阈值，最小单位）<input id="gov-apply-large-threshold" type="number" value="0"></label>
+      <label>largeDepositExtraConfirmations（大额充值额外确认数）<input id="gov-apply-large-extra" type="number" value="0"></label>
+      <label>withdrawMaxFeeRateSatPerVbyte（提现最高费率，sat/vB）<input id="gov-apply-max-fee-rate" type="number" value="0"></label>
+      <label>rgb20WithdrawFeeLockVbytes（RGB20 提现费锁定的 vbytes）<input id="gov-apply-lock-vbytes" type="number" value="0"></label>
     </div>
-    <label>rgb20WithdrawFee (SYMBOL=AMOUNT, comma-separated) <input id="gov-apply-fees" placeholder="RGB20_USDT=1000"></label>
-    <button id="gov-apply-submit">Submit BridgeConfigApply</button>
+    <label>rgb20WithdrawFee（SYMBOL=AMOUNT，逗号分隔）<input id="gov-apply-fees" placeholder="RGB20_USDT=1000"></label>
+    <button id="gov-apply-submit">提交 BridgeConfigApply</button>
     <div class="result" id="gov-apply-result"></div>
   </section>
 
   <section class="card">
-    <h2>Approve (needs an autonomy item id)</h2>
-    <p class="hint">Sends <code>BridgeConfigApprove</code>. If autonomy is absent or the item is not approved, the transaction executes as <code>ExecErr</code> and the config is NOT applied; the receipt check below shows the real result.</p>
+    <h2>批准（需要自治提案 item id）</h2>
+    <p class="hint">发送 <code>BridgeConfigApprove</code>。如果自治模块不存在或该提案未获批准，交易会以 <code>ExecErr</code> 执行，配置不会生效；下面的回执检查会显示真实结果。</p>
     <div class="row">
-      <label>Signing user <select class="gov-user" id="gov-approve-user"></select></label>
-      <label>applyConfigId <input id="gov-approve-apply-id" placeholder="0x…"></label>
-      <label>autonomyItemId <input id="gov-approve-item-id" placeholder="item id"></label>
+      <label>签名用户（signing user）<select class="gov-user" id="gov-approve-user"></select></label>
+      <label>applyConfigId <input id="gov-approve-apply-id" placeholder="0x…" title="BridgeConfigApply 交易返回的配置 ID"></label>
+      <label>autonomyItemId <input id="gov-approve-item-id" placeholder="提案 ID（item id）" title="自治提案的 item id；批准后执行器据此放行"></label>
     </div>
-    <button id="gov-approve-submit">Submit BridgeConfigApprove</button>
+    <button id="gov-approve-submit">提交 BridgeConfigApprove</button>
     <div class="result" id="gov-approve-result"></div>
     <div class="row">
-      <label>Check transaction receipt <input id="gov-tx-check-hash" placeholder="0x…"></label>
-      <button id="gov-tx-check">Check</button>
+      <label>检查交易回执（receipt）<input id="gov-tx-check-hash" placeholder="0x…" title="要查询回执的 chain33 交易哈希"></label>
+      <button id="gov-tx-check">检查</button>
     </div>
     <div class="result" id="gov-tx-check-result"></div>
   </section>
 
   <section class="card">
-    <h2>TSS pubkey / seal-script derivation</h2>
+    <h2>TSS 公钥 / 封存脚本（seal script）推导</h2>
     <div class="row">
-      <label>Symbol <select id="gov-seal-symbol"></select></label>
-      <label>chain33 user (for per-user P2WSH derivation) <input id="gov-seal-user"></label>
-      <button id="gov-seal-load">Derive</button>
+      <label>符号（symbol）<select id="gov-seal-symbol"></select></label>
+      <label>chain33 用户（用于推导每用户 P2WSH 脚本）<input id="gov-seal-user" title="chain33 用户地址；留空则只显示 TSS 信息"></label>
+      <button id="gov-seal-load">推导</button>
     </div>
     <div id="gov-seal-result"></div>
   </section>
@@ -300,82 +305,86 @@
 
 <!-- ========================== FINANCE ========================== -->
 <div id="tab-finance" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来核对桥的资金与盈亏情况——提现手续费收入、桥承担的成本、手续费与成本的覆盖率（coverage），以及资金池（treasury）余额。你会看到由网关事件账本和 BTC 交易推导出的数值，推导值都会标注为估算（derived）。下一步：点“刷新”读取最新数据；数值显示“不可用”时表示输入缺失，不会用猜测值替代，可到运维页展开“详情”排查。</p>
+
   <section class="card">
     <div class="row">
-      <h2>Finance summary</h2>
-      <button id="finance-refresh">Refresh</button>
+      <h2>财务汇总</h2>
+      <button id="finance-refresh">刷新</button>
     </div>
-    <p class="hint">Derived from the gateway event ledger and BTC transactions. Every derived number is labelled; unavailable inputs are shown as unavailable, never replaced by guesses.</p>
+    <p class="hint">由网关事件账本与 BTC 交易推导得出。每个推导值都会标注为估算（derived）；不可用的输入会显示为不可用，绝不用猜测值替代。</p>
     <div id="finance-ledger"></div>
-    <h3>Withdrawal fee revenue</h3>
+    <h3>提现手续费收入</h3>
     <div id="finance-revenue"></div>
-    <h3>Costs paid by the bridge</h3>
+    <h3>桥承担的成本</h3>
     <div id="finance-costs"></div>
-    <h3>Fee-vs-cost coverage</h3>
+    <h3>手续费与成本覆盖率（coverage）</h3>
     <div id="finance-coverage"></div>
-    <h3>Treasury</h3>
+    <h3>资金池（treasury）</h3>
     <div id="finance-treasury"></div>
   </section>
 
   <section class="card">
-    <h2>Grafana dashboard</h2>
-    <p class="hint">Optional. Set <code>monitoring.grafanaUrl</code> in <code>config.json</code>; the console only links to it and never embeds it.</p>
-    <div id="finance-grafana">monitoring not enabled</div>
+    <h2>Grafana 仪表盘</h2>
+    <p class="hint">可选。在 <code>config.json</code> 中设置 <code>monitoring.grafanaUrl</code>；控制台只提供链接，不内嵌页面。</p>
+    <div id="finance-grafana">未启用监控（monitoring）</div>
   </section>
 </div>
 
 <!-- ==================== DEVELOPER / INTEGRATION ==================== -->
 <div id="tab-dev" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来给开发和集成人员直接调试底层接口——解析 / 校验发票（invoice）、调用白名单内的链 / 侧车（sidecar）/ 网关 / BTC 查询，以及观察网关充值请求的 SSE（Server-Sent Events，服务器推送）流。你会看到原始 JSON 结果与解析来源标注。下一步：选择目标与查询后点“运行”；发票相关操作先用输入框粘贴一张发票。</p>
+
   <section class="card">
-    <h2>Invoice parse / verify playground</h2>
-    <p class="hint">Uses the sidecar parser and the expected on-chain values. “Local” tries <code>window.RGBInvoiceParser</code> first and falls back to the local sidecar when allowed; the parser source is labelled on the result.</p>
-    <label>Invoice <textarea id="dev-invoice" rows="4" placeholder="rgb:…"></textarea></label>
+    <h2>发票解析 / 校验试验台</h2>
+    <p class="hint">使用侧车（sidecar）解析器和链上期望值。“本地计算”会先尝试 <code>window.RGBInvoiceParser</code>，在允许时回退到本地侧车；解析来源会标注在结果里。</p>
+    <label>发票（invoice）<textarea id="dev-invoice" rows="4" placeholder="rgb:…"></textarea></label>
     <div class="row">
-      <label>Amount (min units) <input id="dev-invoice-amount" type="number" min="1" value="100000"></label>
-      <label>Mode
+      <label>数量（最小单位 / minimum units）<input id="dev-invoice-amount" type="number" min="1" value="100000"></label>
+      <label>模式
         <select id="dev-invoice-mode">
-          <option value="api">API / sidecar</option>
-          <option value="local">Local-compute</option>
+          <option value="api">API / 侧车（sidecar）</option>
+          <option value="local">本地计算（local-compute）</option>
         </select>
       </label>
-      <button id="dev-invoice-verify">Parse &amp; verify</button>
+      <button id="dev-invoice-verify">解析并校验</button>
     </div>
     <div class="verify" id="dev-invoice-result"></div>
-    <details><summary>Parsed / expected JSON</summary><pre id="dev-invoice-json" class="result-pre"></pre></details>
+    <details><summary>解析结果 / 期望值 JSON</summary><pre id="dev-invoice-json" class="result-pre"></pre></details>
   </section>
 
   <section class="card">
-    <h2>API explorer (allowlisted)</h2>
-    <p class="hint">Only backend-defined queries are reachable; the browser never supplies a URL.</p>
+    <h2>API 浏览器（白名单）</h2>
+    <p class="hint">只能访问后端预定义的查询；浏览器永远不提供 URL。</p>
     <div class="row">
-      <label>Target
+      <label>目标（target）
         <select id="dev-query-target">
-          <option value="chain">chain33</option>
-          <option value="sidecar">sidecar</option>
-          <option value="gateway">gateway</option>
-          <option value="btc">btc</option>
+          <option value="chain">chain33 链</option>
+          <option value="sidecar">侧车（sidecar）</option>
+          <option value="gateway">网关（gateway）</option>
+          <option value="btc">BTC 节点</option>
         </select>
       </label>
-      <label>Query <select id="dev-query-name"></select></label>
-      <button id="dev-query-run">Run</button>
+      <label>查询（query）<select id="dev-query-name"></select></label>
+      <button id="dev-query-run">运行</button>
     </div>
-    <label>Params JSON <textarea id="dev-query-params" rows="4">{"symbol":"RGB20_USDT"}</textarea></label>
+    <label>参数 JSON<textarea id="dev-query-params" rows="4" title="传给查询的参数，必须是合法 JSON">{"symbol":"RGB20_USDT"}</textarea></label>
     <pre id="dev-query-result" class="result-pre"></pre>
   </section>
 
   <section class="card">
-    <h2>Gateway deposit-request SSE</h2>
-    <p class="hint">Proxies the gateway <code>/bridge/deposit/requests/stream</code> through the backend using the bridge token. Requires <code>gateway.bridgeToken</code>.</p>
+    <h2>网关充值请求 SSE 流</h2>
+    <p class="hint">通过后端代理网关的 <code>/bridge/deposit/requests/stream</code>，并使用桥令牌（bridge token）。需要配置 <code>gateway.bridgeToken</code>。</p>
     <div class="row">
-      <button id="dev-sse-start">Connect</button>
-      <button id="dev-sse-stop" class="secondary">Stop</button>
+      <button id="dev-sse-start">连接</button>
+      <button id="dev-sse-stop" class="secondary">停止</button>
     </div>
     <pre id="dev-sse-log" class="result-pre"></pre>
   </section>
 </div>
 
 <footer>
-  <p>Test-only console. Backend keys never reach the browser. See <code>README.md</code> for the API list, config keys, token requirements and the local-compute parser contract.</p>
+  <p>仅测试用控制台。后端密钥永远不会到达浏览器。API 列表、配置键、令牌要求与本地计算解析器契约见 <code>README.md</code>。</p>
 </footer>
 
 <script src="/assets/qrcode.min.js"></script>

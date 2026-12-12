@@ -24,7 +24,7 @@ type feeCache struct {
 // It needs txindex on the BTC node to fetch the previous transactions.
 func (b *btcNode) txFee(txid string) (int64, error) {
 	if b.c == nil {
-		return 0, fmt.Errorf("BTC RPC is not configured")
+		return 0, fmt.Errorf("BTC RPC 未配置")
 	}
 	raw, err := b.c.RawRequest("getrawtransaction", []json.RawMessage{btcMustJSON(txid), btcMustJSON(1)})
 	if err != nil {
@@ -107,15 +107,15 @@ func (a *app) treasury(ctx context.Context) map[string]any {
 	mainPool := map[string]any{"available": false}
 	if info, err := a.chain.crossChainInfo(a.cfg.Assets.BTC.SourceSymbol); err != nil {
 		mainPool["error"] = err.Error()
-		errors = append(errors, "BTC CrossChainInfo: "+err.Error())
+		errors = append(errors, "BTC CrossChainInfo（跨链信息）："+err.Error())
 	} else if info.GetTssAddress() == "" {
-		mainPool["error"] = "CrossChainInfo.tssAddress is empty"
-		errors = append(errors, "BTC tssAddress is empty")
+		mainPool["error"] = "CrossChainInfo.tssAddress 为空"
+		errors = append(errors, "BTC tssAddress 为空")
 	} else {
 		mainPool["address"] = info.GetTssAddress()
 		if utxos, err := a.btc.unspent(info.GetTssAddress()); err != nil {
 			mainPool["error"] = err.Error()
-			errors = append(errors, "main pool BTC: "+err.Error())
+			errors = append(errors, "主池 BTC："+err.Error())
 		} else {
 			var sats int64
 			for _, u := range utxos {
@@ -132,7 +132,7 @@ func (a *app) treasury(ctx context.Context) map[string]any {
 	if a.cfg.Assets.RGB20.SidecarSymbol != "" {
 		if resp, err := a.sidecar.listSeals(ctx, a.cfg.Assets.RGB20.SidecarSymbol); err != nil {
 			seals["error"] = err.Error()
-			errors = append(errors, "seals: "+err.Error())
+			errors = append(errors, "封存（seals）："+err.Error())
 		} else {
 			counts := map[string]int{}
 			var dust int64
@@ -151,7 +151,7 @@ func (a *app) treasury(ctx context.Context) map[string]any {
 			seals["byStatus"] = counts
 		}
 	} else {
-		seals["error"] = "assets.rgb20.sidecarSymbol is not configured"
+		seals["error"] = "未配置 assets.rgb20.sidecarSymbol"
 	}
 	out["seals"] = seals
 
@@ -159,7 +159,7 @@ func (a *app) treasury(ctx context.Context) map[string]any {
 	if a.cfg.Assets.RGB20.SidecarSymbol != "" {
 		if bal, err := a.sidecar.getBalance(ctx, a.cfg.Assets.RGB20.SidecarSymbol); err != nil {
 			rgbTreasury["error"] = err.Error()
-			errors = append(errors, "sidecar balance: "+err.Error())
+			errors = append(errors, "侧车余额（sidecar balance）："+err.Error())
 		} else {
 			rgbTreasury["available"] = true
 			rgbTreasury["symbol"] = a.cfg.Assets.RGB20.SourceSymbol
@@ -192,7 +192,7 @@ func (a *app) treasury(ctx context.Context) map[string]any {
 			reserve["mainPoolSats"] = sats
 			reserve["estimateSats"] = sats - pendingPayout
 		} else {
-			reserve["error"] = "main pool balance unavailable"
+			reserve["error"] = "主池余额不可用"
 		}
 	}
 	out["feeReserve"] = reserve

@@ -49,11 +49,11 @@ func (g *Gateway) doJSON(ctx context.Context, method, path string, in any, out a
 	raw, _ := io.ReadAll(resp.Body)
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("gateway %s: decode: %w (body: %s)", path, err, truncate(raw, 300))
+			return resp.StatusCode, fmt.Errorf("网关 %s：解码失败：%w（响应体：%s）", path, err, truncate(raw, 300))
 		}
 	}
 	if resp.StatusCode/100 != 2 {
-		return resp.StatusCode, fmt.Errorf("gateway %s: HTTP %d: %s", path, resp.StatusCode, truncate(raw, 300))
+		return resp.StatusCode, fmt.Errorf("网关 %s：HTTP %d：%s", path, resp.StatusCode, truncate(raw, 300))
 	}
 	return resp.StatusCode, nil
 }
@@ -99,7 +99,7 @@ func (g *Gateway) health(ctx context.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("gateway health: HTTP %d: %s", resp.StatusCode, truncate(raw, 200))
+		return fmt.Errorf("网关健康检查：HTTP %d：%s", resp.StatusCode, truncate(raw, 200))
 	}
 	return nil
 }
@@ -108,7 +108,7 @@ func (g *Gateway) health(ctx context.Context) error {
 func (g *Gateway) postConsignment(ctx context.Context, recipientID, txid string, vout uint32, consignmentHex string) (json.RawMessage, error) {
 	blob, err := hex.DecodeString(strings.TrimPrefix(consignmentHex, "0x"))
 	if err != nil {
-		return nil, fmt.Errorf("decode consignment: %w", err)
+		return nil, fmt.Errorf("解码交割凭证（consignment）失败：%w", err)
 	}
 	params, _ := json.Marshal(map[string]any{
 		"recipient_id": recipientID,
@@ -145,20 +145,20 @@ func (g *Gateway) postConsignment(ctx context.Context, recipientID, txid string,
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("consignment.post: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+		return nil, fmt.Errorf("consignment.post：HTTP %d：%s", resp.StatusCode, truncate(raw, 300))
 	}
 	var out struct {
 		Result json.RawMessage `json:"result"`
 		Error  json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("consignment.post: decode: %w (body: %s)", err, truncate(raw, 300))
+		return nil, fmt.Errorf("consignment.post：解码失败：%w（响应体：%s）", err, truncate(raw, 300))
 	}
 	if len(out.Error) > 0 && string(out.Error) != "null" {
-		return nil, fmt.Errorf("consignment.post: %s", rpcErrorText(out.Error))
+		return nil, fmt.Errorf("consignment.post：%s", rpcErrorText(out.Error))
 	}
 	if len(out.Result) == 0 || string(out.Result) == "null" {
-		return nil, fmt.Errorf("consignment.post: empty result")
+		return nil, fmt.Errorf("consignment.post：空结果")
 	}
 	return out.Result, nil
 }
@@ -187,7 +187,7 @@ func (g *Gateway) metrics(ctx context.Context, override string) (string, error) 
 		return "", err
 	}
 	if resp.StatusCode/100 != 2 {
-		return "", fmt.Errorf("gateway metrics: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+		return "", fmt.Errorf("网关指标（metrics）：HTTP %d：%s", resp.StatusCode, truncate(raw, 300))
 	}
 	return string(raw), nil
 }
@@ -209,7 +209,7 @@ type eventPage struct {
 // events reads one page of the gateway's append-only bridge event ledger.
 func (g *Gateway) events(ctx context.Context, token string, cursor int64, limit int) (*eventPage, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("gateway events token is not configured")
+		return nil, fmt.Errorf("未配置网关事件令牌（gateway events token）")
 	}
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -227,13 +227,13 @@ func (g *Gateway) events(ctx context.Context, token string, cursor int64, limit 
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("gateway events: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+		return nil, fmt.Errorf("网关事件：HTTP %d：%s", resp.StatusCode, truncate(raw, 300))
 	}
 	var page eventPage
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&page); err != nil {
-		return nil, fmt.Errorf("gateway events: decode: %w", err)
+		return nil, fmt.Errorf("网关事件：解码失败：%w", err)
 	}
 	return &page, nil
 }
@@ -241,7 +241,7 @@ func (g *Gateway) events(ctx context.Context, token string, cursor int64, limit 
 // bridgeSnapshots returns the latest runtime snapshot per bridge node.
 func (g *Gateway) bridgeSnapshots(ctx context.Context, token string) (map[string]any, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("gateway token is not configured")
+		return nil, fmt.Errorf("未配置网关令牌（gateway token）")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url("/bridge/metrics/latest"), nil)
 	if err != nil {
@@ -255,13 +255,13 @@ func (g *Gateway) bridgeSnapshots(ctx context.Context, token string) (map[string
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("gateway bridge metrics: HTTP %d: %s", resp.StatusCode, truncate(raw, 300))
+		return nil, fmt.Errorf("网关桥指标（bridge metrics）：HTTP %d：%s", resp.StatusCode, truncate(raw, 300))
 	}
 	var out map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&out); err != nil {
-		return nil, fmt.Errorf("gateway bridge metrics: decode: %w", err)
+		return nil, fmt.Errorf("网关桥指标：解码失败：%w", err)
 	}
 	return out, nil
 }
@@ -270,7 +270,7 @@ func (g *Gateway) bridgeSnapshots(ctx context.Context, token string) (map[string
 // close the response body.
 func (g *Gateway) openDepositStream(ctx context.Context, token string) (*http.Response, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("gateway bridge token is not configured")
+		return nil, fmt.Errorf("未配置网关桥令牌（gateway bridge token）")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url("/bridge/deposit/requests/stream"), nil)
 	if err != nil {

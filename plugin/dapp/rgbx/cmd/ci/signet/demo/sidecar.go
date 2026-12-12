@@ -29,7 +29,7 @@ type Sidecar struct {
 func newSidecar(grpcAddr, testHTTP string) (*Sidecar, error) {
 	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return nil, fmt.Errorf("dial sidecar %s: %w", grpcAddr, err)
+		return nil, fmt.Errorf("连接侧车（sidecar）%s 失败：%w", grpcAddr, err)
 	}
 	return &Sidecar{
 		conn:     conn,
@@ -64,7 +64,7 @@ type sidecarTestReply map[string]any
 
 func (s *Sidecar) testPost(ctx context.Context, path string, in any) (sidecarTestReply, error) {
 	if s.testHTTP == "" {
-		return nil, fmt.Errorf("sidecar test HTTP endpoint is not configured")
+		return nil, fmt.Errorf("未配置侧车测试 HTTP 端点")
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -103,7 +103,7 @@ func (s *Sidecar) userPay(ctx context.Context, invoice string) (psbt, consignmen
 	psbt, _ = out["psbt"].(string)
 	consignment, _ = out["consignment"].(string)
 	if psbt == "" || consignment == "" {
-		return "", "", fmt.Errorf("sidecar user_pay returned no psbt/consignment")
+		return "", "", fmt.Errorf("侧车 user_pay 未返回 psbt / 交割凭证（consignment）")
 	}
 	return psbt, consignment, nil
 }
@@ -130,7 +130,7 @@ func (s *Sidecar) userInvoice(ctx context.Context, symbol string, amount int64) 
 	}
 	invoice, _ := out["invoice"].(string)
 	if invoice == "" {
-		return "", fmt.Errorf("sidecar user_invoice returned an empty invoice")
+		return "", fmt.Errorf("侧车 user_invoice 返回了空发票")
 	}
 	return invoice, nil
 }
@@ -145,7 +145,7 @@ func (s *Sidecar) assetIDFor(ctx context.Context, sidecarSymbol string) (string,
 			return a.GetAssetId(), a.GetPrecision(), nil
 		}
 	}
-	return "", 0, fmt.Errorf("sidecar has no asset with symbol %q", sidecarSymbol)
+	return "", 0, fmt.Errorf("侧车中不存在符号为 %q 的资产", sidecarSymbol)
 }
 
 func (s *Sidecar) listSeals(ctx context.Context, symbol string) (*pb.ListSealsResponse, error) {

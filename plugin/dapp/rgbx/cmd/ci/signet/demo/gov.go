@@ -38,7 +38,7 @@ func (a *app) handleGovOverview(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	out["pending"] = pending
-	out["note"] = "there is no chain query that enumerates pending BridgeConfigApply records; this panel shows the timelocked activation height and any apply transaction you submit below"
+	out["note"] = "链上没有任何查询能枚举待生效的 BridgeConfigApply 记录；本面板显示限时（timelocked）的生效高度，以及你在下方提交的申请交易"
 
 	cross := map[string]any{}
 	if info, err := a.chain.crossChainInfo(a.cfg.Assets.BTC.SourceSymbol); err != nil {
@@ -197,7 +197,7 @@ func (a *app) handleGovApply(w http.ResponseWriter, r *http.Request) {
 		"txHash":        hash,
 		"applyConfigId": hash,
 		"user":          user.ID,
-		"note":          "apply transaction submitted; it only becomes effective after an autonomy proposal approves it and bridge-config-approve executes on chain",
+		"note":          "申请交易已提交；只有自治提案（autonomy proposal）批准并且 bridge-config-approve 在链上执行后，它才会生效",
 	})
 }
 
@@ -217,7 +217,7 @@ func (a *app) handleGovApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(in.ApplyConfigID) == "" || strings.TrimSpace(in.AutonomyItemID) == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("applyConfigId and autonomyItemId are required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("applyConfigId 和 autonomyItemId 为必填项"))
 		return
 	}
 	approve := &rtypes.BridgeConfigApprove{
@@ -231,6 +231,6 @@ func (a *app) handleGovApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"txHash": hash,
-		"note":   "approve transaction submitted; the executor only promotes the apply if the autonomy item is approved. Query the tx receipt: a rejected approval is an ExecErr, not a success",
+		"note":   "批准交易已提交；只有自治提案已批准时，执行器才会让申请生效。请查询交易回执：被拒绝的批准是 ExecErr，不是成功",
 	})
 }

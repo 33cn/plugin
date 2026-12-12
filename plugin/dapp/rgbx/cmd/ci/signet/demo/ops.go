@@ -92,7 +92,7 @@ func (a *app) handleOpsOverview(w http.ResponseWriter, r *http.Request) {
 
 	out["paras"] = paras
 	if len(a.cfg.Ops.ParaNodes) == 0 {
-		out["parasNote"] = "ops.paraNodes is empty; parallel-chain heights are unavailable (no published RPC port)"
+		out["parasNote"] = "ops.paraNodes 为空；平行链高度不可用（未暴露 RPC 端口）"
 	}
 
 	// Bridge snapshots are optional: they need the gateway bridge/events token.
@@ -106,7 +106,7 @@ func (a *app) handleOpsOverview(w http.ResponseWriter, r *http.Request) {
 
 func paraHeight(ctx context.Context, node ParaNode, paraName string) (int64, error) {
 	if node.Container == "" || node.Conf == "" {
-		return 0, fmt.Errorf("para node %q: container/conf not configured", node.Name)
+		return 0, fmt.Errorf("平行链节点 %q：未配置 container/conf", node.Name)
 	}
 	out, err := commandOutput(ctx, "docker", "exec", node.Container,
 		"/root/chain33-cli", "--conf="+node.Conf, "--paraName="+paraName, "block", "last_header")
@@ -117,10 +117,10 @@ func paraHeight(ctx context.Context, node ParaNode, paraName string) (int64, err
 		Height int64 `json:"height"`
 	}
 	if err := json.Unmarshal(out, &header); err != nil {
-		return 0, fmt.Errorf("decode chain33-cli output: %w (body: %s)", err, truncate(out, 200))
+		return 0, fmt.Errorf("解码 chain33-cli 输出失败：%w（响应体：%s）", err, truncate(out, 200))
 	}
 	if header.Height == 0 {
-		return 0, fmt.Errorf("chain33-cli returned no height")
+		return 0, fmt.Errorf("chain33-cli 未返回高度")
 	}
 	return header.Height, nil
 }
@@ -288,7 +288,7 @@ func (a *app) handleOpsSweep(w http.ResponseWriter, r *http.Request) {
 		"feeSats":   fee,
 		"inputSats": input,
 		"events":    latestEvents(sweeps, 20),
-		"note":      "derived from sweep.completed events in the gateway ledger",
+		"note":      "由网关事件账本中的 sweep.completed 事件推导（估算 / derived）",
 	})
 }
 

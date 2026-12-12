@@ -70,7 +70,7 @@ func (a *app) userIdOrAddress(params map[string]any) (string, error) {
 	}
 	addr := paramString(params, "address")
 	if addr == "" {
-		return "", fmt.Errorf("params.user or params.address is required")
+		return "", fmt.Errorf("需要 params.user 或 params.address")
 	}
 	return addr, nil
 }
@@ -120,7 +120,7 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 			}
 			return map[string]any{"address": addr, "symbol": paramString(params, "symbol"), "balance": bal}, nil
 		default:
-			return nil, fmt.Errorf("unsupported chain query %q", name)
+			return nil, fmt.Errorf("不支持的链查询 %q", name)
 		}
 	case "sidecar":
 		switch name {
@@ -133,7 +133,7 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 		case "ParseInvoice":
 			return a.sidecar.parseInvoice(ctx, paramString(params, "invoice"))
 		default:
-			return nil, fmt.Errorf("unsupported sidecar query %q", name)
+			return nil, fmt.Errorf("不支持的侧车查询 %q", name)
 		}
 	case "gateway":
 		switch name {
@@ -154,7 +154,7 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 		case "bridge-metrics":
 			return a.gateway.bridgeSnapshots(ctx, a.cfg.gatewayToken())
 		default:
-			return nil, fmt.Errorf("unsupported gateway query %q", name)
+			return nil, fmt.Errorf("不支持的网关查询 %q", name)
 		}
 	case "btc":
 		switch name {
@@ -188,16 +188,16 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 			}
 			return map[string]any{"txid": paramString(params, "txid"), "feeSats": fee}, nil
 		default:
-			return nil, fmt.Errorf("unsupported BTC query %q", name)
+			return nil, fmt.Errorf("不支持的 BTC 查询 %q", name)
 		}
 	}
-	return nil, fmt.Errorf("unsupported target %q", target)
+	return nil, fmt.Errorf("不支持的目标 %q", target)
 }
 
 func (a *app) handleDevStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("streaming is not supported by this server"))
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("当前服务器不支持流式输出（streaming）"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -215,11 +215,11 @@ func (a *app) handleDevStream(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		writeSSE(w, "stream-error", map[string]any{"error": fmt.Sprintf("gateway HTTP %d: %s", resp.StatusCode, truncate(raw, 300))})
+		writeSSE(w, "stream-error", map[string]any{"error": fmt.Sprintf("网关 HTTP %d：%s", resp.StatusCode, truncate(raw, 300))})
 		flusher.Flush()
 		return
 	}
-	writeSSE(w, "stream-open", map[string]any{"message": "connected to gateway deposit-request stream"})
+	writeSSE(w, "stream-open", map[string]any{"message": "已连接网关充值请求流（deposit-request stream）"})
 	flusher.Flush()
 
 	buf := make([]byte, 4096)

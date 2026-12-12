@@ -27,6 +27,25 @@ function setResult(el, message, kind) {
   el.textContent = message;
 }
 
+function errorText(err) {
+  if (err == null) return '';
+  return err.message ? err.message : String(err);
+}
+
+// errorHtml renders a friendly Chinese sentence and keeps the raw backend text in a
+// collapsible "详情" block so debugging information is never lost.
+function errorHtml(message, raw) {
+  return esc(message) + (raw
+    ? '<details class="error-detail"><summary>详情</summary><pre>' + esc(raw) + '</pre></details>'
+    : '');
+}
+
+function setError(el, message, err) {
+  if (typeof el === 'string') el = $(el);
+  el.className = 'result bad';
+  el.innerHTML = errorHtml(message, errorText(err));
+}
+
 function setVerify(el, message) {
   if (typeof el === 'string') el = $(el);
   el.className = 'verify';
@@ -42,7 +61,7 @@ async function api(path, opts) {
   }
   const res = await fetch(path, init);
   let data;
-  try { data = await res.json(); } catch (e) { data = { error: 'invalid JSON from backend' }; }
+  try { data = await res.json(); } catch (e) { data = { error: '后端返回的 JSON 无效（invalid JSON from backend）' }; }
   if (!res.ok) throw new Error(data.error || (res.status + ' ' + res.statusText));
   return data;
 }
@@ -63,7 +82,7 @@ function renderQR(el, data) {
   const canvas = document.createElement('canvas');
   el.appendChild(canvas);
   QRCode.toCanvas(canvas, data, { width: 220, margin: 1, errorCorrectionLevel: 'M' })
-    .catch((e) => { el.textContent = 'QR error: ' + e.message; });
+    .catch((e) => { el.textContent = '二维码生成失败（QR error）：' + e.message; });
 }
 
 function currentUser() {
@@ -149,21 +168,21 @@ async function verifyInvoice(invoice, amount, mode, checkSeal) {
       source = 'wasm-browser';
     } catch (e) {
       if (!state.cfg.localCompute.allowSidecarFallback) {
-        throw new Error('browser WASM parser failed: ' + e.message);
+        throw new Error('浏览器 WASM 解析器失败：' + e.message);
       }
-      parseNote = 'Browser WASM parser failed (' + e.message + '); using local sidecar fallback.';
+      parseNote = '浏览器 WASM 解析器失败（' + e.message + '），改用本地侧车（sidecar）回退。';
     }
   }
 
   if (!parsed) {
     if (mode === 'local' && !state.cfg.localCompute.allowSidecarFallback) {
-      throw new Error('No browser WASM invoice parser is loaded. Refusing to display an unverified invoice.');
+      throw new Error('未加载浏览器 WASM 发票解析器，拒绝显示未校验的发票。');
     }
     const res = await api('/api/invoice/parse', { method: 'POST', body: { invoice: invoice } });
     parsed = normalizeParsed(res.parsed);
     source = 'sidecar';
     if (mode === 'local' && !parseNote) {
-      parseNote = 'No browser WASM parser loaded: parsed by the local RGB sidecar (a separate process from the gateway).';
+      parseNote = '未加载浏览器 WASM 解析器：由本地 RGB 侧车（sidecar，独立于网关的进程）解析。';
     }
   }
 
@@ -171,30 +190,30 @@ async function verifyInvoice(invoice, amount, mode, checkSeal) {
   if (checkSeal) {
     const actual = parsed.witness_script_hex;
     checks.push({
-      name: 'Recipient seal / beneficiary script',
+      name: '收款封存 / 受益脚本（seal / beneficiary script）',
       ok: !!actual && actual === String(expected.scriptHex).toLowerCase(),
       expected: expected.scriptHex,
-      actual: actual || '(blinded seal or missing — cannot verify)',
-      note: 'source: ' + expected.sealSource + (expected.legacyFallback ? ' (LEGACY FALLBACK — shared TSS script)' : '') +
+      actual: actual || '（封存被盲化或缺失，无法校验）',
+      note: '来源（source）：' + expected.sealSource + (expected.legacyFallback ? '（兼容回退 LEGACY FALLBACK — 共享 TSS 脚本）' : '') +
         (expected.sealError ? ' · ' + expected.sealError : ''),
     });
   } else {
     checks.push({
-      name: 'Recipient seal',
+      name: '收款封存（seal）',
       ok: true,
-      expected: '(not applicable)',
-      actual: 'withdrawal invoice pays the user, not the bridge TSS script',
-      note: 'seal check applies to deposit invoices',
+      expected: '（不适用）',
+      actual: '提现发票付给用户本人，而不是桥的 TSS 脚本',
+      note: '封存校验只适用于充值发票',
     });
   }
   checks.push({
-    name: 'Contract / asset',
+    name: '合约 / 资产（contract / asset）',
     ok: !!parsed.contract_id && parsed.contract_id === expected.contractId,
     expected: expected.contractId,
-    actual: parsed.contract_id || '(missing)',
+    actual: parsed.contract_id || '（缺失）',
   });
   checks.push({
-    name: 'Amount',
+    name: '金额（amount）',
     ok: sameAmount(parsed.amount, amount),
     expected: String(amount),
     actual: String(parsed.amount),
@@ -211,15 +230,15 @@ async function verifyInvoice(invoice, amount, mode, checkSeal) {
 }
 
 function renderVerification(el, result, title) {
-  const badge = result.ok ? '<span class="ok">VERIFIED</span>' : '<span class="bad">REFUSED</span>';
+  const badge = result.ok ? '<span class="ok">校验通过（VERIFIED）</span>' : '<span class="bad">已拒绝（REFUSED）</span>';
   let html = '<div><strong>' + esc(title) + '</strong> — ' + badge +
-    ' <span class="actual">(parsed by ' + esc(result.source) + ')</span></div>';
+    ' <span class="actual">（解析来源：' + esc(result.source) + '）</span></div>';
   for (const c of result.checks) {
     html += '<div class="check">' +
       '<span class="mark ' + (c.ok ? 'ok' : 'bad') + '">' + (c.ok ? '✓' : '✗') + '</span>' +
       '<span><strong>' + esc(c.name) + '</strong>' +
-      (c.ok ? '' : ': expected <code>' + esc(c.expected) + '</code>, got <code>' + esc(c.actual) + '</code>') +
-      (c.note ? ' <span class="actual">(' + esc(c.note) + ')</span>' : '') +
+      (c.ok ? '' : '：期望 <code>' + esc(c.expected) + '</code>，实际 <code>' + esc(c.actual) + '</code>') +
+      (c.note ? ' <span class="actual">（' + esc(c.note) + '）</span>' : '') +
       '</span></div>';
   }
   if (result.parseNote) html += '<div class="check"><span class="mark warn">!</span><span>' + esc(result.parseNote) + '</span></div>';
@@ -229,6 +248,20 @@ function renderVerification(el, result, title) {
 
 // ---------- status / balances ----------
 
+const COMPONENT_LABELS = {
+  backend: '后端（backend）',
+  chain33: 'chain33 链',
+  sidecar: '侧车（sidecar）',
+  gateway: '网关（gateway）',
+  btc: 'BTC 节点',
+};
+
+function componentLabel(name) {
+  if (COMPONENT_LABELS[name]) return COMPONENT_LABELS[name];
+  if (String(name).startsWith('para:')) return '平行链（para）：' + String(name).slice(5);
+  return name;
+}
+
 function renderStatus(status) {
   const grid = $('status-grid');
   grid.innerHTML = '';
@@ -236,11 +269,11 @@ function renderStatus(status) {
     const div = document.createElement('div');
     div.className = 'item';
     let detail = '';
-    if (v.ok && v.value && v.value.height != null) detail = ' · height ' + v.value.height;
-    if (v.ok && v.value && v.value.assets != null) detail = ' · ' + v.value.assets + ' asset(s)';
-    const err = v.ok ? '' : '<div class="mono">' + esc(v.error) + '</div>';
-    div.innerHTML = '<strong>' + esc(name) + '</strong><span class="' + (v.ok ? 'ok' : 'bad') + '">' +
-      (v.ok ? 'online' : 'offline') + '</span>' + esc(detail) + err;
+    if (v.ok && v.value && v.value.height != null) detail = ' · 高度（height）：' + v.value.height + ' 块';
+    if (v.ok && v.value && v.value.assets != null) detail = ' · 资产数：' + v.value.assets + ' 个';
+    const err = v.ok ? '' : '<details class="error-detail"><summary>详情</summary><pre>' + esc(v.error) + '</pre></details>';
+    div.innerHTML = '<strong>' + esc(componentLabel(name)) + '</strong><span class="' + (v.ok ? 'ok' : 'bad') + '">' +
+      (v.ok ? '在线' : '离线') + '</span>' + esc(detail) + err;
     grid.appendChild(div);
   }
 }
@@ -269,8 +302,8 @@ async function loadBalances() {
     $('bal-rgb20').textContent = formatUnits(rgb.balance, rgb.precision);
     return { btc, rgb };
   } catch (e) {
-    $('bal-xbtc').textContent = 'error';
-    $('bal-rgb20').textContent = 'error';
+    $('bal-xbtc').textContent = '读取失败';
+    $('bal-rgb20').textContent = '读取失败';
     throw e;
   }
 }
@@ -285,15 +318,15 @@ function showBitcoinAddress(item) {
   meta.innerHTML = '';
   const table = document.createElement('div');
   table.className = 'table-wrap';
-  renderTable(table, ['role', 'address', 'pkScript'], [
-    ['BTC deposit address (P2WSH — pay BTC here)', item.address, item.pkScript],
-    ['RGB seal script (RGB invoice beneficiary — do NOT send BTC here)', item.rgbAddress || '(missing)', item.rgbPkScript || '(missing)'],
+  renderTable(table, ['用途（role）', '地址（address）', '脚本（pkScript）'], [
+    ['BTC 充值地址（P2WSH — 向此支付 BTC）', item.address, item.pkScript],
+    ['RGB 封存脚本（seal script；作为 RGB 发票收款方 — 不要向此发送 BTC）', item.rgbAddress || '（缺失）', item.rgbPkScript || '（缺失）'],
   ]);
   meta.appendChild(table);
   const note = document.createElement('p');
   note.className = 'hint';
-  note.textContent = 'registered at height ' + item.height + ' · chain33 user ' + item.chain33 +
-    '. Both scripts come from the same RegisterDepositScript registration. If the RGB seal fields are missing, re-register on a chain with #104; RGB invoices will be refused.';
+  note.textContent = '注册高度（height）：' + item.height + ' 块 · chain33 用户：' + item.chain33 +
+    '。两个脚本来自同一次 RegisterDepositScript 注册。如果缺少 RGB 封存字段，请在包含 #104 的链上重新注册；否则 RGB 发票会被拒绝。';
   meta.appendChild(note);
   renderQR($('btc-qr'), 'bitcoin:' + item.address);
 }
@@ -306,7 +339,7 @@ async function refreshDepositAddress(showErrors) {
     return true;
   }
   $('btc-address-box').hidden = true;
-  if (showErrors) setResult('btc-register-result', 'not registered yet for ' + u.address, 'warn');
+  if (showErrors) setResult('btc-register-result', '该用户尚未注册：' + u.address, 'warn');
   return false;
 }
 
@@ -314,31 +347,31 @@ async function registerBTCDeposit() {
   const u = currentUser();
   if (!u) return;
   stopPoll('btcRegister');
-  setResult('btc-register-result', 'submitting RegisterDepositScript…');
+  setResult('btc-register-result', '正在提交 RegisterDepositScript…');
   try {
     const r = await api('/api/btc/register', { method: 'POST', body: { user: u.id } });
-    setResult('btc-register-result', 'tx ' + r.txHash + ' sent; waiting for chain commit and registration…');
+    setResult('btc-register-result', '交易（tx）' + r.txHash + ' 已发送，等待上链与注册完成…');
     let tries = 0;
     startPoll('btcRegister', async () => {
       tries++;
       try {
         if (await refreshDepositAddress(false)) {
-          setResult('btc-register-result', 'registered. address: ' + state.btcAddress.address, 'ok');
+          setResult('btc-register-result', '注册成功，地址：' + state.btcAddress.address, 'ok');
           return true;
         }
       } catch (e) {
-        setResult('btc-register-result', 'query error: ' + e.message, 'bad');
+        setError('btc-register-result', '查询充值地址失败，请展开“详情”查看原始错误。', e);
         return true;
       }
       if (tries > 60) {
-        setResult('btc-register-result', 'registration not visible after 2 minutes; check the node and the register tx.', 'bad');
+        setResult('btc-register-result', '2 分钟后仍看不到注册结果，请检查节点和注册交易。', 'bad');
         return true;
       }
-      setResult('btc-register-result', 'waiting for registration… (' + tries + ')');
+      setResult('btc-register-result', '等待注册完成…（第 ' + tries + ' 次）');
       return false;
     }, 2000);
   } catch (e) {
-    setResult('btc-register-result', 'register failed: ' + e.message, 'bad');
+    setError('btc-register-result', '注册充值脚本失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -347,19 +380,19 @@ async function sendBTCDeposit() {
   const sats = Number($('btc-deposit-sats').value);
   if (!u || !(sats > 0)) return;
   stopPoll('btcDeposit');
-  setResult('btc-deposit-status', 'broadcasting faucet payment…');
+  setResult('btc-deposit-status', '正在广播水龙头（faucet）支付…');
   let before;
   try {
     before = (await loadBalance(state.cfg.assets.btc.mappedSymbol)).balance;
   } catch (e) {
-    setResult('btc-deposit-status', 'cannot read XBTC balance: ' + e.message, 'bad');
+    setError('btc-deposit-status', '无法读取 XBTC 余额，请展开“详情”查看原始错误。', e);
     return;
   }
   try {
     const r = await api('/api/btc/send-test-deposit', { method: 'POST', body: { user: u.id, sats: sats } });
     let tries = 0;
     setResult('btc-deposit-status',
-      'BTC tx ' + r.txid + ' sent to ' + r.address + '\nwaiting for confirmations, relay and mint (signet blocks are ~10 min)…');
+      'BTC 交易（tx）' + r.txid + ' 已发送到 ' + r.address + '\n等待确认、中继与铸币（signet 出块约 10 分钟）…');
     startPoll('btcDeposit', async () => {
       tries++;
       try {
@@ -367,35 +400,35 @@ async function sendBTCDeposit() {
         const target = Number(before) + sats;
         if (Number(b.balance) >= target) {
           setResult('btc-deposit-status',
-            'minted ✓  XBTC ' + formatUnits(before, b.precision) + ' → ' + formatUnits(b.balance, b.precision) +
-            '\nBTC tx: ' + r.txid, 'ok');
+            '已铸币（minted）✓ XBTC ' + formatUnits(before, b.precision) + ' → ' + formatUnits(b.balance, b.precision) + ' XBTC' +
+            '\nBTC 交易：' + r.txid, 'ok');
           await loadBalances();
           return true;
         }
         const rec = await api('/api/btc/received?address=' + encodeURIComponent(r.address));
         setResult('btc-deposit-status',
-          'BTC tx ' + r.txid + ' broadcast; address received ' + rec.receivedSats + ' sats total.' +
-          '\nXBTC balance ' + formatUnits(b.balance, b.precision) + ', waiting for mint… (' + tries + ')');
+          'BTC 交易（tx）' + r.txid + ' 已广播；该地址累计收到 ' + rec.receivedSats + ' 聪（sats）。' +
+          '\nXBTC 余额 ' + formatUnits(b.balance, b.precision) + '，等待铸币…（第 ' + tries + ' 次）');
       } catch (e) {
-        setResult('btc-deposit-status', 'poll error: ' + e.message, 'bad');
+        setError('btc-deposit-status', '查询充值状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 240) {
-        setResult('btc-deposit-status', 'still not minted after ~60 min. Check BTC confirmations and the bridge logs.', 'bad');
+        setResult('btc-deposit-status', '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
         return true;
       }
       return false;
     }, 15000);
   } catch (e) {
-    setResult('btc-deposit-status', 'deposit failed: ' + e.message, 'bad');
+    setError('btc-deposit-status', '充值失败，请展开“详情”查看原始错误。', e);
   }
 }
 
 function withdrawStatusLabel(s) {
   switch (s) {
-    case 'pending': return 'processing (assets locked, waiting for the bridge)';
-    case 'settled': return 'completed (payout + on-chain burn confirmed)';
-    case 'released': return 'refunded (withdrawal failed and assets were unlocked)';
-    default: return 'unknown / not yet visible on this node';
+    case 'pending': return '处理中（资产已锁定，等待桥处理）';
+    case 'settled': return '已完成（已出款并完成链上销毁）';
+    case 'released': return '已退回（提现失败，资产已解锁）';
+    default: return '未知 / 该节点尚未可见';
   }
 }
 
@@ -405,43 +438,43 @@ async function submitBTCWithdraw() {
   const feeRate = Number($('btc-withdraw-feerate').value) || 1;
   const dest = $('btc-withdraw-dest').value.trim();
   if (!u || !(amount > 0) || !dest) {
-    setResult('btc-withdraw-status', 'amount, fee rate and destination are required', 'bad');
+    setResult('btc-withdraw-status', '提现数量、费率和目标地址都必须填写。', 'bad');
     return;
   }
   stopPoll('btcWithdraw');
-  setResult('btc-withdraw-status', 'submitting withdraw…');
+  setResult('btc-withdraw-status', '正在提交提现（withdraw）…');
   try {
     const r = await api('/api/withdraw', {
       method: 'POST',
       body: { user: u.id, symbol: state.cfg.assets.btc.sourceSymbol, amount: amount, feeRate: feeRate, destination: dest },
     });
-    setResult('btc-withdraw-status', 'chain33 tx ' + r.txHash + '\nassets are locked immediately; waiting for settlement…');
+    setResult('btc-withdraw-status', 'chain33 交易（tx）：' + r.txHash + '\n资产已立即锁定，等待结算（settlement）…');
     await loadBalances();
     let tries = 0;
     startPoll('btcWithdraw', async () => {
       tries++;
       try {
         const s = await api('/api/withdraw/status?txHash=' + encodeURIComponent(r.txHash));
-        const extra = s.pending ? '\npending amount: ' + s.pending.amount + ' · target: ' + s.pending.targetAddress : '';
+        const extra = s.pending ? '\n待处理数量：' + s.pending.amount + ' 聪（sats） · 目标地址：' + s.pending.targetAddress : '';
         setResult('btc-withdraw-status',
-          'status: ' + s.status + ' — ' + withdrawStatusLabel(s.status) +
-          '\nfinalState: ' + (s.finalState || '(none)') + extra +
-          (s.consignmentHash ? '\nconsignment: ' + s.consignmentHash : ''));
+          '状态：' + s.status + ' — ' + withdrawStatusLabel(s.status) +
+          '\n最终状态（finalState）：' + (s.finalState || '（无）') + extra +
+          (s.consignmentHash ? '\n交割凭证（consignment）：' + s.consignmentHash : ''));
         if (s.status === 'settled' || s.status === 'released') {
           await loadBalances();
           return true;
         }
       } catch (e) {
-        setResult('btc-withdraw-status', 'status error: ' + e.message, 'bad');
+        setError('btc-withdraw-status', '查询提现状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 360) {
-        setResult('btc-withdraw-status', 'still not settled after ~30 min. Check the bridge logs.', 'bad');
+        setResult('btc-withdraw-status', '约 30 分钟后仍未结算。请检查桥日志。', 'bad');
         return true;
       }
       return false;
     }, 5000);
   } catch (e) {
-    setResult('btc-withdraw-status', 'withdraw failed: ' + e.message, 'bad');
+    setError('btc-withdraw-status', '提现失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -462,43 +495,43 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
   state.deposit.amount = amount;
   // Make the same invoice available to local-compute mode.
   $('rgb-local-invoice').value = invoice;
-  setResult(statusEl, 'verifying invoice (script, contract, amount)…');
+  setResult(statusEl, '正在校验发票（脚本、合约、金额）…');
   let result;
   try {
     result = await verifyInvoice(invoice, amount, mode, true);
   } catch (e) {
     hideInvoiceBox();
-    setResult(statusEl, 'REFUSED: ' + e.message, 'bad');
+    setError(statusEl, '已拒绝（REFUSED）：无法校验发票，请展开“详情”查看原始错误。', e);
     return false;
   }
   state.lastVerify = result;
   if (result.ok && recipientId && result.parsed.recipient_id && recipientId !== result.parsed.recipient_id) {
     result.ok = false;
     result.checks.push({
-      name: 'recipient_id (gateway vs invoice)',
+      name: 'recipient_id（网关记录与发票对比）',
       ok: false,
       expected: recipientId,
       actual: result.parsed.recipient_id,
-      note: 'the gateway record points at a different recipient than the invoice',
+      note: '网关记录中的收款方与发票中的收款方不一致',
     });
   }
-  renderVerification($('verify-details'), result, 'Deposit invoice');
+  renderVerification($('verify-details'), result, '充值发票（deposit invoice）');
   if (!result.ok) {
     hideInvoiceBox();
-    renderVerification($('rgb-verify-result'), result, 'Deposit invoice');
+    renderVerification($('rgb-verify-result'), result, '充值发票（deposit invoice）');
     $('rgb-invoice-box').hidden = false; // show only the refusal, no QR/invoice
     $('rgb-invoice').value = '';
     $('rgb-pay-test').disabled = true;
-    setResult(statusEl, 'REFUSED: invoice does not match the expected seal/contract/amount. Do not pay it.', 'bad');
+    setResult(statusEl, '已拒绝（REFUSED）：发票与期望的封存 / 合约 / 金额不匹配，请勿支付。', 'bad');
     return false;
   }
-  renderVerification($('rgb-verify-result'), result, 'Deposit invoice');
+  renderVerification($('rgb-verify-result'), result, '充值发票（deposit invoice）');
   $('rgb-invoice-box').hidden = false;
   $('rgb-invoice').value = invoice;
   renderQR($('rgb-qr'), invoice);
   $('rgb-pay-test').disabled = !(state.cfg.simulatedPayment && receiveId && recipientId);
-  $('rgb-pay-test').title = state.cfg.simulatedPayment ? '' : 'simulated payment is disabled in config';
-  setResult(statusEl, 'invoice verified and ready to pay.', 'ok');
+  $('rgb-pay-test').title = state.cfg.simulatedPayment ? '' : '配置中已禁用模拟支付（simulated payment）';
+  setResult(statusEl, '发票校验通过，可以支付。', 'ok');
   startMintPoll();
   return true;
 }
@@ -515,21 +548,21 @@ function startMintPoll() {
     try {
       const s = await api('/api/deposit/status?id=' + encodeURIComponent(id));
       if (s.status === 'minted') {
-        setResult('rgb-deposit-status', 'minted ✓  request ' + id + (s.btc_txid ? ' · BTC tx ' + s.btc_txid : ''), 'ok');
+        setResult('rgb-deposit-status', '已铸币（minted）✓ 请求 ' + id + (s.btc_txid ? ' · BTC 交易：' + s.btc_txid : ''), 'ok');
         await loadBalances();
         return true;
       }
       if (s.status === 'rejected') {
-        setResult('rgb-deposit-status', 'REJECTED: ' + (s.reason || 'no reason given'), 'bad');
+        setResult('rgb-deposit-status', '已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
         return true;
       }
-      setResult('rgb-deposit-status', 'request ' + id + ': ' + s.status +
-        ' — waiting for payment / consignment / mint (signet confirmation gate). (' + tries + ')');
+      setResult('rgb-deposit-status', '请求 ' + id + '：状态 ' + s.status +
+        ' — 等待支付 / 交割凭证 / 待铸（pending mint；signet 确认数门槛）。（第 ' + tries + ' 次）');
     } catch (e) {
-      setResult('rgb-deposit-status', 'status poll error: ' + e.message, 'bad');
+      setError('rgb-deposit-status', '查询铸币状态失败，请展开“详情”查看原始错误。', e);
     }
     if (tries > 480) {
-      setResult('rgb-deposit-status', 'no terminal status after ~2 h. Check chain balance and bridge logs.', 'bad');
+      setResult('rgb-deposit-status', '约 2 小时后仍无终态。请检查链上余额与桥日志。', 'bad');
       return true;
     }
     return false;
@@ -553,25 +586,25 @@ async function requestRGBInvoice() {
   const u = currentUser();
   const amount = Number($('rgb-deposit-amount').value);
   if (!u || !(amount > 0)) {
-    setResult('rgb-request-status', 'amount must be positive', 'bad');
+    setResult('rgb-request-status', '数量必须大于 0。', 'bad');
     return;
   }
   stopPoll('rgbRequest');
   hideInvoiceBox();
-  setResult('rgb-request-status', 'signing deposit request and posting it to the gateway…');
+  setResult('rgb-request-status', '正在签名充值请求并提交到网关（gateway）…');
   try {
     const r = await api('/api/deposit/request', { method: 'POST', body: { user: u.id, amount: amount } });
     state.deposit.requestId = r.request_id;
     setResult('rgb-request-status',
-      'request ' + r.request_id + ' stored by the gateway (created=' + (r.gateway && r.gateway.created) + ').' +
-      '\nwaiting for the bridge to issue the invoice…');
+      '请求 ' + r.request_id + ' 已被网关（gateway）保存（created=' + (r.gateway && r.gateway.created) + '）。' +
+      '\n等待桥签发发票（invoice）…');
     let tries = 0;
     startPoll('rgbRequest', async () => {
       tries++;
       try {
         const s = await api('/api/deposit/status?id=' + encodeURIComponent(r.request_id));
         if (s.status === 'rejected') {
-          setResult('rgb-request-status', 'REJECTED by the bridge: ' + (s.reason || 'no reason given'), 'bad');
+          setResult('rgb-request-status', '桥已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
           return true;
         }
         if (s.invoice) {
@@ -579,22 +612,22 @@ async function requestRGBInvoice() {
           return ok || true;
         }
         if (s.status === 'minted') {
-          setResult('rgb-request-status', 'unexpected: minted without a visible invoice', 'warn');
+          setResult('rgb-request-status', '异常：发票尚未出现却已铸币', 'warn');
           await loadBalances();
           return true;
         }
-        setResult('rgb-request-status', 'status ' + s.status + '; waiting for invoice… (' + tries + ')');
+        setResult('rgb-request-status', '状态 ' + s.status + '，等待发票…（第 ' + tries + ' 次）');
       } catch (e) {
-        setResult('rgb-request-status', 'poll error: ' + e.message, 'bad');
+        setError('rgb-request-status', '查询发票状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 150) {
-        setResult('rgb-request-status', 'no invoice after ~5 min. Check the bridge/gateway logs.', 'bad');
+        setResult('rgb-request-status', '约 5 分钟后仍无发票。请检查桥 / 网关日志。', 'bad');
         return true;
       }
       return false;
     }, 2000);
   } catch (e) {
-    setResult('rgb-request-status', 'request failed: ' + e.message, 'bad');
+    setError('rgb-request-status', '申请发票失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -602,7 +635,7 @@ async function verifyLocalInvoice() {
   const invoice = $('rgb-local-invoice').value.trim();
   const amount = Number($('rgb-deposit-amount').value);
   if (!invoice) {
-    setResult('rgb-local-status', 'paste an invoice first', 'bad');
+    setResult('rgb-local-status', '请先粘贴发票。', 'bad');
     return;
   }
   await useInvoice(invoice, null, null, amount, 'local', 'rgb-local-status');
@@ -611,21 +644,21 @@ async function verifyLocalInvoice() {
 async function simulateRGBPayment() {
   const d = state.deposit;
   if (!d.invoice || !d.receiveId || !d.recipientId) {
-    setResult('rgb-pay-status', 'simulated payment needs an API-mode invoice (receiveId/recipientId).', 'bad');
+    setResult('rgb-pay-status', '模拟支付需要 API 模式生成的发票（含 receiveId / recipientId）。', 'bad');
     return;
   }
   stopPoll('rgbMint');
   stopPoll('rgbDeposit');
   $('rgb-pay-test').disabled = true;
-  setResult('rgb-pay-status', 'running test-only payment: user_pay → TSS sign-psbt → broadcast → consignment…');
+  setResult('rgb-pay-status', '正在执行仅测试用的支付流程：user_pay → TSS 签名 PSBT → 广播 → 交割（consignment）…');
   try {
     const before = (await loadBalance(state.cfg.assets.rgb20.mappedSymbol)).balance;
     const r = await api('/api/rgb/pay-test', {
       method: 'POST',
       body: { invoice: d.invoice, receiveId: d.receiveId, recipientId: d.recipientId },
     });
-    setResult('rgb-pay-status', 'BTC tx ' + r.txid + '\nsteps:\n- ' + r.steps.join('\n- ') +
-      '\n\nwaiting for the bridge mint (signet block ~10 min)…');
+    setResult('rgb-pay-status', 'BTC 交易（tx）' + r.txid + '\n步骤：\n- ' + r.steps.join('\n- ') +
+      '\n\n等待桥铸币（signet 出块约 10 分钟）…');
     let tries = 0;
     startPoll('rgbDeposit', async () => {
       tries++;
@@ -633,37 +666,37 @@ async function simulateRGBPayment() {
         const b = await loadBalance(state.cfg.assets.rgb20.mappedSymbol);
         const target = Number(before) + Number(d.amount);
         if (Number(b.balance) >= target) {
-          setResult('rgb-pay-status', 'minted ✓  balance ' + formatUnits(before, b.precision) + ' → ' +
+          setResult('rgb-pay-status', '已铸币（minted）✓ 余额 ' + formatUnits(before, b.precision) + ' → ' +
             formatUnits(b.balance, b.precision), 'ok');
-          setResult('rgb-deposit-status', 'minted ✓', 'ok');
+          setResult('rgb-deposit-status', '已铸币（minted）✓', 'ok');
           await loadBalances();
           return true;
         }
         if (state.deposit.requestId) {
           const s = await api('/api/deposit/status?id=' + encodeURIComponent(state.deposit.requestId));
           if (s.status === 'minted') {
-            setResult('rgb-pay-status', 'minted ✓ (gateway status)', 'ok');
+            setResult('rgb-pay-status', '已铸币（minted）✓（网关状态）', 'ok');
             await loadBalances();
             return true;
           }
           if (s.status === 'rejected') {
-            setResult('rgb-pay-status', 'REJECTED: ' + (s.reason || 'no reason'), 'bad');
+            setResult('rgb-pay-status', '已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
             return true;
           }
-          setResult('rgb-pay-status', 'BTC tx ' + r.txid + ' broadcast; gateway status ' + s.status +
-            '; waiting for mint… (' + tries + ')');
+          setResult('rgb-pay-status', 'BTC 交易（tx）' + r.txid + ' 已广播；网关状态 ' + s.status +
+            '，等待铸币…（第 ' + tries + ' 次）');
         }
       } catch (e) {
-        setResult('rgb-pay-status', 'poll error: ' + e.message, 'bad');
+        setError('rgb-pay-status', '查询支付 / 铸币状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 240) {
-        setResult('rgb-pay-status', 'still not minted after ~60 min. Check BTC confirmations and bridge logs.', 'bad');
+        setResult('rgb-pay-status', '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
         return true;
       }
       return false;
     }, 15000);
   } catch (e) {
-    setResult('rgb-pay-status', 'simulated payment failed: ' + e.message, 'bad');
+    setError('rgb-pay-status', '模拟支付失败，请展开“详情”查看原始错误。', e);
     $('rgb-pay-test').disabled = false;
   }
 }
@@ -683,24 +716,24 @@ async function loadWithdrawalFee() {
     setVerify('rgb-withdraw-verify-result', '');
     if (eff.configured && eff.config) {
       setResult('rgb-fee-info',
-        'withdrawFeeMinUnits = ' + fee + ' · pauseWithdraw = ' + !!(eff.config.pauseWithdraw) +
-        '\nRequired invoice amount = withdraw amount − fee = ' + payout, 'warn');
+        '每笔提现手续费（withdrawFeeMinUnits）= ' + fee + ' 最小单位 · 暂停提现（pauseWithdraw）= ' + (eff.config.pauseWithdraw ? '是' : '否') +
+        '\n发票所需金额 = 提现数量 − 手续费 = ' + payout + ' 最小单位', 'warn');
     } else {
-      setResult('rgb-fee-info', 'no effective bridge config (fee treated as 0). Required invoice amount = ' + payout);
+      setResult('rgb-fee-info', '没有生效中的桥配置（手续费按 0 处理）。发票所需金额 = ' + payout + ' 最小单位');
     }
   } catch (e) {
     state.withdraw.fee = 0;
     state.withdraw.payout = (Number($('rgb-withdraw-amount').value) || 0);
     state.withdraw.verified = false;
     $('rgb-withdraw-submit').disabled = true;
-    setResult('rgb-fee-info', 'cannot read effective bridge config: ' + e.message + ' (reload before withdrawing)', 'bad');
+    setError('rgb-fee-info', '无法读取生效中的桥配置，请刷新后再提现。', e);
   }
 }
 
 async function generateTestWithdrawInvoice() {
   const payout = state.withdraw.payout;
   if (!(payout > 0)) {
-    setResult('rgb-withdraw-verify-result', 'payout must be positive (amount must exceed the fee)', 'bad');
+    setResult('rgb-withdraw-verify-result', '到账金额必须大于 0（提现数量需大于手续费）。', 'bad');
     return;
   }
   try {
@@ -708,35 +741,35 @@ async function generateTestWithdrawInvoice() {
     $('rgb-withdraw-invoice').value = r.invoice;
     await verifyWithdrawInvoice();
   } catch (e) {
-    setResult('rgb-withdraw-verify-result', 'cannot generate test invoice: ' + e.message, 'bad');
+    setError('rgb-withdraw-verify-result', '无法生成测试发票。', e);
   }
 }
 
 async function verifyWithdrawInvoice() {
   const invoice = $('rgb-withdraw-invoice').value.trim();
   if (!invoice) {
-    setVerify('rgb-withdraw-verify-result', 'paste or generate an invoice first');
+    setVerify('rgb-withdraw-verify-result', '请先粘贴或生成发票。');
     return;
   }
   if (!(state.withdraw.payout > 0)) {
-    setVerify('rgb-withdraw-verify-result', 'withdraw amount must exceed the fee');
+    setVerify('rgb-withdraw-verify-result', '提现数量必须大于手续费。');
     return;
   }
   const el = $('rgb-withdraw-verify-result');
-  setVerify(el, 'verifying withdrawal invoice (contract + payout amount)…');
+  setVerify(el, '正在校验提现发票（合约 + 到账金额）…');
   try {
     // The beneficiary is the user's own seal, so the TSS seal check does not apply here.
     const result = await verifyInvoice(invoice, state.withdraw.payout, 'local', false);
     state.lastVerify = result;
-    renderVerification(el, result, 'Withdrawal invoice');
-    renderVerification($('verify-details'), result, 'Withdrawal invoice');
+    renderVerification(el, result, '提现发票（withdrawal invoice）');
+    renderVerification($('verify-details'), result, '提现发票（withdrawal invoice）');
     state.withdraw.verified = result.ok;
     $('rgb-withdraw-submit').disabled = !result.ok;
-    if (!result.ok) setVerify(el, 'REFUSED: invoice does not match the required contract/payout amount');
+    if (!result.ok) setVerify(el, '已拒绝（REFUSED）：发票与要求的合约 / 到账金额不匹配。');
   } catch (e) {
     state.withdraw.verified = false;
     $('rgb-withdraw-submit').disabled = true;
-    setResult(el, 'REFUSED: ' + e.message, 'bad');
+    setError(el, '已拒绝（REFUSED）：无法校验发票，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -747,11 +780,11 @@ async function submitRGBWithdraw() {
   const feeRate = 0;
   const invoice = $('rgb-withdraw-invoice').value.trim();
   if (!u || !state.withdraw.verified || !(amount > 0) || !invoice) {
-    setResult('rgb-withdraw-status', 'verify the invoice and enter an amount first', 'bad');
+    setResult('rgb-withdraw-status', '请先校验发票并填写数量。', 'bad');
     return;
   }
   stopPoll('rgbWithdraw');
-  setResult('rgb-withdraw-status', 'submitting withdraw (invoice amount must equal amount − fee)…');
+  setResult('rgb-withdraw-status', '正在提交提现（invoice 金额必须等于 提现数量 − 手续费）…');
   try {
     const r = await api('/api/withdraw', {
       method: 'POST',
@@ -763,7 +796,7 @@ async function submitRGBWithdraw() {
         destination: invoice,
       },
     });
-    setResult('rgb-withdraw-status', 'chain33 tx ' + r.txHash + '\nassets are locked immediately; waiting for settlement…');
+    setResult('rgb-withdraw-status', 'chain33 交易（tx）：' + r.txHash + '\n资产已立即锁定，等待结算（settlement）…');
     await loadBalances();
     let tries = 0;
     startPoll('rgbWithdraw', async () => {
@@ -771,24 +804,24 @@ async function submitRGBWithdraw() {
       try {
         const s = await api('/api/withdraw/status?txHash=' + encodeURIComponent(r.txHash));
         setResult('rgb-withdraw-status',
-          'status: ' + s.status + ' — ' + withdrawStatusLabel(s.status) +
-          '\nfinalState: ' + (s.finalState || '(none)') +
-          (s.consignmentHash ? '\nconsignment: ' + s.consignmentHash : ''));
+          '状态：' + s.status + ' — ' + withdrawStatusLabel(s.status) +
+          '\n最终状态（finalState）：' + (s.finalState || '（无）') +
+          (s.consignmentHash ? '\n交割凭证（consignment）：' + s.consignmentHash : ''));
         if (s.status === 'settled' || s.status === 'released') {
           await loadBalances();
           return true;
         }
       } catch (e) {
-        setResult('rgb-withdraw-status', 'status error: ' + e.message, 'bad');
+        setError('rgb-withdraw-status', '查询提现状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 360) {
-        setResult('rgb-withdraw-status', 'still not settled after ~30 min. Check the bridge logs.', 'bad');
+        setResult('rgb-withdraw-status', '约 30 分钟后仍未结算。请检查桥日志。', 'bad');
         return true;
       }
       return false;
     }, 5000);
   } catch (e) {
-    setResult('rgb-withdraw-status', 'withdraw failed: ' + e.message, 'bad');
+    setError('rgb-withdraw-status', '提现失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -857,7 +890,7 @@ function appendTableSection(el, title, headers, rows, note) {
   if (!rows || rows.length === 0) {
     const p = document.createElement('p');
     p.className = 'hint';
-    p.textContent = 'none';
+    p.textContent = '暂无数据';
     el.appendChild(p);
     return;
   }
@@ -890,68 +923,68 @@ async function loadUserHistory() {
   const u = currentUser();
   if (!u) return;
   const el = $('user-history');
-  el.textContent = 'loading…';
+  el.textContent = '正在加载…';
   try {
     const h = await api('/api/user/history?user=' + encodeURIComponent(u.id));
     renderUserHistory(el, h);
   } catch (e) {
-    el.textContent = 'history error: ' + e.message;
+    setError(el, '加载历史失败，请展开“详情”查看原始错误。', e);
   }
 }
 
 function renderUserHistory(el, h) {
   el.innerHTML = '';
   const ops = (h.operations || []).slice().sort((a, b) => (b.height || 0) - (a.height || 0));
-  appendTableSection(el, 'On-chain operations (this node, last 200 per symbol/kind)', ['kind', 'symbol', 'amount', 'owner', 'height', 'settled', 'chain33 tx'], ops.map((o) => [
-    o.kind === 1 ? 'mint' : o.kind === 2 ? 'burn' : String(o.kind),
-    o.symbol, o.amount, o.owner, o.height, o.settled ? 'yes' : 'no', shortHex(b64ToHex(o.chain33TxHash), 12),
+  appendTableSection(el, '链上操作记录（本节点，每个资产 / 类型最近 200 条）', ['类型（kind）', '资产符号（symbol）', '数量（最小单位）', '所有者（owner）', '高度（块）', '已结算（settled）', 'chain33 交易（tx）'], ops.map((o) => [
+    o.kind === 1 ? '铸币（mint）' : o.kind === 2 ? '销毁（burn）' : String(o.kind),
+    o.symbol, o.amount, o.owner, o.height, o.settled ? '是' : '否', shortHex(b64ToHex(o.chain33TxHash), 12),
   ]));
   if (h.operationErrors && h.operationErrors.length) {
-    appendTableSection(el, 'Operation query errors', ['error'], h.operationErrors.map((e) => [e]));
+    appendTableSection(el, '操作查询错误', ['错误（error）'], h.operationErrors.map((e) => [e]));
   }
 
   const p = h.pending || {};
   if (p.available) {
-    appendTableSection(el, 'Pending withdrawals (local node index)', ['amount', 'feeRate', 'asset', 'target', 'tx'], (p.items || []).map((x) => [
+    appendTableSection(el, '待处理提现（本地节点索引）', ['数量（最小单位）', '费率（sat/vB）', '资产（asset）', '目标地址（target）', '交易（tx）'], (p.items || []).map((x) => [
       x.amount, x.feeRate, x.assetSymbol, x.targetAddress, shortHex(b64ToHex(x.txHash), 12),
     ]));
   } else {
-    appendTableSection(el, 'Pending withdrawals', ['error'], p.error ? [[p.error]] : []);
+    appendTableSection(el, '待处理提现', ['错误（error）'], p.error ? [[p.error]] : []);
   }
 
   const ev = h.events || {};
   if (ev.available) {
-    appendTableSection(el, 'Gateway events tied to this user', ['seq', 'time', 'type', 'id', 'payload'], (ev.items || []).map((e) => [
+    appendTableSection(el, '与该用户相关的网关事件', ['序号（seq）', '时间', '类型（type）', 'ID', '载荷（payload）'], (ev.items || []).map((e) => [
       e.seq, fmtTime(e.occurred_at), e.type, shortHex(e.id, 10), JSON.stringify(e.payload).slice(0, 300),
-    ]), 'total matching: ' + ev.total);
+    ]), '匹配总数：' + ev.total);
   } else {
-    appendTableSection(el, 'Gateway events', ['error'], ev.error ? [[ev.error]] : []);
+    appendTableSection(el, '网关事件', ['错误（error）'], ev.error ? [[ev.error]] : []);
   }
 }
 
 // ---------- Ops ----------
 
 async function loadOps() {
-  $('ops-overview').textContent = 'loading…';
+  $('ops-overview').textContent = '正在加载…';
   try {
     renderOpsOverview(await api('/api/ops/overview'));
   } catch (e) {
-    $('ops-overview').textContent = 'overview error: ' + e.message;
+    setError($('ops-overview'), '加载组件概览失败，请展开“详情”查看原始错误。', e);
   }
   try {
     renderTreasury('ops-treasury', await api('/api/ops/treasury'));
   } catch (e) {
-    $('ops-treasury').textContent = 'treasury error: ' + e.message;
+    setError($('ops-treasury'), '加载资金池信息失败，请展开“详情”查看原始错误。', e);
   }
   try {
     renderSweep(await api('/api/ops/sweep'));
   } catch (e) {
-    $('ops-sweep').textContent = 'sweep error: ' + e.message;
+    setError($('ops-sweep'), '加载扫集状态失败，请展开“详情”查看原始错误。', e);
   }
   try {
     renderBridge(await api('/api/ops/bridge'));
   } catch (e) {
-    $('ops-bridge').textContent = 'bridge error: ' + e.message;
+    setError($('ops-bridge'), '加载桥快照失败，请展开“详情”查看原始错误。', e);
   }
   await loadOpsMetrics();
   await loadOpsEvents();
@@ -963,12 +996,12 @@ function renderOpsOverview(ov) {
   const rows = [];
   for (const key of ['chain33', 'sidecar', 'gateway', 'btc']) {
     const v = ov[key] || {};
-    rows.push([key, v.ok ? 'online' : 'offline', v.height == null ? '' : v.height, v.assets == null ? '' : v.assets + ' asset(s)', v.error || '']);
+    rows.push([componentLabel(key), v.ok ? '在线' : '离线', v.height == null ? '' : v.height + ' 块', v.assets == null ? '' : v.assets + ' 个资产', v.error || '']);
   }
   for (const p of (ov.paras || [])) {
-    rows.push(['para:' + p.name, p.ok ? 'online' : 'offline', p.height == null ? '' : p.height, '', p.error || '']);
+    rows.push(['平行链（para）：' + p.name, p.ok ? '在线' : '离线', p.height == null ? '' : p.height + ' 块', '', p.error || '']);
   }
-  renderTable(el, ['component', 'state', 'height', 'detail', 'error'], rows);
+  renderTable(el, ['组件（component）', '状态', '高度（块）', '详情', '错误'], rows);
   if (ov.parasNote) {
     const p = document.createElement('p');
     p.className = 'hint';
@@ -976,11 +1009,11 @@ function renderOpsOverview(ov) {
     el.appendChild(p);
   }
   const b = ov.bridge || {};
-  const bp = document.createElement('p');
+  const bp = document.createElement('div');
   bp.className = 'hint';
-  bp.textContent = b.available
-    ? 'bridge snapshots: ' + b.summary.nodes + ' node(s), breaker=' + (b.summary.breakerTripped ? 'TRIPPED ' + b.summary.breakerReason : 'closed') + ', outbox pending=' + b.summary.outboxPending
-    : 'bridge snapshots unavailable: ' + (b.error || '');
+  bp.innerHTML = b.available
+    ? esc('桥快照：' + b.summary.nodes + ' 个节点，熔断器（breaker）=' + (b.summary.breakerTripped ? '已触发（TRIPPED）' + b.summary.breakerReason : '正常（closed）') + '，发件箱（outbox）待处理=' + b.summary.outboxPending + ' 条')
+    : errorHtml('桥快照不可用。', b.error);
   el.appendChild(bp);
 }
 
@@ -989,35 +1022,35 @@ function renderTreasury(elId, t) {
   el.innerHTML = '';
   const rows = [];
   const mp = t.mainPool || {};
-  rows.push(['main pool / TSS address', mp.address || 'unavailable', mp.available ? mp.balanceSats + ' sats (' + mp.utxos + ' utxos)' : 'unavailable', mp.error || '']);
+  rows.push(['主池 / TSS 地址', mp.address || '不可用', mp.available ? mp.balanceSats + ' 聪（sats，' + mp.utxos + ' 个未花费输出 UTXO）' : '不可用', mp.error || '']);
   const seals = t.seals || {};
-  rows.push(['RGB seal dust', seals.available ? seals.count + ' seal(s)' : 'unavailable', seals.available ? seals.btcSats + ' sats · ' + seals.assetMinUnits + ' asset min units' : '', seals.error || '']);
+  rows.push(['RGB 封存粉尘（seal dust）', seals.available ? seals.count + ' 个封存' : '不可用', seals.available ? seals.btcSats + ' 聪（sats） · ' + seals.assetMinUnits + ' 资产最小单位' : '', seals.error || '']);
   const rgb = t.rgb || {};
-  rows.push(['RGB treasury', rgb.available ? rgb.symbol : 'unavailable', rgb.available ? 'settled=' + rgb.settled + ' pending=' + rgb.pending : '', rgb.error || '']);
+  rows.push(['RGB 资金池', rgb.available ? rgb.symbol : '不可用', rgb.available ? '已结算=' + rgb.settled + ' 最小单位，待处理=' + rgb.pending + ' 最小单位' : '', rgb.error || '']);
   const fr = t.feeReserve || {};
-  rows.push(['fee reserve (estimate)', fr.available ? 'estimated' : 'unavailable', fr.available ? (fr.estimateSats == null ? 'n/a' : fr.estimateSats + ' sats') : '', fr.error || '']);
-  rows.push(['pending BTC payout demand (estimate)', fr.available ? 'from ledger' : 'unavailable', fr.available ? (fr.pendingBtcPayoutSats || 0) + ' sats' : '', '']);
-  renderTable(el, ['item', 'source', 'value', 'error'], rows);
+  rows.push(['手续费储备（估算 derived）', fr.available ? '估算值（derived）' : '不可用', fr.available ? (fr.estimateSats == null ? '不适用' : fr.estimateSats + ' 聪（sats）') : '', fr.error || '']);
+  rows.push(['待支付的 BTC 出款需求（估算 derived）', fr.available ? '来自事件账本（ledger）' : '不可用', fr.available ? (fr.pendingBtcPayoutSats || 0) + ' 聪（sats）' : '', '']);
+  renderTable(el, ['项目', '来源', '数值', '错误'], rows);
   const note = document.createElement('p');
   note.className = 'hint';
-  note.textContent = 'fee reserve = confirmed main-pool sats − estimated pending BTC payouts from withdraw.locked events. It is an estimate, not an accounting reserve. Main-pool UTXOs come from the BTC address index (searchrawtransactions, capped at 200 txs).';
+  note.textContent = '手续费储备 = 主池已确认聪数 − 由 withdraw.locked 事件估算的待支付 BTC 出款。它是估算值（derived），不是会计意义上的储备。主池 UTXO 来自 BTC 地址索引（searchrawtransactions，最多 200 笔交易）。';
   el.appendChild(note);
-  if (t.errors && t.errors.length) appendTableSection(el, 'Unavailable inputs', ['error'], t.errors.map((e) => [e]));
+  if (t.errors && t.errors.length) appendTableSection(el, '不可用的输入', ['错误（error）'], t.errors.map((e) => [e]));
 }
 
 function renderSweep(sw) {
   const el = $('ops-sweep');
   el.innerHTML = '';
   if (!sw.available) {
-    el.textContent = 'unavailable: ' + (sw.error || '');
+    el.innerHTML = errorHtml('扫集数据不可用。', sw.error);
     return;
   }
-  renderTable(el, ['metric', 'value'], [
-    ['sweep.completed count', sw.count],
-    ['total fee (sats)', sw.feeSats],
-    ['total input value (sats)', sw.inputSats],
+  renderTable(el, ['指标（metric）', '数值'], [
+    ['sweep.completed 事件数', sw.count],
+    ['手续费合计（sats）', sw.feeSats + ' 聪（sats）'],
+    ['输入金额合计（sats）', sw.inputSats + ' 聪（sats）'],
   ]);
-  appendTableSection(el, 'Recent sweeps', ['seq', 'time', 'sweep txid', 'inputs', 'input sats', 'fee sats', 'fee rate'], (sw.events || []).map((e) => [
+  appendTableSection(el, '最近的扫集（sweep）', ['序号（seq）', '时间', '扫集交易（txid）', '输入数', '输入金额（sats）', '手续费（sats）', '费率（sat/vB）'], (sw.events || []).map((e) => [
     e.seq, fmtTime(e.occurred_at), e.payload.sweep_txid, e.payload.input_count, e.payload.input_value, e.payload.fee, e.payload.fee_rate,
   ]));
   const p = document.createElement('p');
@@ -1030,18 +1063,18 @@ function renderBridge(br) {
   const el = $('ops-bridge');
   el.innerHTML = '';
   if (!br.available) {
-    el.textContent = 'unavailable: ' + (br.error || '');
+    el.innerHTML = errorHtml('桥快照不可用。', br.error);
     return;
   }
-  renderTable(el, ['metric', 'value'], [
-    ['nodes', br.summary.nodes],
-    ['breaker tripped', br.summary.breakerTripped ? 'YES' : 'no'],
-    ['breaker reason', br.summary.breakerReason || ''],
-    ['outbox pending', br.summary.outboxPending],
+  renderTable(el, ['指标（metric）', '数值'], [
+    ['节点数', br.summary.nodes],
+    ['熔断器是否触发（breaker tripped）', br.summary.breakerTripped ? '是（YES）' : '否'],
+    ['熔断原因（breaker reason）', br.summary.breakerReason || ''],
+    ['发件箱（outbox）待处理', br.summary.outboxPending + ' 条'],
   ]);
   const det = document.createElement('details');
   const sum = document.createElement('summary');
-  sum.textContent = 'Raw bridge snapshots';
+  sum.textContent = '原始桥快照';
   det.appendChild(sum);
   const pre = document.createElement('pre');
   pre.className = 'result-pre';
@@ -1052,40 +1085,40 @@ function renderBridge(br) {
 
 async function loadOpsMetrics() {
   const el = $('ops-metrics-summary');
-  el.textContent = 'loading /metrics…';
+  el.textContent = '正在加载 /metrics…';
   try {
     const m = await api('/api/ops/metrics');
-    renderTable(el, ['series', 'labels', 'value'], (m.series || []).slice(0, 300).map((s) => [s.name, JSON.stringify(s.labels || {}), s.value]));
+    renderTable(el, ['指标序列（series）', '标签（labels）', '数值'], (m.series || []).slice(0, 300).map((s) => [s.name, JSON.stringify(s.labels || {}), s.value]));
     $('ops-metrics-raw').textContent = m.raw || '';
   } catch (e) {
-    el.textContent = 'metrics error: ' + e.message;
+    setError(el, '加载指标失败，请展开“详情”查看原始错误。', e);
   }
 }
 
 async function loadOpsEvents() {
   const el = $('ops-events-table');
   const meta = $('ops-events-meta');
-  meta.textContent = 'loading…';
+  meta.textContent = '正在加载…';
   const type = encodeURIComponent($('ops-events-type').value.trim());
   const contains = encodeURIComponent($('ops-events-contains').value.trim());
   const limit = Number($('ops-events-limit').value) || 100;
   try {
     const r = await api('/api/ops/events?type=' + type + '&contains=' + contains + '&limit=' + limit);
     if (!r.available) {
-      meta.textContent = 'unavailable: ' + (r.error || '');
+      meta.innerHTML = errorHtml('事件账本不可用。', r.error);
       el.innerHTML = '';
       return;
     }
-    meta.textContent = 'loaded ' + r.total + ' event(s); ' + r.matched + ' matched the filter; showing the latest ' + Math.min(limit, r.matched) + '. last cursor=' + r.last_cursor;
-    renderTable(el, ['seq', 'time', 'type', 'id', 'payload'], (r.events || []).map((e) => [
+    meta.textContent = '已加载 ' + r.total + ' 条事件；' + r.matched + ' 条匹配过滤条件；显示最近 ' + Math.min(limit, r.matched) + ' 条。最后游标（cursor）=' + r.last_cursor;
+    renderTable(el, ['序号（seq）', '时间', '类型（type）', 'ID', '载荷（payload）'], (r.events || []).map((e) => [
       e.seq, fmtTime(e.occurred_at), e.type, shortHex(e.id, 12), JSON.stringify(e.payload).slice(0, 400),
     ]));
     const types = document.createElement('p');
     types.className = 'hint';
-    types.textContent = 'event types: ' + Object.entries(r.types || {}).map(([k, v]) => k + '=' + v).join(', ');
+    types.textContent = '事件类型：' + Object.entries(r.types || {}).map(([k, v]) => k + '=' + v).join('，');
     meta.appendChild(types);
   } catch (e) {
-    meta.textContent = 'events error: ' + e.message;
+    setError(meta, '加载事件失败，请展开“详情”查看原始错误。', e);
     el.innerHTML = '';
   }
 }
@@ -1103,59 +1136,68 @@ async function loadOpsMonitoring() {
 
   const m = state.cfg && state.cfg.monitoring;
   if (!m || !m.configured) {
-    statusEl.textContent = 'monitoring not enabled (set monitoring.alertmanagerUrl and/or monitoring.prometheusUrl in config.json)';
+    statusEl.textContent = '未启用监控（monitoring）：请在 config.json 设置 monitoring.alertmanagerUrl 和 / 或 monitoring.prometheusUrl';
     return;
   }
-  statusEl.textContent = 'loading monitoring…';
+  statusEl.textContent = '正在加载监控（monitoring）…';
   const notes = [];
 
   if (!m.alerts) {
-    alertsEl.textContent = 'monitoring not enabled (monitoring.alertmanagerUrl is empty)';
+    alertsEl.textContent = '未启用监控（monitoring）：monitoring.alertmanagerUrl 为空';
   } else {
     try {
       const r = await api('/api/monitoring/alerts');
       if (!r.available) {
-        alertsEl.textContent = 'alerts unavailable: ' + (r.error || r.message || '');
+        alertsEl.innerHTML = r.error ? errorHtml('告警不可用。', r.error) : '告警不可用：' + esc(r.message || '');
       } else {
         renderMonitoringAlerts(alertsEl, r.alerts || []);
-        notes.push((r.alerts || []).length + ' alert(s)');
+        notes.push((r.alerts || []).length + ' 条告警');
       }
     } catch (e) {
-      alertsEl.textContent = 'alerts error: ' + e.message;
+      setError(alertsEl, '加载告警失败，请展开“详情”查看原始错误。', e);
     }
   }
 
   if (!m.reconcile) {
-    recEl.textContent = 'monitoring not enabled (monitoring.prometheusUrl is empty)';
+    recEl.textContent = '未启用监控（monitoring）：monitoring.prometheusUrl 为空';
   } else {
     try {
       const r = await api('/api/monitoring/reconcile');
       renderMonitoringReconcile(recEl, r);
-      if (r.available) notes.push('reconcile ' + (r.ok ? 'ok' : 'MISMATCH'));
+      if (r.available) notes.push('对账（reconcile）' + (r.ok ? '正常' : '不一致（MISMATCH）'));
     } catch (e) {
-      recEl.textContent = 'reconcile error: ' + e.message;
+      setError(recEl, '加载对账结果失败，请展开“详情”查看原始错误。', e);
     }
   }
 
   if (!m.targets) {
-    tgtEl.textContent = 'monitoring not enabled (monitoring.prometheusUrl is empty)';
+    tgtEl.textContent = '未启用监控（monitoring）：monitoring.prometheusUrl 为空';
   } else {
     try {
       const r = await api('/api/monitoring/targets');
       if (!r.available) {
-        tgtEl.textContent = 'targets unavailable: ' + (r.error || r.message || '');
+        tgtEl.innerHTML = r.error ? errorHtml('监控目标不可用。', r.error) : '监控目标不可用：' + esc(r.message || '');
       } else {
         renderMonitoringTargets(tgtEl, r.targets || []);
-        notes.push((r.targets || []).length + ' target(s)');
+        notes.push((r.targets || []).length + ' 个目标');
       }
     } catch (e) {
-      tgtEl.textContent = 'targets error: ' + e.message;
+      setError(tgtEl, '加载监控目标失败，请展开“详情”查看原始错误。', e);
     }
   }
 
   statusEl.textContent = notes.length
-    ? 'monitoring: ' + notes.join(' · ')
-    : 'monitoring enabled; no data returned';
+    ? '监控：' + notes.join(' · ')
+    : '已启用监控，但未返回数据';
+}
+
+function severityLabel(severity) {
+  switch (String(severity || '').toLowerCase()) {
+    case 'critical': return '严重（critical）';
+    case 'warning': return '警告（warning）';
+    case 'info': return '提示（info）';
+    default: return severity || '未知';
+  }
 }
 
 function severityClass(severity) {
@@ -1170,14 +1212,14 @@ function renderMonitoringAlerts(el, alerts) {
   if (!alerts.length) {
     const p = document.createElement('p');
     p.className = 'hint';
-    p.textContent = 'no active alerts';
+    p.textContent = '当前没有活动告警';
     el.appendChild(p);
     return;
   }
-  renderTable(el, ['alert', 'severity', 'state', 'active since', 'summary'], alerts.map((a) => [
+  renderTable(el, ['告警（alert）', '级别（severity）', '状态', '开始时间', '摘要'], alerts.map((a) => [
     a.alertname || '—',
-    { text: a.severity || 'unknown', cls: severityClass(a.severity) },
-    { text: a.state || '', cls: a.state === 'active' ? 'sev-critical' : 'sev-warning' },
+    { text: severityLabel(a.severity), cls: severityClass(a.severity) },
+    { text: a.state === 'active' ? '活动（active）' : (a.state || ''), cls: a.state === 'active' ? 'sev-critical' : 'sev-warning' },
     a.activeSince ? new Date(a.activeSince).toLocaleString() : '',
     a.summary || '',
   ]));
@@ -1188,23 +1230,23 @@ function renderMonitoringReconcile(el, r) {
   if (!r.available) {
     const p = document.createElement('p');
     p.className = 'hint';
-    p.textContent = 'reconcile unavailable: ' + (r.error || r.message || 'no data');
+    p.innerHTML = r.error ? errorHtml('对账不可用。', r.error) : '对账不可用：' + esc(r.message || '没有数据');
     el.appendChild(p);
     return;
   }
   const ok = r.ok === true;
   const bad = r.ok === false;
-  renderTable(el, ['metric', 'value'], [
-    ['reconcile ok', { text: r.ok == null ? 'unknown' : (ok ? 'ok' : 'MISMATCH'), cls: bad ? 'reconcile-bad' : (ok ? 'reconcile-ok' : '') }],
-    ['diff count', { text: r.diffs == null ? '—' : String(r.diffs), cls: bad ? 'reconcile-bad' : '' }],
-    ['last run', r.lastRun ? new Date(r.lastRun).toLocaleString() : '—'],
+  renderTable(el, ['指标', '数值'], [
+    ['对账结果（reconcile ok）', { text: r.ok == null ? '未知' : (ok ? '正常' : '不一致（MISMATCH）'), cls: bad ? 'reconcile-bad' : (ok ? 'reconcile-ok' : '') }],
+    ['差异数量（diff count）', { text: r.diffs == null ? '—' : String(r.diffs), cls: bad ? 'reconcile-bad' : '' }],
+    ['最近运行时间', r.lastRun ? new Date(r.lastRun).toLocaleString() : '—'],
   ]);
   if (bad) {
     const p = document.createElement('p');
     p.className = 'result bad';
-    p.textContent = 'reconciliation is NOT ok: ' +
-      (r.diffs == null ? 'diff count unknown' : r.diffs + ' comparison(s) outside tolerance') +
-      '. Treat as an accounting incident until explained.';
+    p.textContent = '对账不正常（reconcile NOT ok）：' +
+      (r.diffs == null ? '差异数量未知' : r.diffs + ' 项比较超出容差') +
+      '。在解释清楚之前，请按账务事故处理。';
     el.appendChild(p);
   }
 }
@@ -1214,15 +1256,15 @@ function renderMonitoringTargets(el, targets) {
   if (!targets.length) {
     const p = document.createElement('p');
     p.className = 'hint';
-    p.textContent = 'no gateway/reconcile targets reported';
+    p.textContent = '没有上报网关 / 对账目标';
     el.appendChild(p);
     return;
   }
-  renderTable(el, ['target', 'job', 'instance', 'health', 'last error'], targets.map((t) => [
+  renderTable(el, ['目标（target）', '任务（job）', '实例（instance）', '健康状态', '最近错误'], targets.map((t) => [
     t.name || '',
     t.job || '',
     t.instance || '',
-    { text: t.health || '', cls: t.health === 'up' ? 'reconcile-ok' : 'reconcile-bad' },
+    { text: t.health === 'up' ? '正常（up）' : (t.health || '异常'), cls: t.health === 'up' ? 'reconcile-ok' : 'reconcile-bad' },
     t.lastError || '',
   ]));
 }
@@ -1232,18 +1274,48 @@ function renderGrafanaLink() {
   el.innerHTML = '';
   const url = state.cfg && state.cfg.monitoring && state.cfg.monitoring.grafanaUrl;
   if (!url) {
-    el.textContent = 'monitoring not enabled (set monitoring.grafanaUrl in config.json)';
+    el.textContent = '未启用监控（monitoring）：请在 config.json 设置 monitoring.grafanaUrl';
     return;
   }
   const a = document.createElement('a');
   a.href = url;
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
-  a.textContent = 'Open Grafana dashboard';
+  a.textContent = '打开 Grafana 仪表盘';
   el.appendChild(a);
 }
 
 // ---------- Governance ----------
+
+const GOV_FIELD_LABELS = {
+  configured: '已配置（configured）',
+  pendingActivationHeight: '待生效高度（pendingActivationHeight，块）',
+  withdrawFeeMinUnits: '提现手续费（withdrawFeeMinUnits，最小单位）',
+  limitsEnabled: '启用限额（limitsEnabled）',
+  pauseDeposit: '暂停充值（pauseDeposit）',
+  pauseWithdraw: '暂停提现（pauseWithdraw）',
+  maxPerTx: '单笔上限（maxPerTx，最小单位）',
+  maxPerWindow1h: '1 小时窗口上限（maxPerWindow1h，最小单位）',
+  maxPerWindow24h: '24 小时窗口上限（maxPerWindow24h，最小单位）',
+  maxMintPerWindow: '窗口内铸币上限（maxMintPerWindow，最小单位）',
+  largeDepositThreshold: '大额充值阈值（largeDepositThreshold，最小单位）',
+  largeDepositExtraConfirmations: '大额充值额外确认数（largeDepositExtraConfirmations）',
+  withdrawMaxFeeRateSatPerVbyte: '提现最高费率（withdrawMaxFeeRateSatPerVbyte，sat/vB）',
+  rgb20WithdrawFeeLockVbytes: '提现费锁定字节数（rgb20WithdrawFeeLockVbytes，vbytes）',
+  rgb20WithdrawFee: 'RGB20 提现手续费（rgb20WithdrawFee）',
+  error: '错误（error）',
+};
+
+function govFieldLabel(k) {
+  return GOV_FIELD_LABELS[k] || k;
+}
+
+function displayValue(v) {
+  if (v === true) return '是（true）';
+  if (v === false) return '否（false）';
+  if (v === undefined || v === null) return '—';
+  return v;
+}
 
 function flattenEffective(eff) {
   const out = {};
@@ -1265,26 +1337,26 @@ function flattenEffective(eff) {
 
 async function loadGov() {
   const asset = $('gov-asset').value;
-  $('gov-status').textContent = 'loading…';
+  $('gov-status').textContent = '正在加载…';
   try {
     const ov = await api('/api/gov/overview?asset=' + encodeURIComponent(asset));
-    const pending = (ov.pending || []).map((p) => p.scope + ': activation height ' + p.pendingActivationHeight).join('; ');
-    $('gov-status').textContent = (ov.note || '') + (pending ? ' | pending: ' + pending : '');
+    const pending = (ov.pending || []).map((p) => (p.scope === 'global' ? '全局（global）' : p.scope) + '：生效高度 ' + p.pendingActivationHeight + ' 块').join('；');
+    $('gov-status').textContent = (ov.note || '') + (pending ? ' ｜ 待生效：' + pending : '');
     const g = flattenEffective(ov.effectiveGlobal);
     const a = flattenEffective(ov.effectiveAsset);
     const keys = Array.from(new Set(Object.keys(g).concat(Object.keys(a))));
-    renderTable('gov-effective', ['field', 'global (empty symbol)', a.error ? asset + ' (error)' : asset], keys.map((k) => [k, g[k], a[k]]));
+    renderTable('gov-effective', ['字段（field）', '全局（global，空符号）', a.error ? asset + '（错误）' : asset], keys.map((k) => [govFieldLabel(k), displayValue(g[k]), displayValue(a[k])]));
     renderPre('gov-raw', { global: ov.rawGlobal, asset: ov.rawAsset });
     const cross = ov.crossChain || {};
     const rows = [];
     for (const [name, info] of Object.entries(cross)) {
-      if (info && info.error) rows.push([name, 'error', '', '', '', '', info.error]);
+      if (info && info.error) rows.push([name, '错误', '', '', '', '', info.error]);
       else rows.push([name, info.assetSymbol, info.tssAddress, shortHex(info.pubkeyHex, 12), shortHex(info.pkScriptHex, 12), info.assetKind, info.precision]);
     }
-    renderTable('gov-crosschain', ['asset', 'symbol', 'TSS address', 'pubkey', 'pkScript', 'kind', 'precision'], rows);
+    renderTable('gov-crosschain', ['资产键', '符号（symbol）', 'TSS 地址', '公钥（pubkey）', '脚本（pkScript）', '类型（kind）', '精度（precision）'], rows);
     $('gov-apply-asset').value = asset;
   } catch (e) {
-    $('gov-status').textContent = 'governance error: ' + e.message;
+    setError($('gov-status'), '加载治理数据失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1302,27 +1374,27 @@ function parseFeeList(raw) {
 
 function watchTx(txHash, elId) {
   if (typeof elId !== 'undefined') {
-    setResult(elId, 'tx ' + txHash + ' submitted; waiting for a block…');
+    setResult(elId, '交易（tx）' + txHash + ' 已提交，等待打包…');
   }
   let tries = 0;
   startPoll('tx-' + elId, async () => {
     tries++;
     try {
       const d = await api('/api/tx?hash=' + encodeURIComponent(txHash));
-      let msg = 'tx ' + txHash + (d.committed ? '\ncommitted at height ' + d.height : '\nnot committed yet (mempool)');
+      let msg = '交易（tx）' + txHash + (d.committed ? '\n已提交，高度（块）：' + d.height : '\n尚未上链（在交易池 mempool 中）');
       if (d.committed) {
-        if (d.execOk) msg += '\nexecution: OK (' + d.receiptTyName + ')';
-        else if (d.execErr) msg += '\nEXECUTION FAILED (' + d.receiptTyName + ') — the change was NOT applied';
-        else msg += '\nexecution: ' + (d.receiptTyName || 'unknown');
-        if (d.logs) msg += '\nreceipt logs: ' + JSON.stringify(d.logs).slice(0, 600);
+        if (d.execOk) msg += '\n执行结果：成功（OK，' + d.receiptTyName + '）';
+        else if (d.execErr) msg += '\n执行失败（EXECUTION FAILED，' + d.receiptTyName + '）— 变更未生效';
+        else msg += '\n执行结果：' + (d.receiptTyName || '未知');
+        if (d.logs) msg += '\n回执日志（receipt logs）：' + JSON.stringify(d.logs).slice(0, 600);
       }
       if (elId) setResult(elId, msg, d.execErr ? 'bad' : d.execOk ? 'ok' : '');
       if (d.committed) return true;
     } catch (e) {
-      if (elId) setResult(elId, 'tx check error: ' + e.message, 'bad');
+      if (elId) setError(elId, '查询交易状态失败，请展开“详情”查看原始错误。', e);
     }
     if (tries > 40) {
-      if (elId) setResult(elId, 'tx ' + txHash + ' still not committed after ~2 minutes; check the node.', 'warn');
+      if (elId) setResult(elId, '交易（tx）' + txHash + ' 约 2 分钟后仍未上链，请检查节点。', 'warn');
       return true;
     }
     return false;
@@ -1347,14 +1419,14 @@ async function submitGovApply() {
     rgb20WithdrawFeeLockVbytes: Number($('gov-apply-lock-vbytes').value) || 0,
     rgb20WithdrawFee: parseFeeList($('gov-apply-fees').value),
   };
-  setResult('gov-apply-result', 'submitting BridgeConfigApply…');
+  setResult('gov-apply-result', '正在提交 BridgeConfigApply…');
   try {
     const r = await api('/api/gov/apply', { method: 'POST', body: body });
     $('gov-approve-apply-id').value = r.applyConfigId || r.txHash;
-    setResult('gov-apply-result', 'apply submitted: ' + r.txHash + '\n' + (r.note || ''), 'ok');
+    setResult('gov-apply-result', '申请已提交：' + r.txHash + '\n' + (r.note || ''), 'ok');
     watchTx(r.txHash, 'gov-apply-result');
   } catch (e) {
-    setResult('gov-apply-result', 'apply failed: ' + e.message, 'bad');
+    setError('gov-apply-result', '提交申请失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1365,30 +1437,30 @@ async function submitGovApprove() {
     autonomyItemId: $('gov-approve-item-id').value.trim(),
   };
   if (!body.applyConfigId || !body.autonomyItemId) {
-    setResult('gov-approve-result', 'applyConfigId and autonomyItemId are required', 'bad');
+    setResult('gov-approve-result', 'applyConfigId 和 autonomyItemId 都必须填写。', 'bad');
     return;
   }
-  setResult('gov-approve-result', 'submitting BridgeConfigApprove…');
+  setResult('gov-approve-result', '正在提交 BridgeConfigApprove…');
   try {
     const r = await api('/api/gov/approve', { method: 'POST', body: body });
-    setResult('gov-approve-result', 'approve submitted: ' + r.txHash + '\n' + (r.note || ''), 'ok');
+    setResult('gov-approve-result', '批准已提交：' + r.txHash + '\n' + (r.note || ''), 'ok');
     watchTx(r.txHash, 'gov-approve-result');
   } catch (e) {
-    setResult('gov-approve-result', 'approve failed: ' + e.message, 'bad');
+    setError('gov-approve-result', '提交批准失败，请展开“详情”查看原始错误。', e);
   }
 }
 
 async function checkGovTx() {
   const hash = $('gov-tx-check-hash').value.trim();
   if (!hash) {
-    setResult('gov-tx-check-result', 'enter a tx hash', 'bad');
+    setResult('gov-tx-check-result', '请输入交易哈希（tx hash）。', 'bad');
     return;
   }
   try {
     const d = await api('/api/tx?hash=' + encodeURIComponent(hash));
     setResult('gov-tx-check-result', JSON.stringify(d, null, 2), d.execErr ? 'bad' : d.execOk ? 'ok' : '');
   } catch (e) {
-    setResult('gov-tx-check-result', 'check error: ' + e.message, 'bad');
+    setError('gov-tx-check-result', '检查交易回执失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1396,45 +1468,45 @@ async function loadGovSeal() {
   const symbol = $('gov-seal-symbol').value;
   const user = $('gov-seal-user').value.trim();
   const el = $('gov-seal-result');
-  el.textContent = 'loading…';
+  el.textContent = '正在加载…';
   try {
     const r = await api('/api/gov/seal?symbol=' + encodeURIComponent(symbol) + '&user=' + encodeURIComponent(user));
     el.innerHTML = '';
-    renderTable(el, ['field', 'value'], [
-      ['asset', r.assetSymbol],
-      ['wrapped symbol', r.wrappedSymbol],
-      ['TSS address', r.tssAddress],
-      ['TSS pubkey', r.pubkeyHex],
-      ['TSS pkScript', r.pkScriptHex],
-      ['assetKind', r.assetKind],
-      ['precision', r.precision],
+    renderTable(el, ['字段（field）', '值'], [
+      ['资产（asset）', r.assetSymbol],
+      ['包装符号（wrapped symbol）', r.wrappedSymbol],
+      ['TSS 地址', r.tssAddress],
+      ['TSS 公钥（pubkey）', r.pubkeyHex],
+      ['TSS 脚本（pkScript）', r.pkScriptHex],
+      ['资产类型（assetKind）', r.assetKind],
+      ['精度（precision）', r.precision + ' 位小数'],
     ]);
     if (r.derived) {
-      appendTableSection(el, 'Derived per-user scripts (from the on-chain TSS pubkey)', ['field', 'value'], [
-        ['userID', r.derived.userID],
-        ['BTC deposit address (P2WSH)', r.derived.address],
-        ['BTC deposit pkScript', r.derived.pkScript],
-        ['BTC deposit witnessScript', r.derived.witnessScript],
-        ['RGB seal address', r.derived.rgbSealAddress || ''],
-        ['RGB seal pkScript', r.derived.rgbSealPkScript || ''],
-        ['RGB seal witnessScript', r.derived.rgbSealWitnessScript || ''],
-        ['spec', r.derived.spec],
+      appendTableSection(el, '推导出的每用户脚本（基于链上 TSS 公钥）', ['字段（field）', '值'], [
+        ['用户 ID（userID）', r.derived.userID],
+        ['BTC 充值地址（P2WSH）', r.derived.address],
+        ['BTC 充值脚本（pkScript）', r.derived.pkScript],
+        ['BTC 充值见证脚本（witnessScript）', r.derived.witnessScript],
+        ['RGB 封存地址（seal address）', r.derived.rgbSealAddress || ''],
+        ['RGB 封存脚本（pkScript）', r.derived.rgbSealPkScript || ''],
+        ['RGB 封存见证脚本（witnessScript）', r.derived.rgbSealWitnessScript || ''],
+        ['规格（spec）', r.derived.spec],
       ]);
       if (r.derived.rgbSealError) {
         const p = document.createElement('p');
         p.className = 'result bad';
-        p.textContent = 'RGB seal derivation error: ' + r.derived.rgbSealError;
+        p.innerHTML = errorHtml('RGB 封存推导错误。', r.derived.rgbSealError);
         el.appendChild(p);
       }
     }
     if (r.derivationError) {
       const p = document.createElement('p');
       p.className = 'result bad';
-      p.textContent = 'derivation error: ' + r.derivationError;
+      p.innerHTML = errorHtml('脚本推导失败。', r.derivationError);
       el.appendChild(p);
     }
   } catch (e) {
-    el.textContent = 'seal query error: ' + e.message;
+    setError(el, '查询封存信息失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1442,14 +1514,16 @@ async function loadGovSeal() {
 
 async function loadFinance() {
   const el = $('finance-ledger');
-  el.textContent = 'loading…';
+  el.textContent = '正在加载…';
   try {
     const f = await api('/api/finance/summary');
-    el.textContent = f.ledger && f.ledger.available
-      ? 'ledger: ' + f.ledger.events + ' events (last cursor ' + f.ledger.last_cursor + ')'
-      : 'ledger unavailable: ' + ((f.ledger && f.ledger.error) || '');
+    if (f.ledger && f.ledger.available) {
+      el.textContent = '事件账本（ledger）：' + f.ledger.events + ' 条事件（最后游标 cursor = ' + f.ledger.last_cursor + '）';
+    } else {
+      el.innerHTML = errorHtml('事件账本不可用。', f.ledger && f.ledger.error);
+    }
     if (f.revenue && f.revenue.available) {
-      renderTable('finance-revenue', ['asset', 'settled withdrawals', 'locked amount', 'expected payout', 'fee revenue'], (f.revenue.assets || []).map((a) => [
+      renderTable('finance-revenue', ['资产（asset）', '已结算提现数', '锁定数量（最小单位）', '预计出款（最小单位，估算）', '手续费收入（最小单位）'], (f.revenue.assets || []).map((a) => [
         a.assetSymbol, a.settledWithdrawals, a.lockedAmount, a.expectedPayout, a.feeRevenue,
       ]));
       const note = document.createElement('p');
@@ -1457,39 +1531,39 @@ async function loadFinance() {
       note.textContent = f.revenue.note || '';
       $('finance-revenue').appendChild(note);
     } else {
-      $('finance-revenue').textContent = 'unavailable: ' + ((f.revenue && f.revenue.error) || '');
+      $('finance-revenue').innerHTML = errorHtml('手续费收入不可用。', f.revenue && f.revenue.error);
     }
 
     const costs = f.costs || {};
     if (costs.available) {
       const rows = [];
       const sw = costs.sweep || {};
-      rows.push(['sweep miner fees', sw.available ? sw.feeSats + ' sats' : 'unavailable', sw.available ? sw.count + ' sweep(s), input ' + sw.inputSats + ' sats' : '']);
+      rows.push(['扫集（sweep）矿工费', sw.available ? sw.feeSats + ' 聪（sats）' : '不可用', sw.available ? sw.count + ' 次扫集，输入 ' + sw.inputSats + ' 聪（sats）' : '']);
       const wm = costs.withdrawMiner || {};
-      rows.push(['withdrawal / RGB anchor miner fees (derived)', wm.available ? wm.feeSats + ' sats' : 'unavailable', wm.note || '']);
-      rows.push(['  of which BTC withdrawals', wm.feeSats == null ? '' : wm.btcFeeSats + ' sats', 'derived from ' + (wm.derivedCount || 0) + ' tx(s); failed ' + (wm.failedCount || 0)]);
-      rows.push(['  of which RGB anchors', wm.feeSats == null ? '' : wm.rgbFeeSats + ' sats', '']);
-      renderTable('finance-costs', ['cost', 'value', 'basis'], rows);
+      rows.push(['提现 / RGB 锚定矿工费（估算 derived）', wm.available ? wm.feeSats + ' 聪（sats）' : '不可用', wm.note || '']);
+      rows.push(['  其中 BTC 提现', wm.feeSats == null ? '' : wm.btcFeeSats + ' 聪（sats）', '由 ' + (wm.derivedCount || 0) + ' 笔交易推导；失败 ' + (wm.failedCount || 0) + ' 笔']);
+      rows.push(['  其中 RGB 锚定', wm.feeSats == null ? '' : wm.rgbFeeSats + ' 聪（sats）', '']);
+      renderTable('finance-costs', ['成本项', '数值', '依据'], rows);
       if (wm.errors && wm.errors.length) {
-        appendTableSection($('finance-costs'), 'Derivation errors', ['error'], wm.errors.map((e) => [e]));
+        appendTableSection($('finance-costs'), '推导错误', ['错误（error）'], wm.errors.map((e) => [e]));
       }
       if (wm.error) {
         const p = document.createElement('p');
         p.className = 'result bad';
-        p.textContent = wm.error;
+        p.innerHTML = errorHtml('无法推导 BTC 手续费。', wm.error);
         $('finance-costs').appendChild(p);
       }
     } else {
-      $('finance-costs').textContent = 'unavailable: ' + (costs.error || '');
+      $('finance-costs').innerHTML = errorHtml('成本数据不可用。', costs.error);
     }
 
-    renderTable('finance-coverage', ['asset', 'revenue units', 'costs (sats)', 'comparable', 'note'], (f.coverage || []).map((c) => [
-      c.assetSymbol, c.revenueUnits, c.costsSats == null ? '' : c.costsSats, c.comparable ? 'yes' : 'no',
-      (c.note || '') + (c.coverageRatio != null ? ' ratio=' + c.coverageRatio.toFixed(4) : ''),
+    renderTable('finance-coverage', ['资产（asset）', '收入（最小单位）', '成本（sats）', '可比较', '说明'], (f.coverage || []).map((c) => [
+      c.assetSymbol, c.revenueUnits, c.costsSats == null ? '' : c.costsSats + ' 聪（sats）', c.comparable ? '是' : '否',
+      (c.note || '') + (c.coverageRatio != null ? ' 覆盖率（ratio，估算）=' + c.coverageRatio.toFixed(4) : ''),
     ]));
     renderTreasury('finance-treasury', f.treasury || {});
   } catch (e) {
-    el.textContent = 'finance error: ' + e.message;
+    setError(el, '加载财务汇总失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1521,17 +1595,17 @@ async function runDevQuery() {
     try {
       params = JSON.parse(raw);
     } catch (e) {
-      $('dev-query-result').textContent = 'invalid params JSON: ' + e.message;
+      $('dev-query-result').textContent = '参数 JSON 无效（invalid JSON）：' + e.message;
       return;
     }
   }
   const body = { target: $('dev-query-target').value, name: $('dev-query-name').value, params: params };
-  $('dev-query-result').textContent = 'running…';
+  $('dev-query-result').textContent = '正在运行…';
   try {
     const r = await api('/api/dev/query', { method: 'POST', body: body });
-    $('dev-query-result').textContent = r.error ? 'ERROR: ' + r.error : JSON.stringify(r.result, null, 2);
+    $('dev-query-result').textContent = r.error ? '错误（ERROR）：' + r.error : JSON.stringify(r.result, null, 2);
   } catch (e) {
-    $('dev-query-result').textContent = 'query error: ' + e.message;
+    $('dev-query-result').textContent = '查询失败：' + e.message;
   }
 }
 
@@ -1540,18 +1614,18 @@ async function devVerifyInvoice() {
   const amount = Number($('dev-invoice-amount').value);
   const mode = $('dev-invoice-mode').value;
   if (!invoice) {
-    setVerify('dev-invoice-result', 'paste an invoice first');
+    setVerify('dev-invoice-result', '请先粘贴发票。');
     $('dev-invoice-json').textContent = '';
     return;
   }
-  setVerify('dev-invoice-result', 'parsing and verifying…');
+  setVerify('dev-invoice-result', '正在解析并校验…');
   try {
     const result = await verifyInvoice(invoice, amount, mode, true);
     state.lastVerify = result;
-    renderVerification($('dev-invoice-result'), result, 'Playground invoice');
+    renderVerification($('dev-invoice-result'), result, '试验台发票（playground invoice）');
     $('dev-invoice-json').textContent = JSON.stringify({ source: result.source, parsed: result.parsed, expected: result.expected, checks: result.checks, parseNote: result.parseNote }, null, 2);
   } catch (e) {
-    setResult('dev-invoice-result', 'REFUSED: ' + e.message, 'bad');
+    setError('dev-invoice-result', '已拒绝（REFUSED）：无法解析或校验发票，请展开“详情”查看原始错误。', e);
     $('dev-invoice-json').textContent = '';
   }
 }
@@ -1570,21 +1644,21 @@ function appendDevLog(line) {
 function startDevStream() {
   stopDevStream();
   if (!state.cfg.capabilities.depositSse) {
-    appendDevLog('gateway.bridgeToken is not configured; SSE is unavailable');
+    appendDevLog('未配置 gateway.bridgeToken，SSE 不可用');
     return;
   }
   devEventSource = new EventSource('/api/dev/stream');
-  devEventSource.addEventListener('stream-open', (ev) => appendDevLog('stream-open ' + ev.data));
-  devEventSource.addEventListener('stream-error', (ev) => appendDevLog('stream-error ' + ev.data));
-  devEventSource.onmessage = (ev) => appendDevLog('data ' + ev.data);
-  devEventSource.onerror = () => appendDevLog('transport error (EventSource will retry)');
+  devEventSource.addEventListener('stream-open', (ev) => appendDevLog('连接已打开（stream-open）：' + ev.data));
+  devEventSource.addEventListener('stream-error', (ev) => appendDevLog('流错误（stream-error）：' + ev.data));
+  devEventSource.onmessage = (ev) => appendDevLog('数据（data）：' + ev.data);
+  devEventSource.onerror = () => appendDevLog('传输错误（EventSource 会自动重试）');
 }
 
 function stopDevStream() {
   if (devEventSource) {
     devEventSource.close();
     devEventSource = null;
-    appendDevLog('stopped');
+    appendDevLog('已停止');
   }
 }
 
@@ -1612,11 +1686,11 @@ function switchTab(name) {
 
 function updateParserStatus() {
   if (window.RGBInvoiceParser) {
-    setResult('parser-status', 'Browser WASM parser detected (window.RGBInvoiceParser). Local-compute mode will parse in the browser.', 'ok');
+    setResult('parser-status', '检测到浏览器 WASM 解析器（window.RGBInvoiceParser），本地计算模式将在浏览器内解析。', 'ok');
   } else {
     setResult('parser-status',
-      'No browser WASM invoice parser loaded. Local-compute mode will use the local sidecar parser (labeled) if allowed, ' +
-      'otherwise it refuses to display the invoice. See README.md for the parser contract.', 'warn');
+      '未加载浏览器 WASM 发票解析器。若配置允许，本地计算模式会改用本地侧车（sidecar）解析器并标注来源；' +
+      '否则拒绝显示发票。解析器契约见 README.md。', 'warn');
   }
 }
 
@@ -1641,16 +1715,21 @@ async function onUserChange() {
   await loadUserHistory();
 }
 
+function userLabel(u) {
+  // config.json supplies the demo user's display label; translate the built-in default.
+  return u.label === 'Demo user' ? '演示用户（demo user）' : u.label;
+}
+
 async function init() {
   try {
     state.cfg = await api('/api/config');
   } catch (e) {
-    $('env-line').textContent = 'cannot load config: ' + e.message;
+    $('env-line').textContent = '无法加载配置（config）：' + e.message;
     return;
   }
   const cfg = state.cfg;
-  $('env-line').textContent = 'chain title: ' + cfg.chainTitle + ' · chain33: ' + cfg.chain33Rpc +
-    ' · gateway: ' + cfg.gatewayUrl;
+  $('env-line').textContent = '链标题（chain title）：' + cfg.chainTitle + ' · chain33：' + cfg.chain33Rpc +
+    ' · 网关（gateway）：' + cfg.gatewayUrl;
   $('seal-source').textContent = cfg.expectedSealSource;
   $('btc-withdraw-dest').value = cfg.btc.fundingAddress || '';
   renderGrafanaLink();
@@ -1660,7 +1739,7 @@ async function init() {
   for (const u of cfg.users) {
     const opt = document.createElement('option');
     opt.value = u.id;
-    opt.textContent = u.label + ' (' + u.address.slice(0, 10) + '…)';
+    opt.textContent = userLabel(u) + ' (' + u.address.slice(0, 10) + '…)';
     sel.appendChild(opt);
   }
 
@@ -1680,7 +1759,7 @@ async function init() {
   };
   fillSelect('gov-asset', symbols, cfg.assets.rgb20.sourceSymbol);
   fillSelect('gov-seal-symbol', symbols, cfg.assets.btc.sourceSymbol);
-  const userChoices = cfg.users.map((u) => ({ value: u.id, label: u.label }));
+  const userChoices = cfg.users.map((u) => ({ value: u.id, label: userLabel(u) }));
   fillSelect('gov-apply-user', userChoices, cfg.users[0].id);
   fillSelect('gov-approve-user', userChoices, cfg.users[0].id);
   $('gov-apply-asset').value = cfg.assets.rgb20.sourceSymbol;
@@ -1723,8 +1802,8 @@ async function init() {
     stopPoll('rgbRequest');
     stopPoll('rgbMint');
     hideInvoiceBox();
-    setResult('rgb-request-status', 'amount changed; request or verify the invoice again.');
-    setResult('rgb-local-status', 'amount changed; verify the invoice again.');
+    setResult('rgb-request-status', '数量已更改，请重新申请或校验发票。');
+    setResult('rgb-local-status', '数量已更改，请重新校验发票。');
     setResult('rgb-deposit-status', '');
   });
   $('rgb-deposit-mode').addEventListener('change', setDepositMode);
