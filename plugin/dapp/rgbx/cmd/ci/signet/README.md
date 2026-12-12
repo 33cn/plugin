@@ -1,0 +1,168 @@
+# Signet RGB-bridge test environment
+
+A self-contained harness that runs the chain33 RGB bridge (main + 4 para validators + RGB
+sidecar + consignment gateway) against an **external** Bitcoin node — signet by default, but
+any `bitcoind`/`btcd` network works. There is no local Bitcoin node and **no mining**: every
+regtest "mine N blocks" becomes "wait until the public chain advances by N".
+
+It is deliberately isolated from the regtest CI harness one directory up:
+
+| | this harness | regtest CI |
+|---|---|---|
+| compose project | `rgbx-signet` | `build` / `rgbx-ci` |
+| containers | `signet-main`, `signet-para1..4`, `signet-rgb-sidecar`, `signet-gateway` | `<project>-main`, ... |
+| host ports | `28080`, `28061`, `28064`, `28801`, `28802` | `18443/18444`, `88xx`, `18080` |
+| volumes | `rgbx-signet_signet-*-data` | `rgbx-ci_*` |
+
+## Layout
+
+```
+signet/
+  docker-compose.yml  compose stack (no btcd); all values via env
+  docker-compose.monitoring.yml  opt-in monitoring overlay (used by `./run.sh monitoring`)
+  Dockerfile          chain33 node image (built from ./bin)
+  run.sh              entry point: up / phase0..4 / all / status / down / reset / monitoring up|down|check
+  wait_block.sh       wait-until-height+N with success / timeout / invalidation exits
+  .env.example        every knob, no real values
+  .gitignore          bin/, data/, backups/, generated configs, RUNLOG.md
+  _btc/               host helper: find/spend P2WPKH UTXOs, derive TSS / deposit addresses
+  _grpc/              host helper: sidecar ListAssets health probe
+```
+
+## Prerequisites
+
+* Docker + Docker Compose v2 (Docker Desktop on macOS is fine).
+* Go toolchain (builds linux `chain33`/`chain33-cli`, the gateway and the host helpers).
+* An external Bitcoin node with JSON-RPC and P2P reachable from the host, normally through an
+  SSH tunnel bound to `127.0.0.1`.
+* The node's self-signed `rpc.cert`.
+* A faucet WIF with a small amount of BTC (a few tens of thousands of sats on signet).
+
+### TLS hostname requirement
+
+The Go bridge verifies the RPC hostname against the certificate. A tunnel alias such as
+`host.docker.internal` is not in btcd's auto-generated SAN list, so set `SIGNET_BTC_RPC_HOST`
+to a name that **matches the certificate SAN** (btcd uses its hostname; the cert also carries
+`localhost` and `127.0.0.1`). `SIGNET_BTC_RPC_DNS` is the hostname part; compose maps it to
+the Docker host gateway so the tunnel bound to the host's loopback is reachable from inside
+the containers. The Rust sidecar pins the certificate and ignores the hostname.
+
+P2P (`connectPeers`) is plain TCP and usually goes through `host.docker.internal`.
+
+## Usage
+
+```bash
+cd plugin/dapp/rgbx/cmd/ci/signet
+cp .env.example .env && $EDITOR .env      # real values only here / in runtime.env
+./run.sh all                              # up + phase0 + phase1 + phase2 + phase3
+```
+
+Phases (the runner stops at the first failure):
+
+* `up` — render `chain33.test.toml` / `chain33.para{1..4}.toml`, build images, start the
+  stack, run DKG, snapshot `(TSS share, chain33 datadir, sidecar /data)`.
+* `phase0` — stack/DKG checks, chain33 basics (block/transfer/balance), sidecar gRPC health,
+  deposit-address derivation. **No BTC transaction is broadcast.**
+* `phase1` — fund the TSS address, issue the RGB asset, wait for the BTC header relay to catch
+  up, run a minimal BTC deposit + BTC withdrawal.
+* `phase2` — RGB (USDT) deposit + withdrawal.
+* `phase3` — combined production-shaped flow: BTC deposit → RGB deposit → BTC withdraw →
+  RGB withdraw.
+* `phase4` — on-chain bridge governance: apply a `BridgeConfig` change, approve it through
+  autonomy, and verify the effective-config query; asymmetric timelock (a loosening is
+  scheduled, a tightening applies immediately and cancels the pending loosening); pause and
+  per-tx limit enforcement; RGB20 fixed withdrawal fee and the shared fee-rate cap.
+
+Useful subcommands: `./run.sh status`, `./run.sh down`, `./run.sh reset` (reset also removes
+volumes; the next `up` runs a new DKG, which changes the TSS address and requires re-issuing
+the asset).
+
+### Monitoring (optional)
+
+The Prometheus/Alertmanager/Pushgateway/Grafana side-car in `monitoring/` is never started by
+`all` or a phase. When it is up, `phase2` additionally runs one three-way reconciliation after
+the RGB deposit/withdraw steps (exit 0 = no diff; exit 1 fails with the JSON diff; exit 2 is
+reported as a data-source failure, not a bridge mismatch).
+
+```bash
+./run.sh monitoring up       # render config + start, loopback ports 29090/29091/23000
+./run.sh monitoring check    # target UP, rules loaded, Grafana provisioning, queue gauge
+./run.sh monitoring down     # stop; data volumes retained
+```
+
+The compose project (`rgbx-signet-monitoring`) and volumes are separate from a standalone
+`monitoring/` deployment. Grafana keeps HTTPS; generate `monitoring/grafana/certs` with its
+`scripts/gen-cert.sh` (the harness does this on first `up`). The rendered Prometheus config is
+`data/monitoring/prometheus.signet.yml` and uses the dedicated job name
+`signet-consignment-gateway`.
+
+Everything that happens is appended to `RUNLOG.md` (untracked) with the exact commands,
+txids, asset ids and balances.
+
+## Governance (phase 4)
+
+`rgbx` runs on the **main chain** (`[fork.sub.rgbx] Enable=-1` on the para nodes); the neutrino
+bridge on the para nodes reads the bridge config from main over `mainChainGrpc`. Governance
+therefore runs on main: `render_configs` sets `[exec.sub.manage] autonomyExec="autonomy"` and a
+signet-only `[mver.autonomy]` block, which `BridgeConfigApprove` needs to query an approved
+`(itemId, applyId)` pair. The main config deliberately adds **no** `[fork.sub.*]` table: chain33
+treats their presence as an allow-list and would reset `AllowUserExec` to only those dapps,
+rejecting rgbx and autonomy themselves.
+
+Phase 4 bootstraps a one-member autonomy board from the genesis account `USER_MAIN_ADDR`. The
+main chain runs `solo` (no genesis tickets), so the board's public vote needs ticket power: the
+phase deposits into the ticket executor account, opens one `TicketOpen` ticket, funds the
+total-vote account with coins, and funds the autonomy exec account (proposal fees are frozen
+there, not from the base account). It then for each change: `bridge-config-apply`
+→ autonomy `proposalItem` → `voteItem` → `bridge-config-approve`. It asserts:
+
+* the approved config is visible through `GetEffectiveBridgeConfig` and the raw `GetBridgeConfig`;
+* an increase of `maxPerTx` is **scheduled** (`pendingActivationHeight > 0`, old value still
+  in force) while a decrease applies immediately and cancels the pending loosening;
+* `limitsEnabled` plus a tight `maxPerTx` rejects an over-limit withdrawal at CheckTx
+  (`bridge withdraw limit exceeded`); the global record's `limitsEnabled=false` master switch
+  then vetoes the asset limits, and the same withdrawal reaches the destination check instead;
+* `rgb20WithdrawFee` is reflected by `withdrawFeeMinUnits`, and the global
+  `withdrawMaxFeeRateSatPerVbyte` cap is merged into the asset's effective config;
+* `pauseDeposit=true` rejects a deposit at CheckTx (`bridge deposit paused`), and the unpause is
+  **scheduled** (`pendingActivationHeight > 0`) with the paused value still in force.
+
+Prerequisites: phases 1–2 must have run (BTC and `RGB20_USDT` registered; the RGB20 asset needs
+the sidecar issuance from phase 1). Phase 4 is idempotent for apply/approve and board setup, and
+can be run on its own with `./run.sh phase4`.
+
+**Timelock caveat:** the asymmetric timelock (`bridgeConfigTimelockBlocks`, 14400 blocks) is a
+consensus constant. Phase 4 therefore *asserts* the scheduled unpause rather than waiting for
+it; the deposit pause stays in force until that height (do not run phase 4 before a phase that
+deposits). The limit cleanup is immediate because it uses the global master switch, which is a
+first-time record in this phase. The RGB20 withdrawal fee also stays set (reducing it is a
+loosening and is timelocked too): a later RGB20 withdrawal must subtract
+`withdrawFeeMinUnits` from its invoice.
+
+## Asset issuance and the TSS key
+
+The asset's genesis seal must sit on the **current DKG group key's** P2WPKH address; only that
+group can sign later deposits/withdrawals. An asset issued standalone under the sidecar's
+default developer key (`0x11…`, signet address `tb1ql3e9p…`) can never be spent by a real
+4-node DKG group, so this harness issues a fresh asset under the environment's own TSS pubkey
+after `up` (phase 1). To pin an asset instead, set `SIGNET_RGB20_ASSET_ID` in `.env` **and**
+pre-populate `SIGNET_SIDECAR_DATA_DIR` (or `SIGNET_SIDECAR_SEED_DIR`) with its ledger; the
+sidecar TSS pubkey must then be the one that controls the seal.
+
+Because issuance needs one funded TSS UTXO, phase 1 broadcasts a small BTC transaction; that
+is why issuance is not part of phase 0.
+
+## Block waiting
+
+`wait_block.sh` polls `getblockcount` and has three exits: success (`height >= baseline +
+delta`), timeout (no new block for `--timeout`, default 15 min), and invalidation (RPC
+unreachable 3 consecutive polls, or `--require-container` is gone). The bridge's
+`blockConfirmations=1` keeps the header relay one block behind the node, so some steps need a
+block beyond the obvious one; `run.sh` polls in bounded rounds and advances one block per
+round instead of spinning.
+
+## Scope
+
+Regtest-only conveniences are intentionally absent: no local btcd, no `generate` mining, no
+`build/ci/rgbx` reuse. Anything that cannot work on a public chain is recorded in `RUNLOG.md`
+with file:line rather than worked around silently.

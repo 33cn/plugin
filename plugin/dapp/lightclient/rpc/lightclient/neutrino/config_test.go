@@ -56,7 +56,7 @@ func Test_config(t *testing.T) {
 		t.Skipf("initNeutrinoConfig needs walletdb/bdb (environment): %v", err)
 	}
 
-	require.True(t, n.cfg.BlockCacheSize == defalutBlockCacheSize)
+	require.True(t, n.cfg.BlockCacheSize == defaultBlockCacheSize)
 	require.True(t, n.cfg.MaxPeer == 8)
 	require.True(t, n.cfg.BtcBlockInterval == 10)
 	require.True(t, n.cfg.BlockConfirmations == 0)
@@ -64,6 +64,15 @@ func Test_config(t *testing.T) {
 	dir := cfg.GetModuleConfig().BlockChain.DbPath + "/lightclient"
 	require.Equal(t, dir, n.neutrinoCfg.DataDir)
 	require.Equal(t, n.cfg.NetName, n.neutrinoCfg.ChainParams.Name)
+}
+
+func TestMainChainConfirmations(t *testing.T) {
+	// 未配置时用默认值；配置后与本链 BTC 的确认数互不影响。
+	require.Equal(t, uint32(defaultMainChainConfirmations), (config{}).mainChainConfirmations())
+	require.Equal(t, uint32(2), (config{MainChainConfirmations: 2}).mainChainConfirmations())
+	both := config{BlockConfirmations: 12, MainChainConfirmations: 2}
+	require.Equal(t, uint32(2), both.mainChainConfirmations())
+	require.Equal(t, uint32(12), both.BlockConfirmations)
 }
 
 // TestBtcRPCConfig tests the btcRPCConfig.toConnConfig method
@@ -184,4 +193,54 @@ func Test_openWalletDB(t *testing.T) {
 	assert.True(t, exist2, "database should exist when reopening")
 	assert.NotNil(t, db2, "database handle should not be nil when reopening")
 	db2.Close()
+}
+
+// Test_btcHeaderStartHeight 头链 bootstrap 起点由 btcd 内置锚点本地推出（= 最高锚点 + 1），
+// 不是配置项：锚点是编译期常量，中继与执行器共用 ltypes.GetBtcChainParams，各自都能算出同一个值。
+func Test_btcHeaderStartHeight(t *testing.T) {
+	// 有内置锚点的网络（值来自 btcd chaincfg，与执行器 btcCheckpointTable 同源 —— 升级 btcd 会让
+	// 这两行变红，那是显式事件：锚点集合同时影响中继与执行器，两边必须同一个 build）。
+	require.Equal(t, uint64(810001), btcHeaderStartHeight("mainnet"))
+	require.Equal(t, uint64(2344475), btcHeaderStartHeight("testnet3"))
+	// 没有内置锚点的网络：只能从创世之后第一个块起（chaincfg 对它们没有 checkpoint）。
+	for _, netName := range []string{"regtest", "testnet4", "signet", "simnet"} {
+		require.Equal(t, uint64(1), btcHeaderStartHeight(netName), netName)
+	}
+}
+
+// Test_legacyBtcHeaderStartHeightKeyIsIgnored 老 TOML 里留着的 btcHeaderStartHeight 键**无害**：
+// 解析路径是 TOML → lightclient.Config.Neutrino → json → config（见 client.go 的 Init），
+// 未知键被 json.Unmarshal 忽略 —— 解析照常成功，且它不再是 config 的字段，因而影响不到任何行为
+// （起点只由内置锚点推出）。运维升级时不必先清理配置文件。
+func Test_legacyBtcHeaderStartHeightKeyIsIgnored(t *testing.T) {
+	legacy := `
+[rpc.sub.light]
+clients=["neutrino"]
+
+[rpc.sub.light.neutrino]
+netName="mainnet"
+btcHeaderStartHeight=800000
+maxUtxoRescanTime=24
+`
+	// 1) TOML 解析（未知键不报错）。
+	cfg := types.NewChain33Config(types.MergeCfg(types.GetDefaultCfgstring(), legacy))
+	light := &lightclient.Config{}
+	types.MustDecode(cfg.GetSubConfig().RPC["light"], light)
+
+	// 2) 子配置解码（与运行时同一条路径）：老键被忽略，其余字段照常生效。
+	sub, err := json.Marshal(light.Neutrino)
+	require.NoError(t, err)
+	require.Contains(t, string(sub), "btcHeaderStartHeight", "老键确实出现在待解码的 json 里（否则本用例没测到东西）")
+	subCfg := &config{}
+	types.MustDecode(sub, subCfg)
+	require.Equal(t, "mainnet", subCfg.NetName)
+	require.Equal(t, int64(24), subCfg.MaxUtxoRescanTime)
+
+	// 3) 配置结构里已经没有该字段：老键无法再被解析成任何行为（重新加回字段会让这条变红）。
+	back, err := json.Marshal(subCfg)
+	require.NoError(t, err)
+	require.NotContains(t, string(back), "btcHeaderStartHeight")
+
+	// 4) 起点只由内置锚点推出，与老配置里写的 800000 无关。
+	require.Equal(t, uint64(810001), btcHeaderStartHeight(subCfg.NetName))
 }

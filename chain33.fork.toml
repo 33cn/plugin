@@ -38,6 +38,7 @@ ForkTxChainIDStrict=-1
 ForkGenesisOnlyAtHeightZero=0
 # eth签名交易的chain33信封校验启用高度；-1 表示关闭
 ForkEthSignEnvelope=-1
+ForkEthSignEnvelopeV2=-1
 
 [fork.sub.none]
 ForkUseTimeDelay=0

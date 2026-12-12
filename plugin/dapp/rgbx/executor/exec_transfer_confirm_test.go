@@ -163,6 +163,9 @@ func Test_rgbx_confirmWithdrawSettlement(t *testing.T) {
 	lockAddr := r.(*rgbx).crossChainLockAddress(acc)
 	_, err = acc.Mint(lockAddr, 100)
 	require.NoError(t, err)
+	// S2：结算前必须有对应的提现销毁台账记录（Exec_Withdraw 登记的那条）。这里直接调
+	// confirmWithdrawSettlement，因此显式补上——链上唯一的生产路径是 Exec_Withdraw。
+	recordBurnForTest(t, r.(*rgbx), state, "BTC", 100, wHash)
 
 	recp, err := r.(*rgbx).confirmWithdrawSettlement(
 		&rtypes.ConfirmTx{TxHash: wHash},
@@ -173,9 +176,66 @@ func Test_rgbx_confirmWithdrawSettlement(t *testing.T) {
 
 	wHash2 := []byte("withdraw2")
 	require.NoError(t, state.Set(formatPayloadKey(wHash2), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 500})))
+	recordBurnForTest(t, r.(*rgbx), state, "BTC", 500, wHash2)
 	_, err = r.(*rgbx).confirmWithdrawSettlement(
 		&rtypes.ConfirmTx{TxHash: wHash2},
 		"txH", "cH",
 	)
-	require.Error(t, err)
+	require.Error(t, err) // 锁仓余额只有 100，销毁 500 失败
+}
+
+// Test_rgbx_confirmWithdrawSettlement_usedKey S3：提现结算成功登记 consumed 集合，
+// 同一 burn 二次结算被 checkWithdrawConfirm 拒绝，不同 burn 互不影响（与充值侧 txid 口径去重对称）。
+func Test_rgbx_confirmWithdrawSettlement_usedKey(t *testing.T) {
+	r := newRgbx()
+	burnA, burnB := []byte("burnA"), []byte("burnB")
+
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	r.SetAPI(api)
+	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
+	r.SetStateDB(state)
+
+	// 两笔待结算提现共用锁仓地址：A=100, B=150
+	require.NoError(t, state.Set(formatPayloadKey(burnA), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100})))
+	require.NoError(t, state.Set(formatPayloadKey(burnB), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 150})))
+	// S2：两笔 burn 的台账记录（链上由 Exec_Withdraw 登记；本用例直接调结算函数，故显式补上）
+	recordBurnForTest(t, r.(*rgbx), state, "BTC", 100, burnA)
+	recordBurnForTest(t, r.(*rgbx), state, "BTC", 150, burnB)
+	acc, err := r.(*rgbx).newAccount("xBTC")
+	require.NoError(t, err)
+	lockAddr := r.(*rgbx).crossChainLockAddress(acc)
+	_, err = acc.Mint(lockAddr, 250)
+	require.NoError(t, err)
+
+	// 单次结算：成功，且只销毁该 burn 的锁定额度，consumed(burnA) 被登记
+	recpA, err := r.(*rgbx).confirmWithdrawSettlement(&rtypes.ConfirmTx{TxHash: burnA}, "txA", "cA")
+	require.NoError(t, err)
+	require.NotNil(t, recpA)
+	applyStateKV(t, state, recpA.KV)
+	require.Equal(t, int64(150), acc.LoadAccount(lockAddr).GetBalance())
+
+	used, err := state.Get(formatWithdrawFinalKey(burnA))
+	require.NoError(t, err)
+	require.Equal(t, withdrawFinalSettled, used)
+
+	// 守卫：同一 burn 被拒（明确错误码）；不同 burn 放行（继续走 SPV 校验）
+	err = r.(*rgbx).checkWithdrawConfirm("txA2", "cA2", &rtypes.ConfirmTx{TxHash: burnA}, &rtypes.PendingTx{AssetSymbol: "BTC"})
+	require.Equal(t, ErrWithdrawAlreadyConfirmed, err)
+	err = r.(*rgbx).checkWithdrawConfirm("txB", "cB", &rtypes.ConfirmTx{TxHash: burnB}, &rtypes.PendingTx{AssetSymbol: "BTC"})
+	require.Equal(t, ErrInvalidBtcTxProof, err)
+
+	// 另一笔 burn 仍可正常结算
+	recpB, err := r.(*rgbx).confirmWithdrawSettlement(&rtypes.ConfirmTx{TxHash: burnB}, "txB", "cB")
+	require.NoError(t, err)
+	applyStateKV(t, state, recpB.KV)
+	require.Equal(t, int64(0), acc.LoadAccount(lockAddr).GetBalance())
+
+	// 升级兼容：consumed 集合是"只增不减的拒绝条件"，未登记的历史 burn 一律不受影响
+	_, err = state.Get(formatWithdrawFinalKey(burnB))
+	require.NoError(t, err)
+	unused, err := state.Get(formatWithdrawFinalKey([]byte("never-settled")))
+	require.ErrorIs(t, err, types.ErrNotFound)
+	require.Nil(t, unused)
 }

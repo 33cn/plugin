@@ -21,7 +21,7 @@ func (r *rgbx) Exec_Mint(mint *rtypes.MintAsset, tx *types.Transaction, index in
 
 	txHash := hex.EncodeToString(tx.Hash())
 	elog.Debug("Exec_Mint", "txHash", txHash, "symbol", mint.Symbol,
-		"amount", mint.TotalAmount, "gensisOut", mint.GetGenesisOut().ToString())
+		"amount", mint.TotalAmount, "genesisOut", mint.GetGenesisOut().ToString())
 	receipt.KV = append(receipt.KV, &types.KeyValue{
 		Key:   formatPayloadKey(tx.Hash()),
 		Value: types.Encode(mint),
@@ -142,10 +142,19 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 	if confirm.GetTimeout() {
 		return &types.Receipt{Ty: types.ExecOk}, nil
 	}
-	if confirm.ActionType == rtypes.TyWithDrawAsset {
+	if confirm.ActionType == rtypes.TyWithdrawAsset {
 		return r.confirmWithdrawSettlement(confirm, txHash, confirmHash)
 	}
 
+	// 归属 utxo id（spendHash）取 **merkle 证明所绑定**的那笔 BTC 交易的身份，不看
+	// UtxoProof.SpendingTx 这份调用方自带的字节：后者与 merkle 证明之间没有任何绑定关系，
+	// 改了它照样能过证明。txid 由解析后的交易重算（TxHash() 内部按 no-witness 重新序列化），
+	// 不直接对原始字节取 DoubleHashH —— 尾随字节能改变后者却改变不了交易本身，
+	// 会让同一笔花费落到另一个 owner id / 另一个 GenesisBtcTxHash 上。
+	//
+	// 注：本分支早前用 parseSpendingTxStrict 做同一件事（严格解析 SpendingTx、拒尾随字节）。
+	// 合并上游后口径更强（认证过的交易优先），那条路在 mint/transfer 确认上已不再需要；
+	// CheckTx 侧同样以 merkle 认证过的交易为准（见 checkConfirm）。
 	btcTxData := confirm.GetBtcTxProof().GetTxData()
 	// 绑定资产的utxo已经在btc链上花费，但op return不存在或承诺数据不正确，
 	// 交易仅做标记并返回，相关资产永久冻结，无法转移
@@ -174,10 +183,39 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 		return &types.Receipt{Ty: types.ExecOk}, nil
 	}
 
+	// mint 与 transfer 都走上面那份 UtxoProof/SpendingTx 证明，结算成功后统一登记"已消费"键。
+	var settleReceipt *types.Receipt
+	var settleErr error
 	if confirm.ActionType == rtypes.TyMintAction {
-		return r.mintAsset(confirm, txHash, confirmHash, spendHash)
+		settleReceipt, settleErr = r.mintAsset(confirm, txHash, confirmHash, spendHash)
+	} else {
+		settleReceipt, settleErr = r.transferAsset(confirm, txHash, confirmHash, spendHash)
 	}
-	return r.transferAsset(confirm, txHash, confirmHash, spendHash)
+	return markConfirmUsed(confirm.GetTxHash(), settleReceipt, settleErr)
+}
+
+// markConfirmUsed E14：mint / transfer 结算成功时，登记"该确认已在共识状态里消费"
+// （键见 formatConfirmUsedKey），作为 checkConfirmNotUsed 的权威判据。
+// 与提现侧 S3（confirmWithdrawSettlement 里的 formatWithdrawFinalKey）完全对称。
+//
+// 三条要点：
+//   - **随回执 KV 写入**（而不是局部/直接写库）：回执 KV 由框架随 stateDB 一起提交，
+//     重组回滚时一并撤销，所以不会误伤"回滚后重放同一笔确认"。
+//   - **只在真正结算成功的回执上写**：Exec_Confirm 里"仅标记/冻结"的两条早退路径
+//     （SpendingTx 非规范编码、OP_RETURN 承诺不成立）返回空回执、不改变任何资产归属，
+//     也就不能写键 —— 那类确认补一份正确证明后重试是合法的，写键会把合法重试挡掉。
+//     将本包装套在 mintAsset / transferAsset 的**返回值**上，冻结路径天然落在包装之外。
+//   - 错误 / 空回执一律不写（mintAsset / transferAsset 失败时不产生结算）。
+func markConfirmUsed(confirmHash []byte, receipt *types.Receipt, err error) (*types.Receipt, error) {
+
+	if err != nil || receipt == nil {
+		return receipt, err
+	}
+	receipt.KV = append(receipt.KV, &types.KeyValue{
+		Key:   formatConfirmUsedKey(confirmHash),
+		Value: []byte("used"),
+	})
+	return receipt, nil
 }
 
 func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, confirmHash string) (*types.Receipt, error) {
@@ -186,7 +224,34 @@ func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, conf
 		elog.Error("confirmWithdrawSettlement read payload", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return nil, err
 	}
-	symbol := ensureCrossChainSymbol(withdraw.GetAssetSymbol())
+	// The payload may have been written with either accepted spelling (older state, or a
+	// withdrawal submitted before Exec normalized it); resolve it to the registered symbol
+	// before deriving the burn operation id and account.
+	symbol := r.crossChainAccountSymbol(withdraw.GetAssetSymbol())
+	// S2：Exec 侧再核一次台账记录（纵深防御）。CheckTx 已在**同一笔交易执行内**先跑过完整判据
+	//（checkWithdrawOperationLedger，含供应量闸门），这里只需要挡住"没有登记过就销毁"这一种状态，
+	// 保证供应量计数不会漏记一笔 burn —— 记录与资产必须成对出现/成对回滚。
+	// 复用同一份派生与记录口径，避免两处判据漂移。
+	opID, err := rtypes.BurnOperationID(symbol, confirm.GetTxHash())
+	if err != nil {
+		elog.Error("confirmWithdrawSettlement derive burn operation id", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", symbol, "err", err)
+		return nil, ErrInvalidOperationID
+	}
+	rec := &rtypes.OperationRecord{}
+	if err = readDB(r.GetStateDB(), formatOperationRecordKey(opID), rec); err != nil {
+		elog.Error("confirmWithdrawSettlement read operation record", "txHash", txHash, "confirmHash", confirmHash,
+			"symbol", symbol, "opID", hex.EncodeToString(opID), "err", err)
+		return nil, ErrOperationNotExist
+	}
+	if rec.GetKind() != rtypes.OperationKindBurn || rec.GetSymbol() != formatSymbol(symbol) ||
+		rec.GetAmount() != withdraw.GetAmount() {
+		elog.Error("confirmWithdrawSettlement operation record mismatch", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", symbol, "opID", hex.EncodeToString(opID),
+			"kind", rec.GetKind(), "recSymbol", rec.GetSymbol(), "recAmount", rec.GetAmount(),
+			"payloadAmount", withdraw.GetAmount())
+		return nil, ErrOperationAmountMismatch
+	}
 	accDB, err := r.newAccount(symbol)
 	if err != nil {
 		return nil, err
@@ -197,6 +262,55 @@ func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, conf
 		elog.Error("confirmWithdrawSettlement burn lock", "txHash", txHash, "confirmHash", confirmHash,
 			"lockAddr", lockAddr, "symbol", withdraw.GetAssetSymbol(), "amount", withdraw.GetAmount(), "err", err)
 		return nil, err
+	}
+	// S3：登记该笔 burn 的终态为已结算（settled）。与 Exec_Deposit 登记已消费充值的 txid key 对称。
+	// 结算成功才写；写入随回执 KV 生效，重组时随 statedb 一起回滚，因此不会误伤重放。
+	receipt.KV = append(receipt.KV, &types.KeyValue{
+		Key:   formatWithdrawFinalKey(confirm.GetTxHash()),
+		Value: withdrawFinalSettled,
+	})
+	// S2：销毁成功，供应量台账 burned += amount（与充电侧的 minted += amount 对称）。
+	// 与上面的已消费键同一位置：结算成功才累加，回滚随 statedb。
+	burnedKV, err := r.bumpBurnedOperationSupply(symbol, withdraw.GetAmount())
+	if err != nil {
+		elog.Error("confirmWithdrawSettlement bump burned supply", "txHash", txHash, "confirmHash", confirmHash,
+			"symbol", symbol, "amount", withdraw.GetAmount(), "err", err)
+		return nil, err
+	}
+	receipt.KV = append(receipt.KV, burnedKV)
+	// RGB20 提现：把桥交付的 consignment 哈希登记到共识状态，供按提现哈希查询。
+	// 空哈希 = 桥本地没有该笔的 consignment（提现照常结算，只是没有可查询的交付凭证）。
+	// 非空时再核一次资产类别与长度（纵深防御；CheckTx 已按同一判据拒绝）：哈希只描述
+	// RGB20 的 consignment，给 BTC 类提现记账等于凭空造出一份不存在的交付物。
+	if consignmentHash := confirm.GetConsignmentHash(); len(consignmentHash) > 0 {
+		if len(consignmentHash) != rtypes.ConsignmentHashLen {
+			elog.Error("confirmWithdrawSettlement invalid consignment hash length", "txHash", txHash,
+				"confirmHash", confirmHash, "consignmentHashLen", len(consignmentHash),
+				"expectLen", rtypes.ConsignmentHashLen)
+			return nil, ErrInvalidConsignmentHash
+		}
+		info, err := r.getCrossChainInfo(withdraw.GetAssetSymbol())
+		if err != nil {
+			elog.Error("confirmWithdrawSettlement getCrossChainInfo", "txHash", txHash,
+				"confirmHash", confirmHash, "symbol", withdraw.GetAssetSymbol(), "err", err)
+			return nil, ErrGetCrossChainInfo
+		}
+		if !rtypes.IsRgb20CrossChainAsset(info) {
+			elog.Error("confirmWithdrawSettlement consignment hash on non-rgb20 asset", "txHash", txHash,
+				"confirmHash", confirmHash, "symbol", withdraw.GetAssetSymbol())
+			return nil, ErrConsignmentHashNotAllowed
+		}
+		receipt.KV = append(receipt.KV, &types.KeyValue{
+			Key:   formatWithdrawConsignmentKey(confirm.GetTxHash()),
+			Value: consignmentHash,
+		})
+		receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
+			Ty: rtypes.TyWithdrawConsignmentLog,
+			Log: types.Encode(&rtypes.WithdrawConsignment{
+				BurnTxHash:      confirm.GetTxHash(),
+				ConsignmentHash: consignmentHash,
+			}),
+		})
 	}
 	return receipt, nil
 }

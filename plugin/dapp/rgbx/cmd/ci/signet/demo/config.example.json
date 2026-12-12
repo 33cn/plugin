@@ -1,0 +1,93 @@
+{
+  "_comment": "Copy to config.json and fill in the values for the running signet harness. This file is backend-only: it contains signet TEST keys and the faucet WIF. See README.md.",
+  "listen": "127.0.0.1:8099",
+  "chainTitle": "user.p.rgbx.",
+  "chain33": {
+    "rpc": "http://127.0.0.1:28801"
+  },
+  "gateway": {
+    "baseUrl": "http://127.0.0.1:28080",
+    "eventsToken": "",
+    "bridgeToken": "",
+    "metricsUrl": ""
+  },
+  "ops": {
+    "paraNodes": [
+      {
+        "name": "para1",
+        "container": "signet-para1",
+        "conf": "chain33.para1.toml"
+      },
+      {
+        "name": "para2",
+        "container": "signet-para2",
+        "conf": "chain33.para2.toml"
+      },
+      {
+        "name": "para3",
+        "container": "signet-para3",
+        "conf": "chain33.para3.toml"
+      },
+      {
+        "name": "para4",
+        "container": "signet-para4",
+        "conf": "chain33.para4.toml"
+      }
+    ],
+    "maxEvents": 5000
+  },
+  "sidecar": {
+    "grpc": "127.0.0.1:28061",
+    "testHttp": "http://127.0.0.1:28064",
+    "dataDir": "/absolute/path/to/33cn/plugin/plugin/dapp/rgbx/cmd/ci/signet/data/sidecar"
+  },
+  "assets": {
+    "btc": {
+      "sourceSymbol": "BTC",
+      "mappedSymbol": "XBTC",
+      "precision": 8,
+      "kind": "BTC"
+    },
+    "rgb20": {
+      "sourceSymbol": "RGB20_USDT",
+      "mappedSymbol": "XRGB20_USDT",
+      "sidecarSymbol": "USDT",
+      "precision": 8,
+      "kind": "RGB20",
+      "contractId": ""
+    }
+  },
+  "expectedSeal": {
+    "source": "per-user-rgb-seal",
+    "allowLegacyFallback": false
+  },
+  "users": [
+    {
+      "id": "demo",
+      "label": "Demo user",
+      "privKey": "CC38546E9E659D15E6B4893F0AB32A06D103931A8230B0BDE71459D2B27D6944",
+      "address": "14KEKbYtKKQm4wMthSK9J4La4nAiidGozt"
+    }
+  ],
+  "btc": {
+    "network": "signet",
+    "rpcHost": "127.0.0.1:28443",
+    "rpcUser": "",
+    "rpcPass": "",
+    "rpcCert": "/path/to/rpc.cert",
+    "fundingWif": ""
+  },
+  "simulatedPayment": {
+    "enabled": true,
+    "paraContainer": "signet-para1",
+    "signPsbtUrl": "http://127.0.0.1:17000/rgbx/v1/sign-psbt"
+  },
+  "localCompute": {
+    "allowSidecarFallback": true
+  },
+  "monitoring": {
+    "alertmanagerUrl": "",
+    "prometheusUrl": "",
+    "grafanaUrl": ""
+  }
+}

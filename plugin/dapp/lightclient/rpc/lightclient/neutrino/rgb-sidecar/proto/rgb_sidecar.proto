@@ -1,0 +1,392 @@
+// RGB 侧车 gRPC 契约 —— Go 桥(neutrino) ↔ Rust 侧车
+// 共享契约：Rust 侧（tonic）与 Go 侧（protoc）都从本文件生成。
+// 修改本契约必须走评审，不得由单侧擅自改动。
+syntax = "proto3";
+
+package rgb_sidecar;
+
+option go_package = "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb";
+
+service RgbSidecar {
+  // ---- 充值 ----
+  rpc CreateReceive(CreateReceiveRequest) returns (ReceiveData);
+  // ProvideConsignment 的业务结果由 gRPC status code 承载（不新增响应字段，旧消费端行为不变）：
+  //   FAILED_PRECONDITION -> consignment 合法但**不属于本次 receive**。地址型发票共用同一个
+  //                          recipient_id，过期 receive 取到别人的 consignment 是正常结果；
+  //                          消费端必须不发 ACK、不冻结该 receive，留给真正的 receive。
+  //   INVALID_ARGUMENT    -> 侧车明确拒绝这份 consignment（字节非法/校验失败/双花），消费端可 ACK false。
+  //   其它（INTERNAL / UNAVAILABLE / DEADLINE_EXCEEDED ...）-> 基础设施错误，消费端不 ACK、稍后重试。
+  // 不得用 INTERNAL 承载前两种业务语义。
+  rpc ProvideConsignment(ProvideConsignmentRequest) returns (TransferState);
+  rpc ListTransfers(ListTransfersRequest) returns (ListTransfersResponse);
+  // ---- 只读校验（签名节点用，确定性、与钱包状态无关性由实现保证并返回 synced_height）----
+  rpc ValidateConsignment(ValidateConsignmentRequest) returns (ConsignmentValidation);
+  // ---- 查询 ----
+  rpc Sync(SyncRequest) returns (SyncResponse);
+  rpc ListSeals(ListSealsRequest) returns (ListSealsResponse);
+  rpc GetBalance(GetBalanceRequest) returns (Balance);
+  rpc ListAssets(ListAssetsRequest) returns (ListAssetsResponse);
+  // ---- 合约接入（adopt）----
+  rpc AdoptContract(AdoptContractRequest) returns (AdoptContractResponse);
+  // ---- 提现 ----
+  rpc BuildWithdrawal(BuildWithdrawalRequest) returns (BuildWithdrawalResponse);
+  rpc FinalizeWithdrawal(FinalizeWithdrawalRequest) returns (FinalizeWithdrawalResponse);
+  // ---- seal 合并（consolidation）----
+  rpc BuildConsolidation(BuildConsolidationRequest) returns (BuildConsolidationResponse);
+  rpc FinalizeConsolidation(FinalizeConsolidationRequest) returns (FinalizeConsolidationResponse);
+  // ---- 用户充值脚本 watch 集（C4）----
+  rpc RegisterDepositScripts(RegisterDepositScriptsRequest) returns (RegisterDepositScriptsResponse);
+  // ---- 扫集（C4）----
+  rpc BuildSweep(BuildSweepRequest) returns (BuildSweepResponse);
+  rpc FinalizeSweep(FinalizeSweepRequest) returns (FinalizeSweepResponse);
+  // ---- 辅助 ----
+  rpc ParseBtcTx(ParseBtcTxRequest) returns (ParseBtcTxResponse);
+  rpc ParseInvoice(ParseInvoiceRequest) returns (ParsedInvoiceResponse);
+}
+
+// ================= 充值 =================
+
+message CreateReceiveRequest {
+  string asset_symbol = 1;
+  int64 amount = 2;                    // 请求金额（资产最小单位）
+  repeated string transport_endpoints = 3;
+  uint32 min_confirmations = 4;
+  // 写入 invoice 的标准 transport endpoint（如 `rpcs://gw.example.com/0.2/json-rpc`）。
+  // 空 = 不写 transports（invoice 只含 beneficiary，付款方需另知交付地址）。
+  // （字段 3 是历史遗留的复数形式，未被使用；本字段是唯一生效的入口。）
+  string transport_endpoint = 5;
+  // 该 receive 的收款 seal 脚本（34 字节 P2WSH program，`OP_0 <sha256(witnessScript)>`）。
+  // RGB20 充值必须提供：invoice 的 beneficiary 就是它，缺省/非 P2WSH 一律拒绝（见
+  // `CreateReceive` 的说明）。gRPC 入口对空值直接拒绝；只有 crate 内的测试驱动路径可以省略
+  // 并退回共享 TSS 脚本。
+  bytes seal_script = 6;
+}
+message ReceiveData {
+  string invoice = 1;
+  string receive_id = 2;
+  bytes seal_script = 3;               // 该 receive 实际使用的收款 seal 脚本（P2WSH program）
+  // 标准 RGB HTTP JSON-RPC 的 recipient_id：invoice 的 beneficiary 标识
+  // （`<chain-net>:<beneficiary>`，与 invoice 里的 beneficiary 逐字一致）。
+  // 由侧车从 invoice 解析，Go 侧不解析 RGB。
+  string recipient_id = 4;
+}
+
+message ProvideConsignmentRequest {
+  bytes consignment = 1;
+  string receive_id_hint = 2;          // 可选：缩小匹配范围
+}
+message TransferState {
+  string receive_id = 1;
+  string status = 2;                   // waiting-counterparty | settled | failed | timeout
+  int64 amount = 3;                    // 结算金额（资产最小单位）
+  string asset_id = 4;                 // rgb:...
+  string txid = 5;
+  uint32 vout = 6;
+}
+
+message ListTransfersRequest {
+  string asset_symbol = 1;
+  string status_filter = 2;            // 空=全部
+}
+message ListTransfersResponse {
+  repeated TransferState transfers = 1;
+}
+
+// ================= 只读校验 =================
+
+message ValidateConsignmentRequest {
+  bytes consignment = 1;
+  int64 expected_amount = 2;
+  bytes expected_recipient_seal = 3;   // 预期收款 seal 输出的 pkScript 字节（RGB20 充值为每用户 34 字节 P2WSH program）
+  repeated string expected_closed_seals = 4; // 预期关闭的 seal outpoint
+}
+message ConsignmentValidation {
+  bool valid = 1;
+  string error_message = 2;
+  int64 amount = 3;
+  string asset_id = 4;
+  repeated string closed_seals = 5;    // 该状态转移关闭的 seal outpoint
+  repeated OpenedSeal opened_seals = 6;
+  string recipient_seal = 7;           // 打开的收款 seal outpoint
+  uint64 synced_height = 8;            // 侧车索引器已同步高度（签名节点据此做高度门槛）
+  // 打开的收款 seal 输出脚本（P2WSH program）。签名节点据此独立核对它等于
+  // DeriveRgbSealPkScript(depositAddress, BTC TSS pubkey)；为空 = 没识别出收款输出。
+  bytes recipient_seal_script = 9;
+}
+message OpenedSeal {
+  string outpoint = 1;
+  int64 amount = 2;
+  string asset_id = 3;
+}
+
+// ================= 查询 =================
+
+message SyncRequest {
+  string asset_symbol = 1;
+  uint64 btc_block_height = 2;         // 可选：Go 侧已知的 BTC 高度
+}
+message SyncResponse {
+  bool changed = 1;
+  repeated string new_seals = 2;
+}
+
+message ListSealsRequest {
+  string asset_symbol = 1;
+}
+message SealInfo {
+  string outpoint = 1;                 // "txid:vout"
+  string asset_id = 2;
+  string asset_symbol = 3;
+  int64 amount = 4;                    // 资产数量（最小单位）
+  int64 btc_value = 5;                 // 该 UTXO 的 BTC 值（sat）
+  uint32 maturity_height = 6;
+  string status = 7;                   // pending-mint | minted | consumed
+}
+message ListSealsResponse {
+  repeated SealInfo seals = 1;
+}
+
+message GetBalanceRequest {
+  string asset_symbol = 1;
+}
+message Balance {
+  int64 settled = 1;
+  int64 pending = 2;
+}
+
+message ListAssetsRequest {}
+message AssetInfo {
+  string asset_id = 1;                 // rgb:...
+  string asset_symbol = 2;
+  string schema = 3;                   // RGB20/IFA 等
+  // 资产的小数位。**未知用 4294967295（u32::MAX / math.MaxUint32）表示**，它与 0 必须可区分：
+  // 0 是真实精度（不可分割资产），"未知"表示合约的 schema 没有 `spec` global、从未声明过精度。
+  // proto3 的 uint32 没有 presence（缺省与显式 0 同字节），所以只能用精度空间之外的哨兵值承载
+  // "未知"。两侧的常量名：Rust `rgb_sidecar::service::PRECISION_UNKNOWN`、Go `rgb20.PrecisionUnknown`；
+  // 桥对未知精度 **fail-closed**（拒绝启动，不按猜测换算金额），见 CONFIG.md §4.4.3。
+  uint32 precision = 4;
+  // 合约的 schema id（`rgb:sch:...`）。桥把它与 contractId / seal 版本一起回填到链上
+  // crossChainAssetMeta；RGB20 充值在链上要求它非空。旧侧车不返回它（空串）。
+  string schema_id = 5;
+}
+message ListAssetsResponse {
+  repeated AssetInfo assets = 1;
+}
+
+// ================= 合约接入（adopt）=================
+//
+// 一个合约进入侧车只有这一条门：投喂它的 **genesis consignment**，侧车解析 → 校验 → 入 Stock →
+// 登记资产。（发行不走 RPC：它是"造合约 + 导出 genesis consignment + adopt 自己产物"的离线步骤，
+// 见 issue_usdt / engine.issue_asset_at。）
+//
+// **adopt 不写任何 seal。** genesis seal 属于发行方——对 Tether 的合约而言那是侧车从未持有过的
+// outpoint——记成自己的余额就把他人的钱算成了桥的钱。余额只能来自充值（或发行方对自己 UTXO 的显式
+// claim）。
+//
+// 契约是增量的：新增方法 + 新增消息，不动任何既有字段编号与语义 —— 单侧旧实现只在调用时拿到
+// UNIMPLEMENTED，不会静默按旧语义跑。
+message AdoptContractRequest {
+  string symbol = 1;                   // 侧车/桥使用的资产符号（其它 RPC 的 asset_symbol）
+  bytes genesis_consignment = 2;       // 该合约的 genesis consignment（严格序列化字节）
+  // 调用方**期望**的合约 id（rgb:...）。非空时必须与 consignment 里的合约一致 —— 部署时把
+  // "我声明的合约"与"我拿到的字节"对起来，配置串了/字节过期了就当场失败，而不是静默接错资产。
+  string expected_asset_id = 3;
+}
+message AdoptContractResponse {
+  AssetInfo asset = 1;
+}
+
+// ================= 提现 =================
+
+// FeeInputCandidate 是桥（btcwallet）为本次提现**预留并锁定**的一笔主池（TSS 脚本）BTC UTXO。
+//
+// 它是侧车唯一允许使用的额外 BTC 费输入来源：侧车**绝不自己**从钱包里再挑 UTXO。选池、锁池、
+// 排除 RGB seal 全部收敛到 Go 侧一处，避免 btcwallet（BTC 提现）与侧车（RGB 提现费输入）各自
+// 选到同一笔主池 UTXO 的跨进程竞争。script_pub_key / amount 是权威值：BIP143 的 sighash 把
+// prevout 面额算进被签消息，侧车不再回读钱包去猜。
+message FeeInputCandidate {
+  string outpoint = 1;                 // "txid:vout"
+  bytes script_pub_key = 2;            // 该 UTXO 的 pkScript（主池 TSS P2WPKH）
+  uint64 amount = 3;                   // sat
+}
+
+message BuildWithdrawalRequest {
+  string asset_symbol = 1;
+  string asset_id = 2;
+  int64 amount = 3;                    // 要发送的资产量（最小单位）
+  string recipient_invoice = 4;        // 用户 RGB 钱包生成的 invoice
+  string change_address = 5;           // TSS 地址（change seal）
+  uint32 fee_rate = 6;                 // sat/vB
+  // input_seals 复用重建（E9-A）：非空时**跳过按状态选 seal**，直接按给定 outpoint 构建
+  // （outpoint 形如 "txid:vout"）。用于同一笔 chain33 burn 的重试——第一次构建/上链后账本已
+  // 推进（原 seal → consumed、找零 seal → minted），再按状态选就会选到**另一组** seal，产出
+  // 另一笔独立有效的转移（用户得两份资产、链上只结算一次）。按给定 outpoint 重建才能得到
+  // 同一笔交易（同一 txid），使重试退化为幂等重放。
+  // 侧车不盲信：仍逐个校验这些 outpoint 确实承载该资产的状态，否则拒绝构建。
+  repeated string input_seals = 7;
+  // 桥预留的主池 BTC 费输入候选（可含未用到的，侧车按需取用、超出部分用完即弃）。
+  // 侧车只从**这里**补充额外的 BTC 费输入；seal 的 BTC 仍按钱包视图解析（仅用于 PSBT 填充）。
+  // 两者都不能覆盖收款 dust + 矿工费时，侧车返回 RESOURCE_EXHAUSTED（见 service.rs），
+  // 由桥补充候选后重试 —— 侧车不会自己再挑一笔主池 UTXO。
+  repeated FeeInputCandidate fee_input_candidates = 8;
+}
+message BuildWithdrawalResponse {
+  bytes psbt = 1;                      // 未签 PSBT（TSS 将签名）
+  repeated int64 input_amounts = 2;    // 各输入 prevout 值，顺序同 PSBT 输入
+  bytes consignment = 3;               // 该笔转移的 consignment（记录用）
+  // 本次构建**实际使用**的费输入 outpoint（fee_input_candidates 的子集，可能为空）。
+  // 桥据此释放未被使用的候选锁，保留已使用的直到 broadcast/放弃。
+  repeated string used_fee_inputs = 4;
+}
+
+message FinalizeWithdrawalRequest {
+  bytes psbt_signed = 1;               // TSS 签名后的 PSBT
+}
+message FinalizeWithdrawalResponse {
+  string txid = 1;                     // 广播用 txid；Go 侧据此做 txid↔pending 关联
+  string recipient_seal_outpoint = 2;  // 新打开的收款 seal
+  string change_seal_outpoint = 3;     // change seal（可能为空）
+}
+
+// ================= seal 合并（consolidation）=================
+//
+// 每笔 RGB 充值都会在用户的 RGB seal 脚本上留下一枚 dust seal；提现按面额可能花多枚，seal
+// 数量会无界增长。合并是桥的一次**自转移**：把同一资产的 N 枚 minted seal 花掉，在**共享 seal
+// 脚本**上生成一枚新 seal，资产总额守恒。
+//
+// 共享 seal 脚本 = 固定 label（"rgb-seal-pool"）的同一套冻结模板派生出的 P2WSH，由 TSS 群钥
+// 控制。它与每用户的 BTC 充值脚本、每用户 RGB seal 脚本都是不同的 program，因此扫集与用户脚本
+// 的花费路径都不会碰它。
+//
+// BuildConsolidation 只从桥下发的费输入候选里取 BTC，绝不自己挑主池 UTXO（与提现同一条约束）。
+message BuildConsolidationRequest {
+  string asset_symbol = 1;
+  // 低于这个数量的可花 seal 就**什么都不做**（返回空 psbt，不是错误）。
+  uint32 min_seals = 2;
+  // 单次最多花几枚 seal（有界交易体积）。
+  uint32 max_inputs = 3;
+  uint32 min_confirmations = 4;        // seal 至少达到该确认数（0 = 含未确认）
+  uint32 fee_rate = 5;                 // sat/vB
+  repeated FeeInputCandidate fee_input_candidates = 6;
+}
+message BuildConsolidationResponse {
+  // 空 = 本轮未达阈值（no-op）。调用方据此静默跳过，不是错误。
+  bytes psbt = 1;
+  repeated int64 input_amounts = 2;    // 各 seal 输入的资产数量，顺序同 input_seals
+  repeated string input_seals = 3;     // 本次实际花掉的 seal outpoint（"txid:vout"）
+  repeated string used_fee_inputs = 4; // 实际使用的费输入（candidates 的子集）
+  bytes consignment = 5;               // 自转移的 consignment（审计/签名节点核对用）
+  string txid = 6;                     // 未签交易 txid
+  uint64 fee = 7;                      // 矿工费（sat）
+  bytes shared_seal_script = 8;        // 合并 output seal 的脚本（共享 seal P2WSH program）
+  int64 total_amount = 9;              // 合并后新 seal 的资产数量（= input_amounts 之和）
+}
+message FinalizeConsolidationRequest {
+  bytes psbt_signed = 1;
+}
+message FinalizeConsolidationResponse {
+  string txid = 1;
+  string seal_outpoint = 2;            // 新合并 seal 的 outpoint（txid:vout）
+  bytes raw_tx = 3;                    // 已定稿交易字节（调用方广播）
+}
+
+// ================= 用户充值脚本 watch 集（C4）=================
+//
+// 为什么需要这条通道：原生 P2WSH 的 witnessScript 在花费之前**链上不可见**（链上只有 34 字节的
+// `OP_0 <sha256(witnessScript)>` program），而它是 BIP143 的 scriptCode —— 没有它就无法为这笔
+// UTXO 出签名。原文只能由 (userID, tssPub) 重新派生，而 userID 集合是**桥的运维状态**（谁要过
+// 地址），侧车无从自行得知，因此必须由桥下发。
+//
+// 为什么不复用既有 RPC：这是"状态写入 + 集合读取"两件事，塞进 Sync/ListSeals/ParseBtcTx 任何一个
+// 都会把一次**会改变侧车能否花钱的状态变更**藏在语义无关的只读 RPC 后面（评审时看不见）。本契约
+// 的改动是纯增量的：新增方法 + 新增消息，不动任何既有字段编号与语义 —— 单侧旧的实现只会在调用时
+// 拿到 UNIMPLEMENTED，不会静默地按旧语义跑。
+//
+// 跨节点：桥在**每个**节点上都跑一份（各自的 watch 集只在发放过地址的那个节点上增长），所以
+//   1) 每个节点把自己那份下发到**本地侧车**；2) 响应回带侧车登记的**并集**，节点据此补齐自己没有
+//   的条目。于是任何节点只要与"发放过地址的那个节点"共用同一个侧车（当前部署形态），就能收敛到
+//   同一份登记 —— 这正是签名节点"各自必须持有登记"的落地方式。
+message DepositScriptEntry {
+  string user_id = 1;   // chain33 地址串 = 派生里的 userID（脚本里的 OP_DROP 标签）
+  bytes pk_script = 2;  // 34 字节 = 0x00 0x20 || sha256(witnessScript)，桥侧派生结果
+  // 脚本类别：0 = BTC 充值脚本（扫集对象），1 = 每用户 RGB seal 脚本（承载 RGB 状态，
+  // **不得**参与扫集）。缺省 0 兼容未带 kind 的旧调用。
+  uint32 kind = 3;
+  // witnessScript 原文（BIP143 的 scriptCode）。侧车按 kind + userID 自行重新派生并逐字节
+  // 比对；空 = 只比对 pkScript（旧调用）。两者都不采信下发内容。
+  bytes witness_script = 4;
+}
+message RegisterDepositScriptsRequest {
+  // 幂等：已在集合里的条目重复下发不报错。
+  repeated DepositScriptEntry scripts = 1;
+}
+message RegisterDepositScriptsResponse {
+  // 侧车**不采信**下发内容：逐条按 kind + 自己的 tssPub 重新派生 witnessScript，并要求下发
+  // 的 pk_script（以及非空的 witness_script）逐字节一致。任一条对不上就整批拒绝（桥与侧车的
+  // 群公钥不一致必须响亮地失败 —— 收下一份花不掉的脚本，故障会拖到"提现时才炸"）。
+  uint32 accepted = 1;                     // 本次新增条目数（已存在的计入 total，不计入 accepted）
+  uint32 total = 2;                        // 登记后集合规模
+  repeated DepositScriptEntry scripts = 3; // 侧车登记的**全部**条目（并集，供节点补齐）
+}
+
+// ================= 扫集（C4）=================
+//
+// 扫集 = 把散在用户 P2WSH 地址上的充值 UTXO 归集回**主池**（TSS P2WPKH），让提现重新有 BTC 可花。
+// 它**不改变任何 RGB 账**（入账在铸币那一刻已经完成），纯粹是 UTXO 整理（规格 §6① 选项 A）。
+//
+// 【不变式·冻结】归集目标只有一个：主池 TSS 脚本。桥的任何自有付款都不得落到用户 P2WSH
+// （规格 §2.3(b)）—— 否则那笔付款会被该用户回头当成充值证明再认领一次（同一笔 BTC 两边入账）。
+// 因此本交易**没有**"找零回用户脚本"这种形态：所有输出都是主池脚本。
+message BuildSweepRequest {
+  uint32 fee_rate = 1;          // sat/vB
+  uint32 min_utxos = 2;         // 低于这个数就不值得扫（返回 input_count=0，不是错误）
+  uint32 min_confirmations = 3; // 只归集达到该确认数的充值 UTXO（0 = 含未确认）
+}
+message BuildSweepResponse {
+  bytes psbt = 1;               // 未签 PSBT（每条输入自带自己的 witnessScript）
+  uint32 input_count = 2;       // 0 = 没有可扫的（未达阈值/未达确认数），此时 psbt 为空
+  uint64 input_value = 3;       // 输入面额合计（sat）
+  uint64 fee = 4;               // 手续费（sat）
+  string txid = 5;              // 未签交易的 txid（PSBT 提取后一致）
+}
+message FinalizeSweepRequest {
+  bytes psbt_signed = 1;        // TSS 签名后的 PSBT
+}
+message FinalizeSweepResponse {
+  string txid = 1;
+  bytes raw_tx = 2;             // 已定稿的交易字节（调用方广播；侧车不替调用方广播）
+}
+
+// ================= 辅助 =================
+
+message ParseBtcTxRequest {
+  bytes btc_tx = 1;                    // 序列化 BTC 交易（no-witness）
+  bytes tss_pk_script = 2;             // TSS 脚本，用于定位 seal 输出
+}
+message ParseBtcTxResponse {
+  bool has_rgb_commitment = 1;
+  string commitment_type = 2;          // "opret" | "tapret" | ""
+  string asset_id = 3;
+  uint32 seal_output_index = 4;
+}
+
+// ParseInvoice 是 invoice 的**只读解析**（侧车解析、调用方不做 RGB 解析）。
+// transports / expiry / assignment_name 是标准 invoice 的字段，提现侧后续需要它们；
+// 本契约只解析并返回，不改变任何状态。
+message ParseInvoiceRequest {
+  string invoice = 1;
+}
+message ParsedInvoiceResponse {
+  string contract_id = 1;              // rgb:...；空 = invoice 未指定
+  string schema_id = 2;                // rgb:sch:...；空 = invoice 未指定
+  int64 amount = 3;                    // 资产最小单位；0 = invoice 未指定金额
+  bytes witness_script = 4;            // WitnessVout beneficiary 的收款脚本；BlindedSeal 时为空
+  string secret_seal = 5;              // BlindedSeal beneficiary 的密文 seal；WitnessVout 时为空
+  repeated string transports = 6;      // invoice 携带的 transport endpoint（原样字符串）
+  int64 expiry = 7;                    // UTC unix 时间戳；0 = 无过期时间
+  string assignment_name = 8;          // 如 assetOwner；空 = invoice 未指定
+  // 标准 transport 的 recipient_id（invoice 的 beneficiary 标识，含链名前缀），
+  // `consignment.post` / `consignment.get` 的路由键。与收款侧 `CreateReceive` 返回的
+  // 是同一个值。
+  string recipient_id = 9;
+}

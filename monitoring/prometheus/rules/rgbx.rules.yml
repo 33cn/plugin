@@ -1,0 +1,165 @@
+groups:
+  - name: rgbx-funds
+    rules:
+      # ---------------------------------------------------------------- funds / solvency
+      - alert: RgbxBridgeFloatLow
+        expr: max(rgbx_bridge_float_sats) < 5000000
+        for: 10m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxBridgeFloatLow.md
+        annotations:
+          summary: "Bridge BTC float below 0.05 BTC"
+          description: >-
+            The BTC main pool at the asset's TSS address holds {{ $value | humanize }} sats,
+            below the 0.05 BTC threshold. New BTC withdrawals may not be payable.
+
+      - alert: RgbxReconcileMismatch
+        expr: sum(rgbx_reconcile_diff_count) > 0
+        for: 10m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxReconcileMismatch.md
+        annotations:
+          summary: "Three-way reconciliation mismatch"
+          description: >-
+            {{ $value }} comparison(s) between chain supply, sidecar ledger and on-chain
+            backing are outside tolerance. Treat as an accounting incident until explained.
+
+      - alert: RgbxReconcileStale
+        expr: absent(rgbx_reconcile_last_run_timestamp_seconds) or time() - max(rgbx_reconcile_last_run_timestamp_seconds) > 93600
+        for: 30m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxReconcileStale.md
+        annotations:
+          summary: "Reconciliation has not run for more than 26 hours"
+          description: >-
+            The daily reconcile job has not pushed a result recently, so solvency is
+            currently unverified.
+
+      # ---------------------------------------------------------------- deposits
+      - alert: RgbxPendingMintTimeout
+        expr: max(rgbx_pending_mint_age_seconds) > 1800
+        for: 5m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxPendingMintTimeout.md
+        annotations:
+          summary: "A settled deposit has not been minted for over 30 minutes"
+          description: >-
+            Oldest settled-but-not-minted deposit is {{ $value | humanizeDuration }} old.
+            The user's BTC is received but the wrapped asset is not on chain yet.
+
+      - alert: RgbxDepositScannerStalled
+        expr: max(delta(rgbx_bridge_btc_header_tip[1h])) == 0 and max(rgbx_bridge_up) == 1
+        for: 15m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxDepositScannerStalled.md
+        annotations:
+          summary: "BTC header tip has not advanced in 1 hour"
+          description: >-
+            The deposit scanner follows the BTC header chain; a stalled header tip means
+            new deposits are not being discovered. The bridge is otherwise reporting up.
+
+      # ---------------------------------------------------------------- withdrawals
+      - alert: RgbxWithdrawalPendingTimeout
+        expr: max(rgbx_pending_withdrawal_age_seconds) > 3600
+        for: 5m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxWithdrawalPendingTimeout.md
+        annotations:
+          summary: "A withdrawal has been pending for over 1 hour"
+          description: >-
+            Oldest locked-but-not-settled withdrawal is {{ $value | humanizeDuration }}
+            old. Users are waiting on a payout or a refund.
+
+      - alert: RgbxWithdrawalLatencyHigh
+        expr: max(rgbx_withdraw_sign_latency_seconds{quantile="0.95"}) > 600
+        for: 15m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxWithdrawalLatencyHigh.md
+        annotations:
+          summary: "Withdrawal signing latency p95 above 10 minutes"
+          description: >-
+            Time from withdraw.locked to withdraw.broadcast p95 is
+            {{ $value | humanizeDuration }}. Usually TSS participation or BTC fee input
+            starvation.
+
+      # ---------------------------------------------------------------- service health
+      - alert: RgbxSidecarDown
+        expr: min(rgbx_bridge_sidecar_reachable) == 0
+        for: 5m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxSidecarDown.md
+        annotations:
+          summary: "RGB sidecar is unreachable from the bridge"
+          description: >-
+            At least one bridge reports its sidecar connection is down. Deposits and
+            withdrawals cannot settle while the sidecar is unavailable.
+
+      - alert: RgbxBridgeSnapshotStale
+        expr: max(rgbx_bridge_snapshot_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxBridgeSnapshotStale.md
+        annotations:
+          summary: "No bridge metrics snapshot received for 5 minutes"
+          description: >-
+            The newest bridge snapshot is {{ $value | humanizeDuration }} old. The bridge
+            process may be down or unable to reach the gateway.
+
+      - alert: RgbxGatewayDown
+        expr: up{job="rgb-consignment-gateway"} == 0 or absent(rgb_gateway_uptime_seconds)
+        for: 3m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxGatewayDown.md
+        annotations:
+          summary: "Consignment gateway metrics endpoint is unreachable"
+          description: >-
+            Prometheus cannot scrape the gateway, or the gateway no longer exposes its
+            runtime metrics.
+
+      # ---------------------------------------------------------------- gateway queue
+      - alert: RgbxGatewayQueueBacklog
+        expr: max(rgb_gateway_consignment_queue_pending) > 200
+        for: 15m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxGatewayQueueBacklog.md
+        annotations:
+          summary: "Gateway consignment queue backlog above 200"
+          description: >-
+            {{ $value }} consignments are waiting for a consumer. Delivery is behind.
+
+      - alert: RgbxBridgeOutboxBacklog
+        expr: max(rgbx_bridge_outbox_pending) > 100
+        for: 15m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxBridgeOutboxBacklog.md
+        annotations:
+          summary: "Bridge event outbox backlog above 100"
+          description: >-
+            {{ $value }} audit events are waiting to be delivered to the gateway. The
+            gateway may be down, slow, or rejecting the bridge token.
+
+      - alert: RgbxGatewayNackAnomaly
+        expr: >-
+          max(rgb_gateway_consignment_nacked) > 10
+          or sum(increase(rgbx_bridge_events_total{type="deposit.rejected"}[15m])) > 5
+        for: 15m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxGatewayNackAnomaly.md
+        annotations:
+          summary: "Abnormal consignment NACK or deposit rejection rate"
+          description: >-
+            Either the live NACKed queue is {{ $value }}, or more than 5 deposits were
+            rejected in 15 minutes. A consumer keeps rejecting what it receives.

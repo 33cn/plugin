@@ -1,6 +1,14 @@
+# 镜像架构：跟随宿主，由 docker-compose.sh 按 uname -m 推导成 RGBX_CI_PLATFORM（可显式覆盖）。
+#
+# 不要在这里写死 linux/amd64。chain33 二进制是 `make build_ci` 按 `go env GOARCH` 编出来的
+# （Makefile:37-44），在 M1 上是 linux/arm64；写死 amd64 会让镜像架构与镜像里的二进制不符 ——
+# 之所以还能跑，是靠宿主 binfmt 把静态 arm64 ELF 接走，代价是容器里其余一切（shell、btcd、
+# electrs 的 Rust 构建）全走 QEMU 翻译，本地实测把这轮 E2E 拖到 25 分钟。Docker Desktop 也会
+# 对这个镜像挂 "image may have poor performance ... via emulation" 警告。
+# amd64 宿主（含 GitHub Actions runner）上推导结果仍是 linux/amd64，行为不变。
 services:
   main:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     build:
       context: .
     environment:
@@ -10,9 +18,10 @@ services:
       - "8802:8802"
     volumes:
       - ./btcd-data:/btcd:ro
+      - main-data:/root/datadir
 
   para1:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     build:
       context: .
     environment:
@@ -24,9 +33,14 @@ services:
         condition: service_healthy
     volumes:
       - ./btcd-data:/btcd:ro
+      - para1-data:/root/paradatadir
+    # 17000 is not published: the test-only sign-psbt endpoint binds 127.0.0.1 inside the
+    # container and the E2E reaches it with `compose exec`. Deposit addresses are registered on
+    # chain, so the bridge exposes no address-issuance port.
+    ports: []
 
   para2:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     build:
       context: .
     environment:
@@ -36,9 +50,10 @@ services:
     restart: unless-stopped
     volumes:
       - ./btcd-data:/btcd:ro
+      - para2-data:/root/paradatadir
 
   para3:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     build:
       context: .
     environment:
@@ -48,9 +63,10 @@ services:
     restart: unless-stopped
     volumes:
       - ./btcd-data:/btcd:ro
+      - para3-data:/root/paradatadir
 
   para4:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     build:
       context: .
     environment:
@@ -60,9 +76,37 @@ services:
     restart: unless-stopped
     volumes:
       - ./btcd-data:/btcd:ro
+      - para4-data:/root/paradatadir
+
+  # Consignment gateway + deposit-request broker. The only HTTP service users and the bridge
+  # talk to: 18080 is the host-facing side (E2E's "user wallet" is a host script), 8080 is the
+  # compose-internal side used by para1 (consignment polling + the /bridge/* stream).
+  gateway:
+    image: alpine:3.20
+    depends_on:
+      - para1
+    entrypoint:
+      - /rgb-consignment-gateway
+      - -listen
+      - 0.0.0.0:8080
+      - -data-dir
+      - /data
+      - -path
+      - /0.2/json-rpc
+      - -chain-title
+      - user.p.rgbx.
+      - -bridge-token
+      - ${RGB20_GATEWAY_TOKEN:-e2e-bridge-token-0123456789abcd}
+      - -rate-limit
+      - "0"
+    volumes:
+      - ./rgb-consignment-gateway:/rgb-consignment-gateway:ro
+      - gateway-data:/data
+    ports:
+      - "18080:8080"
 
   btcd:
-    platform: linux/amd64
+    platform: ${RGBX_CI_PLATFORM:-linux/amd64}
     # RPC TLS cert auto-gen uses os.Hostname(); must match Docker DNS name "btcd"
     # so para/lightclient can dial btcd:18443 without SAN mismatch.
     hostname: btcd
@@ -74,6 +118,13 @@ services:
     command:
       - btcd
       - --regtest
+      # 注意：--datadir 在这里**并不能**阻止 btcd 清链。btcd v0.24.2 的 removeRegressionDB()
+      # 只以 cfg.RegressionTest 为门（btcd.go 里 loadBlockDB 无条件调用它，注释即 "needs a
+      # clean database for each run"），而 dbPath 是 <datadir>/<net>/blocks_ffldb（config.go
+      # 已把网络名拼到 DataDir 末尾）——换路径照样被删。
+      # 结论：regtest 链只在"btcd 容器不被重建/重启"时存活；需要全新环境请用
+      # ./docker-compose.sh reset，别指望改 datadir。详见 docker-compose.sh 的 start_env。
+      - --datadir=/root/.btcd/chain
       - --txindex
       - --addrindex
       - --rpclisten=0.0.0.0:18443
@@ -92,3 +143,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+volumes:
+  main-data:
+  para1-data:
+  para2-data:
+  para3-data:
+  para4-data:
+  gateway-data:

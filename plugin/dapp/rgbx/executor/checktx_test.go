@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -78,6 +79,16 @@ func Test_checkMint(t *testing.T) {
 		{
 			expectErr: ErrInvalidSymbolLength,
 			action:    &rtypes.MintAsset{Symbol: "aaaabbbbccccdddde"},
+		},
+		{
+			// A6：非白名单字符（ToUpper 非单射，"xſ" 与 "xs" 归一化相同）必须被拒，
+			// 否则可与已有 symbol 撞同一个 asset key（抢注/别名化）。
+			expectErr: ErrInvalidAssetSymbol,
+			action:    &rtypes.MintAsset{Symbol: "xſ", TotalAmount: 1},
+		},
+		{
+			expectErr: ErrInvalidAssetSymbol,
+			action:    &rtypes.MintAsset{Symbol: "us-dt", TotalAmount: 1},
 		},
 		{
 			expectErr: ErrInvalidAssetAmount,
@@ -254,13 +265,25 @@ func Test_checkConfirm(t *testing.T) {
 		},
 		{
 			expectErr: ErrWithdrawConfirmTimeoutNotAllowed,
-			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyWithDrawAsset},
+			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyWithdrawAsset},
 		},
 		{
 			expectErr: ErrInvalidBtcTxProof,
 			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}},
 		},
 		{
+			// 尾随字节可塑性（A2/E1）：给同一笔花费追加尾部字节后，解析结果与 txid 都不变，
+			// 但原始字节变了 —— 必须被拒，否则"归属 utxo id / OP_RETURN 承诺"的判据会随编码漂移。
+			// 上游把内容判据统一改走 merkle 认证过的 BtcTxProof（validateBtcTxProof 拒尾随字节），
+			// 故这里期望 ErrInvalidBtcTxProof（旧码 ErrNonCanonicalSpendingTx 已无引用）。
+			// 该用例不需要区块头 mock：尾随字节在 getBtcHeader 之前就被拒。
+			expectErr: ErrInvalidBtcTxProof,
+			action: &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, BtcTxProof: &rtypes.BtcTxProof{
+				TxData: append(append([]byte{}, buf.Bytes()...), 0x00),
+			}},
+		},
+		{
+			// 解不出来的证明字节 ⇒ ErrInvalidBtcTxProof（上游新增的形态）。
 			expectErr: ErrInvalidBtcTxProof,
 			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, BtcTxProof: &rtypes.BtcTxProof{TxData: []byte("invalid")}},
 		},
@@ -411,6 +434,18 @@ func Test_checkConfirm(t *testing.T) {
 			},
 		},
 		{
+			// 证明有效、输入也匹配，但 opRetOutIdx 越界（该 utxo 已在 btc 链上花费却没有
+			// rgbx 约束的 OP_RETURN 输出）⇒ 资产冻结：checkConfirm 放行，Exec_Confirm 只做标记。
+			expectErr: nil,
+			action: &rtypes.ConfirmTx{
+				TxBlockHeight: 10,
+				TxIndex:       0,
+				TxHash:        []byte("hash10"),
+				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: -1},
+				BtcTxProof:    validProof,
+			},
+		},
+		{
 			expectErr: ErrInvalidBtcProofBlock, // header height 10 != proof height 11
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 11,
@@ -462,22 +497,85 @@ func Test_checkConfirm(t *testing.T) {
 	}
 }
 
+// Test_isValidSymbolCharset A6：formatSymbol 的 ToUpper 只在 ASCII 字母/数字/下划线上单射，
+// 白名单之外的字符会与 ASCII 字母归一化到同一结果（别名化），必须拒绝。
+func Test_isValidSymbolCharset(t *testing.T) {
+	for _, ok := range []string{"BTC", "btc", "RGB20_USDT", "normal1", "x9", "A_b_9"} {
+		require.Truef(t, isValidSymbolCharset(ok), "合法 symbol: %q", ok)
+	}
+	for _, bad := range []string{"", "xſ", "uſdt", "İ", "us-dt", "us dt", "us.dt", "usdt√", "全角Ａ"} {
+		require.Falsef(t, isValidSymbolCharset(bad), "非法 symbol: %q", bad)
+	}
+
+	// 复现前提：ToUpper 对白名单外字符非单射（"xſ" 与 "xs" 得到同一个 key），
+	// 这正是为什么必须在入口处按字符集拒绝，而不是只依赖 formatSymbol 归一化。
+	require.Equal(t, formatSymbol("xs"), formatSymbol("xſ"))
+	require.Equal(t, formatAssetKey("XS"), formatAssetKey("xſ"))
+
+	// 白名单内归一化保持单射（大小写仍是同一个资产，这是既有语义）
+	require.Equal(t, formatSymbol("btc"), formatSymbol("BTC"))
+	require.NotEqual(t, formatSymbol("usdt"), formatSymbol("usdc"))
+}
+
+// Test_checkMint_rejectsAliasedSymbol A6 验收：别名化 symbol 无法抢注已有 symbol 的 asset key。
+// 已有 "USDT" 资产时，mint "uſdt"（ToUpper 后同为 "USDT"）必须在入口被拒，
+// 而不是被当作 "USDT" 的重复资产（ErrDuplicateAssetSymbol）——否则 key 的所有权口径就乱了。
+func Test_checkMint_rejectsAliasedSymbol(t *testing.T) {
+	r := newRgbx()
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	r.SetAPI(api)
+	api.On("GetConfig").Return(testCfg)
+	r.SetStateDB(state)
+
+	// 未注册 "USDT" 时也不能用别名占位（否则合法 USDT 之后会被判为重复）
+	err := r.(*rgbx).checkMint("tx", &rtypes.MintAsset{Symbol: "uſdt", TotalAmount: 1})
+	require.Equal(t, ErrInvalidAssetSymbol, err)
+
+	// 合法 symbol 正常通过
+	err = r.(*rgbx).checkMint("tx", &rtypes.MintAsset{
+		Symbol: "USDT", TotalAmount: 1, GenesisOut: &rtypes.OutPoint{Hash: "hash", PkScript: []byte("pk")},
+	})
+	require.NoError(t, err)
+}
+
 func newTestnetWitnessAddr(t *testing.T) (addr string, pkScript []byte) {
+	t.Helper()
+	addr, pkScript, _ = newTestnetWitnessAddrAndPub(t)
+	return addr, pkScript
+}
+
+// newTestnetWitnessAddrAndPub 同 newTestnetWitnessAddr，另外返回与 pkScript 绑定的压缩公钥
+// （CommitDKG 现在对所有 symbol 都要求带 pubkey，且校验 hash160(pubkey)==pkScript[2:]）。
+func newTestnetWitnessAddrAndPub(t *testing.T) (addr string, pkScript, pub []byte) {
 	t.Helper()
 	priv, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
-	pub := priv.PubKey().SerializeCompressed()
+	pub = priv.PubKey().SerializeCompressed()
 	waddr, err := btcutil.NewAddressWitnessPubKeyHash(btcutil.Hash160(pub), &chaincfg.TestNet3Params)
 	require.NoError(t, err)
 	pk, err := txscript.PayToAddrScript(waddr)
 	require.NoError(t, err)
-	return waddr.String(), pk
+	return waddr.String(), pk, pub
+}
+
+// newTestnetP2WSHAddr 由给定 witnessScript 造一个 native P2WSH 目标地址（任意脚本，
+// 用于证明"普通 P2WSH 目标不受影响"）。
+func newTestnetP2WSHAddr(t *testing.T, witnessScript []byte) (string, []byte) {
+	t.Helper()
+	sum := sha256.Sum256(witnessScript)
+	addr, err := btcutil.NewAddressWitnessScriptHash(sum[:], &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	pk, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	return addr.String(), pk
 }
 
 func Test_checkWithdraw(t *testing.T) {
 	r := newRgbx()
 	action := &rtypes.RgbxAction{}
-	action.Ty = rtypes.TyWithDrawAsset
+	action.Ty = rtypes.TyWithdrawAsset
 	userAddr, userPriv := util.Genaddress()
 	validDest, _ := newTestnetWitnessAddr(t)
 	tx := &types.Transaction{}
@@ -513,7 +611,17 @@ func Test_checkWithdraw(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
-	require.Nil(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	// checkWithdraw 需要链上那条记录：既能取 tssPub（E15-a 判"目标是不是发起人自己的充值脚本"），
+	// 也要靠它登记**资产类别**决定走哪条门禁分支（BTC 类按 P2WSH 派生脚本判定）。两者都缺 ⇒ 早拒。
+	infoWithPub := func() *rtypes.CrossChainInfo {
+		return &rtypes.CrossChainInfo{
+			AssetSymbol: "BTC",
+			Pubkey:      newP2WSHDepositFixture(t, frozenVectorA).tssPub,
+			AssetKind:   uint32(rtypes.CrossChainAssetBtc),
+			Precision:   rtypes.BTCChainPrecision,
+		}
+	}
+	require.Nil(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(infoWithPub())))
 	// checkWithdraw 现在使用 newAccount(withdraw.GetAssetSymbol())，即 newAccount("btc")
 	// formatSymbol("btc") -> "BTC"，所以账户 symbol 是 "BTC"
 	acc, err := r.(*rgbx).newAccount("xbtc")
@@ -522,15 +630,140 @@ func Test_checkWithdraw(t *testing.T) {
 	require.Nil(t, err)
 
 	for idx, tc := range tcArr {
-		if idx == 1 {
-			require.Nil(t, state.Delete(formatCrossChainInfoKey("btc")))
-		}
-		if idx == 2 {
-			require.Nil(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
-		}
 		value.Withdraw = tc.action.(*rtypes.WithdrawAsset)
 		testCheck(t, r, tx, action, tc.expectErr, idx)
 	}
+
+	// 记录缺失 / 类别未知时 fail-closed：读不出类别就不能决定走哪条分支。
+	require.Nil(t, state.Delete(formatCrossChainInfoKey("btc")))
+	value.Withdraw = &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: minBtcWithdrawAmount, DestinationAddr: validDest, FeeRate: 1,
+	}
+	testCheck(t, r, tx, action, ErrGetCrossChainInfo, len(tcArr))
+}
+
+// Test_checkWithdraw_rgb20RejectsUserFeeRate RGB20 提现的矿工费率由桥选择，链上只接受 0；
+// 任何非零（含负值）都在 CheckTx 阶段拒绝。BTC 分支的 1..maxBtcFeeRate 口径不受影响
+// （见 Test_checkWithdraw）。
+func Test_checkWithdraw_rgb20RejectsUserFeeRate(t *testing.T) {
+	r := newRgbx()
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(testCfg)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	userAddr, _ := util.Genaddress()
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+	acc, err := r.(*rgbx).newAccount(ensureCrossChainSymbol(rtypes.RGB20USDTSymbol))
+	require.NoError(t, err)
+	_, err = acc.Mint(userAddr, 1000)
+	require.NoError(t, err)
+
+	withdraw := func(feeRate int64) *rtypes.WithdrawAsset {
+		return &rtypes.WithdrawAsset{
+			AssetSymbol:     rtypes.RGB20USDTSymbol,
+			Amount:          10,
+			DestinationAddr: "rgb:invoice",
+			FeeRate:         feeRate,
+		}
+	}
+	require.NoError(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(0)))
+	require.ErrorIs(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(1)),
+		ErrRgb20WithdrawFeeRateNotAllowed)
+	require.ErrorIs(t, r.(*rgbx).checkWithdraw(userAddr, "tx", withdraw(-1)),
+		ErrRgb20WithdrawFeeRateNotAllowed)
+}
+
+// Test_checkWithdraw_depositScriptGuard E15-a：**只拒"提现目标 = 发起人自己的充值脚本"**，
+// 不拒一般的 P2WSH / P2TR 目标（交易所、多签钱包、闪电通道大量使用这两类地址）。
+func Test_checkWithdraw_depositScriptGuard(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv) // from == testCommitAddr
+	fromAddr := tx.From()
+	require.Equal(t, testCommitAddr, fromAddr)
+
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	r.SetAPI(api)
+	api.On("GetConfig").Return(testCfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
+	r.SetStateDB(state)
+
+	params := &chaincfg.TestNet3Params
+	user := newP2WSHDepositFixture(t, frozenVectorA)
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(user.crossChainInfo([]byte{0x51}))))
+
+	// 与 checkWithdraw 的 ensureCrossChainSymbol("btc") 口径一致：账户 symbol 是 "XBTC"
+	acc, err := r.newAccount("xbtc")
+	require.NoError(t, err)
+	_, err = acc.Mint(fromAddr, 100000)
+	require.NoError(t, err)
+
+	// 1) 目标 = 发起人自己的充值地址（P2WSH(发起人, tssPub)）→ 拒
+	ownDepositAddr, err := rtypes.DeriveDepositAddress(fromAddr, user.tssPub, params)
+	require.NoError(t, err)
+	ownScript, err := r.decodeBtcAddressScript(ownDepositAddr)
+	require.NoError(t, err)
+	require.True(t, rtypes.IsDepositPkScript(ownScript, fromAddr, user.tssPub), "前提：这个目标就是自己的充值脚本")
+	require.Equal(t, ErrWithdrawToDepositScript, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: ownDepositAddr,
+	}))
+
+	// 2) 目标 = **普通** P2WSH（2-of-2 多签）→ 放行
+	priv1, _ := btcec.NewPrivateKey()
+	priv2, _ := btcec.NewPrivateKey()
+	multisig, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_2).
+		AddData(priv1.PubKey().SerializeCompressed()).
+		AddData(priv2.PubKey().SerializeCompressed()).
+		AddOp(txscript.OP_2).AddOp(txscript.OP_CHECKMULTISIG).Script()
+	require.NoError(t, err)
+	multisigAddr, _ := newTestnetP2WSHAddr(t, multisig)
+	require.NoError(t, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: multisigAddr,
+	}))
+
+	// 3) 目标 = P2WPKH → 放行
+	wpkhAddr, _ := newTestnetWitnessAddr(t)
+	require.NoError(t, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: wpkhAddr,
+	}))
+
+	// 4) 目标 = P2TR（witness v1）→ 放行
+	taprootAddr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x02}, 32), params)
+	require.NoError(t, err)
+	require.NoError(t, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: taprootAddr.String(),
+	}))
+
+	// 5) 已知覆盖面边界（如实钉住，不假装覆盖）：目标是**另一个** chain33 地址的充值地址时，
+	//    链上无法枚举已发放地址 ⇒ 放行；这一段只能由桥侧 registry 兜底（C2/C4）。
+	otherUser := newP2WSHDepositFixture(t, frozenVectorB)
+	require.NotEqual(t, fromAddr, otherUser.depositAddr)
+	otherDepositAddr, err := rtypes.DeriveDepositAddress(otherUser.depositAddr, user.tssPub, params)
+	require.NoError(t, err)
+	require.True(t, rtypes.IsDepositPkScript(mustDecodeScript(t, r, otherDepositAddr), otherUser.depositAddr, user.tssPub))
+	require.NoError(t, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: otherDepositAddr,
+	}), "链上挡不住这个变体（边界，需桥侧 registry 兜底）")
+
+	// 6) CrossChainInfo 没有 pubkey ⇒ fail-closed（无法判定"是不是自己的充值脚本"就不放行）
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	require.Equal(t, ErrInvalidCrossChainInfo, r.checkWithdraw(fromAddr, "tx", &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: wpkhAddr,
+	}))
+}
+
+func mustDecodeScript(t *testing.T, r *rgbx, addr string) []byte {
+	t.Helper()
+	script, err := r.decodeBtcAddressScript(addr)
+	require.NoError(t, err)
+	return script
 }
 
 func Test_checkDeposit(t *testing.T) {
@@ -542,11 +775,22 @@ func Test_checkDeposit(t *testing.T) {
 	action.Value = value
 
 	depAddr, _ := util.Genaddress()
-	dupProofData := []byte("dup-tx-bytes")
 	var minimalBtcTx wire.MsgTx
 	minimalBtcTx.Version = 2
 	buf := bytes.NewBuffer(make([]byte, 0, minimalBtcTx.SerializeSizeStripped()))
 	require.NoError(t, minimalBtcTx.SerializeNoWitness(buf))
+
+	// 重复充值用例的 TxData 必须是一份可严格解析的合法交易（解析失败会先被 ErrInvalidBtcTxProof 拒掉），
+	// 且 txid 需与下面 ErrGetBtcHeader 用例用的 minimalBtcTx 不同。
+	dupTx := &wire.MsgTx{Version: 2}
+	dupTx.TxOut = append(dupTx.TxOut, wire.NewTxOut(1, []byte{0x51}))
+	dupBuf := bytes.NewBuffer(nil)
+	require.NoError(t, dupTx.SerializeNoWitness(dupBuf))
+	dupProofData := dupBuf.Bytes()
+	dupTxID, err := parseBtcTxIDStrict("dup-tx", dupProofData)
+	require.NoError(t, err)
+	minimalTxID := minimalBtcTx.TxHash()
+	require.NotEqual(t, minimalTxID.CloneBytes(), dupTxID)
 
 	tcArr := []*testCase{
 		{expectErr: ErrInvalidDepositAmount, action: &rtypes.DepositAsset{
@@ -572,7 +816,7 @@ func Test_checkDeposit(t *testing.T) {
 	r.SetAPI(api)
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
-	require.Nil(t, state.Set(formatDepositUsedKey(dupProofData), []byte("1")))
+	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID), []byte("1")))
 
 	for idx, tc := range tcArr {
 		value.Deposit = tc.action.(*rtypes.DepositAsset)
@@ -605,25 +849,64 @@ func Test_checkCommitDKG(t *testing.T) {
 	value := &rtypes.RgbxAction_CommitDKG{}
 	action.Value = value
 
-	dkgAddr, validPk := newTestnetWitnessAddr(t)
+	dkgAddr, validPk, validPub := newTestnetWitnessAddrAndPub(t)
 
+	// P2WSH 起，**所有** symbol 的 CommitDKG 都必须带 TSS 群公钥（派生充值脚本要用），
+	// 且 hash160(pubkey) 必须等于 DKG 地址的 pkScript[2:]。
 	tcArr := []*testCase{
 		{expectErr: ErrInvalidDkgAddress, action: &rtypes.CommitDKG{
-			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: []byte{0x01},
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: []byte{0x01}, Pubkey: validPub,
+		}},
+		{expectErr: ErrInvalidDkgAddress, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, // 缺 pubkey → 拒
+		}},
+		{expectErr: ErrInvalidDkgAddress, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: newP2WSHDepositFixture(t, frozenVectorB).tssPub,
+		}},
+		{expectErr: ErrInvalidDkgAddress, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk,
+			Pubkey: append(append([]byte{}, validPub[:32]...), validPub[32]^0x01), // 改了最后一字节 → 与地址不符
 		}},
 		{expectErr: ErrGetGuardianNodeAddress, action: &rtypes.CommitDKG{
-			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk,
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
 		}},
 		{expectErr: ErrInvalidGuardianCommitter, action: &rtypes.CommitDKG{
-			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk,
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
 		}},
 		{expectErr: ErrDuplicateDKGCommit, action: &rtypes.CommitDKG{
-			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk,
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
 		}},
 		{expectErr: nil, action: &rtypes.CommitDKG{
-			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk,
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
 		}},
 	}
+	// 这些用例都是 BTC 类资产（AssetKind 零值就是 BTC 类），精度是协议常量：链上强制的配套关系，
+	// 与"缺 pubkey / 地址公钥不配套"一样属于载荷本身必须成立的前提。
+	for _, tc := range tcArr {
+		tc.action.(*rtypes.CommitDKG).Precision = rtypes.BTCChainPrecision
+	}
+	// 类别与精度的配套关系（checkCommitDKGPrecision）：类别非法 / 精度与类别不配套一律拒。
+	// 这三条在 CHECK 的最前面，不受 guardian / 记录是否存在的 mock 影响。
+	tcArr = append(tcArr,
+		&testCase{expectErr: ErrInvalidAssetKind, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
+			AssetKind: uint32(rtypes.CrossChainAssetRgb20) + 9, Precision: rtypes.BTCChainPrecision,
+		}},
+		&testCase{expectErr: ErrInvalidAssetPrecision, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
+			AssetKind: uint32(rtypes.CrossChainAssetBtc), Precision: 6,
+		}},
+		&testCase{expectErr: ErrInvalidAssetPrecision, action: &rtypes.CommitDKG{
+			// RGB20 类在 DKG 提交时合约精度还未知，**只能是**"尚未回填"哨兵：
+			// 这里写 8 就是"猜了一个值"，链上拒（真实值由 crossChainMeta 回填）。
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
+			AssetKind: uint32(rtypes.CrossChainAssetRgb20), Precision: 8,
+		}},
+		&testCase{expectErr: nil, action: &rtypes.CommitDKG{
+			AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: validPk, Pubkey: validPub,
+			AssetKind: uint32(rtypes.CrossChainAssetRgb20), Precision: rtypes.PrecisionUnknown,
+		}},
+	)
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
@@ -635,25 +918,25 @@ func Test_checkCommitDKG(t *testing.T) {
 
 	for idx, tc := range tcArr {
 		switch idx {
-		case 1:
+		case 4:
 			api.ExpectedCalls = nil
 			api.On("GetConfig").Return(testCfg)
 			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(nil, errors.New("query fail"))
-		case 2:
+		case 5:
 			api.ExpectedCalls = nil
 			api.On("GetConfig").Return(testCfg)
 			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
 				&paratypes.ParaNodeGroupStatus{TargetAddrs: "other1,other2"}, nil)
-		case 3:
+		case 6:
 			api.ExpectedCalls = nil
 			api.On("GetConfig").Return(testCfg)
 			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
 				&paratypes.ParaNodeGroupStatus{TargetAddrs: testCommitAddr}, nil)
 			require.Nil(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
-		case 4:
+		case 7:
 			api.ExpectedCalls = nil
 			api.On("GetConfig").Return(testCfg)
 			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)

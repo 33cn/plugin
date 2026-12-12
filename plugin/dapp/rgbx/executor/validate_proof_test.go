@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func Test_btcProof2String_and_merkelProof2String(t *testing.T) {
+func Test_btcProof2String_and_merkleProof2String(t *testing.T) {
 	proof := &rtypes.BtcTxProof{
 		BlockHeight: 12,
 		BlockHash:   "abc",
@@ -31,11 +31,12 @@ func Test_btcProof2String_and_merkelProof2String(t *testing.T) {
 	require.Contains(t, s, "3")
 	require.Contains(t, s, "0102")
 
-	require.Equal(t, "", merkelProof2String(nil))
-	require.Contains(t, merkelProof2String([][]byte{{0xaa}, {0xbb}}), "aa")
+	require.Equal(t, "", merkleProof2String(nil))
+	require.Contains(t, merkleProof2String([][]byte{{0xaa}, {0xbb}}), "aa")
 }
 
-func Test_hasExpectedOpReturnData_and_commitments(t *testing.T) {
+// Test_hasWithdrawCommitment 提现侧的 OP_RETURN 承诺仍保留（充值侧已随硬切删除）。
+func Test_hasWithdrawCommitment(t *testing.T) {
 	data := []byte("rgbx:test")
 	script, err := txscript.NullDataScript(data)
 	require.NoError(t, err)
@@ -52,23 +53,19 @@ func Test_hasExpectedOpReturnData_and_commitments(t *testing.T) {
 	txWd.TxOut = append(txWd.TxOut, wire.NewTxOut(0, wdScript))
 	require.True(t, hasWithdrawCommitment(txWd, chain33Hash))
 
-	depAddr, _ := util.Genaddress()
-	depData := append([]byte(depositCommitmentPrefix), []byte(depAddr)...)
+	// 充值承诺前缀已删除：同样形态的 rgbx:deposit: 输出不再被任何人认（只作为历史记录）
+	depData := append([]byte("rgbx:deposit:"), []byte("addr")...)
 	depScript, err := txscript.NullDataScript(depData)
 	require.NoError(t, err)
 	txDep := &wire.MsgTx{}
 	txDep.TxOut = append(txDep.TxOut, wire.NewTxOut(0, depScript))
-	require.True(t, hasDepositCommitment(txDep, depAddr))
-
-	utxo := "74503993e7c8d4280f6fbb99ae5aaa92231a1981a358e40f97e2b4f4dfbea13c:0"
-	out, err := wire.NewOutPointFromString(utxo)
-	require.NoError(t, err)
-	tx2 := &wire.MsgTx{}
-	tx2.TxIn = []*wire.TxIn{{PreviousOutPoint: *out}}
-	require.True(t, hasDepositCommitment(tx2, utxo))
-	require.False(t, hasDepositCommitment(tx2, "0000000000000000000000000000000000000000000000000000000000000000:1"))
+	require.False(t, hasExpectedOpReturnData(txDep, append([]byte(withdrawCommitmentPrefix), []byte("addr")...)))
 }
 
+// Test_rgbx_validateDepositTxContent P2WSH 充值绑定：按 (充值地址, tssPub) 重建 program 再核金额。
+//
+// 用例覆盖 C0 §2.2 的单测要点：派生一致 / 通过 / 金额差 1 sat / 另一个用户 / 另一把 tssPub /
+// 一笔 tx 付两个用户各自只算自己那份 / 非规范（非派生脚本）输出不被计入。
 func Test_rgbx_validateDepositTxContent(t *testing.T) {
 	r := newRgbx()
 	dir, state, _ := util.CreateTestDB()
@@ -78,25 +75,75 @@ func Test_rgbx_validateDepositTxContent(t *testing.T) {
 	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
 	r.SetStateDB(state)
 
-	tssScript := []byte{0x51, 0x52}
-	deposit := &rtypes.DepositAsset{AssetSymbol: "btc", Amount: 1000}
-	btcTx := &wire.MsgTx{}
-	btcTx.TxOut = append(btcTx.TxOut, wire.NewTxOut(1000, tssScript))
+	userA := newP2WSHDepositFixture(t, frozenVectorA)
+	userB := newP2WSHDepositFixture(t, frozenVectorB)
 
-	err := r.(*rgbx).validateDepositTxContent("h1", deposit, btcTx)
+	btcTx := &wire.MsgTx{}
+	btcTx.TxOut = append(btcTx.TxOut,
+		wire.NewTxOut(600, userA.pkScript),
+		wire.NewTxOut(400, userB.pkScript),
+		wire.NewTxOut(5000, []byte{0x51}), // 与任何用户的 P2WSH 无关的输出
+	)
+
+	// 1) 没有 CrossChainInfo → 取不到 tssPub，直接拒
+	err := r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
 	require.Equal(t, ErrGetCrossChainInfo, err)
 
+	// 2) CrossChainInfo 存在但没有 pubkey（旧状态/未带 pubkey 的 CommitDKG）→ 拒，且不留兼容分支
+	//    （脚本方案版本先置成本版，确保本用例只钉 pubkey 这一条判据）
 	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{
-		AssetSymbol: "BTC",
-		PkScript:    tssScript,
+		AssetSymbol: "BTC", PkScript: []byte{0x51},
+		AssetKind:               uint32(rtypes.CrossChainAssetBtc),
+		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
 	})))
+	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
+	require.Equal(t, ErrInvalidCrossChainInfo, err)
 
-	err = r.(*rgbx).validateDepositTxContent("h1", deposit, btcTx)
-	require.NoError(t, err)
+	// 3) pubkey 合法（= 用户 A 的那把）：各自只算自己那份
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(userA.crossChainInfo([]byte{0x51}))))
+	require.NoError(t, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx))
 
-	deposit.Amount = 999
-	err = r.(*rgbx).validateDepositTxContent("h1", deposit, btcTx)
+	// 4) 用户 B 在同一个 symbol 下：另一把 tssPub ⇒ 执行器重建不出 B 的脚本（B 的地址属于另一个 symbol）
+	err = r.(*rgbx).validateDepositTxContent("h1", userB.deposit(400), btcTx)
+	require.Equal(t, ErrInvalidDepositScript, err)
+
+	// 5) 金额多 1 / 少 1 sat → ErrInvalidDepositAmount（分母只含该用户自己的那段）
+	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(601), btcTx)
 	require.Equal(t, ErrInvalidDepositAmount, err)
+	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(599), btcTx)
+	require.Equal(t, ErrInvalidDepositAmount, err)
+
+	// 6) 把与本次充值无关的输出（付给别的脚本）算进来也没用：金额只看派生脚本那段
+	bigTx := &wire.MsgTx{}
+	bigTx.TxOut = append(bigTx.TxOut,
+		wire.NewTxOut(600, userA.pkScript),
+		wire.NewTxOut(100000, []byte{0x51}),
+	)
+	require.NoError(t, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), bigTx))
+	require.Equal(t, ErrInvalidDepositAmount, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(100600), bigTx))
+
+	// 7) 完全没有付给该用户的输出 → ErrInvalidDepositScript（与"金额不对"区分开）
+	noOutput := &wire.MsgTx{}
+	noOutput.TxOut = append(noOutput.TxOut, wire.NewTxOut(600, userB.pkScript))
+	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), noOutput)
+	require.Equal(t, ErrInvalidDepositScript, err)
+
+	// 8) 同一地址、旧世代的 tssPub（改写 CrossChainInfo 模拟 re-key）→ 重建不出原脚本 → 拒
+	oldGen := newP2WSHDepositFixture(t, frozenVectorB)
+	info := userA.crossChainInfo([]byte{0x51})
+	info.Pubkey = oldGen.tssPub
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(info)))
+	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), noOutput)
+	require.Equal(t, ErrInvalidDepositScript, err)
+
+	// 9) BTC 脚本方案版本缺失（0）或未知：一律 fail-closed，不按 V1 假定派生。
+	for _, version := range []uint32{0, rtypes.BtcDepositScriptVersionV1 + 1} {
+		badVersion := userA.crossChainInfo([]byte{0x51})
+		badVersion.BtcDepositScriptVersion = version
+		require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(badVersion)))
+		err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
+		require.Equal(t, ErrUnsupportedBtcDepositScriptVersion, err, "version=%d", version)
+	}
 }
 
 func Test_rgbx_validateWithdrawTxContent(t *testing.T) {
@@ -417,6 +464,12 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 		AssetSymbol: "BTC",
 		PkScript:    tssScript,
 	})))
+	// S2：结算前置状态 —— payload + burn 台账记录 + 已铸造供应量（链上分别由 Exec_Withdraw /
+	// Exec_Deposit 写入；本用例直接调 checkWithdrawConfirm，故显式补齐）。
+	require.NoError(t, state.Set(formatPayloadKey(confirm.GetTxHash()),
+		types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "btc", Amount: pending.GetAmount()})))
+	recordBurnForTest(t, r.(*rgbx), state, "btc", pending.GetAmount(), confirm.GetTxHash())
+	mintForTest(t, r.(*rgbx), state, "btc", "depositor", pending.GetAmount(), "withdraw-confirm")
 
 	commitData := append([]byte(withdrawCommitmentPrefix), confirm.GetTxHash()...)
 	commitScript, err := txscript.NullDataScript(commitData)
@@ -450,6 +503,9 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 		Height:     1,
 		MerkleRoot: rootHash.String(),
 	}, nil)
+	// B8：链上最小确认数（tip >= 1 + N - 1）。给足深度；深度规则本身见 btc_confirm_test.go。
+	tip := &ltypes.BtcHeader{Hash: "tip", Height: 1 + uint64(defaultMinBtcConfirmations) - 1}
+	api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(tip, nil)
 
 	err = r.(*rgbx).checkWithdrawConfirm("a", "b", confirm, pending)
 	require.NoError(t, err)
@@ -457,6 +513,100 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 	confirmMismatch := &rtypes.ConfirmTx{TxHash: []byte{9, 9, 9}, BtcTxProof: proof}
 	err = r.(*rgbx).checkWithdrawConfirm("a", "b", confirmMismatch, pending)
 	require.Equal(t, ErrInvalidBtcProofCommitment, err)
+
+	// B8：承诺（OP_RETURN）是**永久性**判定、深度是**暂时性**判定；深度不足/头链回退时也必须先报承诺错误，
+	// 否则"这份证明永远无效"会被报成"确认不足"，把运维引向等待。
+	tip.Height = 0
+	require.Equal(t, ErrInvalidBtcProofCommitment, r.(*rgbx).checkWithdrawConfirm("a", "b", confirmMismatch, pending))
+
+	// 深度不足（tip = proof.Height - 1）时，合法证明同样被拒。
+	require.ErrorIs(t, r.(*rgbx).checkWithdrawConfirm("a", "b", confirm, pending), ErrInsufficientBtcConfirmations)
+	// 刚好满足（tip == proof.Height + N - 1）→ 通过。
+	tip.Height = 1 + uint64(defaultMinBtcConfirmations) - 1
+	require.NoError(t, r.(*rgbx).checkWithdrawConfirm("a", "b", confirm, pending))
+	// 少 1 个确认 → 拒。
+	tip.Height = 1 + uint64(defaultMinBtcConfirmations) - 2
+	require.ErrorIs(t, r.(*rgbx).checkWithdrawConfirm("a", "b", confirm, pending), ErrInsufficientBtcConfirmations)
+}
+
+// Test_checkWithdrawConfirm_burnReplayGuard S3：同一笔提现 burn 只能结算一次。
+// 走真实 CheckTx 路径——dapp CheckTx 在出块执行阶段被每个节点重跑（chain33 executor/execenv.go Exec → CheckTx），
+// 是共识强制点，因此这里的拒绝等价于"该 burn 不可能被放款两次"。
+func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
+	r := newRgbx()
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv) // from == rgbxCfg.CommitAddress
+
+	// 单交易区块的有效 SPV：header.merkleRoot == btc txid
+	btcTx := wire.NewMsgTx(wire.TxVersion)
+	btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+	var buf bytes.Buffer
+	require.NoError(t, btcTx.SerializeNoWitness(&buf))
+	txid := btcTx.TxHash()
+
+	api := mockGuardianAPI(t, testCommitAddr)
+	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(
+		&ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()}, nil)
+	dir, state, local := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+	r.SetLocalDB(local)
+
+	// 链上登记该 RGB20 资产（类别决定 checkWithdrawConfirm 走 RGB20 门禁分支）。
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+
+	burnA := []byte("burnA")
+	burnB := []byte("burnB")
+	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
+	for i, burn := range [][]byte{burnA, burnB} {
+		require.NoError(t, state.Set(formatPayloadKey(burn), types.Encode(withdraw)))
+		require.NoError(t, local.Set(formatPendingTxKey(3, int64(i)), types.Encode(&rtypes.PendingTx{
+			ActionType:    rtypes.TyWithdrawAsset,
+			TxBlockHeight: 3,
+			TxIndex:       int64(i),
+			TxHash:        burn,
+			AssetSymbol:   rtypes.RGB20USDTSymbol,
+		})))
+		// S2：两笔 burn 的锁定时台账记录（链上由 Exec_Withdraw 登记）+ 已铸造供应量
+		recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burn)
+	}
+	mintForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, "depositor", 200, "burn-replay")
+
+	action := &rtypes.RgbxAction{}
+	action.Ty = rtypes.TyConfirmAction
+	value := &rtypes.RgbxAction_Confirm{}
+	action.Value = value
+	confirmOf := func(burn []byte, idx int) *rtypes.ConfirmTx {
+		return &rtypes.ConfirmTx{
+			ActionType:    rtypes.TyWithdrawAsset,
+			TxBlockHeight: 3,
+			TxIndex:       int64(idx),
+			TxHash:        burn,
+			BtcTxProof: &rtypes.BtcTxProof{
+				TxData:      buf.Bytes(),
+				BlockHeight: 100,
+				BlockHash:   "hash1",
+				TxIndex:     0,
+			},
+		}
+	}
+
+	// 1) 首次确认通过（等价于升级时链上已存在的历史 pending：无 consumed 标记不构成误判）
+	value.Confirm = confirmOf(burnA, 0)
+	tx.Payload = types.Encode(action)
+	require.NoError(t, r.CheckTx(tx, 0))
+
+	// 2) 结算登记后，同一 burn 再次确认 → 明确错误码拒绝
+	require.NoError(t, state.Set(formatWithdrawFinalKey(burnA), withdrawFinalSettled))
+	tx.Payload = types.Encode(action)
+	require.Equal(t, ErrWithdrawAlreadyConfirmed, r.CheckTx(tx, 0))
+
+	// 3) 不同 burn 互不影响
+	value.Confirm = confirmOf(burnB, 1)
+	tx.Payload = types.Encode(action)
+	require.NoError(t, r.CheckTx(tx, 0))
 }
 
 func Test_rgbx_decodeBtcAddressScript_empty(t *testing.T) {

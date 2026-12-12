@@ -93,6 +93,13 @@ func TestRgbx_Exec_Transfer(t *testing.T) {
 	}
 }
 
+// TestRgbx_Exec_Confirm Exec 侧的 mint/transfer 确认结算。
+//
+// 判据全部取自 **BtcTxProof.TxData** 这一份 merkle 认证过的交易（UtxoProof.SpendingTx 与
+// OpRetOutputPkScript 两个字段上游已删除）：Exec_Confirm 解析它拿 txid 作为归属 utxo id，
+// 并用"opRetOutIdx 处的输出 == NullDataScript(confirm.TxHash)"判定承诺成立。
+// merkle/区块头的校验在 CheckTx 侧（validateBtcTxProof，见 checktx_test.go 的 Test_checkConfirm），
+// Exec 层直接构造交易字节即可。
 func TestRgbx_Exec_Confirm(t *testing.T) {
 
 	r := newRgbx()
@@ -221,7 +228,21 @@ func TestRgbx_Exec_Deposit(t *testing.T) {
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
 	r.SetStateDB(state)
-	testExec(t, r, rtypes.NameDepositAssetAction, deposit, nil, 0)
+	// 执行器按**链上登记的类别**决定门禁分支，所以这条跨链资产必须先有记录（真实链上由
+	// CommitDKG 建；缺失一律 fail-closed）。
+	setCrossChainInfoForTest(t, state, "btc", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+
+	// S2 起 Exec_Deposit 是 fail-closed 的：解析不出规范 txid（空/非规范证明）就整笔失败，
+	// 而不是"铸了资产但不写台账"（后者会让供应量少算，把合法的后续提现挡在退出闸门外）。
+	// 生产链上这条路径不可达（CheckTx 的 checkDepositDuplicate 已强制严格解析）。
+	testExec(t, r, rtypes.NameDepositAssetAction, deposit, ErrInvalidBtcTxProof, 0)
+
+	// 规范编码的证明 ⇒ 正常铸造（台账另由 operation_ledger_test.go 断言）
+	deposit.TxProof = &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, "exec-deposit", deposit.GetAmount())}
+	receipt := testExec(t, r, rtypes.NameDepositAssetAction, deposit, nil, 0)
+	require.NotNil(t, receipt)
+	require.NotEmpty(t, receipt.GetKV())
 }
 
 func TestRgbx_Exec_Withdraw(t *testing.T) {
@@ -251,8 +272,8 @@ func TestRgbx_Exec_Withdraw(t *testing.T) {
 
 func TestRgbx_Exec_CommitDKG(t *testing.T) {
 	r := newRgbx()
-	dkgAddr, pkScript := newTestnetWitnessAddr(t)
-	commit := &rtypes.CommitDKG{AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: pkScript}
+	dkgAddr, pkScript, pubkey := newTestnetWitnessAddrAndPub(t)
+	commit := &rtypes.CommitDKG{AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: pkScript, Pubkey: pubkey}
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
@@ -370,6 +391,10 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 // DeserializeNoWitness accepts them). Deriving spendHash from the raw bytes
 // (old DoubleHashH) would have diverged from the certified txid; Exec_Confirm
 // now derives it from the parsed tx.
+//
+// 注：走生产路径时这类编码在 CheckTx 就被拒了（validateBtcTxProof 拒尾随字节，
+// 见 Test_checkConfirm 的 ErrInvalidBtcTxProof 用例）；本用例直接调 Exec_Confirm，
+// 证明 **spendHash 的推导本身** 与编码无关（不依赖上游那道门）。
 func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r := newRgbx().(*rgbx)
 	utxoAddr := "74503993e7c8d4280f6fbb99ae5aaa92231a1981a358e40f97e2b4f4dfbea13c:0"

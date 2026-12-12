@@ -1,0 +1,164 @@
+# Signet RGB-bridge test environment.
+#
+# This stack is deliberately separate from the regtest CI stack in the parent directory:
+#   * compose project name  : rgbx-signet  (CI uses "build" / "rgbx-ci")
+#   * container names       : signet-*     (CI uses <project>-main, ...)
+#   * host ports            : 28xxx        (CI uses 18443/18444, 88xx, 18080)
+#   * volumes               : signet-*-data
+#
+# There is NO local btcd here. The stack talks to an external BTC node over the host's SSH
+# tunnel. Every container-side endpoint, credential, cert path and image is supplied through
+# environment variables (see .env.example); this file contains no real values.
+name: rgbx-signet
+
+x-chain33: &chain33
+  platform: ${SIGNET_PLATFORM:-linux/arm64}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: "no"
+  mem_limit: ${SIGNET_CHAIN33_MEM_LIMIT:-1200m}
+
+services:
+  main:
+    <<: *chain33
+    container_name: signet-main
+    environment:
+      ChainConfig: "chain33.test.toml"
+    ports:
+      - "${SIGNET_MAIN_JRPC_PORT:-28801}:8801"
+      - "${SIGNET_MAIN_GRPC_PORT:-28802}:8802"
+    volumes:
+      - signet-main-data:/root/datadir
+    healthcheck:
+      test: ["CMD", "/root/chain33-cli", "--conf=chain33.test.toml", "block", "last_header"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 5s
+
+  para1:
+    <<: *chain33
+    container_name: signet-para1
+    environment:
+      ChainConfig: "chain33.para1.toml"
+    depends_on:
+      main:
+        condition: service_healthy
+    volumes:
+      - signet-para1-data:/root/paradatadir
+      - ${SIGNET_BTC_RPC_CERT:?set SIGNET_BTC_RPC_CERT}:${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}:ro
+    extra_hosts:
+      - "${SIGNET_BTC_RPC_DNS:-host.docker.internal}:host-gateway"
+      - "${SIGNET_BTC_P2P_DNS:-host.docker.internal}:host-gateway"
+    # The test-only sign-psbt endpoint binds 127.0.0.1:17000 inside the container and is
+    # reached with `docker compose exec`; it is intentionally not published.
+
+  para2:
+    <<: *chain33
+    container_name: signet-para2
+    environment:
+      ChainConfig: "chain33.para2.toml"
+    depends_on:
+      main:
+        condition: service_healthy
+    volumes:
+      - signet-para2-data:/root/paradatadir
+      - ${SIGNET_BTC_RPC_CERT:?set SIGNET_BTC_RPC_CERT}:${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}:ro
+    extra_hosts:
+      - "${SIGNET_BTC_RPC_DNS:-host.docker.internal}:host-gateway"
+      - "${SIGNET_BTC_P2P_DNS:-host.docker.internal}:host-gateway"
+
+  para3:
+    <<: *chain33
+    container_name: signet-para3
+    environment:
+      ChainConfig: "chain33.para3.toml"
+    depends_on:
+      main:
+        condition: service_healthy
+    volumes:
+      - signet-para3-data:/root/paradatadir
+      - ${SIGNET_BTC_RPC_CERT:?set SIGNET_BTC_RPC_CERT}:${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}:ro
+    extra_hosts:
+      - "${SIGNET_BTC_RPC_DNS:-host.docker.internal}:host-gateway"
+      - "${SIGNET_BTC_P2P_DNS:-host.docker.internal}:host-gateway"
+
+  para4:
+    <<: *chain33
+    container_name: signet-para4
+    environment:
+      ChainConfig: "chain33.para4.toml"
+    depends_on:
+      main:
+        condition: service_healthy
+    volumes:
+      - signet-para4-data:/root/paradatadir
+      - ${SIGNET_BTC_RPC_CERT:?set SIGNET_BTC_RPC_CERT}:${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}:ro
+    extra_hosts:
+      - "${SIGNET_BTC_RPC_DNS:-host.docker.internal}:host-gateway"
+      - "${SIGNET_BTC_P2P_DNS:-host.docker.internal}:host-gateway"
+
+  # Consignment gateway: the only HTTP surface the "user wallet" driver talks to.
+  gateway:
+    image: ${SIGNET_GATEWAY_IMAGE:-alpine:3.20}
+    container_name: signet-gateway
+    mem_limit: ${SIGNET_GATEWAY_MEM_LIMIT:-128m}
+    depends_on:
+      para1:
+        condition: service_started
+    entrypoint:
+      - /rgb-consignment-gateway
+      - -listen
+      - 0.0.0.0:8080
+      - -data-dir
+      - /data
+      - -path
+      - /0.2/json-rpc
+      - -chain-title
+      - user.p.rgbx.
+      - -bridge-token
+      - ${SIGNET_GATEWAY_TOKEN:?set SIGNET_GATEWAY_TOKEN}
+      - -rate-limit
+      - "0"
+    volumes:
+      - ./bin/rgb-consignment-gateway:/rgb-consignment-gateway:ro
+      - signet-gateway-data:/data
+    ports:
+      - "${SIGNET_GATEWAY_PORT:-28080}:8080"
+
+  # RGB sidecar (gRPC + test-sim). Started only after the DKG TSS pubkey is known and the
+  # asset has been issued; see run.sh.
+  rgb-sidecar:
+    image: ${SIGNET_SIDECAR_IMAGE:-rgbx-signet-rgb-sidecar:local}
+    container_name: signet-rgb-sidecar
+    mem_limit: ${SIGNET_SIDECAR_MEM_LIMIT:-512m}
+    environment:
+      RGB_SIDECAR_DATA_DIR: /data
+      RGB_SIDECAR_NETWORK: ${SIGNET_BTC_NETWORK:-signet}
+      RGB_SIDECAR_TSS_PUBKEY: ${SIGNET_TSS_PUBKEY:-}
+      RGB_SIDECAR_LISTEN: 0.0.0.0:50061
+      RGB_SIDECAR_TEST_LISTEN: 0.0.0.0:50064
+      RGB_BITCOIND_RPC: ${SIGNET_BTC_RPC_HOST:?set SIGNET_BTC_RPC_HOST}
+      RGB_BITCOIND_USER: ${SIGNET_BTC_RPC_USER:?set SIGNET_BTC_RPC_USER}
+      RGB_BITCOIND_PASS: ${SIGNET_BTC_RPC_PASS:?set SIGNET_BTC_RPC_PASS}
+      RGB_BITCOIND_CERT: ${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}
+    depends_on:
+      - main
+    extra_hosts:
+      - "${SIGNET_BTC_RPC_DNS:-host.docker.internal}:host-gateway"
+      - "${SIGNET_BTC_P2P_DNS:-host.docker.internal}:host-gateway"
+    volumes:
+      - ${SIGNET_SIDECAR_DATA_DIR:?set SIGNET_SIDECAR_DATA_DIR}:/data
+      - ${SIGNET_BTC_RPC_CERT:?set SIGNET_BTC_RPC_CERT}:${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}:ro
+    ports:
+      - "${SIGNET_SIDECAR_GRPC_PORT:-28061}:50061"
+      - "${SIGNET_SIDECAR_TEST_PORT:-28064}:50064"
+
+volumes:
+  signet-main-data:
+  signet-para1-data:
+  signet-para2-data:
+  signet-para3-data:
+  signet-para4-data:
+  signet-gateway-data:

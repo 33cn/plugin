@@ -9,11 +9,14 @@ import (
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/txscript"
 )
 
 var (
 	ErrInvalidSymbolLength              = errors.New("invalid asset symbol length")
+	ErrInvalidAssetKind                 = errors.New("invalid cross chain asset kind")
+	ErrCrossChainPrecisionAlreadySet    = errors.New("cross chain asset precision already set")
 	ErrInvalidAssetAmount               = errors.New("invalid asset amount")
 	ErrInvalidMetaHashLength            = errors.New("invalid meta hash length")
 	ErrNilGenesisOut                    = errors.New("nil genesis output")
@@ -30,14 +33,55 @@ var (
 	ErrInvalidAssetPrecision            = errors.New("ErrInvalidAssetPrecision")
 	ErrInvalidAssetSender               = errors.New("ErrInvalidAssetSender")
 	ErrInvalidFromUtxo                  = errors.New("invalid from utxo")
-	ErrInvalidSpendingTxIn              = errors.New("ErrInvalidSpendingTxIn")
+	ErrInvalidSpendingTxIn              = errors.New("invalid spending tx input")
 	ErrInvalidWithdrawAmount            = errors.New("invalid withdraw amount")
 	ErrInvalidWithdrawDestination       = errors.New("invalid withdraw destination")
 	ErrInvalidWithdrawDestinationScript = errors.New("invalid withdraw destination script")
-	ErrInvalidDepositAmount             = errors.New("invalid deposit amount")
-	ErrInvalidDepositAddress            = errors.New("invalid deposit address")
-	ErrInvalidDepositCommitment         = errors.New("invalid deposit opreturn commitment")
-	ErrInvalidWithdrawFeeRate           = errors.New("invalid withdraw fee rate")
+	// ErrWithdrawToDepositScript 提现目标**就是提现发起人自己的充值脚本**
+	// （program == P2WSH(tx.From(), 本 symbol 的 tssPub)）。
+	//
+	// E15-a 卫生项（纵深防御）：提现是 receiverPaysFee=true（btcwallet.go buildTransaction），
+	// 收款输出只有 amount−fee；而去掉充值 OP_RETURN 后，链上充值判定取的是"实际付到派生
+	// P2WSH 的输出值"（validateDepositTxContent 累加实际输出，**不是**名义金额）。
+	// 两条前提合起来 ⇒ 把提现目标填成自己的充值地址再拿那笔付款当充值证明，这一圈
+	// **是自我限制的**：用户每轮净亏一次手续费，桥的总资产不变（BTC 落在桥自己控制的
+	// P2WSH 里，用户拿不走），真实后果只是主池流动性被反复抽干（其他用户提现可能因
+	// 主池不足而失败）。所以这是低成本卫生项，不是"资金被偷"级紧急项。
+	// **这两个前提不要被改掉**（提现保持 receiverPaysFee=true；充值金额保持"实际输出值"）。
+	//
+	// 只拒"我们自己的充值脚本"，**不拒一般的 P2WSH**：交易所/多签钱包/闪电通道大量使用
+	// P2WSH 与 P2TR 地址，一刀切会把合法提现也拒了。
+	ErrWithdrawToDepositScript = errors.New("withdraw destination is a bridge deposit script")
+	ErrInvalidDepositAmount    = errors.New("invalid deposit amount")
+	ErrInvalidDepositAddress   = errors.New("invalid deposit address")
+	// ErrInvalidDepositScript 充值交易里没有任何输出付给该用户的 P2WSH 派生脚本
+	// （充值地址错 / tssPub 换代 / 用户打到了别的地址）。与 ErrInvalidDepositAmount 分开，
+	// 便于桥侧把"地址不对"与"金额不对"区分开。旧 OP_RETURN 承诺口径（ErrInvalidDepositCommitment）
+	// 已随硬切删除：v1 的绑定完全由派生承担（见 validate_proof.go 的"充值绑定"注释）。
+	ErrInvalidDepositScript = errors.New("invalid deposit p2wsh script")
+	// ErrRgbAssetIdentityNotSet the RGB20 asset has no contractId / schemaId / seal-script
+	// version recorded yet. Those are issuance-time facts written once by crossChainAssetMeta;
+	// until they are set the RGB deposit path fails closed (BTC-class assets never read them).
+	ErrRgbAssetIdentityNotSet = errors.New("rgb asset identity is not configured")
+	// ErrInvalidDepositSealScript an RGB20 deposit's sealScript is empty or does not equal the
+	// per-user RGB seal program derived from (depositAddress, BTC TSS pubkey). It is covered
+	// by thresholdSig, but is also checked explicitly: a group signature over an empty/wrong
+	// seal must not be able to redirect the mint.
+	ErrInvalidDepositSealScript = errors.New("invalid rgb deposit seal script")
+	// ErrRgbAssetIdentityConflict crossChainAssetMeta tries to change an RGB identity value
+	// that is already recorded. Identity is write-once (like precision).
+	ErrRgbAssetIdentityConflict = errors.New("rgb asset identity already recorded with another value")
+	// ErrUnsupportedRgbSealScriptVersion an unknown seal derivation version was submitted.
+	// Only 0 (unset) and 1 (this derivation) are defined.
+	ErrUnsupportedRgbSealScriptVersion = errors.New("unsupported rgb seal script version")
+	// ErrUnsupportedBtcDepositScriptVersion the on-chain BTC deposit script derivation
+	// version is missing or unknown to this build. Only version 1 (p2wsh-deposit-v1) is
+	// implemented; failing closed keeps a future scheme from being used with the wrong script.
+	ErrUnsupportedBtcDepositScriptVersion = errors.New("unsupported btc deposit script version")
+	ErrInvalidWithdrawFeeRate             = errors.New("invalid withdraw fee rate")
+	// ErrRgb20WithdrawFeeRateNotAllowed RGB20 提现不接受用户自带的矿工费率：费率由桥
+	// 按 estimatesmartfee 估算并夹到治理上限后决定，链上这个字段只允许是 0。
+	ErrRgb20WithdrawFeeRateNotAllowed   = errors.New("rgb20 withdraw must not set a fee rate")
 	ErrInvalidAssetSymbol               = errors.New("invalid asset symbol")
 	ErrInvalidBtcTxProof                = errors.New("invalid btc tx proof")
 	ErrWithdrawConfirmTimeoutNotAllowed = errors.New("withdraw confirm timeout not allowed")
@@ -50,17 +94,110 @@ var (
 	ErrInvalidCrossChainInfo            = errors.New("invalid cross chain info")
 	ErrNewAccountDB                     = errors.New("new account db error")
 	ErrGetCrossChainInfo                = errors.New("get cross chain info error")
-	ErrDuplicateDepositProof            = errors.New("duplicate deposit proof")
-	ErrInvalidGuardianCommitter         = errors.New("invalid guardian committer")
-	ErrDuplicateDKGCommit               = errors.New("duplicate dkg commit")
-	ErrGetGuardianNodeAddress           = errors.New("get guardian node address error")
-	ErrGetDkgConfirmations              = errors.New("get dkg confirmations error")
-	ErrInvalidDkgAddress                = errors.New("invalid dkg address")
+	// ErrDuplicateDepositProof 充值证明的 btc-txid 已被用于铸造（E1 去重）。
+	// 文案保留 "duplicate deposit proof" 子串：桥侧按它把重发视为"链上已认过这笔付款交易"，
+	// 进而把该笔充值按已铸造处理（neutrino rgb20/deposit.go 的 depositAlreadyConsumedMarker）。
+	ErrDuplicateDepositProof    = errors.New("duplicate deposit proof")
+	ErrInvalidGuardianCommitter = errors.New("invalid guardian committer")
+	ErrDuplicateDKGCommit       = errors.New("duplicate dkg commit")
+	ErrGetGuardianNodeAddress   = errors.New("get guardian node address error")
+	ErrGetDkgConfirmations      = errors.New("get dkg confirmations error")
+	ErrInvalidDkgAddress        = errors.New("invalid dkg address")
+	// ErrInvalidConsignmentHash the Confirm carries a consignment hash that is neither empty nor
+	// a 32-byte sha256. Any other length cannot be the digest of a consignment.
+	ErrInvalidConsignmentHash = errors.New("invalid consignment hash")
+	// ErrConsignmentHashNotAllowed a non-empty consignment hash was attached to a withdrawal
+	// whose on-chain asset is not an RGB20 cross-chain asset (BTC-class payouts have no
+	// consignment; accepting one would record a hash that means nothing).
+	ErrConsignmentHashNotAllowed = errors.New("consignment hash not allowed for this asset")
+	// ErrWithdrawAlreadyConfirmed 同一笔提现 burn 已被结算（放款）过（S3）。
+	// 文案保留 "already confirmed" 子串：桥侧重试路径按该子串把重复提交视为幂等成功
+	// （neutrino commitWithdrawConfirm 对含 "already confirmed" 的错误不再重试）。
+	ErrWithdrawAlreadyConfirmed = errors.New("withdraw already confirmed")
+	// ErrMintAlreadyConfirmed 同一笔 mint 确认已在共识状态里结算过（E14）。
+	// 与提现侧 S3 对称：真正的判据是 stateDB 的 formatConfirmUsedKey，不是 localdb 的
+	// pendingTx.Confirmed（那条只是辅助，见 checkConfirm）。
+	// 文案同样保留 "already confirmed" 子串：桥侧 commitPendingTx 按该子串把重复提交视为幂等成功。
+	ErrMintAlreadyConfirmed = errors.New("mint already confirmed")
+	// ErrTransferAlreadyConfirmed 同一笔 transfer 确认已在共识状态里结算过（E14，与 mint 侧对称）。
+	// mint 与 transfer 是 Exec_Confirm 里仅有的两条走 UtxoProof/SpendingTx 的结算分支，
+	// 二者的去重键与理由完全相同（见 formatConfirmUsedKey）。
+	ErrTransferAlreadyConfirmed = errors.New("transfer already confirmed")
+	// ErrInsufficientBtcConfirmations B8：证明所在 BTC 区块在 canonical 头链里的确认数不足
+	// （tip.Height < proof.BlockHeight + minBtcConfirmations - 1），或无法确定 tip
+	// （查询失败 / 头链为空）时一律拒绝。错误信息带 tip 高度 / 证明高度 / 要求的 N。
+	ErrInsufficientBtcConfirmations = errors.New("insufficient btc confirmations")
+	// ErrInvalidOperationID operationId 派生输入非法（提现侧 symbol/burn 哈希异常）。
+	// 与 ErrOperationNotExist 分开：这是"算不出 id"，不是"没记录过"。
+	ErrInvalidOperationID = errors.New("invalid operation id")
+	// ErrOperationNotExist 提现结算时，共识状态里没有对应的提现销毁台账记录（S2）。
+	// 含义：这笔 burn 没有经过 Exec_Withdraw 的锁定登记（或状态被回滚/损坏），不允许放款。
+	ErrOperationNotExist = errors.New("operation not recorded")
+	// ErrOperationMismatch 台账记录与本次结算的**身份**不一致（S2）：kind/symbol/chain33 交易哈希对不上。
+	ErrOperationMismatch = errors.New("operation record mismatch")
+	// ErrOperationAmountMismatch 台账记录的金额与 payload 里的提现金额不一致（S2）。
+	// 含义：本次要销毁的额度不是锁定时登记的那笔额度，拒绝。
+	ErrOperationAmountMismatch = errors.New("operation amount mismatch")
+	// ErrDuplicateOperation 同一 operationId 已被登记（S2）：台账只可新增、不可改/不可重复入账。
+	ErrDuplicateOperation = errors.New("duplicate operation")
+	// ErrInsufficientMintedSupply 待销毁额度超过台账里的"已铸造 − 已销毁"（S2）。
+	// 含义：这笔提现没有对应的充值铸造记录（proof-of-mint 不成立），拒绝放款。
+	ErrInsufficientMintedSupply = errors.New("insufficient minted supply")
+	// ErrInvalidUnlockRequest the Unlock action is missing its required identity (empty burnTxHash).
+	ErrInvalidUnlockRequest = errors.New("invalid unlock request")
+	// ErrWithdrawNotExist no Withdraw payload can be read for the burn hash referenced by Unlock.
+	// Meaning: the hash does not name a withdrawal that was locked on chain (or state is unreadable).
+	ErrWithdrawNotExist = errors.New("withdraw not exist")
+	// ErrWithdrawAlreadyFinal the burn already reached a terminal state: settled (paid out through
+	// Confirm) or released (refunded through Unlock). A burn can have only one terminal state.
+	ErrWithdrawAlreadyFinal = errors.New("withdraw already final")
+	// ErrOperationOwnerMismatch the ledger record's owner differs from the owner in the Unlock
+	// payload. The refund recipient is the ledger's owner, so a mismatch means the signed message
+	// does not describe this burn.
+	ErrOperationOwnerMismatch = errors.New("operation owner mismatch")
+	// ErrInvalidBridgeConfig the bridge config snapshot is malformed: negative limits, or a
+	// global (empty symbol) record that carries per-asset numeric limits.
+	ErrInvalidBridgeConfig = errors.New("invalid bridge config")
+	// ErrBridgeConfigApplyExists an apply record with the same transaction hash already exists.
+	ErrBridgeConfigApplyExists = errors.New("bridge config apply already exists")
+	// ErrBridgeConfigApplyNotExist no apply record exists for the referenced apply id.
+	ErrBridgeConfigApplyNotExist = errors.New("bridge config apply not exist")
+	// ErrBridgeConfigNotPending the apply record is not awaiting approval (already approved).
+	ErrBridgeConfigNotPending = errors.New("bridge config apply not pending")
+	// ErrBridgeDepositPaused the governance-approved global config pauses deposits.
+	ErrBridgeDepositPaused = errors.New("bridge deposit paused")
+	// ErrBridgeWithdrawPaused the governance-approved global config pauses withdrawals.
+	ErrBridgeWithdrawPaused = errors.New("bridge withdraw paused")
+	// ErrBridgeWithdrawLimitExceeded a withdrawal exceeds maxPerTx or a rolling window limit.
+	ErrBridgeWithdrawLimitExceeded = errors.New("bridge withdraw limit exceeded")
+	// ErrBridgeMintLimitExceeded a deposit exceeds maxMintPerWindow.
+	ErrBridgeMintLimitExceeded = errors.New("bridge mint limit exceeded")
+	// ErrInvalidAbandonRequest the abandon proposal is missing its required identity
+	// (burnTxHash / owner).
+	ErrInvalidAbandonRequest = errors.New("invalid abandon request")
+	// ErrInvalidDepositScriptRequest the deposit-script registration has no usable user id,
+	// or its derivation inputs (pubkey / user id) are invalid.
+	ErrInvalidDepositScriptRequest = errors.New("invalid deposit script registration")
+	// ErrInvalidBumpWithdrawFeeRequest the fee-bump request names no withdrawal.
+	ErrInvalidBumpWithdrawFeeRequest = errors.New("invalid bump withdraw fee request")
+	// ErrBumpWithdrawFeeNotSupported only BTC-class withdrawals can be bumped. RGB20 withdrawals
+	// never carry a fee rate (the bridge selects it and the chain rejects any non-zero value at
+	// withdraw time), so there is no rate for a bump request to raise.
+	ErrBumpWithdrawFeeNotSupported = errors.New("bump withdraw fee not supported for this asset")
+	// ErrBumpWithdrawFeeNotOwner the submitter is not the withdrawal's original sender.
+	// Only that sender may ask the bridge to re-sign the withdrawal with a higher fee.
+	ErrBumpWithdrawFeeNotOwner = errors.New("bump withdraw fee not owner")
+	// ErrBumpWithdrawFeeRateNotHigher the requested rate is not above the original withdrawal
+	// rate. Monotonicity against the last rate actually applied to the BTC transaction is a
+	// bridge-side decision; the chain does not anchor to previous bump requests.
+	ErrBumpWithdrawFeeRateNotHigher = errors.New("bump withdraw fee rate not higher")
 )
 
 const (
 	maxBtcFeeRate        = int64(1000)
 	minBtcWithdrawAmount = int64(546)
+	// minRgb20WithdrawAmount RGB20 提现最小金额（token 最小单位口径）。
+	minRgb20WithdrawAmount = int64(1)
 )
 
 // CheckTx 实现自定义检验交易接口，供框架调用
@@ -83,10 +220,24 @@ func (r *rgbx) CheckTx(tx *types.Transaction, index int) error {
 		err = r.checkCommitDKG(txHash, tx.From(), action.GetCommitDKG())
 	case rtypes.TyDepositAsset:
 		err = r.checkDeposit(txHash, action.GetDeposit())
-	case rtypes.TyWithDrawAsset:
+	case rtypes.TyWithdrawAsset:
 		err = r.checkWithdraw(tx.From(), txHash, action.GetWithdraw())
+	case rtypes.TyCrossChainMetaAction:
+		err = r.checkCrossChainMeta(txHash, tx.From(), action.GetCrossChainMeta())
 	case rtypes.TyConfirmAction:
 		err = r.checkConfirm(tx.From(), txHash, action.GetConfirm())
+	case rtypes.TyUnlockAsset:
+		err = r.checkUnlock(txHash, action.GetUnlock())
+	case rtypes.TyBridgeConfigApply:
+		err = r.checkBridgeConfigApply(action.GetBridgeConfigApply())
+	case rtypes.TyBridgeConfigApprove:
+		err = r.checkBridgeConfigApprove(action.GetBridgeConfigApprove())
+	case rtypes.TyAbandonWithdraw:
+		err = r.checkAbandon(txHash, action.GetAbandon())
+	case rtypes.TyRegisterDepositScript:
+		err = r.checkRegisterDepositScript(txHash, tx.From())
+	case rtypes.TyBumpWithdrawFee:
+		err = r.checkBumpWithdrawFee(tx.From(), txHash, action.GetBumpWithdrawFee())
 	default:
 		err = types.ErrActionNotSupport
 
@@ -104,6 +255,13 @@ func (r *rgbx) checkMint(txHash string, mint *rtypes.MintAsset) error {
 		elog.Error("checkMint", "txHash", txHash,
 			"symbol", mint.Symbol, "symbolLen", len(mint.GetSymbol()))
 		return ErrInvalidSymbolLength
+	}
+
+	// A6：symbol 进入白名单字符集校验（formatSymbol 的 ToUpper 只在 ASCII 字母/数字/下划线上单射），
+	// 否则 "xſ" 这类输入会与 "xs" 归一化为同一个 asset key，可抢注/别名化已有 symbol。
+	if !isValidSymbolCharset(mint.GetSymbol()) {
+		elog.Error("checkMint invalid symbol charset", "txHash", txHash, "symbol", mint.Symbol)
+		return ErrInvalidAssetSymbol
 	}
 
 	if isCrossChainSymbol(mint.GetSymbol()) {
@@ -215,11 +373,51 @@ func (r *rgbx) checkCrossChainTransfer(txHash, fromAddr string, transfer *rtypes
 func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitDKG) error {
 
 	symbol := commitDKG.GetAssetSymbol()
+	// A6：同 checkMint —— CrossChainInfo 以 formatSymbol(symbol) 为 key，别名化 symbol 会写到
+	// 另一个资产的 key 上（例如占用/抢先注册 RGB20_USDT 的 CrossChainInfo，进而影响充值验签）。
+	if !isValidSymbolCharset(symbol) {
+		elog.Error("checkCommitDKG invalid symbol charset", "txHash", txHash, "symbol", symbol)
+		return ErrInvalidAssetSymbol
+	}
+	// 资产类别与精度在建记录时就要落定，且两者必须配套（见 checkCrossChainAssetMeta）：
+	// 类别决定该符号之后所有充值/提现走哪条门禁分支，精度是前端/CLI 换算金额的唯一依据。
+	kind := rtypes.CrossChainAssetKind(commitDKG.GetAssetKind())
+	if !kind.Valid() {
+		elog.Error("checkCommitDKG invalid asset kind", "txHash", txHash, "symbol", symbol,
+			"assetKind", commitDKG.GetAssetKind())
+		return ErrInvalidAssetKind
+	}
+	if err := checkCommitDKGPrecision(kind, commitDKG.GetPrecision()); err != nil {
+		elog.Error("checkCommitDKG invalid precision", "txHash", txHash, "symbol", symbol,
+			"assetKind", kind.String(), "precision", commitDKG.GetPrecision(), "err", err)
+		return err
+	}
 	pkScript, err := r.decodeBtcAddressScript(commitDKG.GetDkgAddress())
 	if err != nil || !bytes.Equal(pkScript, commitDKG.GetPkScript()) {
 		elog.Error("checkCommitDKG decode btc address script", "txHash", txHash,
 			"symbol", symbol, "dkgAddress", commitDKG.GetDkgAddress(),
 			"pkScript", hex.EncodeToString(commitDKG.GetPkScript()), "expectPkScript", hex.EncodeToString(pkScript), "err", err)
+		return ErrInvalidDkgAddress
+	}
+	// 所有 symbol（含 BTC/XBTC）都必须提交 TSS 组公钥，并校验 hash160(pubkey) == pkScript[2:]，
+	// 确保群公钥与 DKG 地址一致（原 RGB20 分支 BL-1 提升为全局）。
+	//
+	// 为什么 BTC 符号也必须带：P2WSH 充值地址 = f(userID, tssPub)，执行器/桥都靠这把钥重建脚本
+	// （validate_proof.go 的 deriveDepositPkScript）。缺了它充值根本无法判定；带了别的钥，
+	// 用户打进的 BTC 会落到桥认不出的脚本里。所以"取不到即报错"，**不留无 pubkey 的兼容分支**
+	// （本链未上线，不存在需要照顾的历史 CrossChainInfo）。
+	// 只接受 33 字节压缩公钥（ParseDepositTssPubKey）：非压缩的同一把钥会派生出另一个地址。
+	pub, err := rtypes.ParseDepositTssPubKey(commitDKG.GetPubkey())
+	if err != nil {
+		elog.Error("checkCommitDKG parse tss pubkey", "txHash", txHash, "symbol", symbol,
+			"pubkeyLen", len(commitDKG.GetPubkey()), "err", err)
+		return ErrInvalidDkgAddress
+	}
+	pubHash := btcutil.Hash160(pub)
+	if len(pkScript) != 22 || pkScript[0] != txscript.OP_0 || pkScript[1] != 0x14 ||
+		!bytes.Equal(pubHash, pkScript[2:]) {
+		elog.Error("checkCommitDKG pubkey mismatch", "txHash", txHash, "symbol", symbol,
+			"pubHash", hex.EncodeToString(pubHash), "pkScript", hex.EncodeToString(pkScript))
 		return ErrInvalidDkgAddress
 	}
 	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
@@ -240,21 +438,200 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 	return nil
 }
 
+// checkCommitDKGPrecision 校验 CommitDKG 里声明的精度与该资产类别是否配套。
+//
+// 两个类别对精度的可取值完全不同，理由都是"当时并不知道别的值"：
+//   - BTC 类：恒为 BTCChainPrecision（8）。它是 BTC 最小单位的协议定义，不依赖任何外部读数，
+//     所以不允许提交者填别的值（否则前端按错的口径换算，静默差 10^n 倍）。
+//   - RGB20 类：**只能是 PrecisionUnknown**。真实精度只能来自合约，而合约在 DKG 提交时往往
+//     还没发行 / 还没被侧车采纳（"连侧车"与"等 DKG"是启动路径上两条独立的 goroutine），
+//     所以不允许在这里猜；真实值由桥核对出合约精度后经 crossChainAssetMeta 一次性回填
+//     （见 checkCrossChainMeta）。
+func checkCommitDKGPrecision(kind rtypes.CrossChainAssetKind, precision uint32) error {
+	switch kind {
+	case rtypes.CrossChainAssetBtc:
+		if precision != rtypes.BTCChainPrecision {
+			return ErrInvalidAssetPrecision
+		}
+	case rtypes.CrossChainAssetRgb20:
+		if precision != rtypes.PrecisionUnknown {
+			return ErrInvalidAssetPrecision
+		}
+	default:
+		return ErrInvalidAssetKind
+	}
+	return nil
+}
+
+// checkCrossChainMeta 跨链资产精度回填（crossChainAssetMeta）的链上校验。
+//
+// 为什么需要这条动作、而不是靠二次 CommitDKG 补写：CommitDKG 的语义是"每个 symbol 只提交一次"
+// （组公钥不可替换，重复提交一律 ErrDuplicateDKGCommit），精度又不可能随首次提交带来（见
+// checkCommitDKGPrecision）。回填是**一次性**的：只在记录还是 PrecisionUnknown 时接受，
+// 或者幂等地重复提交同一个值；已经回填过别的值一律拒绝（后写覆盖前写会让"链上精度"失去意义）。
+//
+// 提交者受与 CommitDKG 相同的 guardian 白名单约束：精度在链上无法自证（没有预言机、也不该有），
+// 只能由受信集合提交 —— 否则任何人都能把某个资产的精度改成别的值，让前端/CLI 静默算错金额。
+func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossChainAssetMeta) error {
+	symbol := meta.GetAssetSymbol()
+	if !isValidSymbolCharset(symbol) {
+		elog.Error("checkCrossChainMeta invalid symbol charset", "txHash", txHash, "symbol", symbol)
+		return ErrInvalidAssetSymbol
+	}
+	precision := meta.GetPrecision()
+	if !rtypes.IsKnownPrecision(precision) || precision > rtypes.MaxPrecision {
+		elog.Error("checkCrossChainMeta invalid precision", "txHash", txHash, "symbol", symbol,
+			"precision", precision, "maxPrecision", rtypes.MaxPrecision)
+		return ErrInvalidAssetPrecision
+	}
+	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+	if err != nil {
+		elog.Error("checkCrossChainMeta getGuardianNodeAddress", "txHash", txHash, "symbol", symbol, "err", err)
+		return ErrGetGuardianNodeAddress
+	}
+	if !strings.Contains(guardianAddrs, fromAddr) {
+		elog.Error("checkCrossChainMeta invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
+		return ErrInvalidGuardianCommitter
+	}
+	info, err := r.getCrossChainInfo(symbol)
+	if err != nil {
+		elog.Error("checkCrossChainMeta getCrossChainInfo", "txHash", txHash, "symbol", symbol, "err", err)
+		return ErrGetCrossChainInfo
+	}
+	// 只有 RGB20 类的精度需要回填（BTC 类建记录时就是链上常量），类别对不上说明这条记录的
+	// 类别登记与提交者理解不一致，拒绝而不是照写。
+	if !rtypes.IsRgb20CrossChainAsset(info) {
+		elog.Error("checkCrossChainMeta asset is not an rgb20 asset", "txHash", txHash, "symbol", symbol,
+			"assetKind", info.GetAssetKind())
+		return ErrInvalidAssetKind
+	}
+	switch {
+	case info.GetPrecision() == rtypes.PrecisionUnknown:
+		// 首次回填。
+	case info.GetPrecision() == precision:
+		// 幂等重发（多个 guardian 各自核对后都会提交一次）。
+	default:
+		elog.Error("checkCrossChainMeta precision already backfilled with another value", "txHash", txHash,
+			"symbol", symbol, "onChainPrecision", info.GetPrecision(), "submittedPrecision", precision)
+		return ErrCrossChainPrecisionAlreadySet
+	}
+	// RGB 资产身份（contractId / schemaId / seal 版本）与精度走同一套一次性语义：
+	// 未设置可写、相同可幂等重发、已设置成别的值一律拒绝。
+	if _, _, _, err = mergeCrossChainMetaIdentity(info, meta); err != nil {
+		elog.Error("checkCrossChainMeta rgb asset identity", "txHash", txHash, "symbol", symbol,
+			"err", err, "onChainContractIdLen", len(info.GetContractId()),
+			"onChainSchemaIdLen", len(info.GetSchemaId()),
+			"onChainSealVersion", info.GetRgbSealScriptVersion(),
+			"submittedContractIdLen", len(meta.GetContractId()),
+			"submittedSchemaIdLen", len(meta.GetSchemaId()),
+			"submittedSealVersion", meta.GetRgbSealScriptVersion())
+		return err
+	}
+	return nil
+}
+
 func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawAsset) error {
 
-	symbol := ensureCrossChainSymbol(withdraw.GetAssetSymbol())
+	// Governance-approved bridge config comes first: pause and limits are cheaper than the
+	// asset/account checks and must reject regardless of how the rest of the payload looks.
+	if err := r.checkWithdrawBridgeConfig(withdraw); err != nil {
+		elog.Error("checkWithdraw bridge config", "txHash", txHash,
+			"symbol", withdraw.GetAssetSymbol(), "err", err)
+		return err
+	}
+
+	// 两套拼写（BTC / XBTC）必须先归一到登记记录里的原始符号：账户、台账与限额键都只认
+	// 这一个拼写，否则交替提交两种拼写会把同一资产拆成两套计数、绕过限额。
+	canonical, err := r.canonicalCrossChainSymbol(withdraw.GetAssetSymbol())
+	if err != nil {
+		elog.Error("checkWithdraw canonical symbol", "txHash", txHash, "symbol", withdraw.GetAssetSymbol(), "err", err)
+		return err
+	}
+	symbol := ensureCrossChainSymbol(canonical)
+
+	// 走哪条分支看**链上登记的资产类别**（不再看 symbol 字面量）：类别未知 / 记录缺失都
+	// fail-closed（早拒比事后卡住好，而且拿错类别会把 RGB20 提现按 BTC 地址解码处理）。
+	info, err := r.getCrossChainInfo(canonical)
+	if err != nil {
+		elog.Error("checkWithdraw getCrossChainInfo", "txHash", txHash, "symbol", canonical, "err", err)
+		return ErrGetCrossChainInfo
+	}
+
+	// RGB20 分支：destinationAddr 是用户 RGB 钱包 invoice（非 BTC 地址），跳过地址解码；
+	// 金额下限按 token 最小单位口径，不套用 BTC dust（546 sat）。
+	if rtypes.IsRgb20CrossChainAsset(info) {
+		if withdraw.GetAmount() < minRgb20WithdrawAmount {
+			elog.Error("checkWithdraw rgb20 amount", "txHash", txHash, "amount", withdraw.GetAmount())
+			return ErrInvalidWithdrawAmount
+		}
+		if withdraw.GetDestinationAddr() == "" {
+			elog.Error("checkWithdraw rgb20 empty invoice", "txHash", txHash)
+			return ErrInvalidWithdrawDestination
+		}
+		// 费率由桥决定（estimatesmartfee 估算后夹到治理上限），链上不接受用户自带费率：
+		// 这个字段在 RGB20 提现里不参与任何判定，写一个非零值只会留下一个看似有效的记录。
+		if withdraw.GetFeeRate() != 0 {
+			elog.Error("checkWithdraw rgb20 feeRate must be zero", "txHash", txHash,
+				"feeRate", withdraw.GetFeeRate())
+			return ErrRgb20WithdrawFeeRateNotAllowed
+		}
+		accDB, err := r.newAccount(symbol)
+		if err != nil {
+			elog.Error("checkWithdraw rgb20 newAccount", "txHash", txHash, "symbol", withdraw.GetAssetSymbol(), "err", err)
+			return err
+		}
+		balance := accDB.LoadAccount(fromAddr).GetBalance()
+		if balance < withdraw.GetAmount() {
+			elog.Error("checkWithdraw rgb20 insufficient balance", "txHash", txHash, "from", fromAddr,
+				"symbol", symbol, "need", withdraw.GetAmount(), "balance", balance)
+			return types.ErrInsufficientBalance
+		}
+		return nil
+	}
+
 	if withdraw.GetAmount() < minBtcWithdrawAmount {
 		elog.Error("checkWithdraw amount", "txHash", txHash, "amount", withdraw.GetAmount())
 		return ErrInvalidWithdrawAmount
 	}
 
-	if _, err := r.decodeBtcAddressScript(withdraw.GetDestinationAddr()); err != nil {
+	destScript, err := r.decodeBtcAddressScript(withdraw.GetDestinationAddr())
+	if err != nil {
 		elog.Error("checkWithdraw invalid btc destination", "txHash", txHash, "address", withdraw.GetDestinationAddr(), "err", err)
 		return ErrInvalidWithdrawDestination
 	}
 	if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > maxBtcFeeRate {
 		elog.Error("checkWithdraw feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate())
 		return ErrInvalidWithdrawFeeRate
+	}
+	// E15-a：拒"提现目标 = 发起人自己的充值脚本"。理由与两条前提见 ErrWithdrawToDepositScript。
+	//
+	// tssPub 取自链上 CrossChainInfo（fail-closed：读不到 / 没带 pubkey 都拒 —— 同一份信息
+	// 在提现确认（validateWithdrawTxContent）那里也是必需的，早拒比事后卡住好）。
+	// 注意 info 用**归一后的原始** symbol 查（canonical）：CrossChainInfo 的 key 是登记时的
+	// 原始符号（"btc" → "BTC"），而上面的 symbol 已经过 ensureCrossChainSymbol（"btc" → "XBTC"）
+	// —— 用后者查不到。
+	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
+	if err != nil {
+		elog.Error("checkWithdraw invalid tss pubkey", "txHash", txHash, "symbol", symbol,
+			"pubkeyLen", len(info.GetPubkey()), "err", err)
+		return ErrInvalidCrossChainInfo
+	}
+	// 判定为什么是这个形态（而不是"目标是不是 native P2WSH"）：链上拿到的是目标地址的输出
+	// 脚本，对 native P2WSH 只有 34 字节的 `OP_0 <sha256(witnessScript)>` —— witnessScript
+	// 本身在花费前不可见，所以"看目标脚本是不是 <data> OP_DROP <tssPub> OP_CHECKSIG 形态"
+	// 在链上**不可判定**。可判定的等价形式是"program 是否等于按 (发起人, tssPub) 能确定性
+	// 重建出来的那个充值 program"，而发起人自己的充值地址正是这条自循环唯一能得手的形态
+	// （充值金额必须落在按 depositAddress 派生的脚本上，depositAddress 就是发起人的 chain33
+	// 地址）。一般的 P2WSH（交易所/多签/闪电通道）与 P2TR 目标一律放行。
+	//
+	// 覆盖面边界（如实记）：若用**另一个**自己控制的 chain33 地址 B 的充值地址当提现目标
+	// （再以 B 认领充值），链上无法枚举"已发放地址" ⇒ 挡不住；那一段只能由桥侧用 registry
+	// 兜底（属 C2/C4）。链上这条是无白名单、零成本的兜底。
+	if rtypes.IsDepositPkScript(destScript, fromAddr, tssPub) {
+		elog.Error("checkWithdraw destination is own deposit script", "txHash", txHash,
+			"fromAddr", fromAddr, "symbol", symbol, "address", withdraw.GetDestinationAddr(),
+			"destScript", hex.EncodeToString(destScript))
+		return ErrWithdrawToDepositScript
 	}
 	accDB, err := r.newAccount(symbol)
 	if err != nil {
@@ -270,34 +647,114 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 	return nil
 }
 
+// checkDepositDuplicate 充值防双铸检查（E1 修复 B）。
+// 旧口径（TxData 原始字节哈希）可被"同一笔交易的另一份编码"绕过：追加尾部字节后 key 变化、
+// 重复检查不触发，而 merkle/金额/OP_RETURN 校验沿用同一份解析结果 → 同一笔真实充值可重复铸币。
+// 故唯一标识改用交易的规范化身份：先对 TxData 做严格解析（尾部多余字节直接拒绝），
+// 再以解析后交易的 btc txid 查重。txid 对同一笔交易恒定、不随 TxData 的编码变化，
+// 因此"同一笔真实充值的另一份编码"必然命中同一 key。
+func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset) error {
+	txID, err := parseBtcTxIDStrict(txHash, deposit.GetTxProof().GetTxData())
+	if err != nil {
+		return err
+	}
+	if _, err = r.GetStateDB().Get(formatDepositUsedTxIDKey(txID)); !errors.Is(err, types.ErrNotFound) {
+		elog.Error("checkDeposit duplicate proof", "txHash", txHash, "symbol", deposit.GetAssetSymbol(),
+			"proofID", "btc-txid", "btcTxID", hex.EncodeToString(txID), "err", err)
+		return ErrDuplicateDepositProof
+	}
+	return nil
+}
+
 func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
+	if err := r.checkDepositPaused(deposit); err != nil {
+		elog.Error("checkDeposit bridge config", "txHash", txHash,
+			"symbol", deposit.GetAssetSymbol(), "err", err)
+		return err
+	}
 	if deposit.GetAmount() <= 0 {
 		elog.Error("checkDeposit amount", "txHash", txHash, "amount", deposit.GetAmount())
 		return ErrInvalidDepositAmount
 	}
+	// The mint window is checked before the expensive proof validation: the limit depends
+	// only on the amount and the asset symbol, and a paused/over-limit deposit must not pay
+	// for proof verification.
+	if err := r.checkDepositMintLimit(deposit); err != nil {
+		elog.Error("checkDeposit bridge mint limit", "txHash", txHash,
+			"symbol", deposit.GetAssetSymbol(), "amount", deposit.GetAmount(), "err", err)
+		return err
+	}
+	// 充值地址必须是 chain33 地址串：它同时是 P2WSH 派生里的 userID（原样字节，见
+	// types/p2wsh_deposit.go）。UTXO 形态（<btc txid>:<idx>，旧 fromUtxo 承诺路径的遗留）
+	// 不再是合法充值地址 —— 硬切后没有 OP_RETURN / 首输入承诺可依赖，拒绝而非兼容。
+	// IsUtxoAddress 必须显式排除：address.CheckAddress(addr, -1) 对 "<64hex>:<idx>" 这样的串
+	// 也会返回 nil（任一 driver 通过即算合法），只靠它挡不住 UTXO 形态。
 	addr := deposit.GetDepositAddress()
-	if addr == "" || (!rtypes.IsUtxoAddress(addr) && address.CheckAddress(addr, -1) != nil) {
-		elog.Error("checkDeposit address invalid", "txHash", txHash, "address", addr)
+	if addr == "" || rtypes.IsUtxoAddress(addr) || address.CheckAddress(addr, -1) != nil {
+		elog.Error("checkDeposit address invalid", "txHash", txHash, "address", addr,
+			"utxoForm", rtypes.IsUtxoAddress(addr))
 		return ErrInvalidDepositAddress
 	}
-	_, err := r.GetStateDB().Get(formatDepositUsedKey(deposit.GetTxProof().GetTxData()))
-	if !errors.Is(err, types.ErrNotFound) {
-		elog.Error("checkDeposit duplicate proof", "txHash", txHash, "symbol", deposit.GetAssetSymbol(), "err", err)
-		return ErrDuplicateDepositProof
+	if err := r.checkDepositDuplicate(txHash, deposit); err != nil {
+		return err
 	}
 	btcTx, err := r.validateBtcTxProof(txHash, deposit.GetTxProof())
 	if err != nil {
 		elog.Error("checkDeposit validate btc tx proof", "txHash", txHash, "btcProof", btcProof2String(deposit.GetTxProof()), "err", err)
 		return err
 	}
-	if !hasDepositCommitment(btcTx, addr) {
-		elog.Error("checkDeposit commitment mismatch", "txHash", txHash, "depositAddress", addr)
-		return ErrInvalidDepositCommitment
-	}
-	if err = r.validateDepositTxContent(txHash, deposit, btcTx); err != nil {
+	// 走哪条分支看**链上登记的资产类别**（见 types.CrossChainAssetKind），不再看 symbol 字面量：
+	// 类别未知 / 记录缺失都 fail-closed。先把两套拼写归一到登记符号，后续 Exec 才用同一个
+	// 拼写派生台账/限额键。
+	canonical, err := r.canonicalCrossChainSymbol(deposit.GetAssetSymbol())
+	if err != nil {
+		elog.Error("checkDeposit canonical symbol", "txHash", txHash, "symbol", deposit.GetAssetSymbol(), "err", err)
 		return err
 	}
-	return nil
+	info, err := r.getCrossChainInfo(canonical)
+	if err != nil {
+		elog.Error("checkDeposit getCrossChainInfo", "txHash", txHash, "symbol", canonical, "err", err)
+		return ErrGetCrossChainInfo
+	}
+	// RGB20 分支：跳过链上 OP_RETURN 承诺与链上金额校验（RGB 金额在 consignment 内，由侧车验证），
+	// 改验 TSS 阈值签名 thresholdSig（btcec 直验 C=sha256(Encode(DepositAsset{thresholdSig:nil}))）。
+	if rtypes.IsRgb20CrossChainAsset(info) {
+		// Fail closed until the asset identity (contract / schema / seal-script version) has been
+		// recorded, and require the beneficiary seal to be this user's dedicated RGB seal script.
+		if err := checkRgbAssetIdentity(txHash, info); err != nil {
+			elog.Error("checkDeposit rgb asset identity", "txHash", txHash,
+				"symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
+		if err := r.checkRgbDepositSeal(txHash, deposit); err != nil {
+			elog.Error("checkDeposit rgb deposit seal", "txHash", txHash,
+				"symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
+		if err := verifyThresholdSig(info.GetPubkey(), deposit); err != nil {
+			elog.Error("checkDeposit rgb20 verifyThresholdSig", "txHash", txHash, "symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
+		// The mint must carry the user's signed request: it is what binds the recipient and
+		// amount to the user (the invoice was issued off chain).
+		if err := r.checkDepositRequest(deposit); err != nil {
+			elog.Error("checkDeposit rgb20 deposit request", "txHash", txHash,
+				"symbol", deposit.GetAssetSymbol(), "err", err)
+			return err
+		}
+	} else {
+		// 硬切：充值只认 P2WSH 派生脚本（金额 + 归属一次判定），不再有 OP_RETURN 承诺。
+		if err = r.validateDepositTxContent(txHash, deposit, btcTx); err != nil {
+			return err
+		}
+	}
+	// B8：链上最小确认数（放最后，理由见 checkBtcConfirmations 的注释）。
+	// 大额充值按治理配置要求更深的确认数（链上可执行；提现侧没有对应项）。
+	extra, err := r.depositExtraConfirmations(deposit)
+	if err != nil {
+		return err
+	}
+	return r.checkBtcConfirmations("deposit", txHash, deposit.GetTxProof(), extra)
 }
 
 func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) error {
@@ -321,6 +778,12 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrPendingTxNotExist
 	}
 
+	// 注意（E14）：这条 **不是** 去重的权威判据。Confirmed 由非共识路径的 ExecLocal_Confirm
+	// 写进节点私有的 LocalDB —— 该写可被 exec.disableExecLocal 整块跳过、
+	// localdb 与 stateDB 又是两次独立提交（存在崩溃窗口），因此它可能"陈旧"（该为 true 却为 false）。
+	// 真正的共识权威判据是下面 checkConfirmNotUsed 查的 stateDB 键（Exec_Confirm 结算成功时
+	// 随回执 KV 写入）。这条保留作纵深防御（早退、少一次 stateDB 读、错误码更贴近旧行为），
+	// 但**去重不能依赖它**。
 	if pendingTx.Confirmed {
 		elog.Error("checkConfirm tx already confirmed", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash)
@@ -340,7 +803,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrConfirmedHashNotEqual
 	}
 
-	if confirm.GetActionType() == rtypes.TyWithDrawAsset {
+	if confirm.GetActionType() == rtypes.TyWithdrawAsset {
 		if confirm.Timeout {
 			elog.Error("checkConfirm timeout not supported for withdraw", "action", action,
 				"txHash", txHash, "confirmTxHash", confirmTxHash)
@@ -355,6 +818,17 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return nil
 	}
 
+	// E14：mint / transfer 的确认去重（共识判据）。放在 timeout 早退之后：timeout 确认不结算
+	// 任何资产（Exec_Confirm 直接返回空回执），其行为与本次修复前完全一致，不受影响。
+	if err = r.checkConfirmNotUsed(confirm, txHash, confirmTxHash); err != nil {
+		return err
+	}
+
+	// 内容判据一律以 **merkle 认证过的** BtcTxProof.TxData 为准，不看 UtxoProof.SpendingTx
+	// 这份调用方自带的字节：后者与 merkle 证明之间没有绑定关系，改了它照样能过证明。
+	// 这同时覆盖了本分支早前用 parseSpendingTxStrict 防的尾随字节可塑性问题
+	// （见 validateBtcTxProof 的尾随字节校验）；对 mint/transfer 确认而言，
+	// 认证过的交易优先，SpendingTx 在这条路径上不再参与判定。
 	btcTx, err := r.validateBtcTxProof(txHash, confirm.GetBtcTxProof())
 	if err != nil {
 		elog.Error("checkConfirm validate btc tx proof", "action", action,
@@ -399,4 +873,140 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 	}
 
 	return nil
+}
+
+// checkConfirmNotUsed E14：mint / transfer 的确认去重守卫（共识判据）。
+// 与提现侧 S3（checkWithdrawConfirm 里的 formatWithdrawFinalKey）完全对称：
+// 键写在合约级 statedb 上，由 Exec_Confirm 在**结算成功**时随回执 KV 写入，
+// 因此随 stateDB 一起回滚（重组重放不会误伤），且全网各节点读到的结论一致。
+//
+// 读的失败语义与 S3 一致（fail-closed）：ErrNotFound ⇒ 未结算过、放行；
+// 其余任何错误（含键存在）⇒ 一律拒绝 —— 不把"读不到"当成"没结算过"。
+func (r *rgbx) checkConfirmNotUsed(confirm *rtypes.ConfirmTx, txHash, confirmTxHash string) error {
+
+	_, err := r.GetStateDB().Get(formatConfirmUsedKey(confirm.GetTxHash()))
+	if errors.Is(err, types.ErrNotFound) {
+		return nil
+	}
+	alreadyConfirmed := ErrTransferAlreadyConfirmed
+	if confirm.GetActionType() == rtypes.TyMintAction {
+		alreadyConfirmed = ErrMintAlreadyConfirmed
+	}
+	elog.Error("checkConfirm confirm already used", "action", rtypes.GetActionName(confirm.GetActionType()),
+		"txHash", txHash, "confirmTxHash", confirmTxHash,
+		"confirmHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
+	return alreadyConfirmed
+}
+
+// checkUnlock validates an Unlock action, which refunds the amount still locked for an
+// unsettled withdrawal burn back to that withdrawal's original owner.
+//
+// Authorization comes solely from the TSS group signature (unlockSig). tx.From() is
+// deliberately NOT checked: the submitter is irrelevant, the group signature decides.
+//
+// The refund amount and recipient are taken from the ledger record written when the
+// withdrawal was locked (Exec_Withdraw), not from the payload. The payload copies must
+// match the ledger exactly, and they are also covered by the signature digest, so one
+// signature cannot be replayed for another burn, amount, or owner.
+func (r *rgbx) checkUnlock(txHash string, unlock *rtypes.UnlockAsset) error {
+	burnTxHash := unlock.GetBurnTxHash()
+	if len(burnTxHash) == 0 {
+		elog.Error("checkUnlock empty burn tx hash", "txHash", txHash)
+		return ErrInvalidUnlockRequest
+	}
+	withdraw := &rtypes.WithdrawAsset{}
+	if err := readDB(r.GetStateDB(), formatPayloadKey(burnTxHash), withdraw); err != nil {
+		elog.Error("checkUnlock read withdraw payload", "txHash", txHash,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		return ErrWithdrawNotExist
+	}
+	// Compare the two accepted spellings in canonical form: the withdrawal payload may be
+	// stored with either, and both resolve to the same registered asset. The signature still
+	// binds the raw payload (verifyUnlockSig below), so this only decides "same asset".
+	withdrawSymbol, err := r.canonicalCrossChainSymbol(withdraw.GetAssetSymbol())
+	if err != nil {
+		elog.Error("checkUnlock canonical withdraw symbol", "txHash", txHash,
+			"symbol", withdraw.GetAssetSymbol(), "err", err)
+		return ErrGetCrossChainInfo
+	}
+	unlockSymbol, err := r.canonicalCrossChainSymbol(unlock.GetAssetSymbol())
+	if err != nil {
+		elog.Error("checkUnlock canonical unlock symbol", "txHash", txHash,
+			"symbol", unlock.GetAssetSymbol(), "err", err)
+		return ErrGetCrossChainInfo
+	}
+	if unlockSymbol != withdrawSymbol {
+		elog.Error("checkUnlock symbol mismatch", "txHash", txHash,
+			"burnTxHash", hex.EncodeToString(burnTxHash),
+			"unlockSymbol", unlock.GetAssetSymbol(), "withdrawSymbol", withdraw.GetAssetSymbol())
+		return ErrOperationMismatch
+	}
+	// Fail-closed: the group public key is required to verify the signature.
+	info, err := r.getCrossChainInfo(withdrawSymbol)
+	if err != nil {
+		elog.Error("checkUnlock getCrossChainInfo", "txHash", txHash,
+			"symbol", withdrawSymbol, "err", err)
+		return ErrGetCrossChainInfo
+	}
+	symbol := ensureCrossChainSymbol(withdrawSymbol)
+	opID, err := rtypes.BurnOperationID(symbol, burnTxHash)
+	if err != nil {
+		elog.Error("checkUnlock derive burn operation id", "txHash", txHash,
+			"symbol", symbol, "burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		return ErrInvalidOperationID
+	}
+	rec := &rtypes.OperationRecord{}
+	if err = readDB(r.GetStateDB(), formatOperationRecordKey(opID), rec); err != nil {
+		elog.Error("checkUnlock read operation record", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID), "err", err)
+		return ErrOperationNotExist
+	}
+	if rec.GetKind() != rtypes.OperationKindBurn || rec.GetSymbol() != formatSymbol(symbol) {
+		elog.Error("checkUnlock operation kind mismatch", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID),
+			"kind", rec.GetKind(), "recSymbol", rec.GetSymbol())
+		return ErrOperationMismatch
+	}
+	// The refund goes to the ledger's owner and for the ledger's amount: both must be covered
+	// exactly by the signed payload.
+	if rec.GetOwner() != unlock.GetOwner() {
+		elog.Error("checkUnlock owner mismatch", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID),
+			"recordOwner", rec.GetOwner(), "payloadOwner", unlock.GetOwner())
+		return ErrOperationOwnerMismatch
+	}
+	if rec.GetAmount() != unlock.GetAmount() {
+		elog.Error("checkUnlock amount mismatch", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID),
+			"recordedAmount", rec.GetAmount(), "payloadAmount", unlock.GetAmount())
+		return ErrOperationAmountMismatch
+	}
+	// Terminal state guard: either settled or released blocks the refund. A read failure other
+	// than ErrNotFound is fail-closed (do not treat "cannot read" as "not final").
+	_, err = r.GetStateDB().Get(formatWithdrawFinalKey(burnTxHash))
+	if err == nil {
+		elog.Error("checkUnlock withdraw already final", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash))
+		return ErrWithdrawAlreadyFinal
+	}
+	if !errors.Is(err, types.ErrNotFound) {
+		elog.Error("checkUnlock read final key", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		return err
+	}
+	accDB, err := r.newAccount(symbol)
+	if err != nil {
+		elog.Error("checkUnlock newAccount", "txHash", txHash, "symbol", symbol, "err", err)
+		return err
+	}
+	lockAddr := r.crossChainLockAddress(accDB)
+	balance := accDB.LoadAccount(lockAddr).GetBalance()
+	if balance < rec.GetAmount() {
+		elog.Error("checkUnlock insufficient locked balance", "txHash", txHash, "symbol", symbol,
+			"burnTxHash", hex.EncodeToString(burnTxHash), "lockAddr", lockAddr,
+			"need", rec.GetAmount(), "balance", balance)
+		return types.ErrInsufficientBalance
+	}
+	// Signature verification last, matching checkDeposit: all cheap/permanent checks come first.
+	return verifyUnlockSig(info.GetPubkey(), unlock)
 }

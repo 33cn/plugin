@@ -62,30 +62,40 @@ func newRGBX() *rgbx {
 func (r *rgbx) start(cli *neutrinoClient) {
 	log.Debug("init rgbx service start")
 	r.client = cli
-	r.commitTxKey = cli.getCommitKey()
-	r.requiredConfs = int64(cli.cfg.BlockConfirmations)
+	r.commitTxKey = cli.commitSigner.getKey()
+	r.requiredConfs = int64(cli.cfg.mainChainConfirmations())
 
-	log.Debug("wait getRgbxConfirmedHeight")
-	cli.waitUntilDone("wait getRgbxConfirmedHeight", func() bool {
-		if height := cli.getRgbxConfirmedHeight(); height != nil {
-			r.pendingTxConfirmedHeight = height.GetData()
-			if r.pendingTxConfirmedHeight > 0 {
-				r.pendingTxPullHeight = height.GetData() + 1
+	// 获取 rgbx 确认高度。RGB20 场景下主链 grpc GetConfirmedHeight（QueryChain）在并发/时序下
+	// 可能 hang（与 getCrossChainInfo 同因），跳过不影响 RGB20 充值/提现主流程
+	// （pending 起始高度为 0 仅导致重复拉取，无害）。BTC 场景保持原行为。
+	if cli.cfg.Rgb20.SidecarAddr == "" {
+		log.Debug("wait getRgbxConfirmedHeight")
+		cli.waitUntilDone("wait getRgbxConfirmedHeight", func() bool {
+			if height := cli.getRgbxConfirmedHeight(); height != nil {
+				r.pendingTxConfirmedHeight = height.GetData()
+				if r.pendingTxConfirmedHeight > 0 {
+					r.pendingTxPullHeight = height.GetData() + 1
+				}
+				return true
 			}
-			return true
-		}
-		return false
-	}, 0)
+			return false
+		}, 0)
+	}
 
-	// 等待轻节点同步
-	log.Debug("wait neutrino sync", "currHeight", cli.getBestBlock().Height)
-	cli.waitUntilDone("wait neutrino sync", func() bool {
-		return cli.neutrinoCS.IsCurrent()
-	}, 0)
-	log.Debug("wait neutrino best block")
-	cli.waitUntilDone("wait neutrino best block", func() bool {
-		return cli.getBestBlock() != nil
-	}, 0)
+	// 等待轻节点同步。RGB20 场景的链同步由 RGB 侧车/electrs 完成，neutrino（BTC 轻客户端）
+	// 的同步等待在 CI 时序下会拖住启动（阻塞 rgb20.Start/serveHTTP，17000 充值 HTTP 起不来），
+	// 而（C3/C4 未做之前）RGB20 流程并不依赖 neutrino 的同步结果。
+	// 故仅 BTC 场景（无 sidecar 配置）等待 neutrino 同步。
+	if cli.cfg.Rgb20.SidecarAddr == "" {
+		log.Debug("wait neutrino sync", "currHeight", cli.getBestBlock().Height)
+		cli.waitUntilDone("wait neutrino sync", func() bool {
+			return cli.neutrinoCS.IsCurrent()
+		}, 0)
+		log.Debug("wait neutrino best block")
+		cli.waitUntilDone("wait neutrino best block", func() bool {
+			return cli.getBestBlock() != nil
+		}, 0)
+	}
 
 	go r.pullPendingTx()
 	go r.handleCommitPendingTx()
@@ -109,7 +119,7 @@ func (r *rgbx) pullPendingTx() {
 		case <-r.client.ctx.Done():
 			return
 		case <-ticker.C:
-			req.EndHeight = r.client.getMainchainHeight() - r.requiredConfs + 1
+			req.EndHeight = r.client.getMainChainHeight() - r.requiredConfs + 1
 			if req.EndHeight < req.StartHeight {
 				continue
 			}
@@ -129,7 +139,7 @@ func (r *rgbx) pullPendingTx() {
 					continue
 				}
 				r.pendingCache.addTx(txHash, tx)
-				if tx.GetActionType() == rtypes.TyWithDrawAsset {
+				if tx.GetActionType() == rtypes.TyWithdrawAsset {
 					r.client.withdrawReqChan <- tx
 					continue
 				}
@@ -335,7 +345,7 @@ func (r *rgbx) createConfirmPayload(info *utxoSpendInfo, pendTx *rtypes.PendingT
 	return confirm, nil
 }
 
-func (r *rgbx) commitPendingTx(request *confrimRequest) error {
+func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 
 	confirmHash := request.spendingInfo.pendingTxHash
 	confirm, err := r.createConfirmPayload(request.spendingInfo, request.pendTx)
@@ -343,9 +353,9 @@ func (r *rgbx) commitPendingTx(request *confrimRequest) error {
 		log.Error("commitPendingTx createConfirmPayload", "confirmHash", confirmHash, "err", err)
 		return err
 	}
-	txHash, err := r.client.submitMainchainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
+	txHash, err := r.client.submitMainChainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
 	if err != nil && !strings.Contains(err.Error(), "already confirmed") {
-		log.Error("commitPendingTx submitMainchainTx", "txHash", txHash, "confirmHash", confirmHash, "err", err)
+		log.Error("commitPendingTx submitMainChainTx", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return err
 	}
 
@@ -354,14 +364,14 @@ func (r *rgbx) commitPendingTx(request *confrimRequest) error {
 	return nil
 }
 
-type confrimRequest struct {
+type confirmRequest struct {
 	spendingInfo *utxoSpendInfo
 	pendTx       *rtypes.PendingTx
 }
 
 func (r *rgbx) handleCommitPendingTx() {
 	ticker := time.NewTicker(time.Second * 10)
-	retryList := make([]*confrimRequest, 0, 8)
+	retryList := make([]*confirmRequest, 0, 8)
 	for {
 		select {
 
@@ -375,7 +385,7 @@ func (r *rgbx) handleCommitPendingTx() {
 				log.Error("handleCommitPendingTx pendingTx not found", "pendingTxHash", info.pendingTxHash)
 				continue
 			}
-			request := &confrimRequest{spendingInfo: info, pendTx: pendTx}
+			request := &confirmRequest{spendingInfo: info, pendTx: pendTx}
 			if err := r.commitPendingTx(request); err != nil {
 				log.Error("handleCommitPendingTx commitPendingTx", "confirmHash", info.pendingTxHash, "err", err)
 				retryList = append(retryList, request)

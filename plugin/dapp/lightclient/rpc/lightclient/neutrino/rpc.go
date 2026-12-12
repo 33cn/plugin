@@ -4,15 +4,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
-	"github.com/33cn/chain33/system/crypto/secp256k1"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
-func (n *neutrinoClient) getCrossChainInfo() *rtypes.CrossChainInfo {
-
-	req := &types.ReqString{Data: "btc"}
+func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo {
+	if symbol == "" {
+		symbol = rtypes.BTCSymbol
+	}
+	req := &types.ReqString{Data: symbol}
 	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "GetCrossChainInfo",
@@ -131,7 +133,7 @@ func (n *neutrinoClient) getRgbxWithdrawAsset(txHash []byte) (*rtypes.WithdrawAs
 		log.Error("getRgbxWithdrawAsset decode action", "txHash", fmt.Sprintf("%x", txHash), "err", err)
 		return nil, err
 	}
-	if action.Ty != rtypes.TyWithDrawAsset {
+	if action.Ty != rtypes.TyWithdrawAsset {
 		log.Error("getRgbxWithdrawAsset invalid action", "txHash", fmt.Sprintf("%x", txHash), "action", action.String())
 		return nil, fmt.Errorf("withdraw action not found")
 	}
@@ -173,39 +175,55 @@ func (n *neutrinoClient) getRgbxPendingTxByHash(txHash []byte) (*rtypes.PendingT
 	return n.getRgbxPendingTx(detail.GetHeight(), detail.GetIndex())
 }
 
-func (n *neutrinoClient) submitMainchainTx(exec string, action string, payload types.Message) (string, error) {
+func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload types.Message) (string, error) {
 	tx, err := n.createTx(exec, action, types.Encode(payload))
 	if err != nil {
-		log.Error("submitMainchainTx", "createTx err", err)
+		log.Error("submitMainChainTx", "createTx err", err)
 		return "", err
 	}
 	txHash := hex.EncodeToString(tx.Hash())
-	tx.Fee, err = tx.GetRealFee(n.getProperFeeRate())
+	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
 	if err != nil {
-		log.Error("submitMainchainTx", "txHash", txHash, "GetRealFee err", err)
+		log.Error("submitMainChainTx", "txHash", txHash, "EstimateFee err", err)
 		return "", err
 	}
-	tx.Sign(types.EncodeSignID(secp256k1.ID, n.commitAddressType), n.getCommitKey())
+	if err = n.commitSigner.Sign(tx); err != nil {
+		log.Error("submitMainChainTx", "txHash", txHash, "sign err", err)
+		return "", err
+	}
 	err = n.sendTx2MainChain(tx)
 	if err != nil {
-		log.Error("submitMainchainTx", "txHash", txHash, "sendTx2MainChain err", err)
+		log.Error("submitMainChainTx", "txHash", txHash, "sendTx2MainChain err", err)
 		return "", err
 	}
 	return txHash, nil
 }
 
-func (n *neutrinoClient) submitMainchainTxUntilSuccess(exec string, action string, payload types.Message) {
+func (n *neutrinoClient) submitMainChainTxUntilSuccess(exec string, action string, payload types.Message) {
 
-	n.waitUntilDone("submitMainchainTxUntilSuccess", func() bool {
-		_, err := n.submitMainchainTx(exec, action, payload)
-		return err == nil
+	n.waitUntilDone("submitMainChainTxUntilSuccess", func() bool {
+		_, err := n.submitMainChainTx(exec, action, payload)
+		if err == nil {
+			return true
+		}
+		// 幂等动作（充值等）：链上已有同一条记录时被拒为 duplicate，等价于"已在链上"，按已受理处理。
+		//
+		// 注意：**CommitDKG 不走这个口径**（旧实现曾在这里按 "duplicate" 子串判成功，会把"链上是
+		// 另一把钥"的错开也当成成功，见 tss_commit.go 的文件头注释）。CommitDKG 的成功判据是
+		// 链上状态（CrossChainInfo 存在且 pubkey 逐字节等于本地群公钥），见 commitDKGToChain。
+		if strings.Contains(err.Error(), "duplicate") {
+			log.Info("submitMainChainTxUntilSuccess already on chain, treat as accepted",
+				"action", action, "err", err)
+			return true
+		}
+		return false
 	}, 0)
 }
 
-func (n *neutrinoClient) getMainchainHeight() int64 {
+func (n *neutrinoClient) getMainChainHeight() int64 {
 	reply, err := n.mainChainGrpc.GetLastHeader(n.ctx, &types.ReqNil{})
 	if err != nil {
-		log.Error("getMainchainHeight", "query err", err)
+		log.Error("getMainChainHeight", "query err", err)
 		return 0
 	}
 	return reply.GetHeight()

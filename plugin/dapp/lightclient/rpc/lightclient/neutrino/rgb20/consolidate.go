@@ -1,0 +1,472 @@
+package rgb20
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
+	"github.com/btcsuite/btcd/btcutil/psbt"
+)
+
+/*
+ * Seal 合并（consolidation）。
+ *
+ * 每笔 RGB 充值都会在用户的 RGB seal 脚本上留下一枚 dust seal；提现按面额可能花多枚，seal
+ * 数量会无界增长。合并是桥的一次**自转移**：把同一资产的 N 枚 minted seal 花掉，在**共享 seal
+ * 脚本**上生成一枚新 seal，资产总额守恒。它不改变任何用户可见余额，也不写 chain33 状态，因此
+ * 没有链上 pending 可对——签名节点的核对只能来自 PSBT 与本节点自己的事实：
+ *
+ *   - 输入必须是桥控制的 RGB seal（已登记的用户 RGB seal 脚本，或共享 seal 脚本）或主池费输入；
+ *     声明的 seal 集合必须与 PSBT 输入里的 RGB seal 集合完全一致；
+ *   - 输出只有一个非主池/非 OP_RETURN 的输出，且必须付给共享 seal 脚本、只承载 dust；
+ *   - 手续费在 [1 sat/vB, 治理上限] 内。
+ *
+ * 与提现一样，全程持 withdrawMu 串行：合并与提现会花同一批 seal，构建→签名→定稿之间不能交错。
+ */
+
+// ConsolidateRequest 一次 seal 合并请求（协调者侧参数）。
+type ConsolidateRequest struct {
+	AssetSymbol      string // 链上资产符号（Registry 键）
+	MinSeals         uint32 // 低于这个数量的可花 seal 就不做（no-op）
+	MaxInputs        uint32 // 单次最多花几枚 seal
+	MinConfirmations uint32 // seal 至少达到该确认数（0 = 含未确认）
+}
+
+// consolidationPendingBucket 已定稿但尚未广播成功的合并交易（txid → raw tx）。
+//
+// 侧车在 FinalizeConsolidation 里已经把输入 seal 标成 consumed，因此定稿之后如果广播失败
+// （节点不可达、回包丢失），重建会选到"剩下的" seal，而这一笔花掉的 seal 会从账本视图里消失。
+// 把定稿交易落盘、下一轮先重播它（广播是幂等的），才能保证"账本说花掉的 seal 最终真的上链"。
+var consolidationPendingBucket = []byte("rgb20-consolidation-pending")
+
+// flushPendingConsolidations 重播已定稿但上次广播失败的合并交易（幂等；成功的删除）。
+func (a *Adapter) flushPendingConsolidations() {
+	if a == nil || a.bridge == nil {
+		return
+	}
+	type entry struct{ txid, raw []byte }
+	var pending []entry
+	if err := a.store.ForEach(consolidationPendingBucket, func(k, v []byte) error {
+		pending = append(pending, entry{
+			txid: append([]byte(nil), k...),
+			raw:  append([]byte(nil), v...),
+		})
+		return nil
+	}); err != nil {
+		log.Warn("flushPendingConsolidations read outbox failed", "err", err)
+		return
+	}
+	for _, p := range pending {
+		txid := string(p.txid)
+		if err := a.bridge.BroadcastRawTx(p.raw, txid); err != nil {
+			log.Warn("flushPendingConsolidations broadcast failed; will retry", "btcTxid", txid, "err", err)
+			continue
+		}
+		if err := a.store.Delete(consolidationPendingBucket, p.txid); err != nil {
+			log.Error("flushPendingConsolidations delete after broadcast failed", "btcTxid", txid, "err", err)
+			continue
+		}
+		log.Info("flushPendingConsolidations broadcast a previously finalized consolidation", "btcTxid", txid)
+	}
+}
+
+// ConsolidateResult 一次合并的结果。
+type ConsolidateResult struct {
+	Txid         string
+	InputSeals   []string
+	InputCount   int
+	TotalAmount  int64
+	Fee          uint64
+	SealOutpoint string
+}
+
+// ConsolidateSignPayload 是合并签名轮次下发给 TSS 组的上下文（协调者的声称值）。
+//
+// 签名节点不采信 Amount / FeeRate：InputSeals 与 PSBT 输入必须完全一致，手续费按自己的治理
+// 上限核对（MaxFeeRate 由签名节点本地填充），金额仅用于本地 seal 索引一致时的交叉核对。
+type ConsolidateSignPayload struct {
+	InputSeals  []string `json:"inputSeals"`
+	AssetSymbol string   `json:"assetSymbol"`
+	Amount      int64    `json:"amount"`
+	FeeRate     int64    `json:"feeRate"`
+}
+
+// ConsolidateSignRequest 合并签名请求（协调者 → TSS 组）。
+type ConsolidateSignRequest struct {
+	ConsolidateSignPayload
+	Psbt []byte
+}
+
+// ValidateConsolidateRequest 签名节点对一笔合并 PSBT 的核对输入。
+type ValidateConsolidateRequest struct {
+	Psbt       []byte
+	InputSeals []string
+	Amount     int64
+	FeeRate    int64
+	// MaxFeeRate 本机视图下的治理费率上限（sat/vB）；0 = 跳过上界检查。
+	MaxFeeRate int64
+}
+
+// Consolidate 编排一次合并：侧车构造 → 本地核对 → TSS 签名 → 侧车定稿 → 广播。
+//
+// 低于阈值（侧车返回空 psbt）返回 (nil, nil)：对闲时 ticker 而言"没什么可做"不是错误。
+// 主池费输入候选的选择与锁定只由 Go 侧 btcwallet 负责；未被侧车使用的候选立即释放。
+func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (result *ConsolidateResult, err error) {
+	if a == nil {
+		return nil, fmt.Errorf("nil adapter")
+	}
+	a.withdrawMu.Lock()
+	defer a.withdrawMu.Unlock()
+
+	if req == nil || req.AssetSymbol == "" {
+		return nil, fmt.Errorf("invalid consolidate request")
+	}
+	if req.MaxInputs < 2 {
+		return nil, fmt.Errorf("consolidate maxInputs must be at least 2, got %d", req.MaxInputs)
+	}
+	if req.MinSeals < 2 {
+		req.MinSeals = 2
+	}
+	sc := a.sidecar.Load()
+	if sc == nil {
+		return nil, fmt.Errorf("sidecar not started")
+	}
+	if a.bridge == nil {
+		return nil, fmt.Errorf("chain33 bridge not set")
+	}
+	// Retry a previously finalized consolidation before building a new one: that tx spends seals
+	// the sidecar already marked consumed, so it must reach the chain.
+	a.flushPendingConsolidations()
+	contract, ok := a.reg.Get(req.AssetSymbol)
+	if !ok {
+		return nil, fmt.Errorf("asset not registered: %s", req.AssetSymbol)
+	}
+
+	feeRate := a.bridge.Rgb20WithdrawFeeRate()
+	if feeRate < 1 {
+		feeRate = 1
+	}
+	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate()
+	if maxFeeRate < 1 {
+		maxFeeRate = 1
+	}
+
+	// Fail-closed refresh before reserving candidates: a seal the sidecar knows must never be
+	// picked as a main-pool fee input (spending it would burn the RGB backing).
+	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
+		return nil, fmt.Errorf("refresh seal index before selecting consolidation fee inputs: %w", err)
+	}
+	candidates, err := a.bridge.ReserveConsolidationFeeInputs(feeRate, req.MaxInputs)
+	if err != nil {
+		return nil, fmt.Errorf("reserve consolidation fee inputs: %w", err)
+	}
+	var keptCandidates []*FeeInputCandidate
+	defer func() {
+		if err != nil && len(keptCandidates) > 0 {
+			a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
+		}
+	}()
+	pbCandidates := make([]*pb.FeeInputCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		pbCandidates = append(pbCandidates, &pb.FeeInputCandidate{
+			Outpoint:     c.Outpoint,
+			ScriptPubKey: c.PkScript,
+			Amount:       uint64(c.Amount),
+		})
+	}
+
+	built, err := sc.BuildConsolidation(ctx, &pb.BuildConsolidationRequest{
+		AssetSymbol:        contract.sidecarAssetSymbol(),
+		MinSeals:           req.MinSeals,
+		MaxInputs:          req.MaxInputs,
+		MinConfirmations:   req.MinConfirmations,
+		FeeRate:            uint32(feeRate),
+		FeeInputCandidates: pbCandidates,
+	})
+	if err != nil {
+		a.bridge.ReleaseWithdrawFeeInputs(candidates)
+		return nil, fmt.Errorf("sidecar BuildConsolidation: %w", err)
+	}
+	if len(built.GetPsbt()) == 0 {
+		// Below threshold: nothing was built, release every candidate.
+		a.bridge.ReleaseWithdrawFeeInputs(candidates)
+		return nil, nil
+	}
+
+	usedCandidate := make(map[string]struct{}, len(built.GetUsedFeeInputs()))
+	for _, op := range built.GetUsedFeeInputs() {
+		usedCandidate[op] = struct{}{}
+	}
+	var unusedCandidates []*FeeInputCandidate
+	for _, c := range candidates {
+		if _, ok := usedCandidate[c.Outpoint]; ok {
+			keptCandidates = append(keptCandidates, c)
+		} else {
+			unusedCandidates = append(unusedCandidates, c)
+		}
+	}
+	a.bridge.ReleaseWithdrawFeeInputs(unusedCandidates)
+
+	payload := ConsolidateSignPayload{
+		InputSeals:  append([]string(nil), built.GetInputSeals()...),
+		AssetSymbol: req.AssetSymbol,
+		Amount:      built.GetTotalAmount(),
+		FeeRate:     feeRate,
+	}
+	if err := a.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
+		Psbt:       built.GetPsbt(),
+		InputSeals: payload.InputSeals,
+		Amount:     payload.Amount,
+		FeeRate:    feeRate,
+		MaxFeeRate: maxFeeRate,
+	}); err != nil {
+		return nil, fmt.Errorf("validate consolidation: %w", err)
+	}
+
+	signed, err := a.bridge.SignConsolidatePsbt(&ConsolidateSignRequest{
+		ConsolidateSignPayload: payload,
+		Psbt:                   built.GetPsbt(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sign consolidation: %w", err)
+	}
+	fin, err := sc.FinalizeConsolidation(ctx, &pb.FinalizeConsolidationRequest{PsbtSigned: signed})
+	if err != nil {
+		return nil, fmt.Errorf("sidecar FinalizeConsolidation: %w", err)
+	}
+	if len(fin.GetRawTx()) == 0 {
+		return nil, fmt.Errorf("sidecar returned an empty consolidation tx")
+	}
+	// Persist before broadcasting: after FinalizeConsolidation the sidecar has consumed the input
+	// seals, so a broadcast that never happens must still be retried on a later tick.
+	if err := a.store.Put(consolidationPendingBucket, []byte(fin.GetTxid()), fin.GetRawTx()); err != nil {
+		log.Error("consolidation finalized but the broadcast outbox write failed; broadcasting now anyway",
+			"btcTxid", fin.GetTxid(), "err", err)
+	}
+	if err := a.bridge.BroadcastRawTx(fin.GetRawTx(), fin.GetTxid()); err != nil {
+		// Keep the used candidates leased: the finalized tx spends them, and a later broadcast
+		// of that same tx must not race a re-selected candidate.
+		keptCandidates = nil
+		return nil, fmt.Errorf("broadcast consolidation %s: %w", fin.GetTxid(), err)
+	}
+	if err := a.store.Delete(consolidationPendingBucket, []byte(fin.GetTxid())); err != nil {
+		log.Error("consolidation broadcast but outbox delete failed (will be re-broadcast, idempotent)",
+			"btcTxid", fin.GetTxid(), "err", err)
+	}
+
+	// Track the consolidated seal locally as pending-mint so the BTC fee pool excludes it before
+	// the next sidecar sync reports it. Best-effort: the sidecar ledger is authoritative.
+	if fin.SealOutpoint != "" {
+		_ = a.seals.Add(&Seal{
+			Outpoint:    fin.SealOutpoint,
+			AssetSymbol: req.AssetSymbol,
+			AssetID:     contract.AssetID,
+			Amount:      built.GetTotalAmount(),
+			Status:      SealStatusPendingMint,
+		})
+	}
+	a.RecordEvent("seal.consolidated", fin.GetTxid(), map[string]any{
+		"asset_symbol":  req.AssetSymbol,
+		"input_seals":   payload.InputSeals,
+		"input_count":   len(payload.InputSeals),
+		"total_amount":  payload.Amount,
+		"fee":           built.GetFee(),
+		"fee_rate":      feeRate,
+		"seal_outpoint": fin.SealOutpoint,
+		"btc_txid":      fin.GetTxid(),
+	})
+	return &ConsolidateResult{
+		Txid:         fin.GetTxid(),
+		InputSeals:   payload.InputSeals,
+		InputCount:   len(payload.InputSeals),
+		TotalAmount:  payload.Amount,
+		Fee:          built.GetFee(),
+		SealOutpoint: fin.SealOutpoint,
+	}, nil
+}
+
+// ValidateConsolidatePsbt 签名节点对一笔合并 PSBT 的全部判定（不签名、不落盘、不广播）：
+//
+//  1. 每个输入都是桥控制的脚本：主池 TSS（纯 BTC 费输入）或 RGB seal（已登记的用户 RGB seal
+//     脚本 / 共享 seal 脚本）。BTC 充值脚本与任何未登记脚本一律拒绝 —— 花它们会丢 RGB 状态或
+//     为不受控的 UTXO 背书。P2WSH 输入必须带 witnessScript（BIP143 scriptCode）。
+//  2. PSBT 里的 RGB seal 输入集合必须**恰好**是声明的 InputSeals（不采信"多花了几枚"或
+//     "少花了几枚"）；空集合拒绝。
+//  3. 输出侧：只有一个非主池/非 OP_RETURN 输出，付给**本节点派生的**共享 seal 脚本，金额不超过
+//     dust 上限；其余输出只能是主池脚本（找零）。
+//  4. 手续费在 [1 sat/vB, MaxFeeRate] 内（MaxFeeRate 由签名节点本地填充）。
+//  5. 本地 seal 索引若认识全部输入 seal，其面额合计必须等于声明的 Amount（视图不全时跳过，
+//     不因账本未同步而拒签合法合并）。
+func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error {
+	if req == nil || len(req.Psbt) == 0 {
+		return fmt.Errorf("invalid consolidation validate request")
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
+	if err != nil {
+		return fmt.Errorf("decode psbt: %w", err)
+	}
+	if p.UnsignedTx == nil {
+		return fmt.Errorf("psbt missing unsigned tx")
+	}
+	if len(p.Inputs) == 0 || len(p.Inputs) != len(p.UnsignedTx.TxIn) {
+		return fmt.Errorf("psbt input count mismatch")
+	}
+	tssScript := a.resolveTssScript()
+	if len(tssScript) == 0 {
+		return fmt.Errorf("tss script unavailable for consolidation cross-check")
+	}
+	poolScript := a.bridge.RgbSealPoolPkScript()
+	if len(poolScript) == 0 {
+		return fmt.Errorf("shared seal script unavailable for consolidation cross-check")
+	}
+
+	// ---- 输入侧 ----
+	var totalInput int64
+	var sealInputs []string
+	for i := range p.Inputs {
+		var prevScript []byte
+		switch {
+		case p.Inputs[i].WitnessUtxo != nil:
+			prevScript = p.Inputs[i].WitnessUtxo.PkScript
+			totalInput += p.Inputs[i].WitnessUtxo.Value
+		case p.Inputs[i].NonWitnessUtxo != nil:
+			op := p.UnsignedTx.TxIn[i].PreviousOutPoint
+			if int(op.Index) >= len(p.Inputs[i].NonWitnessUtxo.TxOut) {
+				return fmt.Errorf("input %d non-witness utxo out of range", i)
+			}
+			prevScript = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].PkScript
+			totalInput += p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].Value
+		default:
+			return fmt.Errorf("input %d missing witness/non-witness utxo", i)
+		}
+		if bytes.Equal(prevScript, tssScript) {
+			continue // main-pool BTC fee input
+		}
+		if !a.isConsolidationSealScript(prevScript, poolScript) {
+			return fmt.Errorf("consolidation input %d (%s) is neither a main-pool utxo nor a bridge-controlled "+
+				"RGB seal script", i, p.UnsignedTx.TxIn[i].PreviousOutPoint.String())
+		}
+		if len(p.Inputs[i].WitnessScript) == 0 {
+			return fmt.Errorf("consolidation input %d is a P2WSH seal but carries no witness script", i)
+		}
+		sealInputs = append(sealInputs, p.UnsignedTx.TxIn[i].PreviousOutPoint.String())
+	}
+	if len(sealInputs) < 2 {
+		return fmt.Errorf("consolidation must spend at least two RGB seals, got %d", len(sealInputs))
+	}
+	if !sameOutpointSet(sealInputs, req.InputSeals) {
+		return fmt.Errorf("consolidation seal inputs %v do not match the declared set %v", sealInputs, req.InputSeals)
+	}
+
+	// ---- 输出侧 ----
+	poolOutputs := 0
+	var poolValue int64
+	var totalOutput int64
+	for i, out := range p.UnsignedTx.TxOut {
+		totalOutput += out.Value
+		if isOpReturnScript(out.PkScript) {
+			continue
+		}
+		if bytes.Equal(out.PkScript, tssScript) {
+			continue // BTC change back to the bridge
+		}
+		if bytes.Equal(out.PkScript, poolScript) {
+			poolOutputs++
+			poolValue = out.Value
+			continue
+		}
+		return fmt.Errorf("consolidation output %d pays %x which is neither the shared seal script nor "+
+			"the main pool", i, out.PkScript)
+	}
+	if poolOutputs != 1 {
+		return fmt.Errorf("consolidation must have exactly one shared-seal output, got %d", poolOutputs)
+	}
+	if poolValue <= 0 {
+		return fmt.Errorf("consolidation shared-seal output must carry a positive dust value")
+	}
+	if poolValue > rgb20RecipientDustCap {
+		return fmt.Errorf("consolidation shared-seal output value %d exceeds dust cap %d", poolValue, rgb20RecipientDustCap)
+	}
+
+	// ---- 金额（本地视图完整时）----
+	if req.Amount <= 0 {
+		return fmt.Errorf("consolidation amount must be positive, got %d", req.Amount)
+	}
+	known, sum := 0, int64(0)
+	for _, op := range sealInputs {
+		if seal, ok := a.seals.Get(op); ok && seal.Amount > 0 {
+			known++
+			sum += seal.Amount
+		}
+	}
+	if known == len(sealInputs) && sum != req.Amount {
+		return fmt.Errorf("consolidation amount %d does not match the local seals total %d", req.Amount, sum)
+	}
+
+	// ---- 手续费区间（防费输入被超收/把桥 BTC 烧成手续费）----
+	if req.FeeRate < 1 {
+		return fmt.Errorf("consolidation fee rate must be at least 1 sat/vB, got %d", req.FeeRate)
+	}
+	fee := totalInput - totalOutput
+	baseSize := int64(p.UnsignedTx.SerializeSize())
+	inputs := int64(len(p.UnsignedTx.TxIn))
+	feeLowerBound := baseSize + inputs*68
+	feeUpperBasis := baseSize + inputs*108
+	if fee < feeLowerBound {
+		return fmt.Errorf("consolidation effective fee rate below 1 sat/vB: fee=%d floor=%d", fee, feeLowerBound)
+	}
+	if req.MaxFeeRate > 0 && fee > feeUpperBasis*req.MaxFeeRate {
+		return fmt.Errorf("consolidation effective fee rate above governance cap: fee=%d basis=%d cap=%d",
+			fee, feeUpperBasis, req.MaxFeeRate)
+	}
+	return nil
+}
+
+// isConsolidationSealScript 判断输入脚本是否是桥控制的 RGB seal：
+// 共享 seal 脚本，或已登记的每用户 RGB seal 脚本（kind=1）。BTC 充值脚本（kind=0）明确排除。
+func (a *Adapter) isConsolidationSealScript(script, poolScript []byte) bool {
+	if bytes.Equal(script, poolScript) {
+		return true
+	}
+	if _, ok := a.resolveUserDepositScript(script); !ok {
+		return false
+	}
+	if _, ok := a.resolveBtcDepositScript(script); ok {
+		return false
+	}
+	return true
+}
+
+// sameOutpointSet 比较两个 outpoint 集合（忽略顺序/重复；空集合也算相同，由调用方另行拒绝）。
+func sameOutpointSet(a, b []string) bool {
+	norm := func(in []string) []string {
+		seen := make(map[string]struct{}, len(in))
+		out := make([]string, 0, len(in))
+		for _, s := range in {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+		sort.Strings(out)
+		return out
+	}
+	na, nb := norm(a), norm(b)
+	if len(na) != len(nb) {
+		return false
+	}
+	for i := range na {
+		if na[i] != nb[i] {
+			return false
+		}
+	}
+	return true
+}
