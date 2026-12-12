@@ -60,7 +60,7 @@ func (r *rgbx) checkDepositRequest(deposit *rtypes.DepositAsset) error {
 		Amount:      deposit.GetAmount(),
 		Timestamp:   deposit.GetRequestTimestamp(),
 	}
-	if err := depositrequest.Verify(chainTitle, req,
+	if err := depositrequest.VerifyWithScheme(depositrequest.SchemeSecp256k1DER, chainTitle, req,
 		deposit.GetRequestPubkey(), deposit.GetRequestSignature()); err != nil {
 		elog.Error("checkDepositRequest verify", "requestId", req.RequestID,
 			"addr", req.Chain33Addr, "symbol", req.AssetSymbol, "amount", req.Amount, "err", err)

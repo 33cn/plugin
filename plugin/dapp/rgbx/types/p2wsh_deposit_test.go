@@ -386,6 +386,35 @@ func TestDeriveRgbSeal_userIDLimit(t *testing.T) {
 	require.Equal(t, ErrInvalidDepositUserID, err)
 }
 
+// TestDeriveUserIDLengthForPQAddresses pins the address-length seam for CIP-002:
+//   - the v9 base58 PQ address is 38 bytes, at most 52 base58 characters, and fits both scripts;
+//   - the optional bech32m form (HRP c33) is about 71 characters: still fits the BTC deposit
+//     script (<=75) but exceeds the RGB seal's 66-byte userID cap.
+//
+// This is a derivation-bound test only; it does not construct or verify a real PQ address.
+func TestDeriveUserIDLengthForPQAddresses(t *testing.T) {
+	pub, err := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+	require.NoError(t, err)
+
+	// 38-byte address -> at most 52 base58 characters.
+	pqBase58Addr := "5" + strings.Repeat("a", 51)
+	require.Len(t, pqBase58Addr, 52)
+	ws, err := DeriveDepositWitnessScript(pqBase58Addr, pub)
+	require.NoError(t, err, "52-char PQ userID must fit the BTC deposit script")
+	require.Equal(t, byte(len(pqBase58Addr)), ws[0])
+	seal, err := DeriveRgbSealWitnessScript(pqBase58Addr, pub)
+	require.NoError(t, err, "52-char PQ userID must fit the RGB seal script")
+	require.Equal(t, byte(len(rgbSealDomainPrefix)+len(pqBase58Addr)), seal[0])
+
+	// 38-byte data + HRP "c33" + separator + 6-char checksum = 71 characters.
+	bech32mAddr := "c33" + strings.Repeat("q", 68)
+	require.Len(t, bech32mAddr, 71)
+	_, err = DeriveDepositWitnessScript(bech32mAddr, pub)
+	require.NoError(t, err, "71 chars still fit the BTC deposit script's 75-byte push")
+	_, err = DeriveRgbSealWitnessScript(bech32mAddr, pub)
+	require.Equal(t, ErrInvalidDepositUserID, err, "71 chars exceed the RGB seal's 66-byte userID cap")
+}
+
 // TestDeriveRgbSeal_rejectsInvalidInputs RGB seal 派生的 fail-closed 输入边界。
 func TestDeriveRgbSeal_rejectsInvalidInputs(t *testing.T) {
 	pub, err := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")

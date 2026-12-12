@@ -14,9 +14,16 @@
 //
 // The key management (who holds the private key) is outside this package: callers only produce
 // and verify the signature.
+//
+// The signature scheme is explicit at the verification boundary. VerifyWithScheme rejects an
+// empty or unknown scheme before parsing any key or signature, so a future post-quantum scheme
+// can never be silently verified as secp256k1. Only SchemeSecp256k1DER is implemented today;
+// a future scheme must add its own Scheme value and include the scheme in the signed
+// payload/domain (the v1 canonical message does not carry a scheme field).
 package depositrequest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -40,12 +47,23 @@ const (
 	MaxSymbolLen = 32
 )
 
+// Scheme names a signature scheme explicitly. The zero value ("") is not a valid scheme: a
+// caller that forgets to name one must fail closed rather than fall through to secp256k1.
+type Scheme string
+
+const (
+	// SchemeSecp256k1DER is the frozen v1 scheme: a 33-byte compressed secp256k1 public key and
+	// a canonical DER-encoded ECDSA signature over sha256(CanonicalMessage).
+	SchemeSecp256k1DER Scheme = "secp256k1-der-v1"
+)
+
 var (
-	ErrInvalidRequest   = errors.New("invalid deposit request")
-	ErrInvalidPubKey    = errors.New("invalid deposit request public key")
-	ErrInvalidSignature = errors.New("invalid deposit request signature")
-	ErrAddressMismatch  = errors.New("deposit request signature does not match the address")
-	ErrUnsupportedAddr  = errors.New("deposit request address is not decodable")
+	ErrInvalidRequest    = errors.New("invalid deposit request")
+	ErrInvalidPubKey     = errors.New("invalid deposit request public key")
+	ErrInvalidSignature  = errors.New("invalid deposit request signature")
+	ErrAddressMismatch   = errors.New("deposit request signature does not match the address")
+	ErrUnsupportedAddr   = errors.New("deposit request address is not decodable")
+	ErrUnsupportedScheme = errors.New("unsupported deposit request signature scheme")
 )
 
 // Request is the canonical content of a deposit request. The signature covers every field.
@@ -94,10 +112,23 @@ func CanonicalMessage(chainTitle string, r Request) []byte {
 	}, "\n"))
 }
 
-// Verify checks that signature over the canonical message was produced by the key behind
-// r.Chain33Addr. pubKey is the compressed public key (33 bytes) and signature is the DER
-// encoding produced by the chain33 secp256k1 signer.
-func Verify(chainTitle string, r Request, pubKey, signature []byte) error {
+// VerifyWithScheme checks that signature over the canonical message was produced by the key
+// behind r.Chain33Addr under the named scheme. The scheme check happens before any key or
+// signature parsing: an empty or unknown scheme is rejected, never tried as secp256k1.
+func VerifyWithScheme(scheme Scheme, chainTitle string, r Request, pubKey, signature []byte) error {
+	switch scheme {
+	case SchemeSecp256k1DER:
+		return verifySecp256k1DER(chainTitle, r, pubKey, signature)
+	default:
+		return fmt.Errorf("%w: %q", ErrUnsupportedScheme, scheme)
+	}
+}
+
+// verifySecp256k1DER is the frozen v1 verifier. It accepts exactly the v1 shape:
+// a 33-byte compressed secp256k1 key and a canonical DER ECDSA signature. Both inputs are
+// re-serialized and compared with the original bytes so trailing bytes or alternative
+// encodings are rejected instead of being normalized into a valid-looking v1 request.
+func verifySecp256k1DER(chainTitle string, r Request, pubKey, signature []byte) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
@@ -108,9 +139,15 @@ func Verify(chainTitle string, r Request, pubKey, signature []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidPubKey, err)
 	}
+	if !bytes.Equal(pub.SerializeCompressed(), pubKey) {
+		return fmt.Errorf("%w: not a compressed secp256k1 key", ErrInvalidPubKey)
+	}
 	sig, err := ecdsa.ParseDERSignature(signature)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidSignature, err)
+	}
+	if !bytes.Equal(sig.Serialize(), signature) {
+		return fmt.Errorf("%w: not a canonical DER signature", ErrInvalidSignature)
 	}
 	if !sig.Verify(MessageHash(chainTitle, r), pub) {
 		return ErrInvalidSignature

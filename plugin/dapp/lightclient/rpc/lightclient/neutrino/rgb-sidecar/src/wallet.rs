@@ -843,6 +843,21 @@ mod tests {
         assert!(deposit_witness_script(&"a".repeat(75), &vector_pubkey()).is_ok());
     }
 
+    /// CIP-002 address-length seam: a 38-byte v9 address is at most 52 base58 chars and fits
+    /// both scripts; the optional bech32m form (HRP c33) is about 71 chars, which still fits the
+    /// BTC deposit script but exceeds the RGB seal's effective 66-byte userID cap. Mirrors the
+    /// Go test `TestDeriveUserIDLengthForPQAddresses`; this does not construct a real PQ address.
+    #[test]
+    fn derivation_accepts_base58_pq_length_but_rgb_seal_rejects_bech32m_length() {
+        let pq_base58 = "a".repeat(52);
+        assert!(deposit_witness_script(&pq_base58, &vector_pubkey()).is_ok());
+        assert!(rgb_seal_witness_script(&pq_base58, &vector_pubkey()).is_ok());
+
+        let bech32m = "q".repeat(71);
+        assert!(deposit_witness_script(&bech32m, &vector_pubkey()).is_ok());
+        assert!(rgb_seal_witness_script(&bech32m, &vector_pubkey()).is_err());
+    }
+
     /// The shared seal script is the same frozen template with a fixed label. The literal below is
     /// also asserted by the Go test (`DeriveSharedSealWitnessScript`), so the two implementations
     /// cannot drift.

@@ -161,7 +161,7 @@ func (a *Adapter) handleDepositRequestEvent(ctx context.Context, client *http.Cl
 		Amount:      event.Amount,
 		Timestamp:   event.Timestamp,
 	}
-	if err := depositrequest.Verify(a.cfg.ChainTitle, req, pubKey, signature); err != nil {
+	if err := depositrequest.VerifyWithScheme(depositrequest.SchemeSecp256k1DER, a.cfg.ChainTitle, req, pubKey, signature); err != nil {
 		// A bad signature is a permanent answer, not a transient failure: do not reconnect-loop
 		// over it. The user's request stays pending at the gateway and is never invoiced.
 		log.Error("rgb20 deposit request rejected: signature verification failed",

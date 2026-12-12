@@ -346,7 +346,7 @@ func (g *gateway) handleDepositRequestPost(w http.ResponseWriter, r *http.Reques
 		Amount:      body.Amount,
 		Timestamp:   body.Timestamp,
 	}
-	if err := depositrequest.Verify(g.cfg.chainTitle, req, pub, sig); err != nil {
+	if err := depositrequest.VerifyWithScheme(depositrequest.SchemeSecp256k1DER, g.cfg.chainTitle, req, pub, sig); err != nil {
 		g.logger.Printf("deposit request rejected: %v", err)
 		http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
 		return
