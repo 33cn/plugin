@@ -12,14 +12,15 @@
     <h1>RGB / BTC 跨链桥 — Signet 测试控制台</h1>
     <div class="warn">仅限测试环境（TEST ENVIRONMENT ONLY）· signet 测试密钥 · 禁止用于生产</div>
   </div>
-  <div class="env" id="env-line">正在加载配置…</div>
+  <div class="header-right">
+    <a class="grafana-link" id="grafana-link" href="https://127.0.0.1:23000" target="_blank" rel="noopener noreferrer">监控看板（Grafana）</a>
+    <div class="env" id="env-line">正在加载配置…</div>
+  </div>
 </header>
 
 <nav class="tabs" id="tabs">
   <button class="tab active" data-tab="user">用户</button>
-  <button class="tab" data-tab="ops">运维</button>
   <button class="tab" data-tab="gov">治理</button>
-  <button class="tab" data-tab="finance">财务</button>
   <button class="tab" data-tab="dev">开发者集成</button>
 </nav>
 
@@ -164,90 +165,9 @@
   </section>
 </div>
 
-<!-- ============================ OPS ============================ -->
-<div id="tab-ops" class="tab-panel">
-  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来查看桥及周边组件的运行状况——各组件高度、资金池（treasury）、扫集（sweep）、熔断器（breaker）、发件箱（outbox）和事件账本（event ledger）。你会看到只读的健康数据和可展开的原始输出。下一步：先点“刷新”拉取最新状态；某块显示“不可用”时，展开“详情”查看原始错误并交给运维排查。</p>
-
-  <section class="card">
-    <div class="row">
-      <h2>组件健康与区块高度</h2>
-      <button id="ops-refresh">刷新</button>
-    </div>
-    <p class="hint">只读。平行链节点通过 <code>docker exec … chain33-cli</code> 查询，因为 signet compose 文件没有暴露平行链 RPC 端口。</p>
-    <div id="ops-overview"></div>
-  </section>
-
-  <section class="card">
-    <h2>资金池（treasury）/ TSS 主池 / 手续费储备</h2>
-    <div id="ops-treasury"></div>
-  </section>
-
-  <section class="card">
-    <h2>扫集（sweep）状态</h2>
-    <div id="ops-sweep"></div>
-  </section>
-
-  <section class="card">
-    <h2>桥快照 / 熔断器（breaker）/ 发件箱（outbox）</h2>
-    <div id="ops-bridge"></div>
-  </section>
-
-  <section class="card">
-    <div class="row">
-      <h2>监控（monitoring）</h2>
-      <button id="ops-monitoring-refresh">刷新</button>
-    </div>
-    <p class="hint">可选。告警来自 Alertmanager；对账（reconcile）卡片与目标健康来自 Prometheus。两者都由后端代理，并在 <code>config.json</code> 的 <code>monitoring.alertmanagerUrl</code> / <code>monitoring.prometheusUrl</code> 中配置。未开启监控时，这里会直接说明，而不是显示数据。</p>
-    <div id="ops-monitoring-status" class="hint"></div>
-    <h3>当前告警</h3>
-    <div id="ops-monitoring-alerts"></div>
-    <h3>最近一次对账（reconcile）</h3>
-    <div id="ops-monitoring-reconcile"></div>
-    <h3>网关 / 对账目标</h3>
-    <div id="ops-monitoring-targets"></div>
-  </section>
-
-  <section class="card">
-    <div class="row">
-      <h2>网关 /metrics 指标</h2>
-      <button id="ops-metrics-load">加载 /metrics</button>
-    </div>
-    <div id="ops-metrics-summary"></div>
-    <details><summary>原始 Prometheus 文本</summary><pre id="ops-metrics-raw" class="result-pre"></pre></details>
-  </section>
-
-  <section class="card">
-    <h2>事件账本（event ledger）</h2>
-    <div class="row">
-      <label>类型过滤（type）<input id="ops-events-type" placeholder="withdraw.settled" title="精确匹配事件类型，例如 withdraw.settled"></label>
-      <label>包含内容（contains）<input id="ops-events-contains" placeholder="地址 / 交易哈希（txid）" title="在事件载荷中做子串匹配"></label>
-      <label>数量上限（limit）<input id="ops-events-limit" type="number" value="100" min="1" max="1000" title="最多返回多少条匹配事件（1–1000）"></label>
-      <button id="ops-events-load">加载事件</button>
-    </div>
-    <p class="hint">来自网关只追加事件账本的最近事件（从旧到新；显示匹配过滤条件的最后 <code>limit</code> 条）。需要配置 <code>gateway.eventsToken</code> 或 <code>gateway.bridgeToken</code>。</p>
-    <div id="ops-events-meta"></div>
-    <div id="ops-events-table" class="table-wrap"></div>
-  </section>
-</div>
-
 <!-- ========================= GOVERNANCE ========================= -->
 <div id="tab-gov" class="tab-panel">
-  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来查看并修改桥的治理（governance）配置 BridgeConfig——例如暂停充值 / 提现、限额、提现手续费，以及 TSS 公钥与封存脚本的推导。你会看到当前生效的配置、链上原始记录和待生效高度。下一步：先选择资产并“加载”；修改配置时先提交 BridgeConfigApply，再用自治提案 id 提交 BridgeConfigApprove，最后用交易哈希检查回执。</p>
-
-  <section class="card">
-    <div class="row">
-      <h2>生效中的 BridgeConfig</h2>
-      <label>资产（asset）
-        <select id="gov-asset"></select>
-      </label>
-      <button id="gov-refresh">加载</button>
-    </div>
-    <p class="hint">在你于下方提交 apply / approve 交易之前，这里都是只读的。限时（timelocked）放宽会显示生效高度；收紧在批准后立即生效。</p>
-    <div id="gov-status"></div>
-    <div id="gov-effective"></div>
-    <details><summary>原始治理记录</summary><pre id="gov-raw" class="result-pre"></pre></details>
-    <div id="gov-crosschain"></div>
-  </section>
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来提交桥的治理（governance）配置变更——例如暂停充值 / 提现、限额与提现手续费。你会看到申请（apply）、批准（approve）和交易回执（receipt）的即时结果。下一步：先在“申请 BridgeConfig”里填写变更并提交 BridgeConfigApply，再用返回的配置 id 与自治提案 id 提交 BridgeConfigApprove，最后用交易哈希检查回执。生效中的配置与运行状况等只读视图已移到 Grafana 监控看板。</p>
 
   <section class="card">
     <h2>申请 BridgeConfig（会提交真实交易）</h2>
@@ -291,49 +211,11 @@
     </div>
     <div class="result" id="gov-tx-check-result"></div>
   </section>
-
-  <section class="card">
-    <h2>TSS 公钥 / 封存脚本（seal script）推导</h2>
-    <div class="row">
-      <label>符号（symbol）<select id="gov-seal-symbol"></select></label>
-      <label>chain33 用户（用于推导每用户 P2WSH 脚本）<input id="gov-seal-user" title="chain33 用户地址；留空则只显示 TSS 信息"></label>
-      <button id="gov-seal-load">推导</button>
-    </div>
-    <div id="gov-seal-result"></div>
-  </section>
-</div>
-
-<!-- ========================== FINANCE ========================== -->
-<div id="tab-finance" class="tab-panel">
-  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来核对桥的资金与盈亏情况——提现手续费收入、桥承担的成本、手续费与成本的覆盖率（coverage），以及资金池（treasury）余额。你会看到由网关事件账本和 BTC 交易推导出的数值，推导值都会标注为估算（derived）。下一步：点“刷新”读取最新数据；数值显示“不可用”时表示输入缺失，不会用猜测值替代，可到运维页展开“详情”排查。</p>
-
-  <section class="card">
-    <div class="row">
-      <h2>财务汇总</h2>
-      <button id="finance-refresh">刷新</button>
-    </div>
-    <p class="hint">由网关事件账本与 BTC 交易推导得出。每个推导值都会标注为估算（derived）；不可用的输入会显示为不可用，绝不用猜测值替代。</p>
-    <div id="finance-ledger"></div>
-    <h3>提现手续费收入</h3>
-    <div id="finance-revenue"></div>
-    <h3>桥承担的成本</h3>
-    <div id="finance-costs"></div>
-    <h3>手续费与成本覆盖率（coverage）</h3>
-    <div id="finance-coverage"></div>
-    <h3>资金池（treasury）</h3>
-    <div id="finance-treasury"></div>
-  </section>
-
-  <section class="card">
-    <h2>Grafana 仪表盘</h2>
-    <p class="hint">可选。在 <code>config.json</code> 中设置 <code>monitoring.grafanaUrl</code>；控制台只提供链接，不内嵌页面。</p>
-    <div id="finance-grafana">未启用监控（monitoring）</div>
-  </section>
 </div>
 
 <!-- ==================== DEVELOPER / INTEGRATION ==================== -->
 <div id="tab-dev" class="tab-panel">
-  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来给开发和集成人员直接调试底层接口——解析 / 校验发票（invoice）、调用白名单内的链 / 侧车（sidecar）/ 网关 / BTC 查询，以及观察网关充值请求的 SSE（Server-Sent Events，服务器推送）流。你会看到原始 JSON 结果与解析来源标注。下一步：选择目标与查询后点“运行”；发票相关操作先用输入框粘贴一张发票。</p>
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来给开发和集成人员直接调试底层接口——解析 / 校验发票（invoice）、调用白名单内的链 / 侧车（sidecar）/ 网关 / BTC 查询、观察网关充值请求的 SSE（Server-Sent Events，服务器推送）流，以及查看网关事件账本和推导 TSS 公钥 / 封存脚本（seal script）。你会看到原始 JSON 结果与解析来源标注。下一步：选择目标与查询后点“运行”；发票相关操作先用输入框粘贴一张发票。</p>
 
   <section class="card">
     <h2>发票解析 / 校验试验台</h2>
@@ -380,6 +262,29 @@
       <button id="dev-sse-stop" class="secondary">停止</button>
     </div>
     <pre id="dev-sse-log" class="result-pre"></pre>
+  </section>
+
+  <section class="card">
+    <h2>事件账本（event ledger）</h2>
+    <div class="row">
+      <label>类型过滤（type）<input id="dev-events-type" placeholder="withdraw.settled" title="精确匹配事件类型，例如 withdraw.settled"></label>
+      <label>包含内容（contains）<input id="dev-events-contains" placeholder="地址 / 交易哈希（txid）" title="在事件载荷中做子串匹配"></label>
+      <label>数量上限（limit）<input id="dev-events-limit" type="number" value="100" min="1" max="1000" title="最多返回多少条匹配事件（1–1000）"></label>
+      <button id="dev-events-load">加载事件</button>
+    </div>
+    <p class="hint">来自网关只追加事件账本的最近事件（从旧到新；显示匹配过滤条件的最后 <code>limit</code> 条）。需要配置 <code>gateway.eventsToken</code> 或 <code>gateway.bridgeToken</code>。</p>
+    <div id="dev-events-meta"></div>
+    <div id="dev-events-table" class="table-wrap"></div>
+  </section>
+
+  <section class="card">
+    <h2>TSS 公钥 / 封存脚本（seal script）推导</h2>
+    <div class="row">
+      <label>符号（symbol）<select id="dev-seal-symbol"></select></label>
+      <label>chain33 用户（用于推导每用户 P2WSH 脚本）<input id="dev-seal-user" title="chain33 用户地址；留空则只显示 TSS 信息"></label>
+      <button id="dev-seal-load">推导</button>
+    </div>
+    <div id="dev-seal-result"></div>
   </section>
 </div>
 

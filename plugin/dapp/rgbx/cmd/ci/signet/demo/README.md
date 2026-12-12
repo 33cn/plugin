@@ -2,9 +2,9 @@
 
 A test-only, role-based console for the signet end-to-end environment at
 `plugin/dapp/rgbx/cmd/ci/signet/`. It exercises the real APIs: chain33 transactions, the RGB
-consignment gateway, the RGB sidecar, and the external BTC node. The UI has five tabs: **User**,
-**Ops** (read-only), **Governance** (submits apply/approve), **Finance** (derived, read-only) and
-**Developer / Integration**.
+consignment gateway, the RGB sidecar, and the external BTC node. The UI has three tabs: **User**,
+**Governance** (submits apply/approve), and **Developer / Integration**. Read-only ops and finance
+views live in the Grafana dashboards `rgbx-funds` / `rgbx-finance`; the header links to it.
 
 **This is not production software.** The backend holds signet test private keys, the faucet WIF,
 and optional gateway tokens in a local `config.json`; they are never sent to the browser. Bind
@@ -26,15 +26,15 @@ demo/
   btc.go               signet BTC node: faucet send, PSBT broadcast, received total
   ledger.go            append-only event ledger cache, filters, withdraw lifecycle pairing
   ops.go               ops health / para heights / metrics / snapshots / events / sweep
-  monitoring.go        optional Alertmanager/Prometheus proxy for the Ops/Finance panels
+  monitoring.go        optional Alertmanager/Prometheus proxy (backend endpoints; views live in Grafana)
   treasury.go          main-pool balance, seal dust, fee-reserve estimate, BTC tx fee derivation
-  finance.go           fee revenue, bridge costs, coverage (derived, labelled estimates)
+  finance.go           fee revenue, bridge costs, coverage (derived, labelled estimates; Grafana source)
   gov.go               BridgeConfig read/apply/approve + TSS/seal derivation
   dev.go               allowlisted API explorer + deposit-request SSE proxy
   userhistory.go       on-chain operations + pending + user-related events
   seal_test.go         unit tests for the per-user RGB seal match / fail-closed logic
   server.go            HTTP handlers (see the API table below)
-  index.html/app.js/styles.css   static single-page UI (five role tabs, no build step)
+  index.html/app.js/styles.css   static single-page UI (three role tabs, no build step)
   assets/qrcode.min.js           vendored node-qrcode 1.5.1 (MIT)
   assets/rgb-invoice-parser.example.js   contract for a future browser WASM parser
   config.example.json  template; copy to config.json (gitignored)
@@ -93,25 +93,25 @@ endpoint stays on the container loopback and is reached with `docker exec`; it i
 
 ## Monitoring (optional)
 
-The console can read the optional monitoring stack at the repository root (`monitoring/`). It is
-off by default: with these keys empty the Ops/Finance panels say "monitoring not enabled" and
-nothing else changes. Alertmanager and Prometheus stay backend-only; the browser calls the demo,
-which proxies them.
+The console links to the optional monitoring stack at the repository root (`monitoring/`). The
+header link **监控看板（Grafana）** opens `monitoring.grafanaUrl` in a new tab, falling back to
+`https://127.0.0.1:23000` when the key is empty. Read-only ops and finance views now live in the
+Grafana dashboards `rgbx-funds` and `rgbx-finance`. Alertmanager and Prometheus stay backend-only;
+the demo still proxies them for scripts, but the console no longer renders those panels.
 
 | Key | Meaning | Endpoint it enables |
 | --- | --- | --- |
 | `monitoring.alertmanagerUrl` | Alertmanager base URL (e.g. `http://127.0.0.1:9093`) | `GET /api/monitoring/alerts` |
 | `monitoring.prometheusUrl` | Prometheus base URL (e.g. `http://127.0.0.1:9090`) | `GET /api/monitoring/reconcile`, `GET /api/monitoring/targets` |
-| `monitoring.grafanaUrl` | plain link shown on the Finance tab; never embedded | — |
+| `monitoring.grafanaUrl` | target of the header link; never embedded (empty = `https://127.0.0.1:23000`) | — |
 
-The Ops **Monitoring** panel lists active alerts (severity/state) and the last reconcile result.
 `/api/monitoring/reconcile` reads `rgbx_reconcile_ok`, `sum(rgbx_reconcile_diff_count)` and the
 last-run timestamp pushed by `rgbx-reconcile`; `/api/monitoring/targets` keeps only the
 `component=gateway` and `component=reconcile` scrape targets. Every monitoring endpoint returns
 HTTP 200 with `configured:false` when its URL is empty, and `available:false` with the real error
 when the upstream is unreachable, so an absent monitoring stack never breaks the console. In the
 reference stack Prometheus/Alertmanager are not published to the host; expose them (or point the
-URLs at a reachable reverse proxy) before enabling these panels.
+URLs at a reachable reverse proxy) before relying on them.
 
 ## Flows and the APIs they call
 
@@ -153,15 +153,18 @@ GET  /api/user/history?user=
 | Tab | Scope | Read-only vs submits |
 | --- | --- | --- |
 | **User** | The original flows: bind/register the BTC deposit address (shows both the BTC deposit script and the per-user RGB seal script from the same registration), BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory per-user RGB seal verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
-| **Ops** | Main/para chain33 heights, sidecar/gateway/BTC health, gateway `/metrics`, bridge snapshots, breaker and outbox, sweep summary, main-pool/TSS BTC balance, seal dust, fee-reserve estimate, event ledger with type/contains filters. | Read-only. |
-| **Governance** | Effective global + per-asset `BridgeConfig`, raw records, timelocked activation heights, `BridgeConfigApply` form, `BridgeConfigApprove` form, tx receipt check, TSS pubkey / pkScript and per-user P2WSH seal derivation. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
-| **Finance** | Withdrawal fee revenue (settled only; refunded excluded), sweep miner fees, withdrawal/RGB anchor miner fees derived from BTC txs, coverage per asset, treasury balances. | Read-only; derived values are labelled and unavailable inputs are shown as unavailable. |
-| **Developer / Integration** | Invoice parse/verify playground (sidecar parser + expected on-chain values; both modes), allowlisted API explorer for chain33/sidecar/gateway/BTC, gateway deposit-request SSE viewer. | Read-only except the playground's parsing (no transactions). |
+| **Governance** | `BridgeConfigApply` form, `BridgeConfigApprove` form, and tx receipt check. The read-only effective-config view moved to Grafana. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
+| **Developer / Integration** | Invoice parse/verify playground (sidecar parser + expected on-chain values; both modes), allowlisted API explorer for chain33/sidecar/gateway/BTC, gateway deposit-request SSE viewer, raw event ledger with type/contains/limit filters, TSS pubkey / pkScript and per-user P2WSH seal derivation. | Read-only except the playground's parsing (no transactions). |
 
-Additional endpoints added for the role tabs:
+Read-only ops and finance views (component health and heights, treasury, sweep, gateway metrics,
+bridge snapshots, monitoring alerts/reconcile, withdrawal fee revenue, bridge costs and coverage)
+live in the Grafana dashboards `rgbx-funds` and `rgbx-finance`. The backend endpoints below are
+kept for them; the console no longer renders those panels.
+
+Additional endpoints kept for the role tabs and Grafana:
 
 ```
-# Ops (read-only)
+# Ops (read-only backend; no console tab, used by Grafana)
 GET  /api/ops/overview              # chain33 + para heights, sidecar/gateway/BTC health, bridge summary
 GET  /api/ops/metrics               # gateway /metrics (raw + parsed rgbx_/rgb_gateway_ series)
 GET  /api/ops/bridge                # /bridge/metrics/latest snapshots, breaker, outbox
@@ -175,7 +178,7 @@ GET  /api/gov/seal?symbol=&user=    # TSS pubkey/pkScript + derived per-user P2W
 POST /api/gov/apply                 # BridgeConfigApply (returns applyConfigId = tx hash)
 POST /api/gov/approve               # BridgeConfigApprove (applyConfigId + autonomyItemId)
 
-# Finance (read-only, derived)
+# Finance (read-only backend; no console tab, used by Grafana)
 GET  /api/finance/summary           # revenue, costs, coverage, treasury, ledger status
 
 # Monitoring (optional; 200 + configured:false when off)
@@ -281,10 +284,10 @@ against a live chain, gateway, sidecar or BTC node. What was verified locally:
 - a unit test (`seal_test.go`) checks that a registered per-user RGB seal matches
   `DeriveRgbSealPkScript`/`DeriveRgbSealAddress`, and that a missing/wrong script, wrong address
   or another user's registration fails closed;
-- the server starts with a config, serves the five-tab `index.html` / `app.js` / `styles.css` /
+- the server starts with a config, serves the three-tab `index.html` / `app.js` / `styles.css` /
   QR asset, and `/api/config` contains no keys or tokens;
 - every new endpoint was called with chain33/gateway/sidecar/BTC down: ops, governance, finance,
-  user history, developer explorer and the SSE proxy return per-component errors or
+  monitoring, user history, developer explorer and the SSE proxy return per-component errors or
   `available:false` instead of crashing or inventing numbers; para queries report the real
   `docker exec` error; the SSE endpoint emits a `stream-error` event.
 
@@ -311,15 +314,17 @@ Docker, apply/approve against autonomy, and the derived finance numbers against 
 - Minting is driven by external signet blocks (~10 minutes each), so a deposit can stay in
   "waiting" for a while; the UI keeps polling and never marks it failed on time alone.
 - **Governance pending applies cannot be enumerated**: the chain has no query for pending
-  `BridgeConfigApply` records. The console shows the timelocked activation height and the
-  receipt/exec result of applies submitted in this session; it does not list other pending
-  applies. `BridgeConfigApprove` only succeeds if the autonomy item is approved; an
-  absent/unapproved item is surfaced as `ExecErr` (receipt check), not a success message.
+  `BridgeConfigApply` records. The console shows the receipt/exec result of applies submitted in
+  this session; it does not list other pending applies. `BridgeConfigApprove` only succeeds if the
+  autonomy item is approved; an absent/unapproved item is surfaced as `ExecErr` (receipt check),
+  not a success message.
 - **Finance is event-ledger based**: revenue/cost numbers cover at most `ops.maxEvents` ledger
   events and the gateway's retention (default 90 days). Withdrawal/anchor miner fees are derived
   from `withdraw.broadcast` BTC txs (inputs − outputs), capped at 50 txs, and require BTC
-  `txindex`; unavailable derivations are labelled instead of guessed.
-- **Ops requires tokens/agents**: event ledger and bridge snapshots need
-  `gateway.eventsToken` or `gateway.bridgeToken`; para heights need `ops.paraNodes` and a
-  reachable Docker daemon. Without them the tab shows the real error.
+  `txindex`; unavailable derivations are labelled instead of guessed. These values feed the
+  `rgbx-finance` Grafana dashboard.
+- **Event ledger and ops endpoints need tokens/agents**: the Developer tab's event ledger and the
+  bridge-snapshot endpoints need `gateway.eventsToken` or `gateway.bridgeToken`; para heights need
+  `ops.paraNodes` and a reachable Docker daemon. Without them the UI shows the real error or the
+  endpoint returns `available:false`.
 - The demo has no authentication and holds test keys. Keep it on loopback.

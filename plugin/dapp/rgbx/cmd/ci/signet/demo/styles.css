@@ -46,6 +46,11 @@ h4 { margin: 12px 0 8px; font-size: 14px; }
   font-weight: 600;
 }
 
+.header-right { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+
+.grafana-link { color: var(--accent); font-size: 13px; text-decoration: none; }
+.grafana-link:hover { text-decoration: underline; }
+
 .env { color: var(--muted); font-size: 12px; text-align: right; }
 
 .status {

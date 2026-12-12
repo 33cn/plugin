@@ -900,21 +900,11 @@ function appendTableSection(el, title, headers, rows, note) {
   el.appendChild(div);
 }
 
-function renderPre(el, value) {
-  if (typeof el === 'string') el = $(el);
-  if (typeof value === 'string') el.textContent = value;
-  else el.textContent = JSON.stringify(value, null, 2);
-}
-
 function shortHex(s, n) {
   s = String(s || '');
   n = n || 10;
   if (s.length <= n * 2 + 1) return s;
   return s.slice(0, n) + '…' + s.slice(-n);
-}
-
-function setTabStatus(id, message, kind) {
-  setResult(id, message, kind);
 }
 
 // ---------- User history ----------
@@ -962,146 +952,15 @@ function renderUserHistory(el, h) {
   }
 }
 
-// ---------- Ops ----------
+// ---------- Event ledger ----------
 
-async function loadOps() {
-  $('ops-overview').textContent = '正在加载…';
-  try {
-    renderOpsOverview(await api('/api/ops/overview'));
-  } catch (e) {
-    setError($('ops-overview'), '加载组件概览失败，请展开“详情”查看原始错误。', e);
-  }
-  try {
-    renderTreasury('ops-treasury', await api('/api/ops/treasury'));
-  } catch (e) {
-    setError($('ops-treasury'), '加载资金池信息失败，请展开“详情”查看原始错误。', e);
-  }
-  try {
-    renderSweep(await api('/api/ops/sweep'));
-  } catch (e) {
-    setError($('ops-sweep'), '加载扫集状态失败，请展开“详情”查看原始错误。', e);
-  }
-  try {
-    renderBridge(await api('/api/ops/bridge'));
-  } catch (e) {
-    setError($('ops-bridge'), '加载桥快照失败，请展开“详情”查看原始错误。', e);
-  }
-  await loadOpsMetrics();
-  await loadOpsEvents();
-  await loadOpsMonitoring();
-}
-
-function renderOpsOverview(ov) {
-  const el = $('ops-overview');
-  const rows = [];
-  for (const key of ['chain33', 'sidecar', 'gateway', 'btc']) {
-    const v = ov[key] || {};
-    rows.push([componentLabel(key), v.ok ? '在线' : '离线', v.height == null ? '' : v.height + ' 块', v.assets == null ? '' : v.assets + ' 个资产', v.error || '']);
-  }
-  for (const p of (ov.paras || [])) {
-    rows.push(['平行链（para）：' + p.name, p.ok ? '在线' : '离线', p.height == null ? '' : p.height + ' 块', '', p.error || '']);
-  }
-  renderTable(el, ['组件（component）', '状态', '高度（块）', '详情', '错误'], rows);
-  if (ov.parasNote) {
-    const p = document.createElement('p');
-    p.className = 'hint';
-    p.textContent = ov.parasNote;
-    el.appendChild(p);
-  }
-  const b = ov.bridge || {};
-  const bp = document.createElement('div');
-  bp.className = 'hint';
-  bp.innerHTML = b.available
-    ? esc('桥快照：' + b.summary.nodes + ' 个节点，熔断器（breaker）=' + (b.summary.breakerTripped ? '已触发（TRIPPED）' + b.summary.breakerReason : '正常（closed）') + '，发件箱（outbox）待处理=' + b.summary.outboxPending + ' 条')
-    : errorHtml('桥快照不可用。', b.error);
-  el.appendChild(bp);
-}
-
-function renderTreasury(elId, t) {
-  const el = typeof elId === 'string' ? $(elId) : elId;
-  el.innerHTML = '';
-  const rows = [];
-  const mp = t.mainPool || {};
-  rows.push(['主池 / TSS 地址', mp.address || '不可用', mp.available ? mp.balanceSats + ' 聪（sats，' + mp.utxos + ' 个未花费输出 UTXO）' : '不可用', mp.error || '']);
-  const seals = t.seals || {};
-  rows.push(['RGB 封存粉尘（seal dust）', seals.available ? seals.count + ' 个封存' : '不可用', seals.available ? seals.btcSats + ' 聪（sats） · ' + seals.assetMinUnits + ' 资产最小单位' : '', seals.error || '']);
-  const rgb = t.rgb || {};
-  rows.push(['RGB 资金池', rgb.available ? rgb.symbol : '不可用', rgb.available ? '已结算=' + rgb.settled + ' 最小单位，待处理=' + rgb.pending + ' 最小单位' : '', rgb.error || '']);
-  const fr = t.feeReserve || {};
-  rows.push(['手续费储备（估算 derived）', fr.available ? '估算值（derived）' : '不可用', fr.available ? (fr.estimateSats == null ? '不适用' : fr.estimateSats + ' 聪（sats）') : '', fr.error || '']);
-  rows.push(['待支付的 BTC 出款需求（估算 derived）', fr.available ? '来自事件账本（ledger）' : '不可用', fr.available ? (fr.pendingBtcPayoutSats || 0) + ' 聪（sats）' : '', '']);
-  renderTable(el, ['项目', '来源', '数值', '错误'], rows);
-  const note = document.createElement('p');
-  note.className = 'hint';
-  note.textContent = '手续费储备 = 主池已确认聪数 − 由 withdraw.locked 事件估算的待支付 BTC 出款。它是估算值（derived），不是会计意义上的储备。主池 UTXO 来自 BTC 地址索引（searchrawtransactions，最多 200 笔交易）。';
-  el.appendChild(note);
-  if (t.errors && t.errors.length) appendTableSection(el, '不可用的输入', ['错误（error）'], t.errors.map((e) => [e]));
-}
-
-function renderSweep(sw) {
-  const el = $('ops-sweep');
-  el.innerHTML = '';
-  if (!sw.available) {
-    el.innerHTML = errorHtml('扫集数据不可用。', sw.error);
-    return;
-  }
-  renderTable(el, ['指标（metric）', '数值'], [
-    ['sweep.completed 事件数', sw.count],
-    ['手续费合计（sats）', sw.feeSats + ' 聪（sats）'],
-    ['输入金额合计（sats）', sw.inputSats + ' 聪（sats）'],
-  ]);
-  appendTableSection(el, '最近的扫集（sweep）', ['序号（seq）', '时间', '扫集交易（txid）', '输入数', '输入金额（sats）', '手续费（sats）', '费率（sat/vB）'], (sw.events || []).map((e) => [
-    e.seq, fmtTime(e.occurred_at), e.payload.sweep_txid, e.payload.input_count, e.payload.input_value, e.payload.fee, e.payload.fee_rate,
-  ]));
-  const p = document.createElement('p');
-  p.className = 'hint';
-  p.textContent = sw.note || '';
-  el.appendChild(p);
-}
-
-function renderBridge(br) {
-  const el = $('ops-bridge');
-  el.innerHTML = '';
-  if (!br.available) {
-    el.innerHTML = errorHtml('桥快照不可用。', br.error);
-    return;
-  }
-  renderTable(el, ['指标（metric）', '数值'], [
-    ['节点数', br.summary.nodes],
-    ['熔断器是否触发（breaker tripped）', br.summary.breakerTripped ? '是（YES）' : '否'],
-    ['熔断原因（breaker reason）', br.summary.breakerReason || ''],
-    ['发件箱（outbox）待处理', br.summary.outboxPending + ' 条'],
-  ]);
-  const det = document.createElement('details');
-  const sum = document.createElement('summary');
-  sum.textContent = '原始桥快照';
-  det.appendChild(sum);
-  const pre = document.createElement('pre');
-  pre.className = 'result-pre';
-  pre.textContent = JSON.stringify(br.snapshots, null, 2);
-  det.appendChild(pre);
-  el.appendChild(det);
-}
-
-async function loadOpsMetrics() {
-  const el = $('ops-metrics-summary');
-  el.textContent = '正在加载 /metrics…';
-  try {
-    const m = await api('/api/ops/metrics');
-    renderTable(el, ['指标序列（series）', '标签（labels）', '数值'], (m.series || []).slice(0, 300).map((s) => [s.name, JSON.stringify(s.labels || {}), s.value]));
-    $('ops-metrics-raw').textContent = m.raw || '';
-  } catch (e) {
-    setError(el, '加载指标失败，请展开“详情”查看原始错误。', e);
-  }
-}
-
-async function loadOpsEvents() {
-  const el = $('ops-events-table');
-  const meta = $('ops-events-meta');
+async function loadDevEvents() {
+  const el = $('dev-events-table');
+  const meta = $('dev-events-meta');
   meta.textContent = '正在加载…';
-  const type = encodeURIComponent($('ops-events-type').value.trim());
-  const contains = encodeURIComponent($('ops-events-contains').value.trim());
-  const limit = Number($('ops-events-limit').value) || 100;
+  const type = encodeURIComponent($('dev-events-type').value.trim());
+  const contains = encodeURIComponent($('dev-events-contains').value.trim());
+  const limit = Number($('dev-events-limit').value) || 100;
   try {
     const r = await api('/api/ops/events?type=' + type + '&contains=' + contains + '&limit=' + limit);
     if (!r.available) {
@@ -1123,242 +982,16 @@ async function loadOpsEvents() {
   }
 }
 
-// ---------- Monitoring (optional Alertmanager / Prometheus proxy) ----------
-
-async function loadOpsMonitoring() {
-  const statusEl = $('ops-monitoring-status');
-  const alertsEl = $('ops-monitoring-alerts');
-  const recEl = $('ops-monitoring-reconcile');
-  const tgtEl = $('ops-monitoring-targets');
-  alertsEl.innerHTML = '';
-  recEl.innerHTML = '';
-  tgtEl.innerHTML = '';
-
-  const m = state.cfg && state.cfg.monitoring;
-  if (!m || !m.configured) {
-    statusEl.textContent = '未启用监控（monitoring）：请在 config.json 设置 monitoring.alertmanagerUrl 和 / 或 monitoring.prometheusUrl';
-    return;
-  }
-  statusEl.textContent = '正在加载监控（monitoring）…';
-  const notes = [];
-
-  if (!m.alerts) {
-    alertsEl.textContent = '未启用监控（monitoring）：monitoring.alertmanagerUrl 为空';
-  } else {
-    try {
-      const r = await api('/api/monitoring/alerts');
-      if (!r.available) {
-        alertsEl.innerHTML = r.error ? errorHtml('告警不可用。', r.error) : '告警不可用：' + esc(r.message || '');
-      } else {
-        renderMonitoringAlerts(alertsEl, r.alerts || []);
-        notes.push((r.alerts || []).length + ' 条告警');
-      }
-    } catch (e) {
-      setError(alertsEl, '加载告警失败，请展开“详情”查看原始错误。', e);
-    }
-  }
-
-  if (!m.reconcile) {
-    recEl.textContent = '未启用监控（monitoring）：monitoring.prometheusUrl 为空';
-  } else {
-    try {
-      const r = await api('/api/monitoring/reconcile');
-      renderMonitoringReconcile(recEl, r);
-      if (r.available) notes.push('对账（reconcile）' + (r.ok ? '正常' : '不一致（MISMATCH）'));
-    } catch (e) {
-      setError(recEl, '加载对账结果失败，请展开“详情”查看原始错误。', e);
-    }
-  }
-
-  if (!m.targets) {
-    tgtEl.textContent = '未启用监控（monitoring）：monitoring.prometheusUrl 为空';
-  } else {
-    try {
-      const r = await api('/api/monitoring/targets');
-      if (!r.available) {
-        tgtEl.innerHTML = r.error ? errorHtml('监控目标不可用。', r.error) : '监控目标不可用：' + esc(r.message || '');
-      } else {
-        renderMonitoringTargets(tgtEl, r.targets || []);
-        notes.push((r.targets || []).length + ' 个目标');
-      }
-    } catch (e) {
-      setError(tgtEl, '加载监控目标失败，请展开“详情”查看原始错误。', e);
-    }
-  }
-
-  statusEl.textContent = notes.length
-    ? '监控：' + notes.join(' · ')
-    : '已启用监控，但未返回数据';
-}
-
-function severityLabel(severity) {
-  switch (String(severity || '').toLowerCase()) {
-    case 'critical': return '严重（critical）';
-    case 'warning': return '警告（warning）';
-    case 'info': return '提示（info）';
-    default: return severity || '未知';
-  }
-}
-
-function severityClass(severity) {
-  const s = String(severity || '').toLowerCase();
-  if (s === 'critical') return 'sev-critical';
-  if (s === 'warning') return 'sev-warning';
-  return 'sev-info';
-}
-
-function renderMonitoringAlerts(el, alerts) {
-  el.innerHTML = '';
-  if (!alerts.length) {
-    const p = document.createElement('p');
-    p.className = 'hint';
-    p.textContent = '当前没有活动告警';
-    el.appendChild(p);
-    return;
-  }
-  renderTable(el, ['告警（alert）', '级别（severity）', '状态', '开始时间', '摘要'], alerts.map((a) => [
-    a.alertname || '—',
-    { text: severityLabel(a.severity), cls: severityClass(a.severity) },
-    { text: a.state === 'active' ? '活动（active）' : (a.state || ''), cls: a.state === 'active' ? 'sev-critical' : 'sev-warning' },
-    a.activeSince ? new Date(a.activeSince).toLocaleString() : '',
-    a.summary || '',
-  ]));
-}
-
-function renderMonitoringReconcile(el, r) {
-  el.innerHTML = '';
-  if (!r.available) {
-    const p = document.createElement('p');
-    p.className = 'hint';
-    p.innerHTML = r.error ? errorHtml('对账不可用。', r.error) : '对账不可用：' + esc(r.message || '没有数据');
-    el.appendChild(p);
-    return;
-  }
-  const ok = r.ok === true;
-  const bad = r.ok === false;
-  renderTable(el, ['指标', '数值'], [
-    ['对账结果（reconcile ok）', { text: r.ok == null ? '未知' : (ok ? '正常' : '不一致（MISMATCH）'), cls: bad ? 'reconcile-bad' : (ok ? 'reconcile-ok' : '') }],
-    ['差异数量（diff count）', { text: r.diffs == null ? '—' : String(r.diffs), cls: bad ? 'reconcile-bad' : '' }],
-    ['最近运行时间', r.lastRun ? new Date(r.lastRun).toLocaleString() : '—'],
-  ]);
-  if (bad) {
-    const p = document.createElement('p');
-    p.className = 'result bad';
-    p.textContent = '对账不正常（reconcile NOT ok）：' +
-      (r.diffs == null ? '差异数量未知' : r.diffs + ' 项比较超出容差') +
-      '。在解释清楚之前，请按账务事故处理。';
-    el.appendChild(p);
-  }
-}
-
-function renderMonitoringTargets(el, targets) {
-  el.innerHTML = '';
-  if (!targets.length) {
-    const p = document.createElement('p');
-    p.className = 'hint';
-    p.textContent = '没有上报网关 / 对账目标';
-    el.appendChild(p);
-    return;
-  }
-  renderTable(el, ['目标（target）', '任务（job）', '实例（instance）', '健康状态', '最近错误'], targets.map((t) => [
-    t.name || '',
-    t.job || '',
-    t.instance || '',
-    { text: t.health === 'up' ? '正常（up）' : (t.health || '异常'), cls: t.health === 'up' ? 'reconcile-ok' : 'reconcile-bad' },
-    t.lastError || '',
-  ]));
-}
+// ---------- Grafana link ----------
 
 function renderGrafanaLink() {
-  const el = $('finance-grafana');
-  el.innerHTML = '';
+  const el = $('grafana-link');
+  if (!el) return;
   const url = state.cfg && state.cfg.monitoring && state.cfg.monitoring.grafanaUrl;
-  if (!url) {
-    el.textContent = '未启用监控（monitoring）：请在 config.json 设置 monitoring.grafanaUrl';
-    return;
-  }
-  const a = document.createElement('a');
-  a.href = url;
-  a.target = '_blank';
-  a.rel = 'noopener noreferrer';
-  a.textContent = '打开 Grafana 仪表盘';
-  el.appendChild(a);
+  el.href = url || 'https://127.0.0.1:23000';
 }
 
 // ---------- Governance ----------
-
-const GOV_FIELD_LABELS = {
-  configured: '已配置（configured）',
-  pendingActivationHeight: '待生效高度（pendingActivationHeight，块）',
-  withdrawFeeMinUnits: '提现手续费（withdrawFeeMinUnits，最小单位）',
-  limitsEnabled: '启用限额（limitsEnabled）',
-  pauseDeposit: '暂停充值（pauseDeposit）',
-  pauseWithdraw: '暂停提现（pauseWithdraw）',
-  maxPerTx: '单笔上限（maxPerTx，最小单位）',
-  maxPerWindow1h: '1 小时窗口上限（maxPerWindow1h，最小单位）',
-  maxPerWindow24h: '24 小时窗口上限（maxPerWindow24h，最小单位）',
-  maxMintPerWindow: '窗口内铸币上限（maxMintPerWindow，最小单位）',
-  largeDepositThreshold: '大额充值阈值（largeDepositThreshold，最小单位）',
-  largeDepositExtraConfirmations: '大额充值额外确认数（largeDepositExtraConfirmations）',
-  withdrawMaxFeeRateSatPerVbyte: '提现最高费率（withdrawMaxFeeRateSatPerVbyte，sat/vB）',
-  rgb20WithdrawFeeLockVbytes: '提现费锁定字节数（rgb20WithdrawFeeLockVbytes，vbytes）',
-  rgb20WithdrawFee: 'RGB20 提现手续费（rgb20WithdrawFee）',
-  error: '错误（error）',
-};
-
-function govFieldLabel(k) {
-  return GOV_FIELD_LABELS[k] || k;
-}
-
-function displayValue(v) {
-  if (v === true) return '是（true）';
-  if (v === false) return '否（false）';
-  if (v === undefined || v === null) return '—';
-  return v;
-}
-
-function flattenEffective(eff) {
-  const out = {};
-  if (!eff) return out;
-  if (eff.error) {
-    out.error = eff.error;
-    return out;
-  }
-  out.configured = eff.configured;
-  out.pendingActivationHeight = eff.pendingActivationHeight;
-  out.withdrawFeeMinUnits = eff.withdrawFeeMinUnits;
-  const c = eff.config || {};
-  for (const k of ['limitsEnabled', 'pauseDeposit', 'pauseWithdraw', 'maxPerTx', 'maxPerWindow1h', 'maxPerWindow24h', 'maxMintPerWindow', 'largeDepositThreshold', 'largeDepositExtraConfirmations', 'withdrawMaxFeeRateSatPerVbyte', 'rgb20WithdrawFeeLockVbytes']) {
-    out[k] = c[k];
-  }
-  out.rgb20WithdrawFee = (c.rgb20WithdrawFee || []).map((f) => f.symbol + '=' + f.feeMinUnits).join(', ');
-  return out;
-}
-
-async function loadGov() {
-  const asset = $('gov-asset').value;
-  $('gov-status').textContent = '正在加载…';
-  try {
-    const ov = await api('/api/gov/overview?asset=' + encodeURIComponent(asset));
-    const pending = (ov.pending || []).map((p) => (p.scope === 'global' ? '全局（global）' : p.scope) + '：生效高度 ' + p.pendingActivationHeight + ' 块').join('；');
-    $('gov-status').textContent = (ov.note || '') + (pending ? ' ｜ 待生效：' + pending : '');
-    const g = flattenEffective(ov.effectiveGlobal);
-    const a = flattenEffective(ov.effectiveAsset);
-    const keys = Array.from(new Set(Object.keys(g).concat(Object.keys(a))));
-    renderTable('gov-effective', ['字段（field）', '全局（global，空符号）', a.error ? asset + '（错误）' : asset], keys.map((k) => [govFieldLabel(k), displayValue(g[k]), displayValue(a[k])]));
-    renderPre('gov-raw', { global: ov.rawGlobal, asset: ov.rawAsset });
-    const cross = ov.crossChain || {};
-    const rows = [];
-    for (const [name, info] of Object.entries(cross)) {
-      if (info && info.error) rows.push([name, '错误', '', '', '', '', info.error]);
-      else rows.push([name, info.assetSymbol, info.tssAddress, shortHex(info.pubkeyHex, 12), shortHex(info.pkScriptHex, 12), info.assetKind, info.precision]);
-    }
-    renderTable('gov-crosschain', ['资产键', '符号（symbol）', 'TSS 地址', '公钥（pubkey）', '脚本（pkScript）', '类型（kind）', '精度（precision）'], rows);
-    $('gov-apply-asset').value = asset;
-  } catch (e) {
-    setError($('gov-status'), '加载治理数据失败，请展开“详情”查看原始错误。', e);
-  }
-}
 
 function parseFeeList(raw) {
   const out = [];
@@ -1464,10 +1097,10 @@ async function checkGovTx() {
   }
 }
 
-async function loadGovSeal() {
-  const symbol = $('gov-seal-symbol').value;
-  const user = $('gov-seal-user').value.trim();
-  const el = $('gov-seal-result');
+async function loadDevSeal() {
+  const symbol = $('dev-seal-symbol').value;
+  const user = $('dev-seal-user').value.trim();
+  const el = $('dev-seal-result');
   el.textContent = '正在加载…';
   try {
     const r = await api('/api/gov/seal?symbol=' + encodeURIComponent(symbol) + '&user=' + encodeURIComponent(user));
@@ -1507,63 +1140,6 @@ async function loadGovSeal() {
     }
   } catch (e) {
     setError(el, '查询封存信息失败，请展开“详情”查看原始错误。', e);
-  }
-}
-
-// ---------- Finance ----------
-
-async function loadFinance() {
-  const el = $('finance-ledger');
-  el.textContent = '正在加载…';
-  try {
-    const f = await api('/api/finance/summary');
-    if (f.ledger && f.ledger.available) {
-      el.textContent = '事件账本（ledger）：' + f.ledger.events + ' 条事件（最后游标 cursor = ' + f.ledger.last_cursor + '）';
-    } else {
-      el.innerHTML = errorHtml('事件账本不可用。', f.ledger && f.ledger.error);
-    }
-    if (f.revenue && f.revenue.available) {
-      renderTable('finance-revenue', ['资产（asset）', '已结算提现数', '锁定数量（最小单位）', '预计出款（最小单位，估算）', '手续费收入（最小单位）'], (f.revenue.assets || []).map((a) => [
-        a.assetSymbol, a.settledWithdrawals, a.lockedAmount, a.expectedPayout, a.feeRevenue,
-      ]));
-      const note = document.createElement('p');
-      note.className = 'hint';
-      note.textContent = f.revenue.note || '';
-      $('finance-revenue').appendChild(note);
-    } else {
-      $('finance-revenue').innerHTML = errorHtml('手续费收入不可用。', f.revenue && f.revenue.error);
-    }
-
-    const costs = f.costs || {};
-    if (costs.available) {
-      const rows = [];
-      const sw = costs.sweep || {};
-      rows.push(['扫集（sweep）矿工费', sw.available ? sw.feeSats + ' 聪（sats）' : '不可用', sw.available ? sw.count + ' 次扫集，输入 ' + sw.inputSats + ' 聪（sats）' : '']);
-      const wm = costs.withdrawMiner || {};
-      rows.push(['提现 / RGB 锚定矿工费（估算 derived）', wm.available ? wm.feeSats + ' 聪（sats）' : '不可用', wm.note || '']);
-      rows.push(['  其中 BTC 提现', wm.feeSats == null ? '' : wm.btcFeeSats + ' 聪（sats）', '由 ' + (wm.derivedCount || 0) + ' 笔交易推导；失败 ' + (wm.failedCount || 0) + ' 笔']);
-      rows.push(['  其中 RGB 锚定', wm.feeSats == null ? '' : wm.rgbFeeSats + ' 聪（sats）', '']);
-      renderTable('finance-costs', ['成本项', '数值', '依据'], rows);
-      if (wm.errors && wm.errors.length) {
-        appendTableSection($('finance-costs'), '推导错误', ['错误（error）'], wm.errors.map((e) => [e]));
-      }
-      if (wm.error) {
-        const p = document.createElement('p');
-        p.className = 'result bad';
-        p.innerHTML = errorHtml('无法推导 BTC 手续费。', wm.error);
-        $('finance-costs').appendChild(p);
-      }
-    } else {
-      $('finance-costs').innerHTML = errorHtml('成本数据不可用。', costs.error);
-    }
-
-    renderTable('finance-coverage', ['资产（asset）', '收入（最小单位）', '成本（sats）', '可比较', '说明'], (f.coverage || []).map((c) => [
-      c.assetSymbol, c.revenueUnits, c.costsSats == null ? '' : c.costsSats + ' 聪（sats）', c.comparable ? '是' : '否',
-      (c.note || '') + (c.coverageRatio != null ? ' 覆盖率（ratio，估算）=' + c.coverageRatio.toFixed(4) : ''),
-    ]));
-    renderTreasury('finance-treasury', f.treasury || {});
-  } catch (e) {
-    setError(el, '加载财务汇总失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -1671,9 +1247,6 @@ function switchTab(name) {
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
   if (!loadedTabs[name]) {
     loadedTabs[name] = true;
-    if (name === 'ops') loadOps();
-    if (name === 'gov') loadGov();
-    if (name === 'finance') loadFinance();
     if (name === 'dev') {
       populateDevQueries();
       if (!state.cfg.capabilities.depositSse) $('dev-sse-start').disabled = true;
@@ -1711,7 +1284,7 @@ async function onUserChange() {
   try { await refreshDepositAddress(false); } catch (e) { /* ignore until register */ }
   await loadBalances().catch(() => {});
   await loadWithdrawalFee();
-  $('gov-seal-user').value = u.address;
+  $('dev-seal-user').value = u.address;
   await loadUserHistory();
 }
 
@@ -1757,13 +1330,12 @@ async function init() {
     }
     if (selected) el.value = selected;
   };
-  fillSelect('gov-asset', symbols, cfg.assets.rgb20.sourceSymbol);
-  fillSelect('gov-seal-symbol', symbols, cfg.assets.btc.sourceSymbol);
+  fillSelect('dev-seal-symbol', symbols, cfg.assets.btc.sourceSymbol);
   const userChoices = cfg.users.map((u) => ({ value: u.id, label: userLabel(u) }));
   fillSelect('gov-apply-user', userChoices, cfg.users[0].id);
   fillSelect('gov-approve-user', userChoices, cfg.users[0].id);
   $('gov-apply-asset').value = cfg.assets.rgb20.sourceSymbol;
-  $('gov-seal-user').value = cfg.users[0].address;
+  $('dev-seal-user').value = cfg.users[0].address;
 
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -1776,25 +1348,17 @@ async function init() {
   });
   $('user-history-refresh').addEventListener('click', loadUserHistory);
 
-  $('ops-refresh').addEventListener('click', loadOps);
-  $('ops-metrics-load').addEventListener('click', loadOpsMetrics);
-  $('ops-events-load').addEventListener('click', loadOpsEvents);
-  $('ops-monitoring-refresh').addEventListener('click', loadOpsMonitoring);
-
-  $('gov-refresh').addEventListener('click', loadGov);
-  $('gov-asset').addEventListener('change', loadGov);
   $('gov-apply-submit').addEventListener('click', submitGovApply);
   $('gov-approve-submit').addEventListener('click', submitGovApprove);
   $('gov-tx-check').addEventListener('click', checkGovTx);
-  $('gov-seal-load').addEventListener('click', loadGovSeal);
-
-  $('finance-refresh').addEventListener('click', loadFinance);
 
   $('dev-query-target').addEventListener('change', populateDevQueries);
   $('dev-query-run').addEventListener('click', runDevQuery);
   $('dev-invoice-verify').addEventListener('click', devVerifyInvoice);
   $('dev-sse-start').addEventListener('click', startDevStream);
   $('dev-sse-stop').addEventListener('click', stopDevStream);
+  $('dev-events-load').addEventListener('click', loadDevEvents);
+  $('dev-seal-load').addEventListener('click', loadDevSeal);
 
   $('rgb-deposit-amount').addEventListener('change', () => {
     // The invoice is bound to the amount that was verified; changing the input invalidates it.
