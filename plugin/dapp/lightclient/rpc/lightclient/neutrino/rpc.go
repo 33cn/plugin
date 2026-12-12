@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/33cn/chain33/system/crypto/secp256k1"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
@@ -183,12 +182,15 @@ func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload t
 		return "", err
 	}
 	txHash := hex.EncodeToString(tx.Hash())
-	tx.Fee, err = tx.GetRealFee(n.getProperFeeRate())
+	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
 	if err != nil {
-		log.Error("submitMainChainTx", "txHash", txHash, "GetRealFee err", err)
+		log.Error("submitMainChainTx", "txHash", txHash, "EstimateFee err", err)
 		return "", err
 	}
-	tx.Sign(types.EncodeSignID(secp256k1.ID, n.commitAddressType), n.getCommitKey())
+	if err = n.commitSigner.Sign(tx); err != nil {
+		log.Error("submitMainChainTx", "txHash", txHash, "sign err", err)
+		return "", err
+	}
 	err = n.sendTx2MainChain(tx)
 	if err != nil {
 		log.Error("submitMainChainTx", "txHash", txHash, "sendTx2MainChain err", err)

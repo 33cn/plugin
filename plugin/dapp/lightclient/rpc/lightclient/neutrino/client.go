@@ -18,8 +18,6 @@ import (
 	"time"
 
 	"github.com/33cn/chain33/client"
-	"github.com/33cn/chain33/common/address"
-	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/queue"
 	"github.com/33cn/chain33/rpc/grpcclient"
 	"github.com/33cn/chain33/system/crypto/secp256k1"
@@ -59,22 +57,19 @@ type neutrinoClient struct {
 	mainChainGrpc types.Chain33Client
 	cfg           config
 	// chainTitle 本链 Title（取自 Chain33Config）：充值请求的签名消息包含它，桥出票前验签用。
-	chainTitle        string
-	commitAddressType int32
-	commitAddr        string
-	commitKey         crypto.PrivKey
-	commitKeyMu       sync.RWMutex
-	initCommitKeyOnce sync.Once
-	neutrinoCfg       neutrino.Config
-	tss               *tssService
-	neutrinoCS        *neutrino.ChainService
-	bw                *btcWallet
-	rgbx              *rgbx
-	rgb20             *rgb20.Adapter
-	bestBlock         *headerfs.BlockStamp
-	lock              sync.RWMutex
-	chain33FeeRate    int64
-	withdrawReqChan   chan *rtypes.PendingTx
+	chainTitle      string
+	commitAddr      string
+	commitSigner    *commitSigner
+	neutrinoCfg     neutrino.Config
+	tss             *tssService
+	neutrinoCS      *neutrino.ChainService
+	bw              *btcWallet
+	rgbx            *rgbx
+	rgb20           *rgb20.Adapter
+	bestBlock       *headerfs.BlockStamp
+	lock            sync.RWMutex
+	chain33FeeRate  int64
+	withdrawReqChan chan *rtypes.PendingTx
 	// bridgeConfig 链上桥配置（rgbx 治理）的带缓存读取器。nil 表示未初始化，取值函数
 	// 一律回退到内置默认值（见 bridgeconfig.go）。
 	bridgeConfig *bridgeConfigReader
@@ -115,16 +110,17 @@ func (n *neutrinoClient) Init(ctx context.Context, q queue.Queue, cfg *lightclie
 	n.chain33Api, _ = client.New(n.qclient, nil)
 	n.chain33FeeRate = 100000
 	n.commitAddr = cfg.CommitAddr
-	commitAddressType, err := address.GetAddressType(n.commitAddr)
+	signer, err := newCommitSigner(n.commitAddr)
 	if err != nil {
-		panic("invalid address type for authAccount config, " + n.commitAddr)
+		return fmt.Errorf("init commit signer: %w", err)
 	}
-	n.commitAddressType = commitAddressType
+	n.commitSigner = signer
 	if cfg.CommitKey != "" {
-		_, n.commitKey, err = getPrivKey(secp256k1.Name, cfg.CommitKey)
+		_, key, err := getPrivKey(secp256k1.Name, cfg.CommitKey)
 		if err != nil {
 			return err
 		}
+		n.commitSigner.setKey(key)
 	}
 	subCfg, _ := json.Marshal(cfg.Neutrino)
 	types.MustDecode(subCfg, &n.cfg)
@@ -284,7 +280,7 @@ func (n *neutrinoClient) initRgb20Adapter() error {
 // Start starting routine
 func (n *neutrinoClient) Start() {
 
-	n.initCommitKey()
+	n.commitSigner.initWalletKey(n)
 	// TSS share ↔ 链上组公钥一致性自检（fail-closed，见 checkTssShareAgainstChain）。
 	// 放在 tss/rgbx 任何后台流程之前：不一致的节点一旦跑起来，就会以"能参与签名但产出无人认"
 	// 的静默失灵形态存在，比直接拒绝启动危险得多。
