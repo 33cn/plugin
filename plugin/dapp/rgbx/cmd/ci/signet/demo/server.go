@@ -103,7 +103,11 @@ func (a *app) handleConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *app) handleStatus(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	// The sidecar's engine lock is held for the duration of build/sweep operations that call
+	// btcd through the tunnel; a 5s budget reports a healthy sidecar as offline whenever a
+	// deposit or sweep is in flight. The other checks are cheap, so one shared, longer budget
+	// keeps the status honest at the cost of a slower worst case.
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	out := map[string]any{}
 	add := func(name string, fn func() (any, error)) {
