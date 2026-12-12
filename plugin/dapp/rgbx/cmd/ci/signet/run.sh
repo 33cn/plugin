@@ -811,8 +811,11 @@ cmd_up() {
     # Install the header seed into the (not yet started) para volumes: neutrino cannot start
     # usefully without it and the sync over the tunnel takes hours.
     seed_copy
-    log "start stack (main + para1..4 + gateway)"
-    compose up -d --build --remove-orphans main para1 para2 para3 para4 gateway
+    log "start stack (main + para1..4 + gateway + rgb-sidecar)"
+    # The sidecar is normally left running by phase 1. A resume after the whole stack was
+    # stopped must start it here too: phase 2's bridge HTTP readiness waits for the sidecar
+    # connection, so without it the sign-psbt endpoint never comes up.
+    compose up -d --build --remove-orphans main para1 para2 para3 para4 gateway rgb-sidecar
     wait_container signet-main 60
     wait_cli_ready main_cli signet-main
     local i
@@ -1388,15 +1391,18 @@ deposit_rgb() {
 
     # Promote PendingMint seals (change from a settled withdrawal) before select_seals; the
     # sidecar's user_pay path does not sync on its own, and select_seals only counts Minted.
-    "$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -sync -timeout 60s \
-        >/dev/null 2>&1 || true
-
+    # Run the sync inside the retry loop: a cold-restarted sidecar can also come back without
+    # the scripts (and their UTXOs) that were in its watch set before the restart, so one sync
+    # before the loop may run too early. Failures are logged, not swallowed.
     # The sidecar's wallet UTXO view comes from btcd RPC and is treated as empty when the RPC
     # fails; on a flapping tunnel user_pay then reports "BTC inputs (0) … no fee UTXO". Retry
     # that transient shape (the receive stays waiting) until the RPC answers.
-    local attempt
+    local attempt sync_out
     pay_json=""
     for ((attempt = 1; attempt <= 180; attempt++)); do
+        if ! sync_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -sync -timeout 60s 2>&1)"; then
+            log "WARN: sidecar sync failed before user_pay (attempt ${attempt}): $(echo "$sync_out" | tail -c 300)"
+        fi
         await_btc_rpc "$SIGNET_RPC_OUTAGE_GRACE_SEC" || true
         pay_json="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/user_pay" \
             -H 'Content-Type: application/json' -d "{\"invoice\":\"${invoice}\"}")"
@@ -1405,8 +1411,8 @@ deposit_rgb() {
         if [ -n "$psbt_hex" ] && [ -n "$cons_hex" ]; then
             break
         fi
-        if echo "$pay_json" | grep -qE "BTC inputs \([0-9]+\)|no bridge-owned BTC fee UTXO|error sending request|connection"; then
-            log "user_pay: sidecar BTC view unavailable (attempt ${attempt}); retrying after tunnel recovery"
+        if echo "$pay_json" | grep -qE "BTC inputs \([0-9]+\)|no bridge-owned BTC fee UTXO|error sending request|connection|not in the wallet's watch set"; then
+            log "user_pay: sidecar view unavailable (attempt ${attempt}); retrying after resync/tunnel recovery"
             sleep 10
             continue
         fi
@@ -1476,11 +1482,29 @@ withdraw_rgb() {
     local label="$1" amount="${2:-$SIGNET_RGB_WITHDRAW_UNITS}"
     log "RGB20 withdraw ($label): ${amount} min units"
     local before invoice amt tx_hash after want round deadline h
+    local eff fee fee_json invoice_amount
     before="$(query_rgb20_units "$USER_MAIN_ADDR")"
     [ "${before:-0}" -ge "$amount" ] || fail "RGB20 balance ${before:-0} < withdraw ${amount}"
+
+    # The bridge pays the recipient exactly `amount - fee` and requires the recipient invoice to
+    # ask for that amount; chain33 still burns the full `amount`. Read the effective RGB20 fee
+    # from the same on-chain config phase 4 sets (top-level withdrawFeeMinUnits).
+    eff="$(query_effective_config "$SIGNET_RGB20_SYMBOL")"
+    fee_json="$(echo "$eff" | jq -r 'if has("withdrawFeeMinUnits") then .withdrawFeeMinUnits else empty end' 2>/dev/null || true)"
+    if [[ "$fee_json" =~ ^[0-9]+$ ]]; then
+        fee="$fee_json"
+    else
+        fee=0
+        log "WARN: effective config for $SIGNET_RGB20_SYMBOL does not expose withdrawFeeMinUnits; assuming fee=0"
+    fi
+    [ "$fee" -lt "$amount" ] ||
+        fail "RGB20 withdrawal amount ${amount} <= configured fee ${fee}: no payout would reach the recipient"
+    invoice_amount=$(( amount - fee ))
+    log "RGB20 withdraw ($label): effective fee=${fee}, recipient invoice=${invoice_amount}, chain33 amount=${amount}"
+
     invoice="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/user_invoice" \
         -H 'Content-Type: application/json' \
-        -d "{\"asset_symbol\":\"${SIGNET_SIDECAR_SYMBOL}\",\"amount\":${amount}}" | jq -r '.invoice // empty')"
+        -d "{\"asset_symbol\":\"${SIGNET_SIDECAR_SYMBOL}\",\"amount\":${invoice_amount}}" | jq -r '.invoice // empty')"
     assert_non_empty "$invoice" "user invoice empty"
     amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
     # RGB20 提现不接受用户费率：-f 必须为 0，矿工费率由桥选择。
