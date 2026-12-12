@@ -36,12 +36,14 @@ type AssetReport struct {
 
 // Report is the whole run.
 type Report struct {
-	GeneratedAt     time.Time     `json:"generated_at"`
-	DurationSeconds float64       `json:"duration_seconds"`
-	Assets          []AssetReport `json:"assets"`
-	Errors          []string      `json:"errors,omitempty"`
-	Mismatches      int           `json:"mismatches"`
-	OK              bool          `json:"ok"`
+	GeneratedAt     time.Time       `json:"generated_at"`
+	DurationSeconds float64         `json:"duration_seconds"`
+	Assets          []AssetReport   `json:"assets"`
+	Finance         *FinanceView    `json:"finance,omitempty"`
+	Governance      *GovernanceView `json:"governance,omitempty"`
+	Errors          []string        `json:"errors,omitempty"`
+	Mismatches      int             `json:"mismatches"`
+	OK              bool            `json:"ok"`
 }
 
 // RenderMetrics renders the report in Prometheus text exposition format.
@@ -135,7 +137,177 @@ func RenderMetrics(report Report) string {
 		}
 	}
 
+	renderFinanceMetrics(&b, report.Finance)
+	renderGovernanceMetrics(&b, report.Governance)
+
 	return b.String()
+}
+
+// renderFinanceMetrics writes the derived Finance view. Every derived family says so in its
+// HELP text; families whose input is unavailable are omitted rather than filled with zero.
+func renderFinanceMetrics(b *strings.Builder, f *FinanceView) {
+	if f == nil {
+		return
+	}
+	writeFamily(b, "rgbx_finance_ledger_available", "gauge",
+		"1 when the gateway event ledger was read successfully for this run; 0 otherwise. Finance metrics are omitted when 0.")
+	writeSample(b, "rgbx_finance_ledger_available", nil, boolFloat(f.LedgerAvailable))
+	if !f.LedgerAvailable {
+		return
+	}
+
+	writeFamily(b, "rgbx_finance_ledger_events", "gauge",
+		"Retained gateway ledger events aggregated by the finance view (bounded by -max-events).")
+	writeSample(b, "rgbx_finance_ledger_events", nil, float64(f.Events))
+
+	writeFamily(b, "rgbx_finance_fee_revenue_min_units", "gauge",
+		"Derived from the gateway ledger: withdraw.locked fee for withdrawals that reached withdraw.settled; refunded (withdraw.unlocked) withdrawals are excluded. Units are the asset minimum unit.")
+	writeFamily(b, "rgbx_finance_settled_withdrawals", "gauge",
+		"Derived from the gateway ledger: withdrawals with a withdraw.settled terminal event in the aggregated window.")
+	for _, asset := range f.Assets {
+		labels := []label{{"asset", asset.AssetSymbol}}
+		writeSample(b, "rgbx_finance_fee_revenue_min_units", labels, float64(asset.FeeRevenue))
+		writeSample(b, "rgbx_finance_settled_withdrawals", labels, float64(asset.SettledWithdrawals))
+	}
+
+	writeFamily(b, "rgbx_finance_sweep_count", "gauge",
+		"Derived from the gateway ledger: number of sweep.completed events in the aggregated window.")
+	writeFamily(b, "rgbx_finance_sweep_cost_sats", "gauge",
+		"Derived from the gateway ledger: miner fee (sats) paid by sweep.completed events in the aggregated window.")
+	writeFamily(b, "rgbx_finance_sweep_input_sats", "gauge",
+		"Derived from the gateway ledger: input value (sats) swept by sweep.completed events in the aggregated window.")
+	writeSample(b, "rgbx_finance_sweep_count", nil, float64(f.Sweep.Count))
+	writeSample(b, "rgbx_finance_sweep_cost_sats", nil, float64(f.Sweep.FeeSats))
+	writeSample(b, "rgbx_finance_sweep_input_sats", nil, float64(f.Sweep.InputSats))
+
+	writeFamily(b, "rgbx_finance_withdraw_miner_fee_enabled", "gauge",
+		"Derived: 1 when withdrawal miner-fee derivation is enabled for this run (-finance-max-txs > 0), 0 when it is disabled.")
+	writeFamily(b, "rgbx_finance_withdraw_miner_fee_derived", "gauge",
+		"Derived: number of withdraw.broadcast BTC transactions whose miner fee was derived from inputs - outputs.")
+	writeFamily(b, "rgbx_finance_withdraw_miner_fee_failed", "gauge",
+		"Derived: number of withdraw.broadcast BTC transactions whose miner fee could not be derived (BTC RPC or txindex unavailable).")
+	writeFamily(b, "rgbx_finance_withdraw_miner_fee_truncated", "gauge",
+		"Derived: 1 when the withdrawal fee derivation was capped at -finance-max-txs; older transactions are not included.")
+	writeSample(b, "rgbx_finance_withdraw_miner_fee_enabled", nil, boolFloat(f.WithdrawMiner.Enabled))
+	writeSample(b, "rgbx_finance_withdraw_miner_fee_derived", nil, float64(f.WithdrawMiner.DerivedCount))
+	writeSample(b, "rgbx_finance_withdraw_miner_fee_failed", nil, float64(f.WithdrawMiner.FailedCount))
+	writeSample(b, "rgbx_finance_withdraw_miner_fee_truncated", nil, boolFloat(f.WithdrawMiner.Truncated))
+
+	if f.WithdrawMiner.Available {
+		writeFamily(b, "rgbx_finance_withdraw_miner_fee_sats", "gauge",
+			"Derived from BTC transactions: miner fee (inputs - outputs) attributable to withdrawals, split by payout asset class (btc or rgb anchor). Emitted only when at least one fee was derived or there was nothing to derive.")
+		writeSample(b, "rgbx_finance_withdraw_miner_fee_sats", []label{{"kind", "btc"}}, float64(f.WithdrawMiner.BTCFeeSats))
+		writeSample(b, "rgbx_finance_withdraw_miner_fee_sats", []label{{"kind", "rgb"}}, float64(f.WithdrawMiner.RGBFeeSats))
+	}
+
+	costsDeclared, coverageDeclared := false, false
+	for _, asset := range f.Assets {
+		if !asset.Comparable || !f.WithdrawMiner.Available {
+			continue
+		}
+		if !costsDeclared {
+			writeFamily(b, "rgbx_finance_costs_sats", "gauge",
+				"Derived BTC-denominated costs for a BTC-class asset: bridge-wide sweep costs plus derived withdrawal/anchor miner fees. Emitted only when the fee derivation is available.")
+			costsDeclared = true
+		}
+		labels := []label{{"asset", asset.AssetSymbol}}
+		writeSample(b, "rgbx_finance_costs_sats", labels, float64(asset.CostsSats))
+		if !asset.CoverageAvailable {
+			continue
+		}
+		if !coverageDeclared {
+			writeFamily(b, "rgbx_finance_coverage_ratio", "gauge",
+				"Derived indicative coverage: settled withdrawal fee revenue divided by BTC-denominated costs. Only for BTC-class assets, only when costs are above zero and the fee derivation is available; RGB20 revenue is in asset minimum units and is not comparable.")
+			coverageDeclared = true
+		}
+		writeSample(b, "rgbx_finance_coverage_ratio", labels, asset.CoverageRatio)
+	}
+
+	writeFamily(b, "rgbx_finance_pending_btc_payout_sats", "gauge",
+		"Derived from the gateway ledger: expected payout of BTC-class withdrawals that are locked with no settled/refunded terminal event.")
+	writeSample(b, "rgbx_finance_pending_btc_payout_sats", nil, float64(f.PendingBTCPayoutSats))
+	if f.FeeReserveAvailable {
+		writeFamily(b, "rgbx_finance_fee_reserve_estimate_sats", "gauge",
+			"Derived estimate: BTC main-pool sats minus pending BTC payout. Not an accounting balance.")
+		writeSample(b, "rgbx_finance_fee_reserve_estimate_sats", nil, float64(f.FeeReserveEstimateSats))
+	}
+}
+
+// renderGovernanceMetrics writes the read-only Governance view. Numeric/boolean fields are
+// gauges; string fields are labels on an info metric. Raw records stay in the demo.
+func renderGovernanceMetrics(b *strings.Builder, g *GovernanceView) {
+	if g == nil {
+		return
+	}
+	if len(g.Configs) > 0 {
+		writeFamily(b, "rgbx_governance_effective_config_available", "gauge",
+			"1 when GetEffectiveBridgeConfig succeeded for this scope; 0 when the chain query failed.")
+		for _, cfg := range g.Configs {
+			writeSample(b, "rgbx_governance_effective_config_available", []label{{"scope", cfg.Scope}}, boolFloat(cfg.Available))
+		}
+
+		writeFamily(b, "rgbx_governance_effective_config", "gauge",
+			"Read-only effective bridge config fields from the chain (numeric and boolean values). Raw per-scope records and long string fields stay in the demo.")
+		for _, cfg := range g.Configs {
+			if !cfg.Available {
+				continue
+			}
+			scope := []label{{"scope", cfg.Scope}}
+			writeSample(b, "rgbx_governance_effective_config", append(scope, label{"field", "configured"}), boolFloat(cfg.Configured))
+			writeSample(b, "rgbx_governance_effective_config", append(scope, label{"field", "pending_activation_height"}), float64(cfg.PendingActivationHeight))
+			if !cfg.Configured || cfg.Config == nil {
+				continue
+			}
+			c := cfg.Config
+			fields := []struct {
+				name  string
+				value float64
+			}{
+				{"limits_enabled", boolFloat(c.GetLimitsEnabled())},
+				{"pause_deposit", boolFloat(c.GetPauseDeposit())},
+				{"pause_withdraw", boolFloat(c.GetPauseWithdraw())},
+				{"max_per_tx", float64(c.GetMaxPerTx())},
+				{"max_per_window_1h", float64(c.GetMaxPerWindow1H())},
+				{"max_per_window_24h", float64(c.GetMaxPerWindow24H())},
+				{"max_mint_per_window", float64(c.GetMaxMintPerWindow())},
+				{"large_deposit_threshold", float64(c.GetLargeDepositThreshold())},
+				{"large_deposit_extra_confirmations", float64(c.GetLargeDepositExtraConfirmations())},
+				{"withdraw_max_fee_rate_sat_per_vbyte", float64(c.GetWithdrawMaxFeeRateSatPerVbyte())},
+				{"rgb20_withdraw_fee_lock_vbytes", float64(c.GetRgb20WithdrawFeeLockVbytes())},
+				{"withdraw_fee_min_units", float64(cfg.WithdrawFeeMinUnits)},
+			}
+			for _, f := range fields {
+				writeSample(b, "rgbx_governance_effective_config", append(scope, label{"field", f.name}), f.value)
+			}
+		}
+	}
+
+	if len(g.CrossChain) > 0 {
+		writeFamily(b, "rgbx_governance_crosschain_available", "gauge",
+			"1 when GetCrossChainInfo succeeded for this asset; 0 when the chain query failed.")
+		for _, record := range g.CrossChain {
+			writeSample(b, "rgbx_governance_crosschain_available", []label{{"asset", record.Asset}}, boolFloat(record.Available))
+		}
+
+		writeFamily(b, "rgbx_governance_crosschain", "gauge",
+			"Read-only cross-chain record fields from the chain: asset kind (0 BTC, 1 RGB20) and precision in decimal places.")
+		writeFamily(b, "rgbx_governance_crosschain_info", "gauge",
+			"Read-only cross-chain identity: 1 with the asset symbols and TSS address as labels.")
+		for _, record := range g.CrossChain {
+			if !record.Available || record.Info == nil {
+				continue
+			}
+			labels := []label{{"asset", record.Asset}}
+			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "asset_kind"}), float64(record.Info.GetAssetKind()))
+			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "precision"}), float64(record.Info.GetPrecision()))
+			writeSample(b, "rgbx_governance_crosschain_info", []label{
+				{"asset", record.Asset},
+				{"asset_symbol", record.Info.GetAssetSymbol()},
+				{"wrapped_symbol", record.Info.GetWrappedSymbol()},
+				{"tss_address", record.Info.GetTssAddress()},
+			}, 1)
+		}
+	}
 }
 
 // WriteHuman renders a compact human-readable summary for stdout.

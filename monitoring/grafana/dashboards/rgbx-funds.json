@@ -7,21 +7,31 @@
         "enable": true,
         "hide": true,
         "iconColor": "rgba(0, 211, 255, 1)",
-        "name": "Annotations & Alerts",
+        "name": "注释与告警",
         "type": "dashboard"
       }
     ]
   },
   "editable": true,
   "graphTooltip": 1,
-  "links": [],
+  "links": [
+    {
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false,
+      "title": "财务（派生）",
+      "tooltip": "收入、成本、覆盖率与资金池派生视图",
+      "type": "link",
+      "url": "/d/rgbx-finance"
+    }
+  ],
   "panels": [
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
       "id": 100,
       "panels": [],
-      "title": "Funds & solvency",
+      "title": "资金与偿付能力",
       "type": "row"
     },
     {
@@ -54,11 +64,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_bridge_float_sats)",
-          "legendFormat": "BTC float (sats)",
+          "legendFormat": "BTC 资金池（sats）",
           "refId": "A"
         }
       ],
-      "title": "Bridge BTC float (sats)",
+      "title": "桥 BTC 资金池（sats）",
       "type": "stat"
     },
     {
@@ -91,11 +101,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "sum(rgbx_reconcile_mismatches)",
-          "legendFormat": "mismatches",
+          "legendFormat": "差异数",
           "refId": "A"
         }
       ],
-      "title": "Reconciliation mismatches",
+      "title": "对账（reconcile）差异（diff）数",
       "type": "stat"
     },
     {
@@ -129,11 +139,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "time() - max(rgbx_reconcile_last_run_timestamp_seconds)",
-          "legendFormat": "since last reconcile",
+          "legendFormat": "距上次对账",
           "refId": "A"
         }
       ],
-      "title": "Time since last reconcile",
+      "title": "距上次对账时间",
       "type": "stat"
     },
     {
@@ -163,7 +173,7 @@
           "refId": "A"
         }
       ],
-      "title": "Max single withdrawal (asset units)",
+      "title": "单笔最大提现（资产最小单位）",
       "type": "stat"
     },
     {
@@ -191,17 +201,17 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "sum by (asset) (rgbx_reconcile_chain_outstanding{asset=~\"$asset\"})",
-          "legendFormat": "{{asset}} chain outstanding",
+          "legendFormat": "{{asset}} 链上未结负债",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "sum by (asset) (rgbx_reconcile_sidecar_settled{asset=~\"$asset\"})",
-          "legendFormat": "{{asset}} sidecar settled",
+          "legendFormat": "{{asset}} 侧车已结算",
           "refId": "B"
         }
       ],
-      "title": "Chain outstanding vs sidecar settled",
+      "title": "链上未结负债 vs 侧车（sidecar）已结算",
       "type": "timeseries"
     },
     {
@@ -229,7 +239,7 @@
           "refId": "A"
         }
       ],
-      "title": "Seal distribution by status (asset units)",
+      "title": "封存（seal）状态分布（资产最小单位）",
       "type": "piechart"
     },
     {
@@ -256,7 +266,7 @@
           "refId": "A"
         }
       ],
-      "title": "Reconciliation diffs by check",
+      "title": "对账差异（按检查项）",
       "type": "timeseries"
     },
     {
@@ -279,17 +289,17 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max by (asset) (rgbx_pending_withdrawal_age_seconds{asset=~\"$asset\"})",
-          "legendFormat": "{{asset}} withdrawal age",
+          "legendFormat": "{{asset}} 提现等待时长",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max by (asset) (rgbx_pending_mint_age_seconds{asset=~\"$asset\"})",
-          "legendFormat": "{{asset}} mint age",
+          "legendFormat": "{{asset}} 待铸（pending mint）时长",
           "refId": "B"
         }
       ],
-      "title": "Pending withdrawal / pending mint age",
+      "title": "待结算提现 / 待铸（pending mint）时长",
       "type": "timeseries"
     },
     {
@@ -297,7 +307,7 @@
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 19 },
       "id": 101,
       "panels": [],
-      "title": "Bridge & gateway health",
+      "title": "桥与网关健康",
       "type": "row"
     },
     {
@@ -330,11 +340,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "min(rgbx_bridge_up)",
-          "legendFormat": "bridge up",
+          "legendFormat": "桥在线",
           "refId": "A"
         }
       ],
-      "title": "Bridge up",
+      "title": "桥在线",
       "type": "stat"
     },
     {
@@ -367,11 +377,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "min(rgbx_bridge_sidecar_reachable)",
-          "legendFormat": "sidecar reachable",
+          "legendFormat": "侧车可达",
           "refId": "A"
         }
       ],
-      "title": "Sidecar reachable",
+      "title": "侧车（sidecar）可达",
       "type": "stat"
     },
     {
@@ -404,11 +414,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_bridge_snapshot_age_seconds)",
-          "legendFormat": "snapshot age",
+          "legendFormat": "快照年龄",
           "refId": "A"
         }
       ],
-      "title": "Bridge snapshot age",
+      "title": "桥快照年龄",
       "type": "stat"
     },
     {
@@ -431,11 +441,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgb_gateway_uptime_seconds)",
-          "legendFormat": "gateway uptime",
+          "legendFormat": "网关运行时长",
           "refId": "A"
         }
       ],
-      "title": "Gateway uptime",
+      "title": "网关运行时长",
       "type": "stat"
     },
     {
@@ -468,11 +478,11 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_bridge_breaker_tripped)",
-          "legendFormat": "breaker tripped",
+          "legendFormat": "熔断已触发",
           "refId": "A"
         }
       ],
-      "title": "Withdrawal breaker tripped",
+      "title": "提现熔断已触发",
       "type": "stat"
     },
     {
@@ -495,23 +505,23 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgb_gateway_consignment_queue_pending)",
-          "legendFormat": "gateway consignment queue",
+          "legendFormat": "网关交付队列（consignment）",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgb_gateway_consignment_nacked)",
-          "legendFormat": "NACKed (live)",
+          "legendFormat": "NACK（当前）",
           "refId": "B"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_bridge_outbox_pending)",
-          "legendFormat": "bridge event outbox",
+          "legendFormat": "桥事件发件箱（outbox）",
           "refId": "C"
         }
       ],
-      "title": "Gateway queue, NACKs and bridge outbox",
+      "title": "网关队列、NACK 与桥发件箱（outbox）",
       "type": "timeseries"
     },
     {
@@ -534,24 +544,660 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_withdraw_sign_latency_seconds{quantile=\"0.5\"})",
-          "legendFormat": "p50 lock→broadcast",
+          "legendFormat": "p50 锁定→广播",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_withdraw_sign_latency_seconds{quantile=\"0.95\"})",
-          "legendFormat": "p95 lock→broadcast",
+          "legendFormat": "p95 锁定→广播",
           "refId": "B"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "max(rgbx_withdraw_sign_latency_seconds_max)",
-          "legendFormat": "max lock→broadcast",
+          "legendFormat": "最大 锁定→广播",
           "refId": "C"
         }
       ],
-      "title": "Withdrawal signing latency (TSS participation)",
+      "title": "提现签名延迟（TSS 参与度）",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "来自网关 /metrics：桥上报的 chain33 主链高度与 BTC 头链高度（0 表示不可用）。并行链（para）高度未导出，见页面底部说明。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 31
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node) (rgbx_bridge_chain_height)",
+          "legendFormat": "{{node}} chain33 高度",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node) (rgbx_bridge_btc_header_tip)",
+          "legendFormat": "{{node}} BTC 头链高度",
+          "refId": "B"
+        }
+      ],
+      "title": "组件高度（chain33 / BTC 头链）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "来自网关 /metrics 的桥审计事件计数（进程启动以来累计，进程重启会归零）。用于观察扫集（sweep）事件是否存在。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 31
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (type) (rgbx_bridge_events_total{type=~\"sweep\\\\..*\"})",
+          "legendFormat": "{{type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "扫集（sweep）事件计数（累计）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "id": 102,
+      "panels": [],
+      "title": "治理（只读）",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上有效桥配置（effective bridge config）的全局暂停充值开关。1 表示暂停。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 39
+      },
+      "id": 19,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(rgbx_governance_effective_config{scope=\"global\",field=\"pause_deposit\"})",
+          "legendFormat": "暂停充值",
+          "refId": "A"
+        }
+      ],
+      "title": "暂停充值（1=是）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上有效桥配置的全局暂停提现开关。1 表示暂停。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 39
+      },
+      "id": 20,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(rgbx_governance_effective_config{scope=\"global\",field=\"pause_withdraw\"})",
+          "legendFormat": "暂停提现",
+          "refId": "A"
+        }
+      ],
+      "title": "暂停提现（1=是）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上有效桥配置的数值上限总开关。0 表示不检查数值上限（暂停开关仍独立生效）。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 39
+      },
+      "id": 21,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(rgbx_governance_effective_config{scope=\"global\",field=\"limits_enabled\"})",
+          "legendFormat": "数值限制启用",
+          "refId": "A"
+        }
+      ],
+      "title": "数值限制启用（1=是）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：时间锁（timelock）中待激活的放宽配置高度，0 表示没有待激活项。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 39
+      },
+      "id": 22,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (scope) (rgbx_governance_effective_config{field=\"pending_activation_height\"})",
+          "legendFormat": "{{scope}}",
+          "refId": "A"
+        }
+      ],
+      "title": "待激活高度（按范围）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上有效桥配置的数值字段。原始逐范围记录与长字符串字段仍保留在演示（demo）中。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 43
+      },
+      "id": 23,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (scope, field) (rgbx_governance_effective_config{field=~\"max_per_tx|max_per_window_1h|max_per_window_24h|max_mint_per_window|large_deposit_threshold|large_deposit_extra_confirmations|withdraw_max_fee_rate_sat_per_vbyte|rgb20_withdraw_fee_lock_vbytes|withdraw_fee_min_units\"})",
+          "legendFormat": "{{scope}} {{field}}",
+          "refId": "A"
+        }
+      ],
+      "title": "有效配置数值字段（只读）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上跨链资产记录（cross-chain）的小数精度（decimal places）。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 12,
+        "y": 43
+      },
+      "id": 24,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (asset) (rgbx_governance_crosschain{field=\"precision\"})",
+          "legendFormat": "{{asset}}",
+          "refId": "A"
+        }
+      ],
+      "title": "跨链精度（按资产）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上跨链资产类型（asset kind）。0=BTC，1=RGB20。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 43
+      },
+      "id": 25,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (asset) (rgbx_governance_crosschain{field=\"asset_kind\"})",
+          "legendFormat": "{{asset}}",
+          "refId": "A"
+        }
+      ],
+      "title": "跨链资产类型（0=BTC，1=RGB20）",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "只读：链上跨链记录（cross-chain）的资产符号与 TSS 地址，来自 info 指标标签。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 50
+      },
+      "id": 28,
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "rgbx_governance_crosschain_info",
+          "legendFormat": "{{asset}} / {{wrapped_symbol}} / {{tss_address}}",
+          "refId": "A"
+        }
+      ],
+      "title": "跨链 TSS 地址与符号（只读）",
+      "type": "stat"
+    },
+    {
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "id": 26,
+      "options": {
+        "content": "治理（Governance）只读视图来自链上查询：有效配置（effective config）、待激活高度（pending activation height）与跨链记录（cross-chain）。原始逐范围记录、长字符串字段（如 TSS 地址、符号）与封存脚本推导仍保留在演示（demo）中；apply/approve 等交互动作也只在演示中执行。",
+        "mode": "markdown"
+      },
+      "title": "治理只读说明",
+      "type": "text"
+    },
+    {
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 58
+      },
+      "id": 27,
+      "options": {
+        "content": "并行链（para）高度未导出到 Prometheus（演示通过 `docker exec` 查询），需在演示 Ops 页查看。",
+        "mode": "markdown"
+      },
+      "title": "运维（Ops）覆盖边界",
+      "type": "text"
     }
   ],
   "refresh": "30s",
@@ -560,12 +1206,12 @@
   "templating": {
     "list": [
       {
-        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "current": { "selected": true, "text": "全部", "value": "$__all" },
         "datasource": { "type": "prometheus", "uid": "prometheus" },
         "definition": "label_values(rgbx_reconcile_chain_outstanding, asset)",
         "hide": 0,
         "includeAll": true,
-        "label": "asset",
+        "label": "资产",
         "multi": true,
         "name": "asset",
         "options": [],
@@ -584,7 +1230,7 @@
   "time": { "from": "now-6h", "to": "now" },
   "timepicker": {},
   "timezone": "browser",
-  "title": "RGBX Bridge Funds & Health",
+  "title": "RGBX 桥资金与健康（运维 / Ops）",
   "uid": "rgbx-funds",
   "version": 1,
   "weekStart": ""

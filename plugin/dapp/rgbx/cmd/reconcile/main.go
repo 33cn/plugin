@@ -83,6 +83,7 @@ func run(args []string) int {
 	jsonOut := fs.Bool("json", false, "print the JSON report to stdout instead of the human summary")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-run timeout")
 	maxEvents := fs.Int("max-events", 20000, "maximum gateway events to read")
+	financeMaxTxs := fs.Int("finance-max-txs", 50, "maximum withdraw.broadcast BTC transactions whose miner fee is derived for finance metrics (0 disables derivation)")
 	fs.Var(&assets, "asset", "asset to reconcile, optionally chainSymbol=sidecarSymbol (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -123,6 +124,7 @@ func run(args []string) int {
 
 	var gateway *gatewayClient
 	var events []LedgerEvent
+	ledgerAvailable := false
 	if *gatewayURL != "" {
 		gateway = newGatewayClient(*gatewayURL, *gatewayToken, *timeout)
 		ev, err := gateway.events(ctx, *maxEvents)
@@ -130,6 +132,7 @@ func run(args []string) int {
 			report.Errors = append(report.Errors, "gateway events: "+err.Error())
 		} else {
 			events = ev
+			ledgerAvailable = true
 		}
 	}
 
@@ -137,6 +140,10 @@ func run(args []string) int {
 	if *btcRPC != "" {
 		btc = newBTCClient(*btcRPC, *btcUser, *btcPass, *btcInsecure, *timeout)
 	}
+
+	// The read-only Governance views are best-effort: a failed config query is recorded in
+	// the report and omitted from the metric body, but it never changes the exit code.
+	report.Governance = fetchGovernanceView(ctx, chain, assets)
 
 	for _, raw := range assets {
 		spec := parseAssetSpec(raw)
@@ -157,6 +164,30 @@ func run(args []string) int {
 		}
 		report.Assets = append(report.Assets, assetReport)
 	}
+
+	// Finance view: the same ledger arithmetic as the demo's Finance tab. Fee derivation is
+	// capped by -finance-max-txs and bounded by its own deadline so it cannot consume the
+	// whole run budget before the result is pushed.
+	var deriveFee TxFeeFunc
+	if btc != nil && *financeMaxTxs > 0 {
+		feeCtx, feeCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer feeCancel()
+		deriveFee = func(txid string) (int64, error) { return btc.txFee(feeCtx, txid) }
+	}
+	finance := ComputeFinance(events, deriveFee, *financeMaxTxs, ledgerAvailable)
+	// The BTC main pool is shared by the bridge; the first asset that read it wins, the
+	// same choice the BTC pool metrics make.
+	var poolSats int64
+	var poolAvailable bool
+	for _, asset := range report.Assets {
+		if asset.BTC.Available {
+			poolSats = asset.BTC.Sats
+			poolAvailable = true
+			break
+		}
+	}
+	finance.SetMainPool(poolSats, poolAvailable)
+	report.Finance = &finance
 
 	report.DurationSeconds = time.Since(started).Seconds()
 	for _, a := range report.Assets {

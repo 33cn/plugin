@@ -32,7 +32,8 @@ monitoring/
 ├── alertmanager/alertmanager.yml      # 告警路由（默认 receiver 不外发）
 ├── grafana/
 │   ├── provisioning/                  # 数据源与看板自动加载
-│   ├── dashboards/rgbx-funds.json     # 资金 & 健康看板
+│   ├── dashboards/rgbx-funds.json     # 资金、健康、扫集与治理只读（Ops）
+│   ├── dashboards/rgbx-finance.json   # 财务派生（Finance）
 │   └── certs/                         # server.crt / server.key（不提交）
 └── runbooks/                          # 每条告警一份处置手册
 ```
@@ -127,6 +128,20 @@ go build -o monitoring/bin/rgbx-reconcile ./plugin/dapp/rgbx/cmd/reconcile/
 
 建议用 cron / systemd timer **每日跑一次**（告警 `RgbxReconcileStale` 监控 26 小时未运行）。日报就是每次运行写出的 JSON 文件；`-json` 可直接把同一份报告打到 stdout。
 
+财务派生指标和治理只读指标由**同一个对账任务**在推送时一并导出，不需要第二个 job。`rgbx_finance_*` 全部是派生值，HELP 文本以 `Derived` 标注；输入不可用时指标省略或标为不可用，不会填 0。提现/锚定矿工费推导需要 BTC RPC 与 `txindex`，最多推导 `-finance-max-txs` 笔（默认 50；0 关闭推导）。治理只读查询失败不会改变退出码，只影响对应指标是否出现。
+
+```bash
+# 带财务派生 + 治理只读指标（需要 BTC RPC；txindex 用于推导矿工费）
+./monitoring/bin/rgbx-reconcile -asset BTC -asset RGB20_USDT \
+  -chain33-rpc http://127.0.0.1:8801 \
+  -sidecar-grpc 127.0.0.1:50051 \
+  -gateway-url http://127.0.0.1:8099 -gateway-token "$RGBX_GATEWAY_TOKEN" \
+  -btc-rpc http://127.0.0.1:18443 -btc-user "$RGBX_BTC_RPC_USER" -btc-pass "$RGBX_BTC_RPC_PASS" \
+  -btc-insecure \
+  -finance-max-txs 50 \
+  -metrics-push http://127.0.0.1:9091
+```
+
 ### 关键指标
 
 | 指标 | 来源 | 含义 |
@@ -140,6 +155,20 @@ go build -o monitoring/bin/rgbx-reconcile ./plugin/dapp/rgbx/cmd/reconcile/
 | `rgbx_reconcile_max_withdrawal_units{asset}` | 对账任务 | 单笔最大提现 |
 | `rgbx_withdraw_sign_latency_seconds{quantile}` | 对账任务 | `withdraw.locked → broadcast` 延迟（近似 TSS 签名+构建） |
 | `rgbx_reconcile_diff_count{asset,check}` | 对账任务 | 该比较项是否超差（1/0） |
+| `rgbx_finance_ledger_available` / `rgbx_finance_ledger_events` | 对账任务（派生） | 本次是否读到网关事件账本，以及聚合的事件数（受 `-max-events` 与网关保留期限制） |
+| `rgbx_finance_fee_revenue_min_units{asset}` | 对账任务（派生） | 已结算（`withdraw.settled`）提现的手续费收入；退款（`withdraw.unlocked`）不计入；单位为资产最小单位 |
+| `rgbx_finance_settled_withdrawals{asset}` | 对账任务（派生） | 已结算提现笔数 |
+| `rgbx_finance_sweep_count` / `_cost_sats` / `_input_sats` | 对账任务（派生） | `sweep.completed` 事件的笔数、矿工费与输入金额；扫集成本为全桥共享 |
+| `rgbx_finance_withdraw_miner_fee_sats{kind}` | 对账任务（派生） | 从 `withdraw.broadcast` 的 BTC 交易按（输入 − 输出）推导的矿工费，按支付资产类别 `btc` / `rgb` 拆分 |
+| `rgbx_finance_withdraw_miner_fee_enabled` / `_derived` / `_failed` / `_truncated` | 对账任务（派生） | 推导是否启用、成功/失败笔数，以及是否达到 `-finance-max-txs` 上限 |
+| `rgbx_finance_costs_sats{asset}` | 对账任务（派生） | BTC 类资产的 sats 计价成本（全桥扫集成本 + 推导的提现/锚定矿工费）；推导不可用时省略 |
+| `rgbx_finance_coverage_ratio{asset}` | 对账任务（派生） | BTC 类资产覆盖率 = 已结算手续费收入 ÷ sats 成本；仅成本 > 0 且推导可用时给出 |
+| `rgbx_finance_pending_btc_payout_sats` | 对账任务（派生） | 锁定且无终态的 BTC 类提现预期支付额合计 |
+| `rgbx_finance_fee_reserve_estimate_sats` | 对账任务（派生） | BTC 主池 sats − 待付 BTC 提现；派生估算，不是会计余额 |
+| `rgbx_governance_effective_config{scope,field}` | 对账任务 | 链上有效桥配置（effective config）的数值/布尔字段；`scope=""` 为全局 |
+| `rgbx_governance_effective_config_available{scope}` | 对账任务 | 该范围的有效配置查询是否成功 |
+| `rgbx_governance_crosschain{asset,field}` / `_available` | 对账任务 | 跨链记录（cross-chain）的 `asset_kind`（0=BTC，1=RGB20）与 `precision`，以及查询是否成功 |
+| `rgbx_governance_crosschain_info{asset,asset_symbol,wrapped_symbol,tss_address}` | 对账任务 | 跨链记录只读 info 指标（值为 1，符号/TSS 地址在标签里） |
 | `rgbx_bridge_up` / `rgbx_bridge_sidecar_reachable` | 网关 #85 | 桥/侧车可达 |
 | `rgbx_bridge_btc_header_tip` | 网关 #85 | BTC 头链进度（deposit scanner 代理） |
 | `rgbx_bridge_outbox_pending` | 网关 #85 | 桥事件发件箱积压 |
@@ -173,27 +202,62 @@ Alertmanager 默认 receiver **不外发**；上线前在 `alertmanager/alertman
 
 ---
 
-## 7. 看板
+## 7. 看板与演示页映射
 
-`grafana/dashboards/rgbx-funds.json`（uid `rgbx-funds`）分两组：
+首批只做看板，不含团队/权限。演示页与 Grafana 的映射如下：
 
-- **Funds & solvency**：主池 float、对账差异、对账新鲜度、单笔最大提现、链上负债 vs 侧车 settled、seal 分布、对账差异明细、提现/铸造等待时长。
-- **Bridge & gateway health**：桥/侧车可达、快照新鲜度、网关 uptime、熔断状态、网关队列/NACK/发件箱、提现签名延迟。
+| 演示页 | Grafana | 内容 |
+|---|---|---|
+| Ops（只读） | `rgbx-funds`（uid `rgbx-funds`） | 组件高度（chain33 / BTC 头链）、桥/侧车/网关健康、快照、熔断、扫集（sweep）事件、网关队列/NACK、发件箱（outbox）、对账新鲜度/差异（diff）、待结算提现/待铸（pending mint）时长 |
+| Finance（只读、派生） | `rgbx-finance`（uid `rgbx-finance`） | 收入、成本、覆盖率（coverage）、资金池（treasury）、事件账本 |
+| Governance（只读部分） | `rgbx-funds` 的“治理（只读）”行 | 有效配置（effective config）数值/布尔字段、待激活高度、跨链精度/资产类型、TSS 地址与符号 |
+| User、Developer，以及 Governance 的 apply/approve | 仍只在演示中 | 交互动作、原始逐范围配置记录、长字符串字段、封存脚本推导 |
 
-顶部 `asset` 变量按资产过滤。
+两个看板 JSON 放在 `grafana/dashboards/`，provisioning 每 30 秒扫描一次（`updateIntervalSeconds: 30`），新增或修改后**不需要重启 Grafana**；两个文件都归入 `RGBX` 文件夹。
+
+两个看板顶部都有 `asset` 变量（显示为“资产”）按资产过滤；变量取值来自 `rgbx_reconcile_chain_outstanding`，即使财务指标尚未推送也能选。
+
+`rgbx-funds` 的行：
+
+- **资金与偿付能力**：桥 BTC 资金池、对账差异数、距上次对账时间、单笔最大提现、链上未结负债 vs 侧车已结算、封存（seal）状态分布、对账差异（按检查项）、待结算提现/待铸时长。
+- **桥与网关健康**：桥在线、侧车可达、快照年龄、网关运行时长、提现熔断、网关队列/NACK/发件箱、提现签名延迟、组件高度、扫集事件计数。
+- **治理（只读）**：暂停充值/提现、数值限制启用、待激活高度、有效配置数值字段、跨链精度/资产类型。
+
+`rgbx-finance` 的行：
+
+- **收入**：手续费收入合计、已结算提现数、各资产手续费收入。
+- **成本**：扫集手续费/输入金额、提现/锚定矿工费、推导截断、成本构成。
+- **覆盖率**：BTC 类覆盖率、推导成功/失败笔数、各资产覆盖率、收入与成本对照、覆盖率说明。
+- **资金池（treasury）**：费率储备估算、待付 BTC 提现、封存 BTC 粉尘（dust）、资金池构成、侧车账本余额。
+- **事件账本（ledger）**：账本可用性、聚合事件数、已结算提现数（按资产）、账本窗口说明。
+
+主池与封存分布的主面板只放在 `rgbx-funds`；`rgbx-finance` 只放派生的资金池对照和不重复的余额面板，并通过看板链接互相引用，避免重复面板。所有指标名和 Prometheus HELP 文本保持英文（指标名是 API）；看板标题、行/面板标题、描述与图例为中文。
 
 ---
 
-## 8. 已知边界
+## 8. 权限模型（后续）
+
+- **粒度**：Grafana OSS 的权限在组织（org）、文件夹、看板上，配合团队（team）与 Viewer/Editor/Admin 角色；**没有面板级权限**。需要单独限制的面板只能拆成独立看板并放进受限文件夹。
+- **建议分文件夹**：`Ops`、`Finance`、`Governance`、`Shared`；只读受众给 Viewer 角色，Editor/Admin 只给维护者。当前 provisioning 仍把所有看板放在一个 `RGBX` 文件夹（`grafana/provisioning/dashboards/dashboards.yml`），分文件夹是后续步骤。
+- **数据源权限**：按角色限制能查询哪些数据源是 **Grafana Enterprise** 功能；Grafana OSS 没有。OSS 中能查看看板的人可以执行看板里的查询。
+- **OSS 的隔离替代**：独立 Grafana 组织（org）或独立实例。组织之间共享实例与部分配置，隔离弱于独立实例；需要强隔离时用独立实例。
+- **后续拆分方式**：permission 不落到面板上；先把 `rgbx-finance` 与 `rgbx-funds` 的治理行按受众拆成独立看板，再用文件夹权限/团队控制可见性。
+
+---
+
+## 9. 已知边界
 
 - **TSS participation 不在指标里**：桥的快照没有逐签名者字段，看板用 `withdraw.locked → withdraw.broadcast` 延迟近似“签名+构建”耗时；某个签名者掉线会体现为延迟升高，但无法指出是谁。
 - **deposit scanner watermark 不在指标里**：用 `rgbx_bridge_btc_header_tip` 是否前进作为代理；头链停滞时 scanner 同样无法前进。若后续在桥快照里加入真实 watermark，可直接替换该告警表达式。
-- **事件账本保留期有限**：`rgbx_pending_*` 与最大提现只统计网关保留期内的事件；跨保留期的旧 pending 需要靠链上/侧车状态判断。
+- **事件账本保留期有限**：`rgbx_pending_*`、最大提现与全部 `rgbx_finance_*` 只统计网关保留期内、且不超过 `-max-events` 的事件；跨保留期的旧 pending 需要靠链上/侧车状态判断。
+- **财务成本是派生值**：提现/锚定矿工费从 BTC 交易推导（输入 − 输出），需要 `txindex`，最多推导 `-finance-max-txs` 笔；扫集成本为全桥共享。推导不可用时 `rgbx_finance_costs_sats` 与 `rgbx_finance_coverage_ratio` 不出现，而不是填 0。
+- **治理只读不是全量**：原始逐范围配置记录与封存脚本推导仍保留在演示中；TSS 地址与资产符号以 info 指标标签暴露在“跨链 TSS 地址与符号（只读）”面板。治理的 apply/approve 是交互动作，不在看板内。
+- **并行链高度未导出**：演示通过 `docker exec` 读取，Prometheus 没有对应指标；Ops 看板只提供 chain33 与 BTC 头链高度。
 - **对账不是实时风控**：它按日运行，差异告警有最长一天延迟；需要实时拦截时应在提现路径上做，而不是依赖监控。
 
 ---
 
-## 9. 安全边界
+## 10. 安全边界
 
 - Grafana 仅 HTTPS + 登录，匿名注册关闭；证书由 `scripts/gen-cert.sh` 生成或换成正式证书。
 - Prometheus / Alertmanager 不发布宿主机端口，只在 compose 内网互通。

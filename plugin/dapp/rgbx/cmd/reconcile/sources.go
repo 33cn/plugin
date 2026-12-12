@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,6 +161,27 @@ func (c *chain33Client) fetchChainView(ctx context.Context, symbol string) (Chai
 	return view, nil
 }
 
+// effectiveBridgeConfig reads the merged (global + asset) bridge config for a scope. An
+// empty scope addresses the global record. This is the same query the demo's Governance tab
+// uses; it is read-only.
+func (c *chain33Client) effectiveBridgeConfig(ctx context.Context, scope string) (*rtypes.EffectiveBridgeConfig, error) {
+	out := &rtypes.EffectiveBridgeConfig{}
+	if err := c.query(ctx, "GetEffectiveBridgeConfig", &types.ReqString{Data: scope}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// crossChainInfo reads the on-chain cross-chain record (asset kind, precision, TSS address,
+// symbols). String fields are exposed as labels on an info metric; numeric fields as gauges.
+func (c *chain33Client) crossChainInfo(ctx context.Context, symbol string) (*rtypes.CrossChainInfo, error) {
+	out := &rtypes.CrossChainInfo{}
+	if err := c.query(ctx, "GetCrossChainInfo", &types.ReqString{Data: symbol}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ---------------------------------------------------------------------------
 // sidecar
 // ---------------------------------------------------------------------------
@@ -280,7 +302,12 @@ func (b *btcClient) listUnspent(ctx context.Context, addr string) (BTCView, erro
 type btcRawTx struct {
 	TxID          string `json:"txid"`
 	Confirmations int64  `json:"confirmations"`
-	Vout          []struct {
+	Vin           []struct {
+		TxID     string `json:"txid"`
+		Vout     uint32 `json:"vout"`
+		Coinbase string `json:"coinbase"`
+	} `json:"vin"`
+	Vout []struct {
 		N            uint32  `json:"n"`
 		Value        float64 `json:"value"`
 		ScriptPubKey struct {
@@ -344,6 +371,92 @@ func (b *btcClient) txOutSpent(ctx context.Context, txid string, n uint32) (bool
 	}
 	trimmed := strings.TrimSpace(string(out.Result))
 	return trimmed == "" || trimmed == "null", nil
+}
+
+// callRPC posts one Bitcoin JSON-RPC request and returns the "result" member. It is used by
+// the read-only finance fee derivation; the existing helpers keep their specialised decoding.
+func (b *btcClient) callRPC(ctx context.Context, method string, params []any) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "1.0",
+		"id":      "rgbx-reconcile",
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := b.call(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("btc %s: decode: %w", method, err)
+	}
+	if len(out.Error) > 0 && string(out.Error) != "null" {
+		return nil, fmt.Errorf("btc %s: %s", method, rpcErrorText(out.Error))
+	}
+	return out.Result, nil
+}
+
+// txFee derives a transaction's miner fee (inputs - outputs, in sats). It needs txindex on
+// the BTC node to fetch the previous transactions, exactly like the demo's btc.txFee.
+func (b *btcClient) txFee(ctx context.Context, txid string) (int64, error) {
+	if b == nil {
+		return 0, fmt.Errorf("BTC RPC is not configured")
+	}
+	raw, err := b.callRPC(ctx, "getrawtransaction", []any{txid, 1})
+	if err != nil {
+		return 0, err
+	}
+	var tx btcRawTx
+	if err := json.Unmarshal(raw, &tx); err != nil {
+		return 0, fmt.Errorf("btc getrawtransaction %s: decode: %w", txid, err)
+	}
+
+	prevCache := map[string]map[uint32]int64{}
+	var inSats int64
+	for _, vin := range tx.Vin {
+		if vin.TxID == "" {
+			return 0, fmt.Errorf("tx %s has a coinbase input", txid)
+		}
+		outs, ok := prevCache[vin.TxID]
+		if !ok {
+			prevRaw, err := b.callRPC(ctx, "getrawtransaction", []any{vin.TxID, 1})
+			if err != nil {
+				return 0, fmt.Errorf("prevout %s: %w", vin.TxID, err)
+			}
+			var prev btcRawTx
+			if err := json.Unmarshal(prevRaw, &prev); err != nil {
+				return 0, fmt.Errorf("prevout %s: decode: %w", vin.TxID, err)
+			}
+			outs = map[uint32]int64{}
+			for _, v := range prev.Vout {
+				outs[v.N] = satsFromBTC(v.Value)
+			}
+			prevCache[vin.TxID] = outs
+		}
+		value, ok := outs[vin.Vout]
+		if !ok {
+			return 0, fmt.Errorf("prevout %s:%d not found", vin.TxID, vin.Vout)
+		}
+		inSats += value
+	}
+	var outSats int64
+	for _, v := range tx.Vout {
+		outSats += satsFromBTC(v.Value)
+	}
+	if inSats < outSats {
+		return 0, fmt.Errorf("tx %s inputs %d < outputs %d", txid, inSats, outSats)
+	}
+	return inSats - outSats, nil
+}
+
+func satsFromBTC(v float64) int64 {
+	return int64(v*1e8 + 0.5)
 }
 
 // call posts one JSON-RPC request and returns the raw response body.
@@ -414,7 +527,13 @@ func (g *gatewayClient) events(ctx context.Context, max int) ([]LedgerEvent, err
 		max = 20000
 	}
 	all := make([]LedgerEvent, 0)
+	// The ledger API only pages forward. Start near the newest retained events when the
+	// gateway exposes its last sequence number, matching the demo's ledgerEvents reader;
+	// fall back to 0 when the unauthenticated metrics endpoint is unavailable.
 	cursor := int64(0)
+	if last, ok := g.lastEventSeq(ctx); ok && last > int64(max) {
+		cursor = last - int64(max)
+	}
 	for len(all) < max {
 		limit := 1000
 		if remaining := max - len(all); remaining < limit {
@@ -451,6 +570,40 @@ func (g *gatewayClient) events(ctx context.Context, max int) ([]LedgerEvent, err
 		cursor = page.NextCursor
 	}
 	return all, nil
+}
+
+// lastEventSeq reads the gateway's highest assigned ledger sequence from its unauthenticated
+// /metrics endpoint. It is best-effort: any failure falls back to reading from cursor 0.
+func (g *gatewayClient) lastEventSeq(ctx context.Context) (int64, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.base+"/metrics", nil)
+	if err != nil {
+		return 0, false
+	}
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return 0, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, false
+	}
+	const metric = "rgb_gateway_event_last_seq "
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, metric) {
+			continue
+		}
+		last, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, metric)), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return last, true
+	}
+	return 0, false
 }
 
 func truncateString(s string, n int) string {
