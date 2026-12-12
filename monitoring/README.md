@@ -92,17 +92,17 @@ Prometheus 只抓取网关的 `/metrics`（任务 #85 已实现：桥把运行�
 2. **侧车账本**：`GetBalance`（settled/pending）与 `ListSeals`（minted / pending-mint / consumed）。
 3. **链上资产/UTXO**：BTC 主池 UTXO（float）与侧车 seal 承载的 BTC dust。
 
-比较项（`rgbx_reconcile_diff_count{check=...}`）：
+比较项（`rgbx_reconcile_diff_count{check=...}`）。链上是**负债**，侧车与主池是**桥持有的资产**，所以负债类比较是**覆盖**关系（backing ≥ liability，`relation=lte`），持有多于负债属于正常浮存（桥自发的发行量、找零 seal、运营资金），不算差异；只有同一本账的两侧才要求严格相等（`relation=eq`）：
 
-| check | 含义 |
-|---|---|
-| `chain_supply_vs_sidecar` | 链上未结负债（扣除在途提现）对比侧车 settled |
-| `sidecar_vs_seals` | 侧车账本余额对比 seal 合计 |
-| `chain_supply_vs_minted_seals` | 已铸造负债对比 minted seal |
-| `asset_total_vs_minted` | 资产登记总量对比操作台账 minted |
-| `chain_supply_vs_btc_float` | BTC 类：封装负债对比主池 sats |
+| check | 关系 | 含义 |
+|---|---|---|
+| `chain_supply_vs_sidecar` | 覆盖 | 链上未结负债（扣除在途提现）≤ 侧车 settled + pending |
+| `sidecar_vs_seals` | 等式 | 侧车账本余额 = seal 合计（同一本账，必须严格一致） |
+| `chain_supply_vs_minted_seals` | 覆盖 | 链上未结负债 ≤ minted seal 合计 |
+| `asset_total_vs_minted` | 等式 | 资产登记总量 = 操作台账 minted |
+| `chain_supply_vs_btc_float` | 覆盖 | BTC 类：链上未结负债 ≤ 主池 sats（seal 上的 dust 不能付款，不计入） |
 
-在途提现由网关事件账本（`withdraw.locked` 无终态）扣除；读不到事件时用 `-tolerance` 吸收。
+在途提现由网关事件账本（`withdraw.locked` 无终态）从负债侧扣除——提现的 BTC payout 已离开主池、RGB seal 已被消费，但链上销毁要等确认后才落账；读不到事件时用 `-tolerance` 吸收。所有金额都用资产的**最小单位**（BTC 类为 sats）；链上记录的精度会随报告输出（`precision`，用于换算展示，不改变比较单位）。
 
 ### 构建与运行
 

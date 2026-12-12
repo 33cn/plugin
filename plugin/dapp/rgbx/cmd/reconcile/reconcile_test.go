@@ -50,14 +50,14 @@ func TestComputeDiffsMismatchFixture(t *testing.T) {
 		got[d.Check] = d
 	}
 
-	if d := got[CheckChainSupplyVsSidecar]; d.Delta != 100 || d.OK {
-		t.Fatalf("%s: delta=%d ok=%t, want delta=100 ok=false", CheckChainSupplyVsSidecar, d.Delta, d.OK)
+	if d := got[CheckChainSupplyVsSidecar]; d.Delta != 50 || d.OK || d.Relation != RelationCovered {
+		t.Fatalf("%s: delta=%d ok=%t relation=%s, want delta=50 ok=false lte", CheckChainSupplyVsSidecar, d.Delta, d.OK, d.Relation)
 	}
-	if d := got[CheckSidecarVsSeals]; d.Delta != 30 || d.OK {
-		t.Fatalf("%s: delta=%d ok=%t, want delta=30 ok=false", CheckSidecarVsSeals, d.Delta, d.OK)
+	if d := got[CheckSidecarVsSeals]; d.Delta != 30 || d.OK || d.Relation != RelationEqual {
+		t.Fatalf("%s: delta=%d ok=%t relation=%s, want delta=30 ok=false eq", CheckSidecarVsSeals, d.Delta, d.OK, d.Relation)
 	}
-	if d := got[CheckChainSupplyVsMintedSeals]; d.Delta != 100 || d.OK {
-		t.Fatalf("%s: delta=%d ok=%t, want delta=100 ok=false", CheckChainSupplyVsMintedSeals, d.Delta, d.OK)
+	if d := got[CheckChainSupplyVsMintedSeals]; d.Delta != 100 || d.OK || d.Relation != RelationCovered {
+		t.Fatalf("%s: delta=%d ok=%t relation=%s, want delta=100 ok=false lte", CheckChainSupplyVsMintedSeals, d.Delta, d.OK, d.Relation)
 	}
 	if d := got[CheckAssetTotalVsMinted]; d.Delta != 0 || !d.OK {
 		t.Fatalf("%s: delta=%d ok=%t, want delta=0 ok=true", CheckAssetTotalVsMinted, d.Delta, d.OK)
@@ -100,12 +100,21 @@ func TestComputeDiffsBTCFloat(t *testing.T) {
 		t.Fatalf("expected BTC supply backed by the pool, got %+v", diffs)
 	}
 
+	// A pool larger than the wrapped supply is operator float, not an incident.
+	snap.BTC.Sats = 300_000_000
+	if diffs = ComputeDiffs(snap, 0); !DiffsOK(diffs) {
+		t.Fatalf("an over-funded pool must reconcile, got %+v", diffs)
+	}
+
 	snap.BTC.Sats = 190_000_000
 	diffs = ComputeDiffs(snap, 0)
 	var found bool
 	for _, d := range diffs {
 		if d.Check == CheckChainSupplyVsBTCFloat {
 			found = true
+			if d.Relation != RelationCovered {
+				t.Fatalf("%s: relation=%s, want lte", d.Check, d.Relation)
+			}
 			if d.Delta != 10_000_000 || d.OK {
 				t.Fatalf("%s: delta=%d ok=%t", d.Check, d.Delta, d.OK)
 			}
@@ -113,6 +122,14 @@ func TestComputeDiffsBTCFloat(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("BTC float check missing")
+	}
+
+	// A withdrawal already paid out of the pool is no longer covered by it: the liability
+	// side must drop before comparing.
+	snap.BTC.Sats = 199_000_000
+	snap.Events = EventView{Available: true, PendingWithdrawUnits: 1_000_000}
+	if diffs = ComputeDiffs(snap, 0); !DiffsOK(diffs) {
+		t.Fatalf("pending withdrawal should be excluded from the BTC liability, got %+v", diffs)
 	}
 }
 
@@ -130,11 +147,10 @@ func TestComputeDiffsTolerance(t *testing.T) {
 	}
 }
 
-// TestComputeDiffsSidecarExceedsChain covers the other side of the tolerance band: the sidecar
-// books more than the chain has minted. A negative delta outside tolerance is as much an
-// incident as a shortfall, so the check must fail only if both halves of |delta| <= tolerance
-// are enforced.
-func TestComputeDiffsSidecarExceedsChain(t *testing.T) {
+// TestComputeDiffsSurplusBackingIsNormal pins the coverage semantics: the sidecar treasury
+// holds float that backs no wrapped token (bridge issuance, change seals, operator capital),
+// so holding more than the chain owes is expected, not an incident.
+func TestComputeDiffsSurplusBackingIsNormal(t *testing.T) {
 	snap := Snapshot{
 		Asset: "RGB20_USDT",
 		Chain: ChainView{AssetKind: uint32(rtypes.CrossChainAssetRgb20), AssetTotal: 1100, Minted: 1100, Outstanding: 1000},
@@ -145,21 +161,51 @@ func TestComputeDiffsSidecarExceedsChain(t *testing.T) {
 		},
 	}
 	diffs := ComputeDiffs(snap, 0)
+	if !DiffsOK(diffs) {
+		t.Fatalf("surplus treasury float must reconcile, got %+v", diffs)
+	}
 
-	var found bool
+	// The ledger-vs-seals check stays an equality: the two sides are the same bookkeeping,
+	// so a divergence is a ledger incident even when the coverage checks pass.
+	snap.Sidecar.SealAmountByStatus[SealStatusMinted] = 1000
+	diffs = ComputeDiffs(snap, 0)
+	if DiffsOK(diffs) {
+		t.Fatal("a ledger/seal divergence must not reconcile")
+	}
 	for _, d := range diffs {
-		if d.Check == CheckChainSupplyVsSidecar {
-			found = true
-			if d.Delta != -100 || d.OK {
-				t.Fatalf("%s: delta=%d ok=%t, want delta=-100 ok=false", d.Check, d.Delta, d.OK)
-			}
+		if d.Check == CheckSidecarVsSeals && (d.Delta != 100 || d.OK) {
+			t.Fatalf("%s: delta=%d ok=%t, want delta=100 ok=false", d.Check, d.Delta, d.OK)
 		}
 	}
-	if !found {
-		t.Fatal("chain-supply check missing")
+}
+
+// TestComputeDiffsSignetShape replays the values a signet run produced: the test issues the
+// whole RGB supply into the sidecar, then bridges a small deposit/withdrawal of it, so the
+// sidecar balance is far above the wrapped supply, and the BTC pool is above the XBTC
+// outstanding. Both are healthy and must reconcile.
+func TestComputeDiffsSignetShape(t *testing.T) {
+	usdt := Snapshot{
+		Asset: "RGB20_USDT",
+		Chain: ChainView{AssetKind: uint32(rtypes.CrossChainAssetRgb20), Minted: 100000, Burned: 50000, Outstanding: 50000, Precision: 8},
+		Sidecar: SidecarView{
+			Available:          true,
+			Settled:            9_999_900_000,
+			Pending:            50_000,
+			SealAmountByStatus: map[string]int64{SealStatusMinted: 9_999_900_000, SealStatusPendingMint: 50_000},
+			SealBTCValueSats:   1092,
+		},
 	}
-	if DiffsOK(diffs) {
-		t.Fatalf("a sidecar balance above the chain outstanding must not reconcile: %+v", diffs)
+	if diffs := ComputeDiffs(usdt, 0); !DiffsOK(diffs) {
+		t.Fatalf("signet USDT snapshot must reconcile, got %+v", diffs)
+	}
+
+	btc := Snapshot{
+		Asset: "BTC",
+		Chain: ChainView{AssetKind: uint32(rtypes.CrossChainAssetBtc), Minted: 1500, Burned: 1000, Outstanding: 500, Precision: 8},
+		BTC:   BTCView{Available: true, Sats: 4709, UTXOs: 4},
+	}
+	if diffs := ComputeDiffs(btc, 0); !DiffsOK(diffs) {
+		t.Fatalf("signet BTC snapshot must reconcile, got %+v", diffs)
 	}
 }
 

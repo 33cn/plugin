@@ -16,11 +16,13 @@ rgbx-reconcile -asset RGB20_USDT -json \
   -chain33-rpc ... -sidecar-grpc ... -gateway-url ... -gateway-token ...
 ```
 
-- `chain_supply_vs_sidecar`: chain outstanding minus pending withdrawals differs from the sidecar's settled balance.
-- `sidecar_vs_seals`: the sidecar's balance is not fully backed by its seals.
-- `chain_supply_vs_minted_seals`: minted supply is not backed by minted seals.
+Liability checks are coverage checks (`relation=lte`): the backing may exceed the liability (normal float) but must never fall below it. `sidecar_vs_seals` is an equality (`relation=eq`).
+
+- `chain_supply_vs_sidecar`: the sidecar balance (settled + pending) no longer covers chain outstanding minus pending withdrawals.
+- `sidecar_vs_seals`: the sidecar's own balance and its seals disagree (ledger corruption, not float).
+- `chain_supply_vs_minted_seals`: minted seals no longer cover chain outstanding minus pending withdrawals.
 - `asset_total_vs_minted`: the asset record's issued total differs from the operation ledger.
-- `chain_supply_vs_btc_float`: wrapped BTC is not backed by the main pool.
+- `chain_supply_vs_btc_float`: the main pool no longer covers wrapped BTC minus pending withdrawals.
 
 Cross-check with `Query_GetOperationSupply`, `ListSeals`, and the gateway event ledger.
 

@@ -137,6 +137,7 @@ func (c *chain33Client) fetchChainView(ctx context.Context, symbol string) (Chai
 		return view, err
 	}
 	view.AssetKind = info.GetAssetKind()
+	view.Precision = info.GetPrecision()
 	view.TSSAddress = info.GetTssAddress()
 	if view.Symbol == "" {
 		view.Symbol = info.GetAssetSymbol()

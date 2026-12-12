@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 // AssetReport is one asset's snapshot plus its diffs.
@@ -62,6 +64,7 @@ func RenderMetrics(report Report) string {
 	writeSample(&b, "rgbx_reconcile_mismatches", nil, float64(report.Mismatches))
 
 	writeFamily(&b, "rgbx_reconcile_asset_total", "gauge", "Issued asset total from the rgbx asset record.")
+	writeFamily(&b, "rgbx_reconcile_asset_precision", "gauge", "On-chain precision (decimal places) of the cross-chain asset; absent until it is backfilled.")
 	writeFamily(&b, "rgbx_reconcile_chain_minted", "gauge", "Cumulative minted amount from the on-chain operation ledger.")
 	writeFamily(&b, "rgbx_reconcile_chain_burned", "gauge", "Cumulative burned amount from the on-chain operation ledger.")
 	writeFamily(&b, "rgbx_reconcile_chain_outstanding", "gauge", "Minted minus burned: the wrapped supply the bridge owes.")
@@ -94,6 +97,9 @@ func RenderMetrics(report Report) string {
 	for _, asset := range report.Assets {
 		labels := []label{{"asset", asset.Asset}}
 		writeSample(&b, "rgbx_reconcile_asset_total", labels, float64(asset.Chain.AssetTotal))
+		if rtypes.IsKnownPrecision(asset.Chain.Precision) {
+			writeSample(&b, "rgbx_reconcile_asset_precision", labels, float64(asset.Chain.Precision))
+		}
 		writeSample(&b, "rgbx_reconcile_chain_minted", labels, float64(asset.Chain.Minted))
 		writeSample(&b, "rgbx_reconcile_chain_burned", labels, float64(asset.Chain.Burned))
 		writeSample(&b, "rgbx_reconcile_chain_outstanding", labels, float64(asset.Chain.Outstanding))
@@ -140,8 +146,9 @@ func WriteHuman(w io.Writer, report Report) {
 		fmt.Fprintf(w, "  ERROR %s\n", err)
 	}
 	for _, asset := range report.Assets {
-		fmt.Fprintf(w, "asset %s: chain outstanding=%d minted=%d burned=%d asset_total=%d\n",
-			asset.Asset, asset.Chain.Outstanding, asset.Chain.Minted, asset.Chain.Burned, asset.Chain.AssetTotal)
+		fmt.Fprintf(w, "asset %s: chain outstanding=%d minted=%d burned=%d asset_total=%d precision=%s (amounts in minimum units)\n",
+			asset.Asset, asset.Chain.Outstanding, asset.Chain.Minted, asset.Chain.Burned,
+			asset.Chain.AssetTotal, precisionLabel(asset.Chain.Precision))
 		if asset.Sidecar.Available {
 			fmt.Fprintf(w, "  sidecar settled=%d pending=%d seals=", asset.Sidecar.Settled, asset.Sidecar.Pending)
 			statuses := SortedSealStatuses(asset.Sidecar.SealAmountByStatus)
@@ -168,8 +175,13 @@ func WriteHuman(w io.Writer, report Report) {
 			if !diff.OK {
 				status = "MISMATCH"
 			}
-			fmt.Fprintf(w, "  [%s] %s: %s=%d %s=%d delta=%d tolerance=%d\n",
-				status, diff.Check, diff.LeftName, diff.Left, diff.RightName, diff.Right, diff.Delta, diff.Tolerance)
+			// "lte" means the left side is a liability that the right side must cover.
+			op := "=="
+			if diff.Relation == RelationCovered {
+				op = "<="
+			}
+			fmt.Fprintf(w, "  [%s] %s: %s=%d %s %s=%d delta=%d tolerance=%d\n",
+				status, diff.Check, diff.LeftName, diff.Left, op, diff.RightName, diff.Right, diff.Delta, diff.Tolerance)
 		}
 		for _, err := range asset.Errors {
 			fmt.Fprintf(w, "  ERROR %s: %s\n", asset.Asset, err)
@@ -259,4 +271,11 @@ func boolFloat(v bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+func precisionLabel(p uint32) string {
+	if !rtypes.IsKnownPrecision(p) {
+		return "unknown"
+	}
+	return strconv.FormatUint(uint64(p), 10)
 }

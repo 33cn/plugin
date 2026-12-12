@@ -2272,12 +2272,10 @@ reconcile_if_monitoring_up() {
     1)
         diff="$(echo "$json" | jq -c '[.assets[] | {asset, diffs: [.diffs[] | select((.ok // false) | not)]}]' 2>/dev/null || true)"
         [ -n "$diff" ] && [ "$diff" != "null" ] || diff="$(head -c 2000 "$report" 2>/dev/null || true)"
-        # Reported, not fatal, until the reconciliation model is settled: the chain tracks
-        # outstanding supply while the ledger carries the full seal balance and the BTC check
-        # compares float against outstanding. A mismatch here is a signal to review, not a
-        # statement that the bridge lost funds.
-        log "WARN: reconcile reported differences (exit 1): ${diff:-see $report}"
-        rl "**WARN** reconcile differences (exit 1, model under review): ${diff:-see \`$report\`}"
+        # The liability checks are coverage checks and the ledger-vs-seals check is an
+        # equality; after the terminal event wait above, any difference is a real incident.
+        rl "**FAIL** reconcile differences (exit 1): ${diff:-see \`$report\`}"
+        fail "reconcile reported differences (exit 1): ${diff:-see $report}"
         ;;
     2)
         errors="$(echo "$json" | jq -c '.errors' 2>/dev/null || true)"

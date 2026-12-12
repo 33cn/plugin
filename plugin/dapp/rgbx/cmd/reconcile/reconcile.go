@@ -38,7 +38,8 @@ const (
 	SealStatusConsumed    = "consumed"
 )
 
-// ChainView is the rgbx executor's view, read through Chain33.Query.
+// ChainView is the rgbx executor's view, read through Chain33.Query. Every amount is in the
+// asset's minimum units (for BTC assets, that is satoshis).
 type ChainView struct {
 	Symbol      string `json:"symbol,omitempty"`
 	AssetKind   uint32 `json:"asset_kind"`
@@ -46,6 +47,7 @@ type ChainView struct {
 	Minted      int64  `json:"minted"`
 	Burned      int64  `json:"burned"`
 	Outstanding int64  `json:"outstanding"`
+	Precision   uint32 `json:"precision"`
 	TSSAddress  string `json:"tss_address,omitempty"`
 }
 
@@ -57,8 +59,8 @@ type SidecarView struct {
 	Pending            int64            `json:"pending"`
 	SealAmountByStatus map[string]int64 `json:"seal_amount_by_status,omitempty"`
 	SealCountByStatus  map[string]int64 `json:"seal_count_by_status,omitempty"`
-	// SealBTCValueSats is the dust carried by seals that are not consumed. It is the BTC
-	// float the RGB side can move without touching the main pool.
+	// SealBTCValueSats is the dust carried by seals that are not consumed. It is reported for
+	// completeness only: dust cannot fund a payout, so it is not counted as backing.
 	SealBTCValueSats int64 `json:"seal_btc_value_sats"`
 }
 
@@ -117,9 +119,19 @@ type Snapshot struct {
 	Events        EventView   `json:"events,omitempty"`
 }
 
-// Diff is one comparison. Delta is Left - Right. OK means |Delta| <= Tolerance.
+// Relations a Diff can have.
+const (
+	// RelationEqual requires |Left - Right| <= Tolerance: the two sides book the same value.
+	RelationEqual = "eq"
+	// RelationCovered requires Left <= Right + Tolerance: Right is the backing that must cover
+	// the liability on the Left. A surplus on the Right is not an incident.
+	RelationCovered = "lte"
+)
+
+// Diff is one comparison. Delta is Left - Right.
 type Diff struct {
 	Check     string `json:"check"`
+	Relation  string `json:"relation"`
 	LeftName  string `json:"left_name"`
 	RightName string `json:"right_name"`
 	Left      int64  `json:"left"`
@@ -129,6 +141,7 @@ type Diff struct {
 	OK        bool   `json:"ok"`
 }
 
+// newDiff compares two sides that must book the same value.
 func newDiff(check, leftName, rightName string, left, right, tolerance int64) Diff {
 	delta := left - right
 	if tolerance < 0 {
@@ -137,6 +150,7 @@ func newDiff(check, leftName, rightName string, left, right, tolerance int64) Di
 	ok := delta <= tolerance && delta >= -tolerance
 	return Diff{
 		Check:     check,
+		Relation:  RelationEqual,
 		LeftName:  leftName,
 		RightName: rightName,
 		Left:      left,
@@ -147,13 +161,41 @@ func newDiff(check, leftName, rightName string, left, right, tolerance int64) Di
 	}
 }
 
+// newCoverage compares a liability (left) against the backing that must cover it (right). Being
+// over-backed is normal float, not an incident; being under-backed is.
+func newCoverage(check, leftName, rightName string, liability, backing, tolerance int64) Diff {
+	delta := liability - backing
+	if tolerance < 0 {
+		tolerance = 0
+	}
+	return Diff{
+		Check:     check,
+		Relation:  RelationCovered,
+		LeftName:  leftName,
+		RightName: rightName,
+		Left:      liability,
+		Right:     backing,
+		Delta:     delta,
+		Tolerance: tolerance,
+		OK:        delta <= tolerance,
+	}
+}
+
 // ComputeDiffs compares the three views.
 //
+// The chain ledger records the bridge's liability (the wrapped supply it owes); the sidecar
+// ledger and the BTC pool record what the bridge holds. Those two sides are not the same
+// number even in a healthy bridge: the treasury also carries float that backs no wrapped
+// token (issuance held by the bridge, change seals from deposits and withdrawals, operator
+// capital). The liability checks are therefore **coverage** checks: the backing must be at
+// least the liability, and a surplus is normal. Only the sidecar-ledger-vs-seals check is an
+// equality, because both sides are the same bookkeeping and must agree exactly.
+//
 // Pending withdrawals are still counted in the chain's outstanding supply (the executor
-// only burns on settlement) while the sidecar has already consumed their seals. The chain
-// side of the comparison is therefore reduced by the amount the event ledger shows as
-// locked-but-not-settled. Without the event ledger, pass zero and accept a larger
-// tolerance during in-flight withdrawals.
+// only burns on settlement) while the sidecar has already consumed their seals and the BTC
+// payout has left the main pool. The liability side is therefore reduced by the amount the
+// event ledger shows as locked-but-not-settled. Without the event ledger, pass zero and
+// accept a larger tolerance during in-flight withdrawals.
 func ComputeDiffs(snap Snapshot, tolerance int64) []Diff {
 	diffs := make([]Diff, 0, 5)
 
@@ -173,21 +215,18 @@ func ComputeDiffs(snap Snapshot, tolerance int64) []Diff {
 	}
 
 	if snap.Sidecar.Available {
-		expectedChain := snap.Chain.Outstanding - snap.Events.PendingWithdrawUnits
-		// The chain's outstanding supply is what the bridge has minted; the sidecar's
-		// settled balance is the same value after allowing for withdrawals that are still
-		// locked on chain. Pending sidecar balance is work in flight and is checked
-		// against the seals below.
-		sidecarSettled := snap.Sidecar.Settled
+		// What the bridge still owes after excluding withdrawals that are already being (or
+		// have just been) paid out but whose chain burn has not landed yet.
+		liability := snap.Chain.Outstanding - snap.Events.PendingWithdrawUnits
 		sealMinted := snap.Sidecar.SealAmount(SealStatusMinted)
 		sealLive := sealMinted + snap.Sidecar.SealAmount(SealStatusPendingMint)
 
-		diffs = append(diffs, newDiff(
+		diffs = append(diffs, newCoverage(
 			CheckChainSupplyVsSidecar,
 			"chain.outstanding - pending_withdrawals",
-			"sidecar.settled",
-			expectedChain,
-			sidecarSettled,
+			"sidecar.settled + sidecar.pending",
+			liability,
+			snap.Sidecar.Total(),
 			tolerance,
 		))
 		diffs = append(diffs, newDiff(
@@ -201,25 +240,25 @@ func ComputeDiffs(snap Snapshot, tolerance int64) []Diff {
 		// A pending-mint seal is a deposit the sidecar already settled but the chain has
 		// not minted yet. It is not part of the chain's outstanding supply, so the backing
 		// check uses only minted seals.
-		diffs = append(diffs, newDiff(
+		diffs = append(diffs, newCoverage(
 			CheckChainSupplyVsMintedSeals,
 			"chain.outstanding - pending_withdrawals",
 			"seals.minted",
-			expectedChain,
+			liability,
 			sealMinted,
 			tolerance,
 		))
 	}
 
 	// BTC-class assets are 1:1 with sats (precision 8), so the wrapped supply must be
-	// backed by the main pool UTXOs. RGB20 assets are not backed by BTC value and are
-	// checked above instead.
+	// covered by the main pool UTXOs. RGB20 assets are not backed by BTC value and are
+	// checked above instead. Seal dust is not part of the float: it cannot fund a payout.
 	if snap.BTC.Available && snap.Chain.AssetKind == uint32(rtypes.CrossChainAssetBtc) {
-		diffs = append(diffs, newDiff(
+		diffs = append(diffs, newCoverage(
 			CheckChainSupplyVsBTCFloat,
-			"chain.outstanding",
+			"chain.outstanding - pending_withdrawals",
 			"btc.main_pool_sats",
-			snap.Chain.Outstanding,
+			snap.Chain.Outstanding-snap.Events.PendingWithdrawUnits,
 			snap.BTC.Sats,
 			tolerance,
 		))
