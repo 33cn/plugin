@@ -1058,8 +1058,7 @@ peerblockfilters=1
 补充说明（参考 Bitcoin Core Neutrino 模式文档）：
 
 - `txindex=1` 是**硬前提**，不是建议：侧车解析 consignment 锚定的 Bitcoin 交易依赖不带 blockhash 的
-  `getrawtransaction`，提现确认的兜底路径也读交易；节点还必须保留**全链交易数据**（见
-  `RGB_USDT_ONBOARDING.md` §2 第 8 项与 §3）。
+  `getrawtransaction`，提现确认的兜底路径也读交易；节点还必须保留**全链交易数据**。
 - Bitcoin Core 需支持 BIP157/BIP158（常见要求为 0.21.0+）
 - 首次开启 `blockfilterindex=1` 后，节点会重建过滤索引，过程可能较慢
 - 如果不希望节点对外自动发现，可在 `bitcoin.conf` 配置 `discover=0`

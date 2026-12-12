@@ -75,9 +75,10 @@ chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的文档总入口。按**读者�
 
 | 文档 | 读者 | 回答的问题 | 状态 |
 | --- | --- | --- | --- |
-| [07-密码学迁移预案.md](07-密码学迁移预案.md) | 架构评审、安全审计、运维 | 后量子迁移需要完成的动作、当前缺口与触发条件 | 计划中 |
 | [BACKUP_RECOVERY.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/BACKUP_RECOVERY.md) | 安全、运维 | 备份范围、状态丢失后果、恢复路径与已知缺口（带证据标记） | 现行 |
 | [WITHDRAW_LOCK_MODEL.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/WITHDRAW_LOCK_MODEL.md) | 架构、安全 | 提现锁定/解锁模型、状态机与设计约束 | 现行 |
+
+后量子迁移预案（迁移动作、当前缺口与触发条件）属于内部文档，不随仓库发布。
 
 平台级安全分析（`docs/security/`，非桥专属，但涉及桥所依赖的 EVM/共识行为）：
 
@@ -94,10 +95,9 @@ chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的文档总入口。按**读者�
 | 文档 | 读者 | 回答的问题 | 状态 |
 | --- | --- | --- | --- |
 | [04-EVM资产映射.md](04-EVM资产映射.md) | 架构评审、开发 | 把跨链资产暴露为 chain33 EVM 上 ERC20 的方案、数据来源、安全边界与分期 | 未实现 |
-| [05-外部依赖评估-USDT-on-Bitcoin.md](05-外部依赖评估-USDT-on-Bitcoin.md) | 产品、架构、对接 | USDT on Bitcoin 的公开信息、披露缺口与接入硬前提（主网尚未上线） | 参考 |
 | [06-后续升级与规划.md](06-后续升级与规划.md) | 架构、运维、产品 | 当前不做但已规划的升级项、前置条件与触发条件 | 计划中 |
-| [PERF_P2WSH.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/PERF_P2WSH.md) | 架构、性能 | P2WSH 多地址并发充值的性能口径、实测数字与拐点判断 | 参考 |
-| [RGB_USDT_ONBOARDING.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/RGB_USDT_ONBOARDING.md) | 商务、对接 | 对接 Tether / UTEXO 的需求单：需要对方提供哪些输入 | 参考 |
+
+密码学迁移预案、外部依赖评估、性能研究与合作方需求单属于内部文档，不随仓库发布。
 
 ## 环境要求
 
