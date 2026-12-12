@@ -97,7 +97,7 @@
   **当前代码已经是批量**（`importDepositWitnessScripts` 收 `[][]byte`，`mergeRemoteDepositScripts` /
   `loadDepositScripts` 都走批量），这一点是对的、不要改回去。
 - 单用户按需发放 **15.9 ms/个** = **两次 bolt 提交**（import 一次 + `saveDepositScript` 一次）
-  ⇒ 这是地址发放的 QPS 上限，也是 O6 的收益来源。
+  ⇒ 这是地址发放的 QPS 上限，也是 O6 的收益来源（O6 已完成，见 §4.2）。
 - **稳态下发不是问题**（1e4 条合并 709 µs + 组装 1.6 ms，每 30 s 一轮）；**冷启动才是**（422 ms）。
 
 ### 2.3 上游 neutrino：每块成本（**这是头号瓶颈**）
@@ -168,7 +168,7 @@
 报告另给了生产口径（按 0.5 ms/RPC 估）**≈15 s**——**仍接近但不到超时**，所以这条的严重性
 **依赖部署形态**，属「需要实测确认」（见 §5）。
 
-**后续进展（与上表不是同一次测量，勿混用）**：O3（账本分层 + 归档压缩）**已落地**（`e8d24558b`），
+**后续进展（与上表不是同一次测量，勿混用）**：O3（账本分层 + 归档压缩）**已落地**（本分支 `83fd4ddf0`；同变更历史记录 `e8d24558b`），
 报告口径：**1e4 规模 save 384.4→22.0 ms（17×）、文件 208→8.65 MB（24×）**；
 **5e4 规模 save 1586.7→74.0 ms（21×）、load 2543.6→88.9 ms（29×）**；侧车状态变更速率
 **~2.6/s → ~45/s**。来源：`reactive-brewing-sedgewick.md` #O3 段落。
@@ -221,6 +221,9 @@
 
 ### 4.1 排序（按 ROI）
 
+> 下表是 #48 评估时的**原始排序**。其中 #3/#4/#5/#6 已分别由 O3/O4/O5/O6 处理，
+> 当前仍开放的是 #1（O2，等上游发版）、#2（O1）与 #7（O7）；状态以 §4.2 为准。
+
 | # | 瓶颈 | 量级 | 为什么 ROI 最高 |
 |---|---|---|---|
 | **1** | 上游 neutrino `paysWatchedAddr` 的 **O(输出 × watch 集)** | **3.78 s/命中块 @M=1e4；39.5 s @M=1e5** [实测] | 唯一一个 **10⁴~10⁵ 倍**的差距；单核串行，**硬件救不了** |
@@ -236,18 +239,20 @@
 
 | 项 | 做法（一句话） | 收益 | 状态 |
 |---|---|---|---|
-| **O1** watch 集回收 | 只 watch「已发放且未归零」的地址；归零即从持久化集合 + 内存集移除，配合重启重建（**上游无 remove，进程内缩不了**） | 把 M 从「历史用户数」降回「活跃用户数」 | **未做**（#52） |
+| **O1** watch 集回收 | 只 watch「已发放且未归零」的地址；归零即从持久化集合 + 内存集移除，配合重启重建（**上游无 remove，进程内缩不了**） | 把 M 从「历史用户数」降回「活跃用户数」 | **未做**（#52）；开放决策：继续做回收，还是让生产切 `depositSource=addrindex`（见下方「当前排期」） |
 | **O2** 命中块匹配 O(输出×M) → O(输出) | (a) 上游打补丁：`ro.watchAddrs` 换 map 结构；(b) 绕开上游：本仓自己消费区块做 program 匹配（`depositScriptSet` 已是 O(1)） | (a) M=1e4：**3.78 s → ~0.1 ms（~4×10⁴ 倍）** [实测对照] | **上游已修、等发版**（见下方状态） |
-| **O3** 侧车账本分层 + 压缩 + 裁剪 | `withdrawal_builds` 拆成每笔一文件（`builds/<sha256(seal集合)>.json`）+ 大字段压缩 + 已 finalize 且确认 ≥144 块才裁（留墓碑）+ 注册表 append | 1e4 save **384.4→22.0 ms**、文件 **208→8.65 MB**；状态变更速率 **2.6/s → ~45/s** | **已完成** `e8d24558b` |
-| **O4** 侧车 UTXO 发现改「逐块扫输出 + 本地索引」 | 主路径读块做 program 匹配（O(1)/块），`searchrawtransactions` 只用于新注册地址的**限定窗口回填**；顺手把 `get_block_count()` 提出循环 | 一次 `build_sweep` **~30,000 RPC（144 s）→ ~0**；全局锁占用分钟级→毫秒级 | **未做**（#52） |
-| **O5** 侧车注册表改增量写 | `user_scripts/` 每用户一个文件（或 append-only 日志），替代每次全量 `serde_json::to_vec_pretty` | n=5e3 注册 **19.3 s → ~0.1 s**（O(N²)→O(1)） | **未做**（#52，最便宜） |
-| **O6** Go 桥地址发放合并写 | `importDepositWitnessScripts` + `saveDepositScript` 合成**一次** bolt 提交 | 15.9 ms → 预计 ~8–10 ms/个（1.6–2×） | **未做**（#52） |
-| **O7** 充值入账：块级缓存 + 并发化 | 按 blockHash 缓存整块；`depositWatcher` 改小并发池 | [推导] ~20–30 → 100+ 笔/秒 | **未做**（#52） |
-| **O8** 禁 native P2WSH 作提现目标 | 既有计划项，**非性能**（资金安全） | — | 提醒：**别因为性能排期把它往后挤** |
+| **O3** 侧车账本分层 + 压缩 + 裁剪 | `withdrawal_builds` 拆成每笔一文件（`builds/<sha256(seal集合)>.json`）+ 大字段压缩 + 已 finalize 且确认 ≥144 块才裁（留墓碑）+ 注册表 append | 1e4 save **384.4→22.0 ms**、文件 **208→8.65 MB**；状态变更速率 **2.6/s → ~45/s** | **已完成**：`rgb-sidecar/src/build_store.rs` + `ledger.rs:12`（本分支 commit `83fd4ddf0`；同变更历史记录为 `e8d24558b`） |
+| **O4** 侧车 UTXO 发现（原方案：逐块扫输出 + 本地索引） | 原方案是主路径读块做 program 匹配；**实际落地换了机制**：JSON-RPC 批处理 + addrindex 源 | 一次 `build_sweep` **~30,000 RPC（144 s）→ ~0** 的目标已达成（批处理 30,002→168 RT） | **功能目标已达成（机制不同）**：`rgb-sidecar/src/rpc.rs` 批处理（commit `c725288ab`）+ `deposit_addrindex.go` 地址索引源；未实现原方案的“逐块扫输出 + 本地索引” |
+| **O5** 侧车注册表改增量写 | `user_scripts/` 每用户一个文件（或 append-only 日志），替代每次全量 `serde_json::to_vec_pretty` | n=5e3 注册 **19.3 s → ~0.1 s**（O(N²)→O(1)） | **已完成**：`rgb-sidecar/src/wallet.rs:485-600`（`user_scripts/<sha256(userID)>.json` 原子写；commit `d5cc04ecc`） |
+| **O6** Go 桥地址发放合并写 | `importDepositWitnessScripts` + `saveDepositScript` 合成**一次** bolt 提交 | 15.9 ms → 预计 ~8–10 ms/个（1.6–2×） | **已完成**：`deposit_address.go:408-470` 的 `importAndSaveDepositScripts` 单次 `walletdb.Update`（commit `0c91796e7`） |
+| **O7** 充值入账：块级缓存 + 并发化 | 按 blockHash 缓存整块；`depositWatcher` 改小并发池 | [推导] ~20–30 → 100+ 笔/秒 | **未做**（#52）：`bitcoin.go:230-280` 仍是单 goroutine `depositWatcher` |
+| **O8** 禁止“提现目标 = 发起人自己的充值脚本” | `checktx.go:619-640`：链上只能判定自循环（自己的充值 program），一般 P2WSH/P2TR 必须放行；**非性能**（资金安全） | 防止“充值再提现”的自循环 | **已完成（修订口径）**：只拒自循环，不拒一般 P2WSH/P2TR（测试见 `checktx_test.go:680+`） |
 
-**排期建议（报告结论，主会话认同）**：先 **O2 + O1**（唯一 10⁴~10⁵ 倍差距、硬件救不了）→
-再 **O3**（已做）→ O4 → O5 → O6/O7。**排在 CGGMP 之后**（CGGMP 在改主树，且基准文件需在能编译的树上才能提交）。
-来源：`reactive-brewing-sedgewick.md:352`（#52 推迟到系统开发完成后，顺序 O1+O2 → O4 → O5 → O6/O7）。
+**当前排期（按本分支代码重基线）**：O3/O5/O6/O8 已完成；O4 的功能目标已由 JSON-RPC 批处理 + addrindex 达成（不是原方案）。
+仍开放的是 **O1** 与 **O7**，其中 O1 有一个**待定决策**：继续做 watch 集回收，还是让生产切到
+`depositSource=addrindex`（官方节点无需 watch 集，`config.go:94-106`）从而不需要回收；本文件不预设结论。
+O2 仍等上游发版（见下方状态）。O7 只在充值吞吐成为目标时再做。
+来源：`reactive-brewing-sedgewick.md:352`（#52 最初推迟到系统开发完成后；本段为按当前代码的重基线）。
 
 **O2 上游状态（2026-10-29）**：lightninglabs/neutrino#396 已由 PR #340 以 completed 关闭，其中
 `rescan: cache watched address scripts`（commit `206618cb`）在地址注册时缓存脚本、按集合查找，正是这里的修法 (a)。
