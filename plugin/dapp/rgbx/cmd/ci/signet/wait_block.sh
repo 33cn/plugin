@@ -6,15 +6,19 @@
 # exits:
 #   * success      : height >= baseline + delta
 #   * timeout      : no progress for --timeout seconds (default 900, i.e. 15 min per block)
-#   * invalidation : the RPC is unreachable 3 polls in a row, or --require-container is gone
+#   * invalidation : the RPC stays unreachable for --rpc-grace seconds (default 900), or
+#                    --require-container is gone
+# Every unreachable period logs one OUTAGE_BEGIN / OUTAGE_END duration=Ns pair; when
+# SIGNET_OUTAGE_LOG is set the completed durations are appended there for run.sh's summary.
 #
 # Usage:
 #   wait_block.sh --delta 1 [--baseline H] [--timeout 900]
 #                 [--rpc host:port] [--user U] [--pass P] [--cert FILE]
-#                 [--require-container NAME] [--label TEXT]
+#                 [--require-container NAME] [--label TEXT] [--rpc-grace SEC]
 #
 # Environment fallbacks: SIGNET_BTC_RPC_HOST, SIGNET_BTC_RPC_USER, SIGNET_BTC_RPC_PASS,
-# SIGNET_BTC_RPC_CERT, SIGNET_WAIT_BLOCK_TIMEOUT_SEC.
+# SIGNET_BTC_RPC_CERT, SIGNET_WAIT_BLOCK_TIMEOUT_SEC, SIGNET_RPC_OUTAGE_GRACE_SEC,
+# SIGNET_OUTAGE_LOG.
 set -euo pipefail
 
 delta=1
@@ -29,7 +33,9 @@ label="btc block"
 si_mode=0
 # A tunnel reconnect takes seconds; do not abort on a short RPC outage. Abort only when the
 # node has been continuously unreachable for this many seconds.
-grace="${SIGNET_RPC_OUTAGE_GRACE_SEC:-180}"
+grace="${SIGNET_RPC_OUTAGE_GRACE_SEC:-900}"
+outage_log="${SIGNET_OUTAGE_LOG:-}"
+outage_start=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,6 +55,25 @@ while [ $# -gt 0 ]; do
 done
 
 log() { echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*"; }
+
+outage_begin() {
+    [ -z "$outage_start" ] || return 0
+    outage_start=$(date +%s)
+    log "OUTAGE_BEGIN: BTC RPC unreachable"
+}
+
+outage_end() {
+    [ -n "$outage_start" ] || return 0
+    local duration
+    duration=$(($(date +%s) - outage_start))
+    outage_start=""
+    if [ -n "$outage_log" ]; then
+        printf '%s\n' "$duration" >>"$outage_log" || true
+    fi
+    log "OUTAGE_END duration=${duration}s"
+}
+# Close a still-open outage on every exit path (success, timeout, invalidation).
+trap outage_end EXIT
 
 rpc_call() {
     local body="$1"
@@ -85,6 +110,7 @@ unreach=0
 last=$baseline
 last_change=$(date +%s)
 last_ok=$(date +%s)
+last_warn=0
 while :; do
     if [ -n "$require_container" ] && ! docker inspect -f '{{.State.Running}}' "$require_container" 2>/dev/null | grep -q true; then
         log "ERROR: container $require_container is gone (invalidation); baseline=$baseline target=$target last=$last"
@@ -94,16 +120,21 @@ while :; do
     now="$(height_now 2>/dev/null || true)"
     if [ -z "$now" ]; then
         unreach=$((unreach + 1))
+        outage_begin
         down=$(( $(date +%s) - last_ok ))
-        log "WARN: RPC unreachable (${down}s down, ${unreach} consecutive), height still $last"
+        if [ "$last_warn" -eq 0 ] || [ $(( $(date +%s) - last_warn )) -ge 30 ]; then
+            log "WARN: RPC unreachable (${down}s down, ${unreach} consecutive), height still $last"
+            last_warn=$(date +%s)
+        fi
         if [ "$down" -ge "$grace" ]; then
-            log "ERROR: BTC RPC $rpc unreachable for ${down}s (grace ${grace}s); aborting (target=$target)"
+            log "ERROR: BTC RPC unreachable for ${down}s (grace ${grace}s); aborting (target=$target)"
             exit 5
         fi
         sleep 5
         continue
     fi
     unreach=0
+    outage_end
     last_ok=$(date +%s)
     if [ "$now" != "$last" ]; then
         last="$now"

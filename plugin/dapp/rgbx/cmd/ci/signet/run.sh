@@ -96,8 +96,14 @@ SIGNET_WAIT_BLOCK_TIMEOUT_SEC="${SIGNET_WAIT_BLOCK_TIMEOUT_SEC:-1800}"
 # sweeps either way.
 SIGNET_DEPOSIT_SOURCE="${SIGNET_DEPOSIT_SOURCE:-addrindex}"
 SIGNET_DEPOSIT_POLL_INTERVAL="${SIGNET_DEPOSIT_POLL_INTERVAL:-10s}"
-# A flapping SSH tunnel reconnects in seconds; abort only after this much continuous downtime.
-SIGNET_RPC_OUTAGE_GRACE_SEC="${SIGNET_RPC_OUTAGE_GRACE_SEC:-180}"
+# A tunnel reconnect takes seconds; abort only after this much continuous RPC downtime. This is
+# the per-outage tolerance for await_btc_rpc, wait_header_sync and wait_block.sh --rpc-grace.
+SIGNET_RPC_OUTAGE_GRACE_SEC="${SIGNET_RPC_OUTAGE_GRACE_SEC:-900}"
+# Optional self-healing tunnel. When SIGNET_TUNNEL_SSH (user@host) is set, await_btc_rpc starts
+# and restarts the two loopback forwards itself and cleans up only its own process. Leave both
+# empty to keep managing the tunnel by hand. Real values live in .env, never in this file.
+SIGNET_TUNNEL_SSH="${SIGNET_TUNNEL_SSH:-}"
+SIGNET_TUNNEL_KEY="${SIGNET_TUNNEL_KEY:-}"
 SIGNET_HEADER_SYNC_TIMEOUT_SEC="${SIGNET_HEADER_SYNC_TIMEOUT_SEC:-14400}"
 SIGNET_DKG_TIMEOUT_SEC="${SIGNET_DKG_TIMEOUT_SEC:-900}"
 SIGNET_BRIDGE_READY_TIMEOUT_SEC="${SIGNET_BRIDGE_READY_TIMEOUT_SEC:-420}"
@@ -167,6 +173,154 @@ fail() {
 }
 assert_non_empty() { [ -n "$1" ] && [ "$1" != "null" ] || fail "${2:-value empty} (got '$1')"; }
 assert_eq() { [ "$1" = "$2" ] || fail "${3:-assert_eq failed}: expect=$2 actual=$1"; }
+
+# ----- convergence / outage helpers -----
+# A probe used with wait_converged returns:
+#   0   converged (its stdout is kept in WAIT_CONVERGED_OUT)
+#   42  the polled object is gone (container/process missing): stop at once
+#   43  a real product error (terminal failure, wrong amount); stdout is the reason
+#   any other non-zero: transient (transport error, still pending): keep polling
+# 124 is reserved for wait_converged's own timeout result.
+WAIT_INVALIDATED=42
+WAIT_FATAL=43
+WAIT_TIMEOUT=124
+WAIT_CONVERGED_OUT=""
+
+# wait_converged <timeout-sec> <interval-sec> <description> <command...>
+# Polls the command until it succeeds. Returns 0 on success, WAIT_INVALIDATED / WAIT_FATAL when
+# the probe says so, and WAIT_TIMEOUT when the total budget is spent. Progress is logged at most
+# once every 30 s so a long outage does not flood the run log.
+wait_converged() {
+    local timeout="$1" interval="$2" desc="$3"
+    shift 3
+    local start deadline rc out last_report
+    start=$(date +%s)
+    deadline=$((start + timeout))
+    last_report=0
+    WAIT_CONVERGED_OUT=""
+    while :; do
+        rc=0
+        out="$("$@" 2>/dev/null)" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            WAIT_CONVERGED_OUT="$out"
+            return 0
+        fi
+        if [ "$rc" -eq "$WAIT_INVALIDATED" ] || [ "$rc" -eq "$WAIT_FATAL" ]; then
+            WAIT_CONVERGED_OUT="$out"
+            return "$rc"
+        fi
+        if [ "$last_report" -eq 0 ] || [ $(($(date +%s) - last_report)) -ge 30 ]; then
+            log "waiting for ${desc} (pending after $(($(date +%s) - start))s)"
+            last_report=$(date +%s)
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            WAIT_CONVERGED_OUT="$out"
+            return "$WAIT_TIMEOUT"
+        fi
+        sleep "$interval"
+    done
+}
+
+# Strict form: same arguments, but every non-zero result becomes a fail() with the probe's own
+# reason where one was supplied.
+wait_until() {
+    local timeout="$1" interval="$2" desc="$3"
+    shift 3
+    local rc=0
+    wait_converged "$timeout" "$interval" "$desc" "$@" || rc=$?
+    case "$rc" in
+    0) return 0 ;;
+    "$WAIT_INVALIDATED") fail "${desc}: the polled object disappeared (invalidated)" ;;
+    "$WAIT_FATAL") fail "${desc}: ${WAIT_CONVERGED_OUT:-probe reported a terminal error}" ;;
+    "$WAIT_TIMEOUT") fail "${desc}: timed out after ${timeout}s" ;;
+    *) fail "${desc}: probe exited ${rc}: ${WAIT_CONVERGED_OUT:-no output}" ;;
+    esac
+}
+
+# ----- RPC outage tracking -----
+# Each completed outage is appended to OUTAGE_LOG so the EXIT summary covers this process and
+# wait_block.sh children (they receive the same file through wait_btc_blocks).
+OUTAGE_LOG="$(mktemp "${TMPDIR:-/tmp}/signet-outage.XXXXXX")"
+OUTAGE_START=""
+TUNNEL_PID=""
+TUNNEL_OWNED=0
+TUNNEL_RECONNECTS=0
+
+rpc_outage_begin() {
+    [ -z "$OUTAGE_START" ] || return 0
+    OUTAGE_START=$(date +%s)
+    log "OUTAGE_BEGIN: BTC RPC unreachable"
+}
+
+rpc_outage_end() {
+    [ -n "$OUTAGE_START" ] || return 0
+    local duration
+    duration=$(($(date +%s) - OUTAGE_START))
+    OUTAGE_START=""
+    printf '%s\n' "$duration" >>"$OUTAGE_LOG" || true
+    log "OUTAGE_END duration=${duration}s"
+}
+
+tunnel_probe_alive() { [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; }
+
+tunnel_start() {
+    local -a args=(ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
+        -o ServerAliveCountMax=3 -o BatchMode=yes)
+    if [ -n "${SIGNET_TUNNEL_KEY:-}" ]; then
+        args+=(-i "$SIGNET_TUNNEL_KEY")
+    fi
+    args+=(-L 127.0.0.1:28443:127.0.0.1:28443
+        -L 127.0.0.1:28444:127.0.0.1:28444
+        "$SIGNET_TUNNEL_SSH")
+    # ssh's own output can name the target; keep it out of the run log.
+    ssh "${args[@]}" >/dev/null 2>&1 &
+    TUNNEL_PID=$!
+    TUNNEL_OWNED=1
+}
+
+# Keep the local forwards alive when SIGNET_TUNNEL_SSH is set. A no-op otherwise, so the
+# hand-managed tunnel path is unchanged.
+tunnel_ensure() {
+    [ -n "${SIGNET_TUNNEL_SSH:-}" ] || return 0
+    if tunnel_probe_alive; then
+        return 0
+    fi
+    if [ -n "$TUNNEL_PID" ]; then
+        wait "$TUNNEL_PID" 2>/dev/null || true
+        TUNNEL_PID=""
+    fi
+    TUNNEL_RECONNECTS=$((TUNNEL_RECONNECTS + 1))
+    log "tunnel: (re)starting local port forwarding (attempt ${TUNNEL_RECONNECTS})"
+    tunnel_start
+}
+
+tunnel_cleanup() {
+    [ "$TUNNEL_OWNED" -eq 1 ] && [ -n "$TUNNEL_PID" ] || return 0
+    kill "$TUNNEL_PID" 2>/dev/null || true
+    wait "$TUNNEL_PID" 2>/dev/null || true
+    TUNNEL_PID=""
+    TUNNEL_OWNED=0
+}
+
+run_summary() {
+    rpc_outage_end
+    local count=0 total=0 d
+    if [ -s "$OUTAGE_LOG" ]; then
+        while IFS= read -r d; do
+            [[ "$d" =~ ^[0-9]+$ ]] || continue
+            count=$((count + 1))
+            total=$((total + d))
+        done <"$OUTAGE_LOG"
+    fi
+    rm -f "$OUTAGE_LOG"
+    log "OUTAGE_SUMMARY count=${count} total=${total}s"
+    [ "$count" -eq 0 ] || rl "outages: count=${count} total=${total}s" || true
+    if [ -n "${SIGNET_TUNNEL_SSH:-}" ]; then
+        log "TUNNEL_SUMMARY reconnects=${TUNNEL_RECONNECTS}"
+    fi
+    tunnel_cleanup
+}
+trap run_summary EXIT
 
 save_runtime() {
     local tmp
@@ -261,12 +415,22 @@ btc_utxo_count() {
 }
 
 # wait_btc_tx_confirmed <txid> [timeout]: wait until the tx itself has >=1 confirmation.
-# A height bump alone does not mean the tx was included in that block.
+# A height bump alone does not mean the tx was included in that block. A transport failure is
+# retried (and logged as an outage); only the total timeout or a gone container stops the wait.
 wait_btc_tx_confirmed() {
-    local txid="$1" timeout="${2:-$SIGNET_WAIT_BLOCK_TIMEOUT_SEC}" deadline conf
+    local txid="$1" timeout="${2:-$SIGNET_WAIT_BLOCK_TIMEOUT_SEC}" deadline conf resp
     deadline=$(( $(date +%s) + timeout ))
     while :; do
-        conf="$(btc_rpc getrawtransaction "[\"$txid\",1]" 2>/dev/null | jq -r '.result.confirmations // 0' || true)"
+        container_running signet-main || fail "signet-main disappeared while waiting for tx $txid"
+        resp="$(btc_rpc getrawtransaction "[\"$txid\",1]" 2>/dev/null || true)"
+        if [ -z "$resp" ]; then
+            rpc_outage_begin
+            tunnel_ensure
+            conf=0
+        else
+            rpc_outage_end
+            conf="$(echo "$resp" | jq -r '.result.confirmations // 0' 2>/dev/null || echo 0)"
+        fi
         if [ "${conf:-0}" -ge 1 ]; then
             log "tx confirmed: $txid (confirmations=$conf)"
             return 0
@@ -278,12 +442,18 @@ wait_btc_tx_confirmed() {
 
 # Wait until the tunnel-backed BTC RPC answers. Callers use it before an operation that would
 # otherwise fail fast on a flapping tunnel (the sidecar treats an RPC failure as "no UTXOs").
+# When SIGNET_TUNNEL_SSH is set this also starts/restarts the local forward while it is down.
 await_btc_rpc() {
     local grace="${1:-$SIGNET_RPC_OUTAGE_GRACE_SEC}" start h
     start=$(date +%s)
     while :; do
         h="$(btc_height || true)"
-        [ -n "$h" ] && return 0
+        if [ -n "$h" ]; then
+            rpc_outage_end
+            return 0
+        fi
+        rpc_outage_begin
+        tunnel_ensure
         if [ $(( $(date +%s) - start )) -ge "$grace" ]; then
             fail "BTC RPC unavailable for ${grace}s (tunnel)"
         fi
@@ -295,7 +465,7 @@ await_btc_rpc() {
 # wait_btc_blocks <baseline-height> <delta> [label]: success / per-block timeout / invalidation.
 wait_btc_blocks() {
     local baseline="$1" delta="$2" label="${3:-btc block}"
-    "$ENV_DIR/wait_block.sh" \
+    SIGNET_OUTAGE_LOG="$OUTAGE_LOG" "$ENV_DIR/wait_block.sh" \
         --baseline "$baseline" --delta "$delta" \
         --timeout "$SIGNET_WAIT_BLOCK_TIMEOUT_SEC" \
         --rpc "$SIGNET_BTC_RPC_HOST_LOCAL" \
@@ -1013,55 +1183,55 @@ query_coins_balance() {
 }
 
 # wait_units <addr> <symbol:rgb20|xbtc> <min-units-as-display> ... implemented below
+rgb20_min_probe() {
+    local addr="$1" want="$2" got
+    container_running signet-main || return "$WAIT_INVALIDATED"
+    got="$(query_rgb20_units "$addr")"
+    [[ "$got" =~ ^[0-9]+$ ]] || return 1
+    [ "$got" -ge "$want" ] || return 1
+    printf '%s' "$got"
+}
+
+xbtc_min_probe() {
+    local addr="$1" want="$2" got
+    container_running signet-main || return "$WAIT_INVALIDATED"
+    got="$(query_xbtc_balance "$addr")"
+    [[ "$got" =~ ^[0-9]+$ ]] || return 1
+    [ "$got" -ge "$want" ] || return 1
+    printf '%s' "$got"
+}
+
 wait_rgb20_units() {
-    local addr="$1" want="$2" timeout="${3:-$SIGNET_BALANCE_TIMEOUT_SEC}" deadline i
-    deadline=$(( $(date +%s) + timeout ))
-    while :; do
-        container_running signet-main || fail "signet-main disappeared while waiting for RGB20 balance"
-        local got
-        got="$(query_rgb20_units "$addr")"
-        if [ "${got:-0}" -ge "$want" ] 2>/dev/null; then
-            echo "$got"
-            return 0
-        fi
-        [ "$(date +%s)" -le "$deadline" ] || fail "RGB20 balance timeout: addr=$addr want>=$want got=${got:-0}"
-        sleep 2
-    done
+    local addr="$1" want="$2" timeout="${3:-$SIGNET_BALANCE_TIMEOUT_SEC}"
+    wait_until "$timeout" 2 "RGB20 balance >= ${want} for ${addr}" rgb20_min_probe "$addr" "$want"
+    echo "$WAIT_CONVERGED_OUT"
 }
 
 wait_xbtc_balance() {
-    local addr="$1" want="$2" timeout="${3:-$SIGNET_BALANCE_TIMEOUT_SEC}" deadline
-    deadline=$(( $(date +%s) + timeout ))
-    while :; do
-        container_running signet-main || fail "signet-main disappeared while waiting for XBTC balance"
-        local got
-        got="$(query_xbtc_balance "$addr")"
-        if awk -v a="$got" -v b="$want" 'BEGIN{exit !(a+0 >= b+0)}'; then
-            echo "$got"
-            return 0
-        fi
-        [ "$(date +%s)" -le "$deadline" ] || fail "XBTC balance timeout: addr=$addr want>=$want got=$got"
-        sleep 2
-    done
+    local addr="$1" want="$2" timeout="${3:-$SIGNET_BALANCE_TIMEOUT_SEC}"
+    wait_until "$timeout" 2 "XBTC balance >= ${want} for ${addr}" xbtc_min_probe "$addr" "$want"
+    echo "$WAIT_CONVERGED_OUT"
+}
+
+bridge_http_probe() {
+    local code
+    container_running signet-para1 || return "$WAIT_INVALIDATED"
+    code="$(docker exec signet-para1 curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:17000/ 2>/dev/null | tail -1 || true)"
+    case "$code" in
+    [0-9][0-9][0-9]) ;;
+    *) code=000 ;;
+    esac
+    if [ "$code" != "000" ] && [ "$code" -lt 500 ]; then
+        printf '%s' "$code"
+        return 0
+    fi
+    return 1
 }
 
 wait_bridge_http_ready() {
     log "wait bridge rgb20 HTTP (sign-psbt endpoint) ready"
-    local i code
-    for ((i = 0; i < SIGNET_BRIDGE_READY_TIMEOUT_SEC; i++)); do
-        container_running signet-para1 || fail "signet-para1 disappeared while waiting for bridge HTTP"
-        code="$(docker exec signet-para1 curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:17000/ 2>/dev/null | tail -1 || true)"
-        case "$code" in
-        [0-9][0-9][0-9]) ;;
-        *) code=000 ;;
-        esac
-        if [ "$code" != "000" ] && [ "$code" -lt 500 ]; then
-            log "bridge rgb20 HTTP ready (status=$code after ~${i}s)"
-            return 0
-        fi
-        sleep 1
-    done
-    fail "bridge rgb20 HTTP not ready after ${SIGNET_BRIDGE_READY_TIMEOUT_SEC}s"
+    wait_until "$SIGNET_BRIDGE_READY_TIMEOUT_SEC" 1 "bridge rgb20 HTTP" bridge_http_probe
+    log "bridge rgb20 HTTP ready (status=${WAIT_CONVERGED_OUT})"
 }
 
 wait_header_sync() {
@@ -1074,13 +1244,19 @@ wait_header_sync() {
         container_running signet-para1 || fail "signet-para1 disappeared during header sync"
         btc="$(btc_height || true)"
         if [ -z "$btc" ]; then
+            rpc_outage_begin
+            tunnel_ensure
             down=$(( $(date +%s) - last_ok ))
-            log "WARN: BTC RPC unreachable (${down}s down) during header sync"
+            if [ "$last_report" -eq 0 ] || [ $(( $(date +%s) - last_report )) -ge 30 ]; then
+                log "WARN: BTC RPC unreachable (${down}s down) during header sync"
+                last_report=$(date +%s)
+            fi
             [ "$down" -lt "$SIGNET_RPC_OUTAGE_GRACE_SEC" ] ||
                 fail "BTC RPC unreachable for ${down}s (grace ${SIGNET_RPC_OUTAGE_GRACE_SEC}s) during header sync"
             sleep 5
             continue
         fi
+        rpc_outage_end
         last_ok=$(date +%s)
         chain="$(main_cli lightcli btc last 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
         [[ "$chain" =~ ^[0-9]+$ ]] || chain=0
@@ -1266,7 +1442,7 @@ deposit_btc() {
         fail "official node did not import the deposit script for ${USER_MAIN_ADDR} within 180s"
 
     before="$(query_xbtc_balance "$USER_MAIN_ADDR")"
-    await_btc_rpc 600
+    await_btc_rpc
     h0="$(btc_height)"
     [ -n "$h0" ] || fail "cannot read BTC height before BTC deposit"
     out="$("$ENV_DIR/bin/signet-btc" send --net "$SIGNET_BTC_NETWORK" \
@@ -1282,41 +1458,65 @@ deposit_btc() {
 
     # The mint needs the deposit tx's header committed by the relay (blockConfirmations=1 keeps
     # the relay one block behind btcd), so it may take one extra block. Poll, and advance one
-    # block per round when nothing changed.
-    local want round deadline
+    # block per round when nothing changed. Every round tolerates a transient RPC outage; only
+    # the total round budget or a vanished container ends it.
+    local want round rc
     want=$(( ${before:-0} + amount ))
     after=""
     for round in 1 2 3 4; do
-        deadline=$(( $(date +%s) + 600 ))
-        while [ "$(date +%s)" -le "$deadline" ]; do
-            container_running signet-main || fail "signet-main disappeared during BTC deposit mint"
-            after="$(query_xbtc_balance "$USER_MAIN_ADDR")"
-            if [ "${after:-0}" -ge "$want" ] 2>/dev/null; then
-                rl "BTC deposit ($label): minted, XBTC (min units) $before -> $after"
-                log "BTC deposit minted: XBTC $before -> $after (min units)"
-                BTC_LAST_DEPOSIT_TX="$txid"
-                BTC_LAST_DEPOSIT_ADDR="$dep_addr"
-                return 0
-            fi
-            sleep 5
-        done
+        rc=0
+        wait_converged 600 5 "BTC deposit mint (round $round)" \
+            xbtc_min_probe "$USER_MAIN_ADDR" "$want" || rc=$?
+        case "$rc" in
+        0)
+            after="$WAIT_CONVERGED_OUT"
+            rl "BTC deposit ($label): minted, XBTC (min units) $before -> $after"
+            log "BTC deposit minted: XBTC $before -> $after (min units)"
+            BTC_LAST_DEPOSIT_TX="$txid"
+            BTC_LAST_DEPOSIT_ADDR="$dep_addr"
+            return 0
+            ;;
+        "$WAIT_INVALIDATED") fail "signet-main disappeared during BTC deposit mint" ;;
+        "$WAIT_FATAL") fail "BTC deposit mint: ${WAIT_CONVERGED_OUT:-terminal error}" ;;
+        esac
+        await_btc_rpc
         h0="$(btc_height)"
-        [ -n "$h0" ] || fail "BTC RPC became unreachable during BTC deposit mint"
+        [ -n "$h0" ] || fail "cannot read BTC height during BTC deposit relay round $round"
         wait_btc_blocks "$h0" 1 "BTC deposit relay round $round"
     done
-    fail "BTC deposit not minted after 4 blocks: XBTC $before -> ${after:-?} min units, want >= $want"
+    after="$(query_xbtc_balance "$USER_MAIN_ADDR" 2>/dev/null || true)"
+    fail "BTC deposit not minted after 4 rounds: XBTC $before -> ${after:-?} min units, want >= $want"
+}
+
+btc_payout_probe() {
+    local dest="$1" received_before="$2" want="$3" min_payout="$4"
+    local received after delta
+    container_running signet-para1 || return "$WAIT_INVALIDATED"
+    container_running signet-main || return "$WAIT_INVALIDATED"
+    received="$(btc_received_total "$dest" 2>/dev/null || true)"
+    [[ "$received" =~ ^[0-9]+$ ]] || return 1
+    after="$(query_xbtc_balance "$USER_MAIN_ADDR")"
+    [[ "$after" =~ ^[0-9]+$ ]] || return 1
+    delta=$(( received - received_before ))
+    if [ "$delta" -ge "$min_payout" ] && [ "$after" -le "$want" ]; then
+        printf '%s %s' "$received" "$after"
+        return 0
+    fi
+    return 1
 }
 
 withdraw_btc() {
     local label="$1" amount="${2:-$SIGNET_BTC_WITHDRAW_SATS}"
     log "BTC withdraw ($label): ${amount} sats"
-    local dest before after want received_before received_after tx_hash amt round deadline
+    local dest before after want received_before received_after tx_hash amt round rc delta
     dest="${SIGNET_BTC_WITHDRAW_DEST:-}"
     if [ -z "$dest" ]; then
         dest="$("$ENV_DIR/bin/signet-btc" derive-p2wpkh --net "$SIGNET_BTC_NETWORK" --wif "$SIGNET_FUNDING_WIF")"
     fi
     before="$(query_xbtc_balance "$USER_MAIN_ADDR")"
-    received_before="$(btc_received_total "$dest")"
+    await_btc_rpc
+    received_before="$(btc_received_total "$dest" 2>/dev/null || true)"
+    [[ "$received_before" =~ ^[0-9]+$ ]] || fail "cannot read the destination received total before the withdrawal"
     amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
     tx_hash="$(main_cli send rgbx withdraw -a "$amt" -f "$SIGNET_BTC_WITHDRAW_FEE_RATE" \
         -d "$dest" -s BTC -k "$GENESIS_KEY")"
@@ -1331,50 +1531,78 @@ withdraw_btc() {
     # that the payout happened (the exact fee depends on the tx size and fee rate).
     local min_payout=$(( amount / 2 ))
     for round in 1 2 3 4; do
-        deadline=$(( $(date +%s) + 600 ))
-        while [ "$(date +%s)" -le "$deadline" ]; do
-            container_running signet-para1 || fail "signet-para1 disappeared during BTC withdrawal"
-            container_running signet-main || fail "signet-main disappeared during BTC withdrawal"
-            received_after="$(btc_received_total "$dest")"
-            after="$(query_xbtc_balance "$USER_MAIN_ADDR")"
-            local delta=$(( ${received_after:-0} - ${received_before:-0} ))
-            if [ "$delta" -ge "$min_payout" ] &&
-                [ "${after:-0}" -le "$want" ] 2>/dev/null; then
-                rl "BTC withdrawal ($label): payout tx confirmed, destination \`$dest\` +${delta} sats; XBTC (min units) $before -> $after"
-                log "BTC withdraw settled: received +${delta} sats, XBTC $before -> $after (min units)"
-                BTC_LAST_WITHDRAW_TX="$tx_hash"
-                BTC_LAST_WITHDRAW_RECEIVED="$delta"
-                return 0
-            fi
-            sleep 5
-        done
+        rc=0
+        wait_converged 600 5 "BTC payout (round $round)" \
+            btc_payout_probe "$dest" "$received_before" "$want" "$min_payout" || rc=$?
+        case "$rc" in
+        0)
+            read -r received_after after <<<"$WAIT_CONVERGED_OUT"
+            delta=$(( ${received_after:-0} - ${received_before:-0} ))
+            rl "BTC withdrawal ($label): payout tx confirmed, destination \`$dest\` +${delta} sats; XBTC (min units) $before -> $after"
+            log "BTC withdraw settled: received +${delta} sats, XBTC $before -> $after (min units)"
+            BTC_LAST_WITHDRAW_TX="$tx_hash"
+            BTC_LAST_WITHDRAW_RECEIVED="$delta"
+            return 0
+            ;;
+        "$WAIT_INVALIDATED") fail "a signet container disappeared during BTC withdrawal" ;;
+        "$WAIT_FATAL") fail "BTC withdrawal: ${WAIT_CONVERGED_OUT:-terminal error}" ;;
+        esac
+        await_btc_rpc
         local h
         h="$(btc_height)"
-        [ -n "$h" ] || fail "BTC RPC became unreachable during BTC withdrawal"
+        [ -n "$h" ] || fail "cannot read BTC height during BTC withdraw settle round $round"
         wait_btc_blocks "$h" 1 "BTC withdraw settle round $round"
     done
-    fail "BTC withdraw not settled after 4 blocks: received $received_before -> ${received_after:-?}, XBTC $before -> ${after:-?}"
+    received_after="$(btc_received_total "$dest" 2>/dev/null || true)"
+    after="$(query_xbtc_balance "$USER_MAIN_ADDR" 2>/dev/null || true)"
+    fail "BTC withdraw not settled after 4 rounds: received $received_before -> ${received_after:-?}, XBTC $before -> ${after:-?}"
 }
 
 # =====================================================================
 # phase 2: RGB deposit + withdrawal
 # =====================================================================
+GATEWAY_INVOICE_REC=""
+
+# The record from the gateway once its invoice is visible, or non-zero while it is not.
+gateway_invoice_json() {
+    local request_id="$1" rec
+    rec="$(curl -s --noproxy '*' \
+        "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/deposit/requests/${request_id}" 2>/dev/null || true)"
+    if echo "$rec" | jq -e '(.invoice // empty) != ""' >/dev/null 2>&1; then
+        printf '%s' "$rec"
+        return 0
+    fi
+    return 1
+}
+
+# Publish the signed request only when the gateway has no invoice for it yet, so a retry after a
+# lost response does not post a duplicate; a 4xx is a real rejection, not a transport failure.
+gateway_invoice_probe() {
+    local request_id="$1" signed="$2" code
+    container_running signet-gateway || return "$WAIT_INVALIDATED"
+    gateway_invoice_json "$request_id" && return 0
+    code="$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X POST \
+        "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/deposit/requests" \
+        -H 'Content-Type: application/json' -d "$signed" 2>/dev/null || true)"
+    case "$code" in
+    2??) ;;
+    000 | "") return 1 ;;
+    5??) return 1 ;;
+    *)
+        printf 'gateway rejected the deposit request (HTTP %s)' "$code"
+        return "$WAIT_FATAL"
+        ;;
+    esac
+    gateway_invoice_json "$request_id"
+}
+
 gateway_deposit_invoice() {
-    local request_id="$1" amount="$2" signed rec i
+    local request_id="$1" amount="$2" signed
     signed="$(cd "$REPO_ROOT" && "$ENV_DIR/bin/rgb-deposit-sign" -priv "$USER_MAIN_KEY" \
         -chain-title "$PARA_TITLE" -request-id "$request_id" \
         -symbol "$SIGNET_RGB20_SYMBOL" -amount "$amount")" || return 1
-    curl -sf --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/deposit/requests" \
-        -H 'Content-Type: application/json' -d "$signed" >/dev/null || return 1
-    for ((i = 0; i < 60; i++)); do
-        rec="$(curl -s --noproxy '*' "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/deposit/requests/${request_id}")"
-        if [ -n "$(echo "$rec" | jq -r '.invoice // empty' 2>/dev/null)" ]; then
-            echo "$rec"
-            return 0
-        fi
-        sleep 1
-    done
-    return 1
+    wait_until 60 1 "gateway invoice for ${request_id}" gateway_invoice_probe "$request_id" "$signed"
+    GATEWAY_INVOICE_REC="$WAIT_CONVERGED_OUT"
 }
 
 deposit_rgb() {
@@ -1383,7 +1611,10 @@ deposit_rgb() {
     log "RGB20 deposit ($label): ${amount} min units (request ${request_id})"
     local rec invoice receive_id recipient_id pay_json psbt_hex cons_hex signed_psbt settle_json settle_status
     local txid cons_file cons_up before want got i
-    rec="$(gateway_deposit_invoice "$request_id" "$amount")" || fail "gateway did not publish an invoice for $request_id"
+    rec=""
+    gateway_deposit_invoice "$request_id" "$amount" ||
+        fail "gateway did not publish an invoice for $request_id"
+    rec="$GATEWAY_INVOICE_REC"
     invoice="$(echo "$rec" | jq -r '.invoice')"
     receive_id="$(echo "$rec" | jq -r '.receive_id // empty')"
     recipient_id="$(echo "$rec" | jq -r '.recipient_id // empty')"
@@ -1425,7 +1656,7 @@ deposit_rgb() {
         -H 'Content-Type: application/json' -d "{\"psbt\":\"${psbt_hex}\"}" 2>/dev/null | jq -r '.data.psbt // empty' || true)"
     assert_non_empty "$signed_psbt" "sign-psbt returned empty"
     local h0
-    await_btc_rpc 600
+    await_btc_rpc
     h0="$(btc_height)"
     [ -n "$h0" ] || fail "cannot read BTC height before RGB deposit payment"
     # The sidecar's /sim/user_pay_submit calls btcd "generate" after broadcasting (regtest-only;
@@ -1456,32 +1687,57 @@ deposit_rgb() {
     before="$(query_rgb20_units "$USER_MAIN_ADDR")"
     want=$(( ${before:-0} + amount ))
     log "waiting for chain33 mint: ${before:-0} -> >= ${want} min units; BTC tx=$txid"
-    local got="" round deadline
+    local got="" round rc
     for round in 1 2 3 4; do
-        deadline=$(( $(date +%s) + 600 ))
-        while [ "$(date +%s)" -le "$deadline" ]; do
-            container_running signet-main || fail "signet-main disappeared during RGB deposit mint"
-            container_running signet-para1 || fail "signet-para1 disappeared during RGB deposit mint"
-            got="$(query_rgb20_units "$USER_MAIN_ADDR")"
-            if [ "${got:-0}" -ge "$want" ] 2>/dev/null; then
-                rl "RGB deposit ($label): btcTx \`$txid\` amount=${amount} units; chain33 balance ${before:-0} -> ${got}"
-                log "RGB20 deposit minted: ${before:-0} -> ${got}"
-                RGB_LAST_DEPOSIT_TX="$txid"
-                return 0
-            fi
-            sleep 5
-        done
+        rc=0
+        wait_converged 600 5 "RGB deposit mint (round $round)" \
+            rgb20_min_probe "$USER_MAIN_ADDR" "$want" || rc=$?
+        case "$rc" in
+        0)
+            got="$WAIT_CONVERGED_OUT"
+            rl "RGB deposit ($label): btcTx \`$txid\` amount=${amount} units; chain33 balance ${before:-0} -> ${got}"
+            log "RGB20 deposit minted: ${before:-0} -> ${got}"
+            RGB_LAST_DEPOSIT_TX="$txid"
+            return 0
+            ;;
+        "$WAIT_INVALIDATED") fail "a signet container disappeared during RGB deposit mint" ;;
+        "$WAIT_FATAL") fail "RGB deposit mint: ${WAIT_CONVERGED_OUT:-terminal error}" ;;
+        esac
+        await_btc_rpc
         h0="$(btc_height)"
-        [ -n "$h0" ] || fail "BTC RPC became unreachable during RGB deposit mint"
+        [ -n "$h0" ] || fail "cannot read BTC height during RGB deposit relay round $round"
         wait_btc_blocks "$h0" 1 "RGB deposit relay round $round"
     done
-    fail "RGB deposit not minted after 4 blocks: balance ${before:-0} -> ${got:-?}, want >= $want"
+    got="$(query_rgb20_units "$USER_MAIN_ADDR" 2>/dev/null || true)"
+    fail "RGB deposit not minted after 4 rounds: balance ${before:-0} -> ${got:-?}, want >= $want"
+}
+
+rgb_withdraw_probe() {
+    local tx_hash="$1" want="$2" after state
+    container_running signet-para1 || return "$WAIT_INVALIDATED"
+    container_running signet-main || return "$WAIT_INVALIDATED"
+    after="$(query_rgb20_units "$USER_MAIN_ADDR")"
+    [[ "$after" =~ ^[0-9]+$ ]] || return 1
+    state="$(query_withdraw_final_state "$tx_hash")"
+    if [ "$state" = "settled" ]; then
+        if [ "$after" -gt "$want" ]; then
+            printf 'settled but balance %s > expected <= %s' "$after" "$want"
+            return "$WAIT_FATAL"
+        fi
+        printf '%s' "$after"
+        return 0
+    fi
+    if [ "$state" = "released" ]; then
+        printf 'released, not settled (the bridge refused/abandoned it)'
+        return "$WAIT_FATAL"
+    fi
+    return 1
 }
 
 withdraw_rgb() {
     local label="$1" amount="${2:-$SIGNET_RGB_WITHDRAW_UNITS}"
     log "RGB20 withdraw ($label): ${amount} min units"
-    local before invoice amt tx_hash after want round deadline h
+    local before invoice amt tx_hash after want round rc h
     local eff fee fee_json invoice_amount
     before="$(query_rgb20_units "$USER_MAIN_ADDR")"
     [ "${before:-0}" -ge "$amount" ] || fail "RGB20 balance ${before:-0} < withdraw ${amount}"
@@ -1515,38 +1771,35 @@ withdraw_rgb() {
     rl "RGB withdraw ($label): chain33 tx \`$tx_hash\` amount=${amount} units feeRate=0(bridge-selected)"
     want=$(( ${before:-0} - amount ))
     after="$before"
-    local state=""
+    local state="" fin=""
     for round in 1 2 3 4 5 6; do
-        deadline=$(( $(date +%s) + 600 ))
-        while [ "$(date +%s)" -le "$deadline" ]; do
-            container_running signet-para1 || fail "signet-para1 disappeared during RGB withdrawal"
-            container_running signet-main || fail "signet-main disappeared during RGB withdrawal"
-            after="$(query_rgb20_units "$USER_MAIN_ADDR")"
-            state="$(query_withdraw_final_state "$tx_hash")"
-            if [ "$state" = "settled" ]; then
-                # Find the bridge's BTC payout tx from the sidecar ledger (finalized withdrawal).
-                local fin=""
-                if [ -f "$SIGNET_SIDECAR_DATA_DIR/ledger.json" ]; then
-                    fin="$(jq -r --arg h "${tx_hash#0x}" '[.finalized_withdrawals | to_entries[]? | select((.key|ascii_downcase)==($h|ascii_downcase)) | .value.txid] | first // empty' "$SIGNET_SIDECAR_DATA_DIR/ledger.json" 2>/dev/null || true)"
-                fi
-                if [ "${after:-0}" -gt "$want" ] 2>/dev/null; then
-                    fail "RGB withdrawal settled but balance ${after} > expected <= ${want}"
-                fi
-                rl "RGB withdrawal ($label): finalState=settled, balance $before -> $after; BTC payout tx=\`${fin:-see para1 log}\`"
-                log "RGB20 withdraw settled: $before -> $after (btc payout ${fin:-unknown})"
-                RGB_LAST_WITHDRAW_TX="$tx_hash"
-                return 0
+        rc=0
+        wait_converged 600 5 "RGB withdrawal terminal state (round $round)" \
+            rgb_withdraw_probe "$tx_hash" "$want" || rc=$?
+        case "$rc" in
+        0)
+            after="$WAIT_CONVERGED_OUT"
+            # Find the bridge's BTC payout tx from the sidecar ledger (finalized withdrawal).
+            fin=""
+            if [ -f "$SIGNET_SIDECAR_DATA_DIR/ledger.json" ]; then
+                fin="$(jq -r --arg h "${tx_hash#0x}" '[.finalized_withdrawals | to_entries[]? | select((.key|ascii_downcase)==($h|ascii_downcase)) | .value.txid] | first // empty' "$SIGNET_SIDECAR_DATA_DIR/ledger.json" 2>/dev/null || true)"
             fi
-            if [ "$state" = "released" ]; then
-                fail "RGB withdrawal was released, not settled (the bridge refused/abandoned it)"
-            fi
-            sleep 5
-        done
+            rl "RGB withdrawal ($label): finalState=settled, balance $before -> $after; BTC payout tx=\`${fin:-see para1 log}\`"
+            log "RGB20 withdraw settled: $before -> $after (btc payout ${fin:-unknown})"
+            RGB_LAST_WITHDRAW_TX="$tx_hash"
+            return 0
+            ;;
+        "$WAIT_INVALIDATED") fail "a signet container disappeared during RGB withdrawal" ;;
+        "$WAIT_FATAL") fail "RGB withdrawal: ${WAIT_CONVERGED_OUT:-terminal error}" ;;
+        esac
+        await_btc_rpc
         h="$(btc_height)"
-        [ -n "$h" ] || fail "BTC RPC became unreachable during RGB withdrawal"
+        [ -n "$h" ] || fail "cannot read BTC height during RGB withdraw settle round $round"
         wait_btc_blocks "$h" 1 "RGB withdraw settle round $round"
     done
-    fail "RGB20 withdraw not settled after 6 blocks: state=${state:-locked}, balance $before -> ${after:-?}, want <= $want"
+    state="$(query_withdraw_final_state "$tx_hash" 2>/dev/null || true)"
+    after="$(query_rgb20_units "$USER_MAIN_ADDR" 2>/dev/null || true)"
+    fail "RGB20 withdraw not settled after 6 rounds: state=${state:-locked}, balance $before -> ${after:-?}, want <= $want"
 }
 
 cmd_phase1() {
@@ -2227,31 +2480,39 @@ cmd_monitoring_check() {
 # The bridge fills the gateway's event ledger from an async outbox. Wait (bounded) for the last
 # withdrawal's terminal event: without it a just-settled withdrawal still counts as in-flight and
 # the reconcile run would report a diff that is not an accounting incident.
-wait_gateway_withdraw_terminal() {
-    local tx="${1#0x}" timeout="${2:-60}" deadline cursor ev has_more
-    [ -n "$tx" ] || return 0
-    deadline=$(( $(date +%s) + timeout ))
+gateway_terminal_probe() {
+    local tx="$1" cursor=0 ev has_more
+    container_running signet-gateway || return "$WAIT_INVALIDATED"
     while :; do
-        cursor=0
-        while :; do
-            ev="$(curl -s --noproxy '*' -H "Authorization: Bearer ${SIGNET_GATEWAY_TOKEN}" \
-                "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/bridge/events?cursor=${cursor}&limit=1000" 2>/dev/null || true)"
-            if echo "$ev" | jq -e --arg h "$tx" \
-                '[.events[]? | select(.type == "withdraw.settled" or .type == "withdraw.unlocked") |
-                  select((.payload.chain33_tx_hash // "") | ascii_downcase == ($h | ascii_downcase))] | length > 0' \
-                >/dev/null 2>&1; then
-                return 0
-            fi
-            has_more="$(echo "$ev" | jq -r '.has_more // false' 2>/dev/null || echo false)"
-            [ "$has_more" = "true" ] || break
-            cursor="$(echo "$ev" | jq -r '.next_cursor // 0' 2>/dev/null || echo 0)"
-        done
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            log "WARN: gateway ledger has no terminal event for $tx after ${timeout}s; reconciling anyway"
+        ev="$(curl -s --noproxy '*' -H "Authorization: Bearer ${SIGNET_GATEWAY_TOKEN}" \
+            "http://127.0.0.1:${SIGNET_GATEWAY_PORT}/bridge/events?cursor=${cursor}&limit=1000" 2>/dev/null || true)"
+        [ -n "$ev" ] || return 1
+        if echo "$ev" | jq -e --arg h "$tx" \
+            '[.events[]? | select(.type == "withdraw.settled" or .type == "withdraw.unlocked") |
+              select((.payload.chain33_tx_hash // "") | ascii_downcase == ($h | ascii_downcase))] | length > 0' \
+            >/dev/null 2>&1; then
             return 0
         fi
-        sleep 2
+        has_more="$(echo "$ev" | jq -r '.has_more // false' 2>/dev/null || echo false)"
+        [ "$has_more" = "true" ] || break
+        cursor="$(echo "$ev" | jq -r '.next_cursor // 0' 2>/dev/null || echo 0)"
     done
+    return 1
+}
+
+wait_gateway_withdraw_terminal() {
+    local tx="${1#0x}" timeout="${2:-60}" rc=0
+    [ -n "$tx" ] || return 0
+    wait_converged "$timeout" 2 "gateway terminal event for the withdrawal" \
+        gateway_terminal_probe "$tx" || rc=$?
+    case "$rc" in
+    0) return 0 ;;
+    "$WAIT_INVALIDATED") fail "signet-gateway disappeared while waiting for the withdrawal terminal event" ;;
+    "$WAIT_FATAL") fail "gateway terminal event: ${WAIT_CONVERGED_OUT:-terminal error}" ;;
+    "$WAIT_TIMEOUT") log "WARN: gateway ledger has no terminal event for $tx after ${timeout}s; reconciling anyway" ;;
+    *) log "WARN: gateway ledger read failed (rc=${rc}); reconciling anyway" ;;
+    esac
+    return 0
 }
 
 # Run once after the RGB deposit/withdraw steps, only when the monitoring side-car is up.

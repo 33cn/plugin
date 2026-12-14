@@ -34,7 +34,8 @@ signet/
 * Docker + Docker Compose v2 (Docker Desktop on macOS is fine).
 * Go toolchain (builds linux `chain33`/`chain33-cli`, the gateway and the host helpers).
 * An external Bitcoin node with JSON-RPC and P2P reachable from the host, normally through an
-  SSH tunnel bound to `127.0.0.1`.
+  SSH tunnel bound to `127.0.0.1`. The tunnel is managed by hand unless `SIGNET_TUNNEL_SSH` is
+  set (see below).
 * The node's self-signed `rpc.cert`.
 * A faucet WIF with a small amount of BTC (a few tens of thousands of sats on signet).
 
@@ -76,6 +77,28 @@ Phases (the runner stops at the first failure):
 Useful subcommands: `./run.sh status`, `./run.sh down`, `./run.sh reset` (reset also removes
 volumes; the next `up` runs a new DKG, which changes the TSS address and requires re-issuing
 the asset).
+
+### Tunnel connectivity and outage tolerance
+
+The BTC link is expected to drop and recover during a long run. Waits are convergent rather
+than fixed: a probe that fails transiently (transport error, or a bridge/ledger state that is
+still pending) is polled again, and only three things stop the wait — the probe succeeds, the
+total budget for that wait is spent, or a container the wait depends on disappears. Real
+product errors (a withdrawal in `released`, a settled withdrawal whose balance is wrong, a
+gateway that rejects the signed request) still fail immediately.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIGNET_RPC_OUTAGE_GRACE_SEC` | `900` | Maximum continuous BTC RPC downtime tolerated for one outage before aborting. Used by `await_btc_rpc`, the header-sync wait, and `wait_block.sh --rpc-grace`. |
+| `SIGNET_BRIDGE_READY_TIMEOUT_SEC` | `420` | Total budget for the bridge HTTP convergence wait. |
+| `SIGNET_BALANCE_TIMEOUT_SEC` | `2700` | Total budget for the balance-arrival convergence waits. |
+| `SIGNET_TUNNEL_SSH` | unset | Optional `user@host`. When set, `await_btc_rpc` starts the two loopback forwards (`28443`, `28444`) while the RPC is unreachable, restarts them when they die, and kills only its own process at exit. Unset keeps the manual-tunnel behavior. |
+| `SIGNET_TUNNEL_KEY` | unset | Optional private-key path passed to that `ssh -i`. |
+
+Real hosts and key paths belong only in `.env` (untracked); `.env.example` carries
+placeholders. Every unreachable period logs one `OUTAGE_BEGIN` line and one
+`OUTAGE_END duration=Ns` line, and the run ends with `OUTAGE_SUMMARY count=N total=Ns`
+(plus `TUNNEL_SUMMARY reconnects=N` when self-healing is enabled).
 
 ### Monitoring (optional)
 
@@ -155,10 +178,10 @@ is why issuance is not part of phase 0.
 ## Block waiting
 
 `wait_block.sh` polls `getblockcount` and has three exits: success (`height >= baseline +
-delta`), timeout (no new block for `--timeout`, default 15 min), and invalidation (RPC
-unreachable 3 consecutive polls, or `--require-container` is gone). The bridge's
-`blockConfirmations=1` keeps the header relay one block behind the node, so some steps need a
-block beyond the obvious one; `run.sh` polls in bounded rounds and advances one block per
+delta`), timeout (no new block for `--timeout`, default 15 min), and invalidation (the RPC
+stays unreachable for `--rpc-grace`, default 900 s, or `--require-container` is gone). The
+bridge's `blockConfirmations=1` keeps the header relay one block behind the node, so some steps
+need a block beyond the obvious one; `run.sh` polls in bounded rounds and advances one block per
 round instead of spinning.
 
 ## Scope
