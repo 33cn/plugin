@@ -281,6 +281,64 @@ fn fee_inputs_come_only_from_the_candidates() -> Result<()> {
     Ok(())
 }
 
+/// No RGB change (3-output model): a sub-dust plain-change leftover must pull another candidate
+/// or fail — never emit a dust output.
+#[test]
+fn change_zero_never_emits_sub_dust_plain_change() -> Result<()> {
+    let (mut h, _seals) = three_seals("consolidate-subdust")?;
+    // 3 seal inputs carry 3 × 546 = 1,638 sat. At 10 sat/vB:
+    //   n=4 with a 4,398 sat candidate -> fee 5,390, total 6,036, leftover 100 sat (< 294 dust).
+    let (fee_tx1, fee_out1) = funding_tx(&h.tss_script, 4_398, 78);
+    let (fee_tx2, fee_out2) = funding_tx(&h.tss_script, 4_300, 79);
+    {
+        let mut chain = h.chain.lock().unwrap();
+        chain.add_tx(fee_tx1);
+        chain.add_tx(fee_tx2);
+    }
+
+    let err = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[fee_candidate(fee_out1, 4_398, &h.tss_script)],
+        )
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<FeeInputsInsufficient>().is_some(),
+        "a sub-dust leftover with no more candidates must fail with the typed error, got: {err:#}"
+    );
+
+    // A second candidate lifts the plain change to 3,310 sat (>= 294).
+    let built = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[
+                fee_candidate(fee_out1, 4_398, &h.tss_script),
+                fee_candidate(fee_out2, 4_300, &h.tss_script),
+            ],
+        )?
+        .expect("threshold reached");
+    assert_eq!(built.used_fee_inputs.len(), 2, "both candidates are spent");
+    assert_eq!(
+        built.psbt.unsigned_tx.output.len(),
+        3,
+        "opreturn + consolidated seal + plain change (3-output model unchanged)"
+    );
+    assert_eq!(built.psbt.unsigned_tx.output[1].value.to_sat(), 546);
+    assert_eq!(built.psbt.unsigned_tx.output[2].value.to_sat(), 3_310);
+    assert!(built.psbt.unsigned_tx.output[2].value.to_sat() >= 294);
+    Ok(())
+}
+
 /// The shared seal script must be a distinct program from the per-user scripts: otherwise a
 /// consolidation output could collide with a user's RGB seal script.
 #[test]

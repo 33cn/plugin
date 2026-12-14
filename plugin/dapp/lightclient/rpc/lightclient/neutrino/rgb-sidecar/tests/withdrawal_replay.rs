@@ -194,8 +194,8 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let fee = total_in - total_out;
     assert_eq!(
         fee,
-        (10 + 41 * 2 + 31 * 3 + 68 * 2) * FEE_RATE,
-        "the carrier fee keeps the shared byte model"
+        (10 + 41 * 2 + 31 * 4 + 68 * 2) * FEE_RATE,
+        "the carrier fee keeps the shared 4-output byte model (with RGB change)"
     );
     assert_eq!(tx.output[3].value.to_sat(), total_in - 546 - 546 - fee);
     assert_eq!(total_in, total_out + fee, "inputs == outputs + fee exactly");

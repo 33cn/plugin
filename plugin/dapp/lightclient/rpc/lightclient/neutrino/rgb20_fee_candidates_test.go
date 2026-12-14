@@ -61,16 +61,19 @@ func TestSelectFeeCandidateUTXOs_ZeroTargetNeedsNothing(t *testing.T) {
 }
 
 func TestRGB20WithdrawFeeReserveTarget_ConservativeAndBounded(t *testing.T) {
-	// dust alone at zero fee rate.
-	require.EqualValues(t, rgb20WithdrawRecipientDust, int64(rgb20WithdrawFeeReserveTarget(0)))
+	// 零费率时仍覆盖收款 dust + RGB 找零封印 dust + 最小非灰尘明文找零。
+	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
+	require.EqualValues(t, 546, int64(rgb20WithdrawRecipientDust), "recipient/change-seal dust")
+	require.EqualValues(t, 294, int64(rgb20WithdrawPlainChangeDust), "P2WPKH plain-change dust")
+	require.EqualValues(t, outputs, int64(rgb20WithdrawFeeReserveTarget(0)))
 
-	// 用侧车同样的字节模型（10 + 41*n + 31*3 + 68*n，n = 有界输入数）计算最坏情况。
+	// 用侧车同样的 4 输出字节模型（10 + 41*n + 31*4 + 68*n，n = 有界输入数）计算最坏情况。
 	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*n + 31*3 + 68*n
-	require.EqualValues(t, rgb20WithdrawRecipientDust+vbytes*50, int64(rgb20WithdrawFeeReserveTarget(50)))
+	vbytes := int64(10) + 41*n + 31*4 + 68*n
+	require.EqualValues(t, outputs+vbytes*50, int64(rgb20WithdrawFeeReserveTarget(50)))
 	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(50)), int64(rgb20WithdrawFeeReserveTarget(10)))
 	// 负费率按 0 处理，不会算出负的预留额。
-	require.EqualValues(t, rgb20WithdrawRecipientDust, int64(rgb20WithdrawFeeReserveTarget(-5)))
+	require.EqualValues(t, outputs, int64(rgb20WithdrawFeeReserveTarget(-5)))
 }
 
 // ReserveWithdrawFeeInputs 必须按**本次提现实际使用的费率**预留，而不是治理上限：上限只约束
@@ -88,10 +91,12 @@ func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
 	require.EqualValues(t, 60_000, cands[0].Amount)
 	require.Equal(t, 1, f.leaseCount())
 
-	// The target is exactly dust + the shared byte model at the chosen rate (not the cap's 50).
+	// The target is exactly the worst-case outputs + the 4-output byte model at the chosen rate
+	// (not the cap's 50): recipient dust + RGB change-seal dust + min plain change + fee.
 	nInputs := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*nInputs + 31*3 + 68*nInputs
-	require.EqualValues(t, rgb20WithdrawRecipientDust+vbytes, int64(rgb20WithdrawFeeReserveTarget(1)))
+	vbytes := int64(10) + 41*nInputs + 31*4 + 68*nInputs
+	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
+	require.EqualValues(t, outputs+vbytes, int64(rgb20WithdrawFeeReserveTarget(1)))
 
 	// The old cap-based target would not fit: this is what made the reservation ~50x too large.
 	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(defaultSweepMaxFeeRate)), int64(60_000))

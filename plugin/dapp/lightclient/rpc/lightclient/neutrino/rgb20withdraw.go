@@ -84,8 +84,12 @@ const (
 	// （按面额），取偏大的上界只会让预留更保守，不影响正常构建。
 	rgb20WithdrawMaxSealInputs = 8
 	// rgb20WithdrawMaxFeeInputs 单笔 RGB20 提现最多预留（也允许侧车使用）的 BTC 费输入数量上界。
-	// 它同时界定预留数量与最坏情况的交易体积（见 rgb20WithdrawFeeReserveTarget）。
+	// 它同时界定预留数量与最坏情况的交易体积（见 rgb20WithdrawFeeReserveTarget：4 输出模型
+	// 10 + 41*n + 31*4 + 68*n，n = rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs）。
 	rgb20WithdrawMaxFeeInputs = 4
+	// rgb20WithdrawPlainChangeDust 明文找零输出（P2WPKH）的最小非灰尘金额（294 sat，与
+	// rgb-sidecar 引擎的 SWEEP_DUST_LIMIT 同值口径）。
+	rgb20WithdrawPlainChangeDust int64 = 294
 	// rgb20ConsolidationSealInputVBytes 合并交易里一枚 RGB seal 输入的最坏体积（P2WSH
 	// CHECKSIG 输入按 109 vbytes 计，与侧车的字节模型同源）。
 	rgb20ConsolidationSealInputVBytes = 109
@@ -106,9 +110,10 @@ func rgb20ConsolidationFeeReserveTarget(maxFeeRate int64, maxInputs uint32) btcu
 }
 
 // rgb20WithdrawFeeReserveTarget 返回预留费输入时要覆盖的最坏情况金额（sat）：
-// 收款 dust + 按「seal 输入上界 + 费输入上界」估算的整笔交易矿工费（与侧车 engine 的字节模型
-// 一致：10 + 41*n + 31*3 + 68*n，P2WPKH 输入。模型只计 3 个输出；提现实际还会多一个明文找零
-// 输出，多出的 31 字节在 1 sat/vB 下可接受，签名节点也用同一模型核对费率下限）。
+// 收款 dust(546) + RGB 找零封印 dust(546) + 最小非灰尘明文找零(294) + 按「seal 输入上界 +
+// 费输入上界」估算的整笔交易矿工费（与侧车 engine 的 4 输出字节模型一致：
+// 10 + 41*n + 31*4 + 68*n，P2WPKH 输入；提现有 RGB 找零时输出为 OP_RETURN、收款、RGB 找零
+// 封印、明文找零共 4 个）。
 //
 // 假定 seal 自身 BTC 为 0 是保守的：实际 seal 只要带一点 BTC，就能少用候选。
 func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
@@ -116,8 +121,9 @@ func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
 		maxFeeRate = 0
 	}
 	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*n + 31*3 + 68*n
-	return btcutil.Amount(rgb20WithdrawRecipientDust + vbytes*maxFeeRate)
+	vbytes := int64(10) + 41*n + 31*4 + 68*n
+	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
+	return btcutil.Amount(outputs + vbytes*maxFeeRate)
 }
 
 // ReserveWithdrawFeeInputs 见 rgb20.Chain33Bridge：用 btcwallet 的主池 UTXO 预留 RGB20 提现的

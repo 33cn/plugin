@@ -2357,11 +2357,26 @@ impl RgbEngine {
             None => Vec::new(),
         };
         ordered_candidates.sort_by(|a, b| b.value.cmp(&a.value));
+        // Output model: with RGB change (change_amount > 0) the tx carries 4 outputs —
+        // OP_RETURN, recipient, RGB change seal (dust), plain change — so the funding target must
+        // include both the change-seal dust and a non-dust plain change (P2WPKH dust limit, the
+        // same threshold as SWEEP_DUST_LIMIT). Without RGB change it stays at 3 outputs.
+        let n_outputs: usize = if change_amount > 0 { 4 } else { 3 };
         loop {
-            // 与既有字节模型保持一致（3 输出上界，P2WPKH 输入 41+68 计费）。
-            let est_vbytes = (10 + 41 * n_inputs + 31 * 3 + 68 * n_inputs) as u64;
+            let est_vbytes = (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64;
             let fee = est_vbytes * fee_rate;
-            if total_btc >= recipient_btc + fee {
+            let base_need = recipient_btc + fee;
+            let leftover = total_btc.saturating_sub(base_need);
+            // change_amount == 0 with a leftover in (0, dust) must not emit a dust plain output:
+            // keep pulling candidates until it clears the dust limit, or fail below.
+            let need = if change_amount > 0 {
+                base_need + recipient_btc + SWEEP_DUST_LIMIT
+            } else if total_btc >= base_need && leftover > 0 && leftover < SWEEP_DUST_LIMIT {
+                base_need + SWEEP_DUST_LIMIT
+            } else {
+                base_need
+            };
+            if total_btc >= need {
                 break;
             }
             let next: Option<(OutPoint, u64, ScriptBuf)> = match fee_candidates {
@@ -2391,8 +2406,21 @@ impl RgbEngine {
                     n_inputs += 1;
                 }
                 None => {
+                    let need_desc = if change_amount > 0 {
+                        format!(
+                            "{recipient_btc} recipient dust + {fee} fee + {recipient_btc} \
+                             RGB change-seal dust + {SWEEP_DUST_LIMIT} min plain change = {need}"
+                        )
+                    } else if need > base_need {
+                        format!(
+                            "{recipient_btc} recipient dust + {fee} fee + {SWEEP_DUST_LIMIT} \
+                             min plain change = {need}"
+                        )
+                    } else {
+                        format!("{recipient_btc} + {fee} = {need}")
+                    };
                     let msg = format!(
-                        "BTC inputs ({total_btc}) cannot cover output+fee ({recipient_btc} + {fee}); {}",
+                        "BTC inputs ({total_btc}) cannot cover output+fee ({need_desc}); {}",
                         if fee_candidates.is_some() {
                             "no remaining bridge-supplied fee-input candidate covers the gap \
                              (the sidecar does not select main-pool UTXOs itself)"
@@ -2409,7 +2437,7 @@ impl RgbEngine {
                 }
             }
         }
-        let est_vbytes = (10 + 41 * n_inputs + 31 * 3 + 68 * n_inputs) as u64;
+        let est_vbytes = (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64;
         let fee = est_vbytes * fee_rate;
         let change_btc = total_btc - recipient_btc - fee;
 
@@ -2465,7 +2493,13 @@ impl RgbEngine {
             });
         } else if change_btc > 0 {
             // No RGB change (send-all / consolidation): the leftover fee-input BTC is plain change
-            // back to the pool, as before.
+            // back to the pool, as before. The loop above already avoids sub-dust leftovers; this
+            // is a defensive guard against ever emitting a dust plain-change output.
+            if change_btc < SWEEP_DUST_LIMIT {
+                return Err(anyhow!(
+                    "BTC plain change {change_btc} is below the {SWEEP_DUST_LIMIT}-sat dust limit"
+                ));
+            }
             tx.output.push(TxOut {
                 value: bitcoin::Amount::from_sat(change_btc),
                 script_pubkey: change_script.clone(),
