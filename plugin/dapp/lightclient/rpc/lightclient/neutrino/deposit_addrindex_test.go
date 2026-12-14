@@ -159,7 +159,13 @@ func newTestDepositAddrIndexScanner(rpc depositAddrIndexRPC, scripts []depositSc
 		knownRgbTxid:  func(string) bool { return false },
 		validate:      validatePendingDeposit,
 		commit:        func(p *btcPendingTx) error { *commits = append(*commits, p); return nil },
-		loadWatermark: func(userID string) int64 { return watermarks[userID] },
+		loadWatermarks: func(userIDs []string) map[string]int64 {
+			out := make(map[string]int64, len(userIDs))
+			for _, userID := range userIDs {
+				out[userID] = watermarks[userID]
+			}
+			return out
+		},
 		saveWatermarks: func(updates map[string]int64) error {
 			for userID, height := range updates {
 				watermarks[userID] = height
@@ -623,6 +629,8 @@ func Test_config_depositSource(t *testing.T) {
 	require.Equal(t, depositSourceWatch, defaults.depositSourceMode())
 	require.True(t, defaults.walletImportsDepositScripts())
 	require.Equal(t, defaultDepositPollInterval, defaults.depositPollInterval())
+	require.Equal(t, defaultDepositSearchBatchSize, defaults.depositSearchBatchSize())
+	require.Equal(t, defaultDepositSearchConcurrency, defaults.depositSearchConcurrency())
 
 	// Explicit watch is accepted unchanged.
 	watch := config{DepositSource: depositSourceWatch}
@@ -658,4 +666,20 @@ func Test_config_depositSource(t *testing.T) {
 	oneMinute := config{DepositPollInterval: "1m"}
 	require.NoError(t, oneMinute.validateDepositConfig())
 	require.Equal(t, time.Minute, oneMinute.depositPollInterval())
+
+	// Batch tuning: 0 means default, the documented range is accepted, out-of-range is rejected.
+	batchDefaults := config{}
+	require.NoError(t, batchDefaults.validateDepositConfig())
+	require.Equal(t, defaultDepositSearchBatchSize, batchDefaults.depositSearchBatchSize())
+	require.Equal(t, defaultDepositSearchConcurrency, batchDefaults.depositSearchConcurrency())
+
+	batchBounds := config{DepositSearchBatchSize: 1, DepositSearchConcurrency: 16}
+	require.NoError(t, batchBounds.validateDepositConfig())
+	require.Equal(t, 1, batchBounds.depositSearchBatchSize())
+	require.Equal(t, 16, batchBounds.depositSearchConcurrency())
+
+	require.Error(t, (&config{DepositSearchBatchSize: maxDepositSearchBatchSize + 1}).validateDepositConfig())
+	require.Error(t, (&config{DepositSearchBatchSize: -1}).validateDepositConfig())
+	require.Error(t, (&config{DepositSearchConcurrency: maxDepositSearchConcurrency + 1}).validateDepositConfig())
+	require.Error(t, (&config{DepositSearchConcurrency: -1}).validateDepositConfig())
 }

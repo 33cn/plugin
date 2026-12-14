@@ -28,6 +28,17 @@ const defaultBlockCacheSize = 20 * 1024 * 1024 //20 MB
 // 取 6 与拆分前的既有行为一致；主链出块远快于 BTC，这个值通常只要几秒。
 const defaultMainChainConfirmations = 6
 
+// address-index 首轮查询的批处理参数。批大小是每个 JSON-RPC batch 里的脚本数，并发度是同时在
+// 途的 HTTP batch 请求数；两者的乘积决定单轮的并发子请求规模。
+const (
+	defaultDepositSearchBatchSize   = 32
+	minDepositSearchBatchSize       = 1
+	maxDepositSearchBatchSize       = 200
+	defaultDepositSearchConcurrency = 4
+	minDepositSearchConcurrency     = 1
+	maxDepositSearchConcurrency     = 16
+)
+
 type config struct {
 
 	// IsOfficialNode 是否为官方主节点。配置键显式写成 isOfficialNode（CONFIG.md 与 CI 的写法）；
@@ -106,6 +117,15 @@ type config struct {
 	// DepositPollInterval is the polling interval of the "addrindex" source, as a Go duration
 	// string (e.g. "30s"). Empty means 30s. It is ignored by the "watch" source.
 	DepositPollInterval string `json:"depositPollInterval"`
+	// DepositSearchBatchSize is how many scripts share one JSON-RPC batch request on the first
+	// query of each round (addrindex source). One HTTP round trip carries that many
+	// searchrawtransactions sub-requests. <=0 means 32; valid range is 1..200. It is ignored by
+	// the "watch" source.
+	DepositSearchBatchSize int `json:"depositSearchBatchSize"`
+	// DepositSearchConcurrency is how many batch requests may be in flight at once (addrindex
+	// source). <=0 means 4; valid range is 1..16. Together with DepositSearchBatchSize it bounds
+	// the sub-requests outstanding per round. It is ignored by the "watch" source.
+	DepositSearchConcurrency int `json:"depositSearchConcurrency"`
 
 	// UserDepositSweep 扫集配置（C4）：把散在用户 P2WSH 充值地址上的 BTC 闲时归集回主池。
 	UserDepositSweep userDepositSweepConfig `json:"userDepositSweep"`
@@ -412,6 +432,24 @@ func (c config) depositPollInterval() time.Duration {
 	return d
 }
 
+// depositSearchBatchSize returns the effective first-page batch size (default 32). Out-of-range
+// values are rejected at startup by validateDepositConfig.
+func (c config) depositSearchBatchSize() int {
+	if c.DepositSearchBatchSize <= 0 {
+		return defaultDepositSearchBatchSize
+	}
+	return c.DepositSearchBatchSize
+}
+
+// depositSearchConcurrency returns the effective batch-query concurrency (default 4).
+// Out-of-range values are rejected at startup by validateDepositConfig.
+func (c config) depositSearchConcurrency() int {
+	if c.DepositSearchConcurrency <= 0 {
+		return defaultDepositSearchConcurrency
+	}
+	return c.DepositSearchConcurrency
+}
+
 // validateDepositConfig normalizes the deposit discovery configuration and rejects values that
 // would silently disable deposit discovery.
 func (c *config) validateDepositConfig() error {
@@ -432,6 +470,16 @@ func (c *config) validateDepositConfig() error {
 		if d <= 0 {
 			return fmt.Errorf("neutrino.depositPollInterval %q must be positive", raw)
 		}
+	}
+	if c.DepositSearchBatchSize < 0 || c.DepositSearchBatchSize > maxDepositSearchBatchSize {
+		return fmt.Errorf("neutrino.depositSearchBatchSize %d out of range %d..%d (0 means default %d)",
+			c.DepositSearchBatchSize, minDepositSearchBatchSize, maxDepositSearchBatchSize,
+			defaultDepositSearchBatchSize)
+	}
+	if c.DepositSearchConcurrency < 0 || c.DepositSearchConcurrency > maxDepositSearchConcurrency {
+		return fmt.Errorf("neutrino.depositSearchConcurrency %d out of range %d..%d (0 means default %d)",
+			c.DepositSearchConcurrency, minDepositSearchConcurrency, maxDepositSearchConcurrency,
+			defaultDepositSearchConcurrency)
 	}
 	// Only the official node runs the addrindex discovery worker; validator nodes accept the mode
 	// without an RPC client (they maintain the registry for signing, not for discovery).

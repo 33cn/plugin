@@ -357,6 +357,18 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
   - 默认行为：未设置时为 `"30s"`；`watch` 模式忽略该项。
   - 说明：每个脚本有一个落盘的"已扫到高度"水位线；重启后从 `水位线 - 6` 个块重扫（重组重叠区，
     重复处理由 txid 去重兜底）。水位线只在该脚本这一轮所有候选交易都处理成功后才推进，失败项下一轮重试。
+- `depositSearchBatchSize` (int)
+  - 含义：`depositSource="addrindex"` 每轮首查时，一个 JSON-RPC batch 里打包多少个脚本的
+    `searchrawtransactions` 子请求（即一次 HTTP 往返携带的子请求数）。这是万地址规模下把
+    "每脚本一次往返"降为"每批一次往返"的关键参数。
+  - 默认行为：未设置或 0 时为 32；有效范围 1..200，越界启动报错；`watch` 模式忽略该项。
+  - 内存上限：单个 batch 的响应体上限为 64 MiB；超限视为整批失败，该批脚本本轮不推进水位线、
+    下轮重试（不会退回逐脚本重查，避免重复拉取同样超大的数据）。
+- `depositSearchConcurrency` (int)
+  - 含义：`depositSource="addrindex"` 同时在途的 batch HTTP 请求数。
+  - 默认行为：未设置或 0 时为 4；有效范围 1..16，越界启动报错；`watch` 模式忽略该项。
+  - 说明：只有**首轮**查询走 batch 并发；解码、交易处理、翻页续查（活跃地址）与水位线写入仍串行，
+    因此不需要对扫描状态加锁。两个参数的乘积决定单轮在途子请求规模，调大前先确认 BTC 节点和链路能承受。
 - 运维要点
   - 换群公钥（re-DKG）会让**所有**已有充值地址作废：watch 集里对不上当前群公钥的条目在启动载入时
     会被跳过并告警（见 `deposit_address.go` 的 `loadDepositScripts`），旧地址上的 BTC 桥也花不了。

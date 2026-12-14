@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -41,7 +42,9 @@ import (
  *
  * Cost controls: a round is skipped when the best block hash is unchanged since the last successful
  * round, block hashes are cached to heights across rounds, and btcd's "no history" reply (-5) is
- * treated as an empty scan rather than a failure.
+ * treated as an empty scan rather than a failure. First-page queries go out as JSON-RPC batches
+ * (one HTTP round trip per depositSearchBatchSize scripts) with bounded concurrency; continuation
+ * pages for active addresses stay per-script, and all stateful handling stays serial.
  */
 
 const (
@@ -54,10 +57,6 @@ const (
 	depositAddrIndexReorgDepth = 6
 	// depositAddrIndexSearchPageSize is the page size of one searchrawtransactions call.
 	depositAddrIndexSearchPageSize = 1000
-	// depositAddrIndexBatchSize is the number of scripts processed between context checks and log
-	// boundaries. btcd has no multi-address search RPC, so a "batch" is a bounded group of scripts
-	// queried one by one; a failure in one script never stops the rest of the batch or the round.
-	depositAddrIndexBatchSize = 64
 	// depositAddrIndexHeaderCacheLimit bounds the persistent blockHash -> height cache. Heights are
 	// immutable per hash, so entries never go stale; the cap only bounds memory on long uptimes.
 	depositAddrIndexHeaderCacheLimit = 4096
@@ -82,6 +81,10 @@ type depositAddrIndexScanner struct {
 	chainParams   *chaincfg.Params
 	requiredConfs int32
 	batchSize     int
+	concurrency   int
+	// batch is the optional JSON-RPC batch transport for first-page queries. When nil (no RPC host,
+	// or construction failed) every script is queried individually, exactly like before.
+	batch depositAddrIndexBatchRPC
 
 	// scripts returns a snapshot of the registered userID -> P2WSH pkScript mappings.
 	scripts func() []depositScriptEntry
@@ -93,9 +96,10 @@ type depositAddrIndexScanner struct {
 	// validate and commit are the same checks the wallet-notification path (depositWatcher) runs.
 	validate func(*btcPendingTx) error
 	commit   func(*btcPendingTx) error
-	// loadWatermark reads the last fully scanned height per userID. saveWatermarks applies a whole
-	// round's updates as one atomic batch (production uses a single walletdb.Update).
-	loadWatermark  func(userID string) int64
+	// loadWatermarks reads the last fully scanned height for every userID in one store transaction.
+	// saveWatermarks applies a whole round's updates as one atomic batch (production uses a single
+	// walletdb.Update).
+	loadWatermarks func(userIDs []string) map[string]int64
 	saveWatermarks func(updates map[string]int64) error
 
 	// Cross-round state. lastBestHash is the tip of the last fully successful round; a round whose
@@ -145,25 +149,64 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 
 	batchSize := s.batchSize
 	if batchSize <= 0 {
-		batchSize = depositAddrIndexBatchSize
+		batchSize = defaultDepositSearchBatchSize
 	}
+	concurrency := s.concurrency
+	if concurrency <= 0 {
+		concurrency = defaultDepositSearchConcurrency
+	}
+	// Read every watermark through one store transaction instead of one per script.
+	watermarks := s.watermarkSnapshot(entries)
+
+	// Plan the batches and, when a batch transport is available, issue every first-page query
+	// concurrently. Everything after this point is serial: decoding, handling, continuation pages
+	// and watermark staging, so seen/headerHeights need no lock.
+	roundStart := time.Now()
+	batches := s.planBatches(entries, batchSize)
+	replies := s.queryFirstPages(ctx, batches, concurrency)
+
+	stats := depositAddrIndexRoundStats{}
 	// Stage every watermark update for the round and persist them in a single batch at the end.
 	// A script is only staged when its own scan completed, and a failed batch commit persists
 	// nothing, so the same range is retried next round.
 	pendingWatermarks := make(map[string]int64)
 	roundOK := true
 outer:
-	for start := 0; start < len(entries); start += batchSize {
-		end := start + batchSize
-		if end > len(entries) {
-			end = len(entries)
-		}
-		for _, e := range entries[start:end] {
+	for bi := range batches {
+		reply := replies[bi]
+		stats.httpRequests += reply.Stats.Requests
+		stats.rpcCalls += reply.Stats.SubRequests
+		stats.responseBytes += reply.Stats.ResponseBytes
+		for _, task := range batches[bi].tasks {
 			if ctx.Err() != nil {
 				break outer
 			}
-			if !s.scanScript(ctx, e, owners, bestHeight, ceiling, pendingWatermarks) {
+			if task.addr == nil {
+				// A structurally invalid registry entry will never succeed; it is not a retryable
+				// failure and it has no RPC or watermark work.
+				continue
+			}
+			first := &depositAddrIndexBatchItem{}
+			if s.batch != nil {
+				if task.item >= 0 && task.item < len(reply.Items) {
+					first = &reply.Items[task.item]
+					if first.batchFailure && first.fallbackAllowed {
+						// The batch as a whole failed before any per-script answer existed (for
+						// example the node returned HTTP 500). Retry this script on the per-script
+						// path instead of leaving it undiscovered until the batch transport heals.
+						first = nil
+					}
+				} else {
+					first.Err = fmt.Errorf("batch reply missing for %s", task.entry.userID)
+				}
+			} else {
+				// No batch transport: let scanScript issue this script's first page itself.
+				first = nil
+			}
+			if !s.scanScript(ctx, task, owners, bestHeight, ceiling,
+				watermarks[task.entry.userID], pendingWatermarks, first, &stats) {
 				roundOK = false
+				stats.failedScripts++
 			}
 		}
 	}
@@ -179,21 +222,141 @@ outer:
 		hash := *bestHash
 		s.lastBestHash = &hash
 	}
+	log.Info("depositAddrIndex round complete",
+		"scripts", len(entries),
+		"batches", len(batches),
+		"rpcCalls", stats.rpcCalls,
+		"httpRequests", stats.httpRequests,
+		"responseBytes", stats.responseBytes,
+		"failedScripts", stats.failedScripts,
+		"elapsed", time.Since(roundStart).String())
 }
 
-// scanScript discovers deposits for one registered script. It reports whether the scan completed:
-// on true, the script's watermark advance is staged in pending; on false (a transient RPC or
-// handling failure) nothing is staged and the same range is retried next round.
-func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScriptEntry,
-	owners map[string]string, bestHeight, ceiling int64, pending map[string]int64) bool {
-	addr, err := depositPkScriptAddress(e.pkScript, s.chainParams)
-	if err != nil {
-		log.Warn("depositAddrIndex registered script is not a v0 P2WSH script, skip",
-			"userID", e.userID, "err", err)
-		// A structurally invalid registry entry will never succeed; it is not a retryable failure.
-		return true
+// depositAddrIndexTask is one registered script scheduled for a round. addr is nil when the
+// registry entry is not a valid v0 P2WSH script; item is its position in the batch reply.
+type depositAddrIndexTask struct {
+	entry depositScriptEntry
+	addr  btcutil.Address
+	item  int
+}
+
+// depositAddrIndexBatch groups scripts into the payload of one JSON-RPC batch.
+type depositAddrIndexBatch struct {
+	tasks []depositAddrIndexTask
+}
+
+// depositAddrIndexBatchReply is the first-page outcome of one batch, plus its counters.
+type depositAddrIndexBatchReply struct {
+	Items []depositAddrIndexBatchItem
+	Stats depositAddrIndexBatchStats
+}
+
+// depositAddrIndexRoundStats aggregates the per-round observability counters.
+type depositAddrIndexRoundStats struct {
+	httpRequests  int
+	rpcCalls      int
+	responseBytes int64
+	failedScripts int
+}
+
+// watermarkSnapshot loads all script watermarks in one store read.
+func (s *depositAddrIndexScanner) watermarkSnapshot(entries []depositScriptEntry) map[string]int64 {
+	if s.loadWatermarks == nil {
+		return make(map[string]int64, len(entries))
 	}
-	watermark := s.loadWatermark(e.userID)
+	userIDs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		userIDs = append(userIDs, e.userID)
+	}
+	return s.loadWatermarks(userIDs)
+}
+
+// planBatches derives each script's address up front and groups the registry snapshot into batches.
+// Invalid scripts stay in their batch as markers (addr nil) so they are still counted as completed.
+func (s *depositAddrIndexScanner) planBatches(entries []depositScriptEntry,
+	batchSize int) []depositAddrIndexBatch {
+	var batches []depositAddrIndexBatch
+	for start := 0; start < len(entries); start += batchSize {
+		end := start + batchSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		batch := depositAddrIndexBatch{tasks: make([]depositAddrIndexTask, 0, end-start)}
+		item := 0
+		for _, e := range entries[start:end] {
+			task := depositAddrIndexTask{entry: e, item: -1}
+			addr, err := depositPkScriptAddress(e.pkScript, s.chainParams)
+			if err != nil {
+				log.Warn("depositAddrIndex registered script is not a v0 P2WSH script, skip",
+					"userID", e.userID, "err", err)
+			} else {
+				task.addr = addr
+				task.item = item
+				item++
+			}
+			batch.tasks = append(batch.tasks, task)
+		}
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
+// queryFirstPages issues one batch query per batch using a worker pool of at most concurrency
+// workers. Each worker writes only its own slot of replies, so the slice needs no lock; the serial
+// phase reads it after all workers joined.
+func (s *depositAddrIndexScanner) queryFirstPages(ctx context.Context,
+	batches []depositAddrIndexBatch, concurrency int) []depositAddrIndexBatchReply {
+	replies := make([]depositAddrIndexBatchReply, len(batches))
+	if s.batch == nil || len(batches) == 0 {
+		return replies
+	}
+	addrs := make([][]btcutil.Address, len(batches))
+	for i, batch := range batches {
+		for _, task := range batch.tasks {
+			if task.addr != nil {
+				addrs[i] = append(addrs[i], task.addr)
+			}
+		}
+	}
+	jobs := make(chan int, len(batches))
+	for i := range batches {
+		jobs <- i
+	}
+	close(jobs)
+	workers := concurrency
+	if workers > len(batches) {
+		workers = len(batches)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() != nil || len(addrs[i]) == 0 {
+					continue
+				}
+				items, stats := s.batch.SearchRawTransactionsBatch(ctx, addrs[i])
+				replies[i] = depositAddrIndexBatchReply{Items: items, Stats: stats}
+			}
+		}()
+	}
+	wg.Wait()
+	return replies
+}
+
+// scanScript discovers deposits for one registered script. first carries the batch result of the
+// first page when a batch transport was used; nil makes this call fetch the first page itself
+// (the fallback path). It reports whether the scan completed: on true, the script's watermark
+// advance is staged in pending; on false (a transient RPC or handling failure) nothing is staged
+// and the same range is retried next round.
+func (s *depositAddrIndexScanner) scanScript(ctx context.Context, task depositAddrIndexTask,
+	owners map[string]string, bestHeight, ceiling, watermark int64, pending map[string]int64,
+	first *depositAddrIndexBatchItem, stats *depositAddrIndexRoundStats) bool {
+	e := task.entry
 	lowerBound := watermark - depositAddrIndexReorgDepth
 	if lowerBound < 0 {
 		lowerBound = 0
@@ -203,10 +366,17 @@ func (s *depositAddrIndexScanner) scanScript(ctx context.Context, e depositScrip
 		if ctx.Err() != nil {
 			return false
 		}
-		// Reverse order returns the newest transactions first, so once a whole page lies below the
-		// reorg overlap the watermark bounds the RPC work as well, not only the processing.
-		results, err := s.rpc.SearchRawTransactionsVerbose(addr, skip, depositAddrIndexSearchPageSize,
-			false, true, nil)
+		var results []*btcjson.SearchRawTransactionsResult
+		var err error
+		if skip == 0 && first != nil {
+			results, err = first.Results, first.Err
+		} else {
+			// Reverse order returns the newest transactions first, so once a whole page lies below the
+			// reorg overlap the watermark bounds the RPC work as well, not only the processing.
+			stats.rpcCalls++
+			results, err = s.rpc.SearchRawTransactionsVerbose(task.addr, skip,
+				depositAddrIndexSearchPageSize, false, true, nil)
+		}
 		if err != nil {
 			if isNoHistoryError(err) {
 				// btcd answers -5 for an address with no history at all. That is an empty, fully
@@ -459,37 +629,42 @@ func (n *neutrinoClient) registerDepositScript(userID string) error {
 	return nil
 }
 
-// loadDepositAddrIndexWatermark reads the last fully scanned height for a userID (0 if absent).
-func (n *neutrinoClient) loadDepositAddrIndexWatermark(userID string) int64 {
+// loadDepositAddrIndexWatermarks reads the last fully scanned height for every userID in one store
+// transaction. A missing entry reads as 0 (rescan from the start). A malformed entry is logged and
+// also reads as 0, so that script rescans instead of being skipped.
+func (n *neutrinoClient) loadDepositAddrIndexWatermarks(userIDs []string) map[string]int64 {
+	watermarks := make(map[string]int64, len(userIDs))
 	if n == nil || n.neutrinoCfg.Database == nil {
-		return 0
+		return watermarks
 	}
-	var height int64
 	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
 		bucket := tx.ReadBucket(depositAddrIndexWatermarkBucket)
 		if bucket == nil {
 			return nil
 		}
-		value := bucket.Get([]byte(userID))
-		if len(value) == 0 {
-			return nil
+		for _, userID := range userIDs {
+			value := bucket.Get([]byte(userID))
+			if len(value) == 0 {
+				continue
+			}
+			parsed, perr := strconv.ParseInt(string(value), 10, 64)
+			if perr != nil {
+				log.Warn("depositAddrIndex read watermark failed, rescanning from 0",
+					"userID", userID, "err", perr)
+				continue
+			}
+			if parsed < 0 {
+				parsed = 0
+			}
+			watermarks[userID] = parsed
 		}
-		parsed, perr := strconv.ParseInt(string(value), 10, 64)
-		if perr != nil {
-			return perr
-		}
-		height = parsed
 		return nil
 	})
 	if err != nil {
-		log.Warn("depositAddrIndex read watermark failed, rescanning from 0",
-			"userID", userID, "err", err)
-		return 0
+		log.Warn("depositAddrIndex read watermarks failed, rescanning all from 0", "err", err)
+		return make(map[string]int64, len(userIDs))
 	}
-	if height < 0 {
-		return 0
-	}
-	return height
+	return watermarks
 }
 
 // saveDepositAddrIndexWatermarks persists a round's watermark updates in a single walletdb.Update.
@@ -514,11 +689,12 @@ func (n *neutrinoClient) saveDepositAddrIndexWatermarks(updates map[string]int64
 
 // newDepositAddrIndexScanner wires the production dependencies into a scanner.
 func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *depositAddrIndexScanner {
-	return &depositAddrIndexScanner{
+	scanner := &depositAddrIndexScanner{
 		rpc:           rpc,
 		chainParams:   &n.neutrinoCfg.ChainParams,
 		requiredConfs: int32(n.cfg.BlockConfirmations),
-		batchSize:     depositAddrIndexBatchSize,
+		batchSize:     n.cfg.depositSearchBatchSize(),
+		concurrency:   n.cfg.depositSearchConcurrency(),
 		scripts: func() []depositScriptEntry {
 			// Address-index discovery is for **BTC deposits** only. RGB seal scripts carry RGB
 			// state; treating their BTC output as a deposit would double-mint it.
@@ -532,9 +708,18 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 		},
 		validate:       validatePendingDeposit,
 		commit:         n.commitDepositTx,
-		loadWatermark:  n.loadDepositAddrIndexWatermark,
+		loadWatermarks: n.loadDepositAddrIndexWatermarks,
 		saveWatermarks: n.saveDepositAddrIndexWatermarks,
 	}
+	batch, err := newDepositHTTPBatchRPC(&n.cfg.BtcRPC, depositAddrIndexSearchPageSize)
+	if err != nil {
+		// Without a batch transport the scanner stays on the per-script path, which is correct
+		// but slower; log why so a misconfigured host is not mistaken for normal operation.
+		log.Warn("depositAddrIndex batch transport unavailable, using per-script queries", "err", err)
+	} else {
+		scanner.batch = batch
+	}
+	return scanner
 }
 
 // depositAddrIndexWorker polls the btcd address index for every registered deposit script and
@@ -555,7 +740,9 @@ func (n *neutrinoClient) depositAddrIndexWorker() {
 	scanner := n.newDepositAddrIndexScanner(rpc)
 	interval := n.cfg.depositPollInterval()
 	log.Info("depositAddrIndexWorker start", "interval", interval.String(),
-		"registeredScripts", n.deposits.size(), "requiredConfirmations", n.cfg.BlockConfirmations)
+		"registeredScripts", n.deposits.size(), "requiredConfirmations", n.cfg.BlockConfirmations,
+		"batchSize", scanner.batchSize, "concurrency", scanner.concurrency,
+		"batchTransport", scanner.batch != nil)
 
 	// Scan once immediately so a restart does not wait a whole interval.
 	scanner.scanOnce(n.ctx)
