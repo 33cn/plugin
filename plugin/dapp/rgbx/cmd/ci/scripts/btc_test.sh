@@ -28,9 +28,10 @@ function p2wsh_deposit_once() {
     # 充值地址的权威来源是链上登记（#78）：用户先发 RegisterDepositScript（userID = tx.From()），
     # 官方节点的 depositRegistryWorker 再从链上同步 watch 集，地址用 GetDepositAddress 查。
     # 桥不提供任何地址发放 HTTP 接口。
-    local deposit_addr reg_started_at registered_before
+    local deposit_addr reg_started_at registered_before merge_started_at
     registered_before=$(rgbx_query "GetDepositAddress" "{\"data\":\"${USER_MAIN_ADDR}\"}" |
         jq -r '.result.address // empty' 2>/dev/null || true)
+    merge_started_at=$(date +%s)
     if [ -z "${registered_before}" ]; then
         reg_started_at=$(date +%s)
         local reg_hash reg_bare
@@ -41,11 +42,13 @@ function p2wsh_deposit_once() {
         # 官方节点按 worker 周期导入；等它真正进入 watch 集再让用户付款。
         local i
         for ((i = 0; i < 60; i++)); do
-            if para1_logs_since "${reg_started_at}" | grep -q "watch set grown.*userID=${USER_MAIN_ADDR}"; then
+            if para1_logs_since "${reg_started_at}" | perl -pe 's/\e\[[0-9;]*m//g' | grep -q "watch set grown.*userID=${USER_MAIN_ADDR}"; then
                 break
             fi
             sleep 1
         done
+    else
+        merge_started_at=$(date +%s)
     fi
     for ((i = 0; i < 60; i++)); do
         deposit_addr=$(rgbx_query "GetDepositAddress" "{\"data\":\"${USER_MAIN_ADDR}\"}" |
@@ -68,12 +71,12 @@ function p2wsh_deposit_once() {
     # 这里最多等 ~36s（拿到 para2-4 的 merge 日志即返回）。同一 userID 只会等待一次：后续充值
     # 时签名节点必然已经持有该脚本；等待超时也照常继续（不改变原有行为，只多一次等待）。
     if [ -z "${DEPOSIT_WATCH_SYNCED_USERS[${USER_MAIN_ADDR}]:-}" ]; then
-        local merge_started_at merge_all="" svc j
-        merge_started_at=$(date +%s)
+        local merge_all="" svc j
         for ((j = 0; j < 18; j++)); do
             merge_all="true"
             for svc in para2 para3 para4; do
                 if ! para_logs_since "${svc}" "${merge_started_at}" |
+                    perl -pe 's/\e\[[0-9;]*m//g' |
                     grep -q "mergeRemoteDepositScripts merged remote deposit scripts"; then
                     merge_all=""
                     break
