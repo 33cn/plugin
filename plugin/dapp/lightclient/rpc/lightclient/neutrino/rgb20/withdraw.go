@@ -619,9 +619,10 @@ func (e *WithdrawPayoutMismatchError) Error() string {
 //     输入只能是桥自有 BTC 费输入（如 deposit 找零 UTXO），不可能花非 TSS 的币；
 //     注：consignment 的 closed_seals 含完整历史（spent seal 的前序转移），故不做
 //     closed_seals ⊆ PSBT 输入的严格核对（deposit 校验同样不做该核对）。
-//  3. 收款输出是唯一离开桥控制的输出且只承载 dust（其余 BTC 找零回 TSS），手续费在合理
-//     范围（防 fee 输入被超收 / 超付 / 抽走桥 BTC）——这一侧核对的正是「桥可支配的 BTC
-//     （PSBT 全部输入）≥ 离开桥控制的输出 + 手续费」。
+//  3. 收款输出是唯一离开桥控制的输出且只承载 dust（其余 BTC 找零回 TSS）、其脚本必须等于
+//     用户 invoice 的收款脚本，consignment 的 asset_id / recipient seal script 必须与提现资产
+//     合约和 invoice 脚本一致；手续费在合理范围（防 fee 输入被超收 / 超付 / 抽走桥 BTC）——这一侧
+//     核对的正是「桥可支配的 BTC（PSBT 全部输入）≥ 离开桥控制的输出 + 手续费」。
 //  4. 可支配额覆盖（S1）：签名节点自己算出「可支配额」= 本笔实际动用的 seal 面额合计，
 //     核对它覆盖提现额，且发给用户的资产不超过链上 pending 提现额（防超付）；同步高度 ≥ 门槛。
 //     算不出可支配额一律拒绝（fail-closed），不采信侧车预计算出的单点数字（S1/A2）。

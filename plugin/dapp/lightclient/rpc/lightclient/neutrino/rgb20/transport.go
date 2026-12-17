@@ -178,7 +178,7 @@ const (
 	// consignmentTransient: no verdict (RPC/transport failure, sidecar-internal error). Retry,
 	// never ACK.
 	consignmentTransient consignmentVerdict = iota
-	// consignmentNotForReceive: the bytes do not settle this receive. Skip without ACK.
+	// consignmentNotForReceive: the bytes do not settle this receive. NACK at the gateway (defer) without finalizing this receive record.
 	consignmentNotForReceive
 	// consignmentRejected: the sidecar affirmatively refused the bytes. ACK false.
 	consignmentRejected
