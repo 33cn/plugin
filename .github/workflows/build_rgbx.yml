@@ -36,18 +36,13 @@ jobs:
         env:
           SIDECAR_CACHE_HIT: ${{ steps.sidecar-cache.outputs.cache-hit }}
         run: |
-          sidecar_image=build-rgb-sidecar:latest
-          sidecar_dir=plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar
           if [ "$SIDECAR_CACHE_HIT" = "true" ]; then
             docker load -i "$HOME/rgb-sidecar-image.tar"
-          else
-            docker build -t "$sidecar_image" "$sidecar_dir" &
-            sidecar_build_pid=$!
           fi
           make build_ci_dapp dapp=rgbx
-          if [ -n "${sidecar_build_pid:-}" ]; then
-            wait "$sidecar_build_pid"
-          fi
+          # compose builds the remaining missing images in parallel; on a cache miss it also
+          # builds rgb-sidecar (no image present), so prebuild/pin the sidecar separately would
+          # only contend with the Go compile for the runner's CPUs.
           RGBX_CI_USE_EXISTING_SIDECAR_IMAGE=true make docker-compose dapp=rgbx
       - name: Save rgb-sidecar image for cache
         if: always()
