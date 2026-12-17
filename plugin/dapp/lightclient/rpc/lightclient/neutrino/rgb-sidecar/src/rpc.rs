@@ -151,6 +151,17 @@ pub struct TxOutInfo {
     pub confirmations: u64,
 }
 
+/// A transaction with the chain status the verbose `getrawtransaction` reply carries.
+#[derive(Debug, Clone)]
+pub struct TransactionConfirmation {
+    pub tx: Transaction,
+    /// Confirmation count at query time (`0` = mempool).
+    pub confirmations: u64,
+    /// True only when the tx is in the active chain (confirmations > 0 and a block hash present).
+    pub confirmed: bool,
+    pub blocktime: Option<i64>,
+}
+
 /// One transaction touching a script returned by `searchrawtransactions` (btcd `--addrindex`).
 #[derive(Debug, Clone)]
 pub struct AddrTx {
@@ -330,6 +341,61 @@ impl BtcdRpc {
         Ok(Some(tx))
     }
 
+    /// `getrawtransaction` with verbose metadata: `(tx, confirmations, blocktime)`.
+    ///
+    /// `Ok(None)` when unknown; a mempool transaction has `confirmations == 0` and no block hash.
+    /// `confirmed` in the returned struct is true only for a transaction present in the active
+    /// chain (`confirmations > 0` **and** a `blockhash` present).
+    pub fn get_transaction_with_confirmation(
+        &self,
+        txid: &Txid,
+    ) -> Result<Option<TransactionConfirmation>> {
+        let res = match self.call("getrawtransaction", serde_json::json!([txid.to_string(), 1])) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("-5") || msg.contains("No Tx") || msg.contains("not found") {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+        };
+        if res.is_null() {
+            return Ok(None);
+        }
+        let Some(obj) = res.as_object() else {
+            return Err(anyhow!(
+                "getrawtransaction verbose {}: unexpected reply",
+                txid
+            ));
+        };
+        let Some(hex) = obj.get("hex").and_then(|v| v.as_str()) else {
+            return Err(anyhow!("getrawtransaction verbose {}: no hex", txid));
+        };
+        let bytes = Vec::<u8>::from_hex(hex).context("getrawtransaction hex decode")?;
+        let tx: Transaction =
+            encode::deserialize(&bytes).context("getrawtransaction tx decode")?;
+        let confirmations = obj
+            .get("confirmations")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0) as u64;
+        let blockhash = obj
+            .get("blockhash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let blocktime = obj
+            .get("blocktime")
+            .or_else(|| obj.get("time"))
+            .and_then(|v| v.as_i64());
+        Ok(Some(TransactionConfirmation {
+            tx,
+            confirmations,
+            confirmed: confirmations > 0 && blockhash.is_some(),
+            blocktime,
+        }))
+    }
+
     /// Ask the node to mine `n` regtest blocks (btcd mines to `--miningaddr`, no wallet needed).
     pub fn mine_blocks(&self, n: u32) -> Result<()> {
         self.call("generate", serde_json::json!([n]))?;
@@ -350,12 +416,16 @@ impl BtcdRpc {
         parse_txout(res)
     }
 
-    /// `gettxout` for many outpoints in batched requests. The returned vector is index-aligned with
-    /// `outpoints`; an outpoint whose item the node answers with an error is `None` (the
-    /// pre-existing "not a live UTXO" reading) without discarding the other items, and a batch the
-    /// node cannot serve at all falls back to single calls.
-    pub fn get_txouts(&self, outpoints: &[OutPoint]) -> Vec<Option<TxOutInfo>> {
+    /// `gettxout` for many outpoints in batched requests.
+    ///
+    /// The vector is index-aligned with `outpoints`, and the boolean says whether **every** slot
+    /// was answered reliably: `Ok(None)` (the node answered `null`: spent or never existed) keeps
+    /// it true, while a JSON-RPC error / unparsable reply / transport failure for any slot flips it
+    /// to false. Callers must not treat the `None` of a failed slot as "spent": a transient node
+    /// hiccup would otherwise retire a live seal forever.
+    pub fn get_txouts(&self, outpoints: &[OutPoint]) -> (Vec<Option<TxOutInfo>>, bool) {
         let mut out = Vec::with_capacity(outpoints.len());
+        let mut complete = true;
         for chunk in outpoints.chunks(TXOUT_BATCH) {
             let calls: Vec<(&str, serde_json::Value)> = chunk
                 .iter()
@@ -364,19 +434,37 @@ impl BtcdRpc {
             match self.call_batch(&calls) {
                 Ok(results) => {
                     for result in results {
-                        out.push(result.ok().and_then(|res| parse_txout(res).unwrap_or(None)));
+                        match result {
+                            Ok(res) => match parse_txout(res) {
+                                Ok(info) => out.push(info),
+                                Err(_) => {
+                                    complete = false;
+                                    out.push(None);
+                                }
+                            },
+                            Err(_) => {
+                                complete = false;
+                                out.push(None);
+                            }
+                        }
                     }
                 }
                 Err(_) => {
-                    // Batch unsupported or failed: the pre-O4 per-outpoint path. An error is a
-                    // "not live" answer here, exactly as before.
+                    // Batch unsupported or failed: fall back to per-outpoint calls, still
+                    // distinguishing a genuine `null` from a query error.
                     for op in chunk {
-                        out.push(self.get_txout(op).unwrap_or(None));
+                        match self.get_txout(op) {
+                            Ok(info) => out.push(info),
+                            Err(_) => {
+                                complete = false;
+                                out.push(None);
+                            }
+                        }
                     }
                 }
             }
         }
-        out
+        (out, complete)
     }
 
     /// `searchrawtransactions` (btcd + `--addrindex`): every confirmed/mempool tx paying to

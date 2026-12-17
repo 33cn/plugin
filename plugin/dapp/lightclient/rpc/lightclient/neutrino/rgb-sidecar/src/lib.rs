@@ -10,6 +10,7 @@ pub mod pb {
 }
 
 pub mod build_store;
+pub mod auth;
 pub mod config;
 pub mod engine;
 pub mod evm_claim;

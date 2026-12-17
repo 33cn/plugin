@@ -82,6 +82,10 @@ pub struct ReceiveRec {
     /// the registered-script fallback.
     #[serde(default)]
     pub seal_script_hex: Option<String>,
+    /// Confirmation depth requested for the seals this receive creates (proto field 4,
+    /// `rgb20.minConfirmations`). 0 = confirmed at least once.
+    #[serde(default)]
+    pub min_confirmations: u32,
 }
 
 /// A withdrawal whose RGB transition has already been merged into the Stock.
@@ -166,6 +170,13 @@ pub struct Ledger {
     /// twice. Per-allocation ancestor inputs are not recorded: they are history, not spends this
     /// delivery asks for.
     pub spent_opouts: BTreeSet<String>,
+    /// In-flight withdrawal seal reservations: seal outpoint -> pending withdrawal txid.
+    ///
+    /// A built-but-not-yet-finalized withdrawal reserves every RGB seal it spends so a second
+    /// withdrawal/consolidation cannot select the same seal and build a conflicting transaction.
+    /// Persisted so a sidecar restart does not forget the reservation; released (and the seal
+    /// consumed) by `finalize_withdrawal`, or by `abandon_withdrawal`.
+    pub pending_seal_reservations: BTreeMap<String, String>,
     /// Pre-O3 `withdrawal_builds` read back from an old `ledger.json`.
     ///
     /// [`Ledger::load`] parks them here so [`crate::engine::RgbEngine::open`] can move them into the
@@ -193,6 +204,8 @@ struct LedgerFile {
     finalized_withdrawals: BTreeMap<String, FinalizedWithdrawalRec>,
     #[serde(default)]
     spent_opouts: BTreeSet<String>,
+    #[serde(default)]
+    pending_seal_reservations: BTreeMap<String, String>,
     /// Legacy: pre-O3 the build archive lived here. Read for migration, never written back.
     #[serde(default)]
     withdrawal_builds: BTreeMap<String, RecordedWithdrawal>,
@@ -208,6 +221,7 @@ struct LedgerFileRef<'a> {
     settled_by_outpoint: &'a BTreeMap<String, String>,
     finalized_withdrawals: &'a BTreeMap<String, FinalizedWithdrawalRec>,
     spent_opouts: &'a BTreeSet<String>,
+    pending_seal_reservations: &'a BTreeMap<String, String>,
 }
 
 impl Ledger {
@@ -226,6 +240,7 @@ impl Ledger {
             settled_by_outpoint: file.settled_by_outpoint,
             finalized_withdrawals: file.finalized_withdrawals,
             spent_opouts: file.spent_opouts,
+            pending_seal_reservations: file.pending_seal_reservations,
             legacy_builds: file.withdrawal_builds,
         })
     }
@@ -251,6 +266,7 @@ impl Ledger {
             settled_by_outpoint: &self.settled_by_outpoint,
             finalized_withdrawals: &self.finalized_withdrawals,
             spent_opouts: &self.spent_opouts,
+            pending_seal_reservations: &self.pending_seal_reservations,
         };
         let json = serde_json::to_vec_pretty(&file)?;
         write_atomic(path, &json)
@@ -294,13 +310,44 @@ impl Ledger {
             .filter(move |s| s.asset_symbol == symbol)
     }
 
-    /// Select spendable (minted, not consumed) seals for `symbol` covering at least `need`.
-    /// Returns (chosen seals, total amount, excess=change).
+    /// Whether a seal is reserved by an in-flight withdrawal build.
+    pub fn is_seal_reserved(&self, outpoint: &str) -> bool {
+        self.pending_seal_reservations.contains_key(outpoint)
+    }
+
+    /// Reserve `outpoints` for pending withdrawal `txid`. A seal already reserved by a *different*
+    /// txid is a conflict; reserving for the same txid (sticky replay) is idempotent.
+    pub fn reserve_seals(&mut self, txid: &str, outpoints: &[String]) -> Result<()> {
+        for outpoint in outpoints {
+            if let Some(holder) = self.pending_seal_reservations.get(outpoint) {
+                if holder != txid {
+                    return Err(anyhow!(
+                        "seal {outpoint} is already reserved by pending withdrawal {holder}"
+                    ));
+                }
+            }
+        }
+        for outpoint in outpoints {
+            self.pending_seal_reservations
+                .insert(outpoint.clone(), txid.to_string());
+        }
+        Ok(())
+    }
+
+    /// Release every reservation held by `txid`.
+    pub fn release_seal_reservations(&mut self, txid: &str) {
+        self.pending_seal_reservations
+            .retain(|_, holder| holder != txid);
+    }
+
+    /// Select spendable (minted, not consumed, not reserved by an in-flight withdrawal) seals for
+    /// `symbol` covering at least `need`.
+    /// Returns (chosen seals, total amount).
     pub fn select_seals<'a>(&'a self, symbol: &'a str, need: i64) -> Result<(Vec<&'a SealTxOut>, i64)> {
         let mut chosen = Vec::new();
         let mut total = 0i64;
         for s in self.seals_for(symbol) {
-            if s.status == SealStatus::Minted {
+            if s.status == SealStatus::Minted && !self.is_seal_reserved(&s.outpoint) {
                 chosen.push(s);
                 total = total.saturating_add(s.amount);
                 if total >= need {
@@ -410,6 +457,7 @@ mod tests {
             maturity_height: 524,
             status: SealStatus::Minted,
             secret_seal_hex: None,
+            min_confirmations: 0,
         }
     }
 

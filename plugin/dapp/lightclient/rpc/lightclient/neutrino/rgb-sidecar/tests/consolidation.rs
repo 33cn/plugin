@@ -176,6 +176,23 @@ fn n_seals_become_one_and_the_amount_is_conserved() -> Result<()> {
     assert_eq!(built.used_fee_inputs, vec![fee_outpoint.to_string()]);
     assert!(built.fee > 0);
 
+    // An unsigned PSBT must not finalize (no witness ⇒ extract_tx would still succeed).
+    let err = h
+        .engine
+        .finalize_consolidation(&built.psbt)
+        .expect_err("an unsigned consolidation PSBT must not finalize");
+    assert!(
+        format!("{err:#}").contains("unsigned") || format!("{err:#}").contains("final witness"),
+        "unexpected error: {err:#}"
+    );
+    for seal in &seals {
+        assert_eq!(
+            h.engine.ledger.seal(&seal.to_string()).map(|s| s.status),
+            Some(SealStatus::Minted),
+            "a rejected finalize must not consume {seal}"
+        );
+    }
+
     let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
     let (txid, seal_outpoint, tx) = h.engine.finalize_consolidation(&signed)?;
     assert_eq!(txid.to_string(), built.txid.to_string());

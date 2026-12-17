@@ -43,6 +43,9 @@ pub struct MockChain {
     /// `false` = behave like a node that does not implement JSON-RPC batches (it answers an array
     /// body with one error object). Used to pin the sequential fallback.
     pub batch_supported: bool,
+    /// If set, `gettxout` for exactly this outpoint returns a JSON-RPC error (test hook for
+    /// transient node failures; all other slots still answer normally).
+    pub fail_txout: Option<OutPoint>,
 }
 
 impl MockChain {
@@ -85,8 +88,25 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
         "getblockcount" => (json!(chain.lock().unwrap().height), Value::Null),
         "getrawtransaction" => {
             let txid = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-            match chain.lock().unwrap().txs.get(txid) {
-                Some(tx) => (json!(encode::serialize_hex(tx)), Value::Null),
+            let verbose = params.get(1).and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+            let (tx, confirmations) = {
+                let c = chain.lock().unwrap();
+                (c.txs.get(txid).cloned(), c.confirmations)
+            };
+            match tx {
+                Some(tx) if verbose => {
+                    let mut obj = json!({
+                        "hex": encode::serialize_hex(&tx),
+                        "txid": txid,
+                        "confirmations": confirmations,
+                    });
+                    if confirmations > 0 {
+                        obj["blockhash"] = json!(format!("{:064x}", 1));
+                        obj["blocktime"] = json!(1_231_006_505);
+                    }
+                    (obj, Value::Null)
+                }
+                Some(tx) => (json!(encode::serialize_hex(&tx)), Value::Null),
                 None => (
                     Value::Null,
                     json!({"code": -5, "message": "No such mempool or blockchain transaction"}),
@@ -100,6 +120,14 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
             // NOTE: the guard from `lock()` lives until the end of the enclosing statement (the whole
             // `match`), so read `confirmations` *before* it — locking twice would deadlock.
             let confirmations = chain.lock().unwrap().confirmations;
+            let failing = op.is_some() && chain.lock().unwrap().fail_txout == op;
+            if failing {
+                return json!({
+                    "result": Value::Null,
+                    "error": {"code": -1, "message": "simulated gettxout failure"},
+                    "id": id,
+                });
+            }
             let live = op.and_then(|op| chain.lock().unwrap().utxos.get(&op).cloned());
             match live {
                 Some((value, script)) => (

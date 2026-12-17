@@ -161,6 +161,10 @@ fn second_deposit_of_a_different_amount_settles_its_own_amount() -> Result<()> {
         Some(expected_outpoint.as_str())
     );
 
+    h.chain
+        .lock()
+        .unwrap()
+        .add_tx(pay.psbt.unsigned_tx.clone());
     let rec = h
         .engine
         .provide_consignment(&pay.consignment, Some(&second_receive))?;
@@ -200,6 +204,10 @@ fn second_deposit_of_the_same_amount_does_not_reuse_the_first_outpoint() -> Resu
         FEE_RATE,
         RECIPIENT_BTC,
     )?;
+    h.chain
+        .lock()
+        .unwrap()
+        .add_tx(pay.psbt.unsigned_tx.clone());
     let rec = h
         .engine
         .provide_consignment(&pay.consignment, Some(&second_receive))?;
@@ -257,6 +265,10 @@ fn consignment_for_another_receive_is_a_typed_skip_not_a_rejection() -> Result<(
     );
 
     // The intended receive still settles normally after the skip.
+    h.chain
+        .lock()
+        .unwrap()
+        .add_tx(pay.psbt.unsigned_tx.clone());
     let rec = h
         .engine
         .provide_consignment(&pay.consignment, Some(&matching.receive_id))?;

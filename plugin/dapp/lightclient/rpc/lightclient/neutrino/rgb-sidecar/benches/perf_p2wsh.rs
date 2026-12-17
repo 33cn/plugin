@@ -120,6 +120,7 @@ fn seal_rec(i: usize) -> SealTxOut {
         maturity_height: 524,
         status: SealStatus::Consumed,
         secret_seal_hex: None,
+        min_confirmations: 0,
     }
 }
 

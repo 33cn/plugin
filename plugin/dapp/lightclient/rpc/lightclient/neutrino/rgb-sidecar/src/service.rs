@@ -13,8 +13,9 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 use crate::engine::{
-    ConsignmentInspection, ConsignmentRejected, DepositScriptRequest, FeeInputCandidate,
-    FeeInputsInsufficient, NotEnoughSeals, NotForReceive, PermanentError, RgbEngine,
+    AnchorPending, ConsignmentInspection, ConsignmentRejected, DepositScriptRequest,
+    FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals, NotForReceive, PermanentError,
+    RgbEngine,
 };
 use crate::pb::rgb_sidecar_server::RgbSidecar;
 use crate::pb::*;
@@ -103,6 +104,8 @@ fn parse_fee_candidates(
 ///   - `FAILED_PRECONDITION`: the bytes do not settle the hinted receive. Address-based invoices
 ///     share one `recipient_id`, so this is a normal result for a stale consumer — skip, no ACK.
 ///   - `INVALID_ARGUMENT`: the sidecar affirmatively rejected the bytes — ACK false.
+///   - `UNAVAILABLE`: the consignment's anchor transaction is not confirmed in the active chain
+///     yet (mempool/unknown). Retryable — the bridge does not ACK and polls again.
 ///   - anything else (`INTERNAL`, transport codes): infrastructure, retry without an ACK.
 ///
 /// `PermanentError` also maps to `FAILED_PRECONDITION` through [`err`]; `provide_consignment`
@@ -111,6 +114,10 @@ fn parse_fee_candidates(
 fn provide_consignment_status(e: anyhow::Error) -> Status {
     let e = match e.downcast::<NotForReceive>() {
         Ok(r) => return Status::failed_precondition(r.0),
+        Err(e) => e,
+    };
+    let e = match e.downcast::<AnchorPending>() {
+        Ok(p) => return Status::unavailable(p.0),
         Err(e) => e,
     };
     match e.downcast::<ConsignmentRejected>() {
@@ -262,7 +269,13 @@ impl RgbSidecar for RgbSidecarService {
         let mut engine = self.engine.lock().await;
         let endpoint = (!req.transport_endpoint.is_empty()).then_some(req.transport_endpoint.as_str());
         let created = engine
-            .create_receive(&req.asset_symbol, req.amount, endpoint, Some(&seal_script))
+            .create_receive_with_min_confirmations(
+                &req.asset_symbol,
+                req.amount,
+                endpoint,
+                Some(&seal_script),
+                req.min_confirmations,
+            )
             .map_err(err)?;
         Ok(Response::new(ReceiveData {
             invoice: created.invoice,
@@ -928,6 +941,13 @@ mod tests {
             provide_consignment_status(infrastructure).code(),
             tonic::Code::Internal,
             "an infrastructure failure must stay retryable"
+        );
+
+        let pending: anyhow::Error = AnchorPending("anchor not mined yet".into()).into();
+        assert_eq!(
+            provide_consignment_status(pending).code(),
+            tonic::Code::Unavailable,
+            "a mempool anchor must be a retryable transient, never an ACK-bearing success"
         );
     }
 }

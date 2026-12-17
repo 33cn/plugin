@@ -6,12 +6,16 @@
 //! never holds a private key (signing is external — TSS in production, a test key in E2E).
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use bitcoin::absolute::LockTime;
 use bitcoin::Network;
+use bitcoin::hashes::Hash as _;
+use bitcoin::sighash::SighashCache;
+use bitcoin::script::Instruction;
 use bitcoin::{Address, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use psrgbt::{RgbOutExt, RgbPsbtExt};
 use rand::Rng;
@@ -20,7 +24,7 @@ use rgbcore::validation::{
     Claim, ResolveWitness, SchemaRules, ValidationConfig, WitnessOrdProvider, WitnessResolverError,
     WitnessStatus,
 };
-use rgbcore::vm::WitnessOrd;
+use rgbcore::vm::{WitnessOrd, WitnessPos};
 use rgbcore::{ChainNet, ContractId, OpId, Opout, SchemaId, Txid, TxoSeal};
 use rgbinvoice::Precision;
 use rgbstd::containers::{
@@ -48,7 +52,7 @@ use crate::invoice::{
     network_to_chainnet, parse_invoice, recipient_id,
 };
 use crate::ledger::{AssetRec, FinalizedWithdrawalRec, Ledger, ReceiveRec, RecordedWithdrawal};
-use crate::rpc::BtcdRpc;
+use crate::rpc::{BtcdRpc, TransactionConfirmation};
 use crate::store::open_stock;
 use crate::types::{recv_status, SealStatus, SealTxOut};
 use crate::wallet::{BtcWallet, WalletUtxo};
@@ -79,13 +83,26 @@ impl BtcdResolver {
 
 impl ResolveWitness for BtcdResolver {
     fn resolve_witness(&self, witness_id: Txid) -> Result<WitnessStatus, WitnessResolverError> {
+        // Locally built anchors are not broadcast yet: Tentative is exactly their status, and it
+        // is *not* a final settlement (the caller must wait for the anchor to be mined).
         if let Ok(guard) = self.local_anchors.lock() {
             if let Some(tx) = guard.get(&witness_id) {
                 return Ok(WitnessStatus::Resolved(tx.clone(), WitnessOrd::Tentative));
             }
         }
-        match self.rpc.get_transaction(&witness_id) {
-            Ok(Some(tx)) => Ok(WitnessStatus::Resolved(tx, WitnessOrd::Tentative)),
+        match self.rpc.get_transaction_with_confirmation(&witness_id) {
+            Ok(Some(tc)) => {
+                // Only a transaction inside the active chain is final (`Mined`). A mempool tx
+                // (confirmations 0, no block hash) stays `Tentative`: an RBF replacement must be
+                // able to supersede it instead of the stock treating it as settled forever.
+                let tip = if tc.confirmed {
+                    self.rpc.get_block_count().unwrap_or(0)
+                } else {
+                    0
+                };
+                let ord = witness_ord_for(&tc, tip);
+                Ok(WitnessStatus::Resolved(tc.tx, ord))
+            }
             _ => Ok(WitnessStatus::Unresolved),
         }
     }
@@ -96,6 +113,25 @@ impl ResolveWitness for BtcdResolver {
             Err(WitnessResolverError::WrongChainNet)
         }
     }
+}
+
+/// Map a node-reported transaction status to RGB's witness ordering: only a tx in the active
+/// chain (`confirmed` with a block hash) is `Mined`; a mempool or unknown tx is `Tentative`.
+fn witness_ord_for(tc: &TransactionConfirmation, tip: u64) -> WitnessOrd {
+    if !tc.confirmed {
+        return WitnessOrd::Tentative;
+    }
+    let height = tip
+        .saturating_sub(tc.confirmations.saturating_sub(1))
+        .max(1) as u32;
+    let timestamp = tc
+        .blocktime
+        .filter(|t| *t >= 1_231_006_505)
+        .unwrap_or(1_231_006_505);
+    NonZeroU32::new(height)
+        .and_then(|h| WitnessPos::bitcoin(h, timestamp))
+        .map(WitnessOrd::Mined)
+        .unwrap_or(WitnessOrd::Tentative)
 }
 
 impl WitnessOrdProvider for BtcdResolver {
@@ -205,6 +241,22 @@ impl std::fmt::Display for ConsignmentRejected {
 }
 
 impl std::error::Error for ConsignmentRejected {}
+
+/// A valid consignment whose anchor transaction is not confirmed yet (mempool or unknown).
+///
+/// Settling it would make a mempool-only (RBF-replaceable) anchor look final in the RGB Stock.
+/// The gRPC layer reports this as `UNAVAILABLE`, which the bridge treats as transient: it does not
+/// ACK the consignment and retries once the anchor is mined.
+#[derive(Debug)]
+pub struct AnchorPending(pub String);
+
+impl std::fmt::Display for AnchorPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for AnchorPending {}
 
 /// Result of a consignment inspection.
 #[derive(Clone, Debug)]
@@ -430,6 +482,15 @@ fn consolidation_confirmed(seal: &SealTxOut, tip: u32, min_confirmations: u32) -
         return false;
     }
     tip - seal.maturity_height + 1 >= min_confirmations
+}
+
+/// Whether a pending seal has reached its confirmation depth at `tip`.
+fn seal_confirmed(seal: &SealTxOut, tip: u32) -> bool {
+    let need = seal.min_confirmations.max(1);
+    if seal.maturity_height == 0 || tip < seal.maturity_height {
+        return false;
+    }
+    tip - seal.maturity_height + 1 >= need
 }
 
 /// A built (unsigned) withdrawal awaiting external signature.
@@ -1599,6 +1660,7 @@ impl RgbEngine {
             // wallet sees the UTXO.
             status: SealStatus::PendingMint,
             secret_seal_hex: None,
+            min_confirmations: 0,
         });
         self.save()?;
 
@@ -1685,6 +1747,7 @@ impl RgbEngine {
             maturity_height: self.synced_height() as u32,
             status: SealStatus::Minted,
             secret_seal_hex: None,
+            min_confirmations: 0,
         });
         self.save()?;
         Ok(())
@@ -1718,6 +1781,26 @@ impl RgbEngine {
         amount: i64,
         transport_endpoint: Option<&str>,
         seal_script: Option<&ScriptBuf>,
+    ) -> Result<ReceiveCreated> {
+        self.create_receive_with_min_confirmations(
+            asset_symbol,
+            amount,
+            transport_endpoint,
+            seal_script,
+            0,
+        )
+    }
+
+    /// [`Self::create_receive`] carrying the receive's confirmation requirement
+    /// (`CreateReceiveRequest.min_confirmations`). Seals this receive creates stay `PendingMint`
+    /// until their anchor reaches that depth (`0` = confirmed at least once).
+    pub fn create_receive_with_min_confirmations(
+        &mut self,
+        asset_symbol: &str,
+        amount: i64,
+        transport_endpoint: Option<&str>,
+        seal_script: Option<&ScriptBuf>,
+        min_confirmations: u32,
     ) -> Result<ReceiveCreated> {
         // `None` keeps the legacy shared-TSS-script behaviour for internal test drivers; the gRPC
         // entry point requires the per-user RGB seal script (see service.rs).
@@ -1766,6 +1849,7 @@ impl RgbEngine {
             vout: 0,
             secret_seal_hex: None,
             seal_script_hex: Some(hex_encode(beneficiary.as_bytes())),
+            min_confirmations,
         });
         self.save()?;
         Ok(ReceiveCreated {
@@ -1944,6 +2028,18 @@ impl RgbEngine {
         })?;
         let (txid, vout) = split_outpoint(&recipient_outpoint)?;
 
+        // The anchor must be confirmed in the active chain before a consignment can settle.
+        // Accepting a mempool-only anchor would mark the delivery SETTLED forever even though an
+        // RBF replacement can invalidate it; return a retryable `UNAVAILABLE` instead.
+        let anchor_txid = Txid::from_str(&txid)?;
+        let anchor = self.rpc.get_transaction_with_confirmation(&anchor_txid)?;
+        if !anchor.as_ref().is_some_and(|c| c.confirmed) {
+            return Err(AnchorPending(format!(
+                "consignment anchor tx {anchor_txid} is not confirmed in the active chain yet                  (mempool or unknown); retry once it is mined"
+            ))
+            .into());
+        }
+
         // Single-use is checked here, before anything is written: the Stock allows conflicting
         // spenders by design, and a delivery is validated before its anchor is mined.
         self.ensure_terminal_opouts_unspent(&consignment)
@@ -1979,6 +2075,7 @@ impl RgbEngine {
             maturity_height: 0,
             status: SealStatus::PendingMint,
             secret_seal_hex: None,
+            min_confirmations: rec.min_confirmations,
         });
         // Other opened outputs that pay a **bridge-controlled** script are ours too. The common
         // case is the payer's change (e.g. back to the TSS script): the transition closes the old
@@ -2025,6 +2122,7 @@ impl RgbEngine {
                 maturity_height: 0,
                 status: SealStatus::PendingMint,
                 secret_seal_hex: None,
+                min_confirmations: rec.min_confirmations,
             });
         }
         for seal in additional_seals {
@@ -2070,11 +2168,17 @@ impl RgbEngine {
     /// a `PendingMint` seal could never become spendable.
     pub fn sync(&mut self) -> Result<(bool, Vec<String>)> {
         self.wallet.sync()?;
-        let (unspents, complete) = self.wallet.list_unspent_all_checked();
-        // Some scripts can fail to answer while others succeed (the per-script search result is
-        // swallowed into an empty set). Treating that as "these seals are gone" would mark them
-        // `Consumed` irreversibly, so demotion is gated on `complete`. Promotion is always safe.
-        //
+        let (unspents, mut complete) = self.wallet.list_unspent_all_checked();
+        // Some scripts / `gettxout` slots can fail to answer while others succeed. Treating that
+        // as "these seals are gone" would mark them `Consumed` irreversibly, so demotion is gated
+        // on `complete`. Promotion is always safe.
+        let tip = match self.rpc.get_block_count() {
+            Ok(tip) => tip as u32,
+            Err(_) => {
+                complete = false;
+                0
+            }
+        };
         // An entirely empty view while the ledger still holds live seals is treated as "no
         // information" and skipped (as before): most often a btcd RPC outage.
         let has_live_seals = self
@@ -2099,19 +2203,8 @@ impl RgbEngine {
 
         let mut changed = false;
         for seal in self.ledger.seals.values_mut() {
-            let is_unspent = unspent_outpoints.contains(&seal.outpoint);
-            match seal.status {
-                SealStatus::PendingMint if is_unspent => {
-                    seal.status = SealStatus::Minted;
-                    changed = true;
-                }
-                SealStatus::Minted if complete && !is_unspent => {
-                    seal.status = SealStatus::Consumed;
-                    changed = true;
-                }
-                _ => {}
-            }
-            // Refresh btc_value / maturity from the wallet's view when the UTXO is known.
+            // Refresh btc_value / maturity from the wallet's view first: the promotion decision
+            // below needs the freshly observed confirmation height, not last round's.
             if let Some(utxo) = by_outpoint.get(&seal.outpoint) {
                 let btc = utxo.value as i64;
                 let height = utxo.height.unwrap_or(0);
@@ -2120,6 +2213,21 @@ impl RgbEngine {
                     seal.maturity_height = height;
                     changed = true;
                 }
+            }
+            let is_unspent = unspent_outpoints.contains(&seal.outpoint);
+            match seal.status {
+                // Spendable only once confirmed to the receipt's requested depth (at least 1
+                // confirmation: a 0-conf / mempool seal is never promoted).
+                SealStatus::PendingMint if is_unspent && seal_confirmed(seal, tip) => {
+                    seal.status = SealStatus::Minted;
+                    changed = true;
+                }
+                // Irreversible demotion only from a complete, error-free UTXO view.
+                SealStatus::Minted if complete && !is_unspent => {
+                    seal.status = SealStatus::Consumed;
+                    changed = true;
+                }
+                _ => {}
             }
         }
 
@@ -2702,6 +2810,12 @@ impl RgbEngine {
                 fascia_hex: hex_encode(&fascia_to_bytes(&outcome.fascia)?),
             },
         )?;
+        // Reserve the spent seals for this pending build before persisting the ledger: a second
+        // withdrawal/consolidation must not select the same seals while this build is in flight.
+        let input_seal_strings: Vec<String> =
+            input_outpoints.iter().map(|o| o.to_string()).collect();
+        self.ledger
+            .reserve_seals(&outcome.txid.to_string(), &input_seal_strings)?;
         self.save()?;
         self.pending_withdrawals.insert(
             outcome.txid.to_string(),
@@ -2798,6 +2912,12 @@ impl RgbEngine {
             .map(|i| i.previous_output.to_string())
             .filter(|op| !seal_set.contains(op))
             .collect();
+        // Re-arm the reservation for an unfinalized build (sticky replay of the same txid is
+        // allowed to keep it). Finalized builds already consumed their seals.
+        if !self.ledger.finalized_withdrawals.contains_key(&rec.txid) {
+            self.ledger.reserve_seals(&rec.txid, &rec.input_outpoints)?;
+            self.save()?;
+        }
         // Re-arm the in-memory pending entry: after a sidecar restart it is empty, and
         // `finalize_withdrawal` needs it to merge the transition. (When the first attempt already
         // finalized, the persisted `finalized_withdrawals` record short-circuits that instead.)
@@ -2835,6 +2955,39 @@ impl RgbEngine {
             change_amount: rec.change_amount,
             used_fee_inputs,
         })
+    }
+
+    /// Abandon a pending withdrawal build: drop its in-memory entry and release the seal
+    /// reservations it held so the seals become selectable again. The recorded build archive is
+    /// kept (its seal set was never consumed, so a later build of different seals is unaffected).
+    ///
+    /// Returns `true` if anything was abandoned. There is no gRPC RPC for this yet (the Go bridge
+    /// has no cancel path); it exists so an embedding caller/test can release a build that will
+    /// never be signed instead of leaving its seals reserved forever.
+    pub fn abandon_withdrawal(&mut self, txid: &str) -> Result<bool> {
+        let pending = self.pending_withdrawals.remove(txid);
+        let reserved: Vec<String> = self
+            .ledger
+            .pending_seal_reservations
+            .iter()
+            .filter(|(_, holder)| holder.as_str() == txid)
+            .map(|(outpoint, _)| outpoint.clone())
+            .collect();
+        let had_reservation = !reserved.is_empty();
+        self.ledger.release_seal_reservations(txid);
+        // The abandoned build will never be replayed (it was never signed/broadcast); drop its
+        // archive so the released seals can be built into a fresh withdrawal later.
+        let archive_key = pending
+            .as_ref()
+            .map(|p| seal_set_key(&p.input_outpoints))
+            .or_else(|| (!reserved.is_empty()).then(|| seal_set_key_of_strs(&reserved)));
+        if let Some(key) = archive_key {
+            self.builds.remove(&key)?;
+        }
+        if pending.is_some() || had_reservation {
+            self.save()?;
+        }
+        Ok(pending.is_some() || had_reservation)
     }
 
     /// Resolve caller-given replay input seals (see `build_withdrawal`).
@@ -2881,6 +3034,7 @@ impl RgbEngine {
     ) -> Result<(Txid, String, Option<String>)> {
         let tx = signed_psbt.clone().extract_tx()?;
         let txid = tx.compute_txid();
+        verify_signed_psbt(signed_psbt, &tx, "finalize_withdrawal")?;
 
         // Idempotent re-finalize (e.g. the bridge retrying after its broadcast failed): return the
         // values recorded by the first call instead of double-applying the transition.
@@ -2889,12 +3043,15 @@ impl RgbEngine {
         // that rebuilds the very same transaction (same seals ⇒ same txid, see `build_withdrawal`)
         // finds it and returns, instead of failing with "no pending withdrawal" or merging the
         // same fascia into the Stock twice. Either way the on-chain burn would never settle.
-        if let Some(fin) = self.ledger.finalized_withdrawals.get(&txid.to_string()) {
-            return Ok((
-                txid,
-                fin.recipient_outpoint.clone(),
-                fin.change_outpoint.clone(),
-            ));
+        if let Some(fin) = self
+            .ledger
+            .finalized_withdrawals
+            .get(&txid.to_string())
+            .cloned()
+        {
+            self.pending_withdrawals.remove(&txid.to_string());
+            self.ledger.release_seal_reservations(&txid.to_string());
+            return Ok((txid, fin.recipient_outpoint, fin.change_outpoint));
         }
 
         // Keep the pending entry until the Stock merge succeeded, so a failure here leaves the
@@ -2950,6 +3107,7 @@ impl RgbEngine {
                 maturity_height: 0,
                 status: SealStatus::PendingMint,
                 secret_seal_hex: None,
+                min_confirmations: 0,
             });
         }
         let recipient_outpoint = format!("{txid}:1");
@@ -2960,6 +3118,7 @@ impl RgbEngine {
         // Recorded before `save()` so the "already finalized" marker is persisted in the same
         // write as the seal statuses it stands for — a crash in between must not leave the
         // transition applied in the Stock without the record that makes the retry a no-op.
+        self.ledger.release_seal_reservations(&txid.to_string());
         self.ledger.finalized_withdrawals.insert(
             txid.to_string(),
             FinalizedWithdrawalRec {
@@ -2970,6 +3129,7 @@ impl RgbEngine {
             },
         );
         self.save()?;
+        self.pending_withdrawals.remove(&txid.to_string());
         Ok((txid, recipient_outpoint, change_outpoint))
     }
 
@@ -3010,6 +3170,7 @@ impl RgbEngine {
             .ledger
             .seals_for(symbol)
             .filter(|s| s.status == SealStatus::Minted)
+            .filter(|s| !self.seal_in_flight(&s.outpoint))
             .filter(|s| consolidation_confirmed(s, tip, min_confirmations))
             .cloned()
             .collect();
@@ -3076,6 +3237,12 @@ impl RgbEngine {
                 return Err(NotEnoughSeals(format!(
                     "{s} is {} and cannot be consolidated",
                     seal.status.as_str()
+                ))
+                .into());
+            }
+            if self.seal_in_flight(s) {
+                return Err(NotEnoughSeals(format!(
+                    "{s} is already reserved by an in-flight build"
                 ))
                 .into());
             }
@@ -3166,6 +3333,7 @@ impl RgbEngine {
     ) -> Result<(Txid, String, Transaction)> {
         let tx = signed_psbt.clone().extract_tx()?;
         let txid = tx.compute_txid();
+        verify_signed_psbt(signed_psbt, &tx, "finalize_consolidation")?;
         let pending = self
             .pending_consolidations
             .get(&txid.to_string())
@@ -3240,6 +3408,7 @@ impl RgbEngine {
             maturity_height: 0,
             status: SealStatus::PendingMint,
             secret_seal_hex: None,
+            min_confirmations: 0,
         });
         self.save()?;
         self.pending_consolidations.remove(&txid.to_string());
@@ -3258,6 +3427,16 @@ impl RgbEngine {
     /// external claim: it is filled by `build_transfer` (the anchor whose txid the caller holds as
     /// the PSBT's own txid), so resolving through it cannot vouch for anything the engine did not
     /// build itself.
+    /// Whether `outpoint` is reserved by an in-flight withdrawal (persisted) or consolidation
+    /// (in-memory).
+    fn seal_in_flight(&self, outpoint: &str) -> bool {
+        self.ledger.is_seal_reserved(outpoint)
+            || self
+                .pending_consolidations
+                .values()
+                .any(|p| p.input_outpoints.iter().any(|o| o.to_string() == outpoint))
+    }
+
     fn witness_tx(&self, wtxid: &Txid) -> Option<Transaction> {
         if let Ok(guard) = self.local_anchors.lock() {
             if let Some(tx) = guard.get(wtxid) {
@@ -4497,6 +4676,166 @@ fn split_outpoint(s: &str) -> Result<(String, u32)> {
 ///
 /// 公开给 [`crate::build_store`] 交叉校验：归档的键必须与它逐字节一致（字符串序，**不是**
 /// `OutPoint` 的数值序 —— vout 10 与 2 在两种序下相反）。
+/// Verify that every input of a signed PSBT carries a final witness whose signature commits to
+/// this transaction and satisfies the prevout script.
+///
+/// `Psbt::extract_tx()` happily accepts an *unsigned* PSBT (it fills missing witnesses with the
+/// default empty value), so the finalize handlers cannot trust that the bridge actually signed:
+/// an unauthenticated caller could otherwise finalize an unsigned build and corrupt the Stock.
+/// Only the two script types this bridge owns are supported: P2WPKH (TSS main pool) and our
+/// single-key P2WSH template (`<label> OP_DROP <pubkey> OP_CHECKSIG` — per-user deposit/RGB seal
+/// scripts and the shared seal script).
+pub(crate) fn verify_signed_psbt(
+    psbt: &Psbt,
+    tx: &Transaction,
+    context: &str,
+) -> Result<()> {
+    if psbt.inputs.len() != tx.input.len() {
+        return Err(anyhow!(
+            "{context}: PSBT has {} inputs but the transaction has {}",
+            psbt.inputs.len(),
+            tx.input.len()
+        ));
+    }
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    for (i, input) in psbt.inputs.iter().enumerate() {
+        let witness = input
+            .final_script_witness
+            .as_ref()
+            .filter(|w| !w.is_empty())
+            .ok_or_else(|| {
+                anyhow!("{context}: input {i} is unsigned (no final witness); refusing to finalize")
+            })?;
+        if input
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(anyhow!(
+                "{context}: input {i} carries a non-empty final scriptSig, which native segwit \
+                 inputs must not have"
+            ));
+        }
+        let prevout = match input.witness_utxo.as_ref() {
+            Some(u) => u.clone(),
+            None => {
+                let outpoint = tx.input[i].previous_output;
+                input
+                    .non_witness_utxo
+                    .as_ref()
+                    .and_then(|t| t.output.get(outpoint.vout as usize))
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!("{context}: input {i} carries no witness utxo / prevout tx")
+                    })?
+            }
+        };
+        let script = &prevout.script_pubkey;
+        let value = prevout.value;
+        let stack: Vec<&[u8]> = witness.iter().collect();
+        if let Some(program) = p2wpkh_program(script) {
+            if stack.len() != 2 {
+                return Err(anyhow!(
+                    "{context}: input {i} P2WPKH witness stack must be [signature, pubkey], got {} item(s)",
+                    stack.len()
+                ));
+            }
+            let (sig_bytes, pubkey_bytes) = (stack[0], stack[1]);
+            let key_hash = bitcoin::hashes::hash160::Hash::hash(pubkey_bytes);
+            if key_hash.as_byte_array() != program {
+                return Err(anyhow!(
+                    "{context}: input {i} P2WPKH pubkey does not match the prevout script"
+                ));
+            }
+            let sig = bitcoin::ecdsa::Signature::from_slice(sig_bytes)
+                .map_err(|e| anyhow!("{context}: input {i} invalid ECDSA signature: {e}"))?;
+            let mut cache = SighashCache::new(tx);
+            let sighash = cache
+                .p2wpkh_signature_hash(i, script, value, sig.sighash_type)
+                .map_err(|e| anyhow!("{context}: input {i} P2WPKH sighash: {e}"))?;
+            let msg = bitcoin::secp256k1::Message::from(sighash);
+            let pk = bitcoin::PublicKey::from_slice(pubkey_bytes)
+                .map_err(|e| anyhow!("{context}: input {i} invalid pubkey: {e}"))?;
+            pk.verify(&secp, &msg, &sig)
+                .map_err(|e| anyhow!("{context}: input {i} P2WPKH signature invalid: {e}"))?;
+        } else if let Some(program) = p2wsh_program(script) {
+            let Some(ws_bytes) = stack.last().copied() else {
+                return Err(anyhow!("{context}: input {i} P2WSH witness is empty"));
+            };
+            let ws_hash = bitcoin::hashes::sha256::Hash::hash(ws_bytes);
+            if ws_hash.as_byte_array() != program {
+                return Err(anyhow!(
+                    "{context}: input {i} P2WSH witness script does not match the prevout program"
+                ));
+            }
+            let ws = ScriptBuf::from_bytes(ws_bytes.to_vec());
+            let pubkey_bytes = single_key_witness_script_pubkey(&ws).ok_or_else(|| {
+                anyhow!(
+                    "{context}: input {i} P2WSH witness script is not a supported single-key \
+                     CHECKSIG template"
+                )
+            })?;
+            if stack.len() != 2 {
+                return Err(anyhow!(
+                    "{context}: input {i} P2WSH witness stack must be [signature, witness_script], got {} item(s)",
+                    stack.len()
+                ));
+            }
+            let sig = bitcoin::ecdsa::Signature::from_slice(stack[0])
+                .map_err(|e| anyhow!("{context}: input {i} invalid ECDSA signature: {e}"))?;
+            let mut cache = SighashCache::new(tx);
+            let sighash = cache
+                .p2wsh_signature_hash(i, &ws, value, sig.sighash_type)
+                .map_err(|e| anyhow!("{context}: input {i} P2WSH sighash: {e}"))?;
+            let msg = bitcoin::secp256k1::Message::from(sighash);
+            let pk = bitcoin::PublicKey::from_slice(pubkey_bytes)
+                .map_err(|e| anyhow!("{context}: input {i} invalid pubkey: {e}"))?;
+            pk.verify(&secp, &msg, &sig)
+                .map_err(|e| anyhow!("{context}: input {i} P2WSH signature invalid: {e}"))?;
+        } else {
+            return Err(anyhow!(
+                "{context}: input {i} pays an unsupported script type (expected P2WPKH or P2WSH)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn p2wpkh_program(script: &ScriptBuf) -> Option<&[u8]> {
+    let bytes = script.as_bytes();
+    if bytes.len() == 22 && bytes[0] == 0x00 && bytes[1] == 0x14 {
+        Some(&bytes[2..])
+    } else {
+        None
+    }
+}
+
+fn p2wsh_program(script: &ScriptBuf) -> Option<&[u8]> {
+    let bytes = script.as_bytes();
+    if bytes.len() == 34 && bytes[0] == 0x00 && bytes[1] == 0x20 {
+        Some(&bytes[2..])
+    } else {
+        None
+    }
+}
+
+/// Extract the signing pubkey from our single-key P2WSH template
+/// (`<label> OP_DROP <pubkey> OP_CHECKSIG`, or the bare `<pubkey> OP_CHECKSIG`).
+fn single_key_witness_script_pubkey(ws: &ScriptBuf) -> Option<&[u8]> {
+    use bitcoin::opcodes::all::{OP_CHECKSIG, OP_DROP};
+    let insns: Vec<Instruction> = ws.instructions().collect::<std::result::Result<_, _>>().ok()?;
+    let pk = match insns.as_slice() {
+        [Instruction::PushBytes(_), Instruction::Op(op), Instruction::PushBytes(pk), Instruction::Op(chk)]
+            if *op == OP_DROP && *chk == OP_CHECKSIG =>
+        {
+            pk.as_bytes()
+        }
+        [Instruction::PushBytes(pk), Instruction::Op(chk)] if *chk == OP_CHECKSIG => pk.as_bytes(),
+        _ => return None,
+    };
+    (pk.len() == 33 || pk.len() == 65).then_some(pk)
+}
+
 pub fn seal_set_key(seals: &[OutPoint]) -> String {
     let mut v: Vec<String> = seals.iter().map(|o| o.to_string()).collect();
     v.sort();
@@ -4678,5 +5017,39 @@ mod offchain_resolver_tests {
             wrong_net.check_chain_net(ChainNet::BitcoinRegtest),
             Err(WitnessResolverError::WrongChainNet)
         );
+    }
+}
+
+#[cfg(test)]
+mod witness_order_tests {
+    use super::*;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+
+    fn tc(confirmations: u64, confirmed: bool) -> TransactionConfirmation {
+        TransactionConfirmation {
+            tx: Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            confirmations,
+            confirmed,
+            blocktime: None,
+        }
+    }
+
+    #[test]
+    fn mempool_witness_is_not_final_but_confirmed_is_mined() {
+        assert_eq!(
+            witness_ord_for(&tc(0, false), 100),
+            WitnessOrd::Tentative,
+            "a mempool tx must remain non-final (RBF can replace it)"
+        );
+        match witness_ord_for(&tc(3, true), 100) {
+            WitnessOrd::Mined(pos) => assert_eq!(pos.height().get(), 98),
+            other => panic!("confirmed witness must be Mined, got {other:?}"),
+        }
     }
 }

@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+use crate::auth::BearerAuth;
 use crate::engine::RgbEngine;
 use crate::invoice::parse_invoice;
 
@@ -302,8 +303,13 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> std::io::Result<
 }
 
 /// Spawn the test-sim HTTP server (only when `RGB_SIDECAR_TEST_LISTEN` is set).
-pub fn spawn(engine: Arc<Mutex<RgbEngine>>, listen: &str) -> Result<()> {
+pub fn spawn(
+    engine: Arc<Mutex<RgbEngine>>,
+    listen: &str,
+    auth_token: Option<String>,
+) -> Result<()> {
     let addr: SocketAddr = listen.parse()?;
+    let auth = BearerAuth::new(auth_token);
     tokio::spawn(async move {
         let listener = TcpListener::bind(addr).await.expect("bind test-sim");
         loop {
@@ -312,12 +318,13 @@ pub fn spawn(engine: Arc<Mutex<RgbEngine>>, listen: &str) -> Result<()> {
                 Err(_) => continue,
             };
             let engine = engine.clone();
+            let auth = auth.clone();
             tokio::spawn(async move {
                 let buf = match read_http_request(&mut sock).await {
                     Ok(buf) if !buf.is_empty() => buf,
                     _ => return, // read error / empty connection — just close
                 };
-                let resp = handle(&buf, engine).await;
+                let resp = handle(&buf, engine, &auth).await;
                 let _ = sock.write_all(&resp).await;
                 let _ = sock.flush().await;
             });
@@ -326,10 +333,20 @@ pub fn spawn(engine: Arc<Mutex<RgbEngine>>, listen: &str) -> Result<()> {
     Ok(())
 }
 
-async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>) -> Vec<u8> {
+async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) -> Vec<u8> {
     let s = String::from_utf8_lossy(buf);
     let mut lines = s.lines();
     let request_line = lines.next().unwrap_or_default();
+    let header_end = s.find("\r\n\r\n").unwrap_or(s.len());
+    let authorization = s[..header_end].lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("authorization")
+            .then(|| value.trim())
+    });
+    if !auth.allows_header(authorization) {
+        return http_error(401, "unauthorized: missing or invalid bearer token");
+    }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");

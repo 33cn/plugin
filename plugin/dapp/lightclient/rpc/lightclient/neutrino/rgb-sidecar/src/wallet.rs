@@ -696,15 +696,18 @@ impl BtcWallet {
         self.list_unspent_many_checked(scripts).0
     }
 
-    /// [`Self::list_unspent_many`] plus "every `searchrawtransactions` call answered".
+    /// [`Self::list_unspent_many`] plus "every discovery query answered reliably" (all
+    /// `searchrawtransactions` calls, the tip height, and every `gettxout` slot).
     fn list_unspent_many_checked(&self, scripts: &[ScriptBuf]) -> (Vec<WalletUtxo>, bool) {
         let searches = self.rpc.search_txs_for_scripts(scripts);
         // A single tip read for the whole sweep: `gettxout` confirmations are relative to the tip
         // at query time, and the pre-O4 code re-read the same value once per script.
-        let best = self.rpc.get_block_count().unwrap_or(0);
+        let (best, mut complete) = match self.rpc.get_block_count() {
+            Ok(best) => (best, true),
+            Err(_) => (0, false),
+        };
 
         let mut candidates: Vec<(OutPoint, ScriptBuf)> = Vec::new();
-        let mut complete = true;
         for result in searches {
             // Per-script failure ⇒ empty set, matching the pre-O4 `let Ok(txs) = ... else return`.
             let Ok(txs) = result else {
@@ -725,10 +728,12 @@ impl BtcWallet {
         }
 
         let outpoints: Vec<OutPoint> = candidates.iter().map(|(outpoint, _)| *outpoint).collect();
-        let live = self.rpc.get_txouts(&outpoints);
+        let (live, live_complete) = self.rpc.get_txouts(&outpoints);
+        complete = complete && live_complete;
         let mut out = Vec::with_capacity(candidates.len());
         for ((outpoint, script_pubkey), live) in candidates.into_iter().zip(live) {
-            // An outpoint the node cannot answer for is skipped, exactly as before.
+            // A genuine `null` (spent/never existed) or a failed query both land here; the failed
+            // case already flipped `complete` to false, so `sync` will not demote on it.
             let Some(live) = live else { continue };
             let height = if live.confirmations > 0 {
                 // gettxout confirmations is relative to the chain tip at query time.

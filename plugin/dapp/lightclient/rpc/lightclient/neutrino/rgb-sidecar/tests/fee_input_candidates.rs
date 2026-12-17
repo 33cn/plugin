@@ -121,8 +121,9 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
         "the response must echo the candidate actually spent"
     );
 
-    // Reuse the same engine: seal selection picks a different (minted) seal, but that does not
-    // matter — with no candidates the carrier tx cannot be funded.
+    // Abandon the first pending build so its reserved seal is released again, then retry with no
+    // fee candidates: the carrier tx cannot be funded even though the seal is selectable.
+    f.engine.abandon_withdrawal(&built.txid.to_string())?;
     let err = f
         .engine
         .build_withdrawal(

@@ -258,7 +258,13 @@ impl BuildStore {
         }))
     }
 
-    /// 落盘一条构建记录（覆盖同名旧记录）。返回后**保证已 fsync**：调用方可以放心把它交出去。
+    /// 落盘一条构建记录。返回后**保证已 fsync**：调用方可以放心把它交出去。
+    ///
+    /// A seal set can only ever have one build: a second build over the same seals is a
+    /// conflicting spend of those seals (different blinding ⇒ different txid), and overwriting the
+    /// archive would silently replace the replayable transaction. If an archive already exists for
+    /// `seal_set_key`, only an identical record (idempotent rewrite) is accepted; anything else —
+    /// including a pruned tombstone — is refused.
     pub fn put(&self, seal_set_key: &str, rec: &RecordedWithdrawal) -> Result<()> {
         let computed = crate::engine::seal_set_key_of_strs(&rec.input_outpoints);
         if computed != *seal_set_key {
@@ -266,6 +272,22 @@ impl BuildStore {
                 "build archive: record for txid {} hashes to {computed:?}, refusing to file it under {seal_set_key:?}",
                 rec.txid
             );
+        }
+        if self.path_for(seal_set_key).exists() {
+            let existing = self.get(seal_set_key).map_err(|e| {
+                anyhow!(
+                    "build archive for seal set {seal_set_key:?} already exists and cannot be                      overwritten: {e:#}"
+                )
+            })?;
+            match existing {
+                Some(old) if same_record(&old, rec) => return Ok(()),
+                Some(old) => bail!(
+                    "build archive for seal set {seal_set_key:?} already holds txid {}; refusing to overwrite it with a different build (txid {})",
+                    old.txid,
+                    rec.txid
+                ),
+                None => {}
+            }
         }
         let psbt = from_hex(&rec.psbt_hex)?;
         let consignment = from_hex(&rec.consignment_hex)?;
@@ -354,10 +376,36 @@ impl BuildStore {
         Ok(true)
     }
 
+    /// Remove a build archive (used when a pending withdrawal is explicitly abandoned before it
+    /// was ever signed/broadcast, so the same seals can later be built into a fresh withdrawal).
+    /// Returns `true` if a file existed.
+    pub fn remove(&self, seal_set_key: &str) -> Result<bool> {
+        let path = self.path_for(seal_set_key);
+        if !path.exists() {
+            return Ok(false);
+        }
+        fs::remove_file(&path).with_context(|| format!("remove build archive {}", path.display()))?;
+        crate::ledger::sync_dir(Some(&self.dir));
+        Ok(true)
+    }
+
     /// 单条归档的磁盘占用（裁剪后应显著变小）；不存在 = `None`。
     pub fn file_len(&self, seal_set_key: &str) -> Option<u64> {
         fs::metadata(self.path_for(seal_set_key)).ok().map(|m| m.len())
     }
+}
+
+fn same_record(a: &RecordedWithdrawal, b: &RecordedWithdrawal) -> bool {
+    a.txid == b.txid
+        && a.asset_id == b.asset_id
+        && a.asset_symbol == b.asset_symbol
+        && a.input_outpoints == b.input_outpoints
+        && a.change_vout == b.change_vout
+        && a.change_amount == b.change_amount
+        && a.psbt_hex == b.psbt_hex
+        && a.consignment_hex == b.consignment_hex
+        && a.input_amounts == b.input_amounts
+        && a.fascia_hex == b.fascia_hex
 }
 
 fn now_unix() -> u64 {
@@ -561,6 +609,7 @@ mod tests {
         assert!(format!("{err:#}").contains("inflate"), "unexpected: {err:#}");
 
         // 载荷被截短（deflate 流本身合法，但长度对不上）也要炸。
+        fs::remove_file(&path).unwrap();
         store.put(&key, &rec(3)).unwrap();
         let mut file: BuildFile =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -586,6 +635,32 @@ mod tests {
         assert!(
             format!("{err:#}").contains("do not hash to the lookup key"),
             "unexpected: {err:#}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same seal set cannot be rebuilt into a different transaction and overwrite the
+    /// replayable archive; an identical rewrite stays idempotent.
+    #[test]
+    fn put_refuses_to_overwrite_with_a_different_build() {
+        let dir = temp_dir("conflict");
+        let store = BuildStore::new(dir.clone());
+        let key = key_of(6);
+        let first = rec(6);
+        store.put(&key, &first).unwrap();
+        store.put(&key, &first).unwrap(); // identical: idempotent
+        let mut other = rec(6);
+        other.txid = format!("{:064x}", 99);
+        other.psbt_hex = random_hex(12345, 32);
+        let err = store
+            .put(&key, &other)
+            .expect_err("a conflicting build must not overwrite the archive");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("refusing to overwrite"), "unexpected: {msg}");
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().psbt_hex,
+            first.psbt_hex,
+            "the original replayable build must be intact"
         );
         let _ = fs::remove_dir_all(&dir);
     }

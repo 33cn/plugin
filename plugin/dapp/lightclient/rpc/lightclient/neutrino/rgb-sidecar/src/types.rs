@@ -54,6 +54,13 @@ pub struct SealTxOut {
     /// Hex-encoded `SecretSeal` (blinding factor) when this seal was created via a blinded
     /// receive; `None` for witness/explicit receives.
     pub secret_seal_hex: Option<String>,
+    /// Confirmation depth (blocks) required before `PendingMint` promotes to `Minted`.
+    ///
+    /// Carried from the receive that created the seal (`CreateReceiveRequest.min_confirmations`);
+    /// `0` still means "must be confirmed at least once" (an unconfirmed / 0-conf seal is never
+    /// spendable). Seals not tied to a receive (withdrawal change, consolidation output) use `0`.
+    #[serde(default)]
+    pub min_confirmations: u32,
 }
 
 /// Receive status strings (mirrors proto `TransferState.status`).
