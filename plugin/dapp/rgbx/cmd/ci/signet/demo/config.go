@@ -318,8 +318,12 @@ type safeBTC struct {
 }
 
 func (c *Config) safe() safeConfig {
+	environment := strings.ToLower(strings.TrimSpace(c.BTC.Network))
+	if environment == "" {
+		environment = "signet"
+	}
 	out := safeConfig{
-		Environment:      "signet",
+		Environment:      environment,
 		TestOnly:         true,
 		ChainTitle:       c.ChainTitle,
 		Chain33RPC:       c.Chain33.RPC,

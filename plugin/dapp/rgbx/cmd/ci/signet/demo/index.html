@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RGB / BTC 跨链桥 — Signet 测试控制台</title>
+<title>RGB / BTC 跨链桥 — 测试控制台</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <header>
   <div>
-    <h1>RGB / BTC 跨链桥 — Signet 测试控制台</h1>
-    <div class="warn">仅限测试环境（TEST ENVIRONMENT ONLY）· signet 测试密钥 · 禁止用于生产</div>
+    <h1 id="page-title">RGB / BTC 跨链桥 — 测试控制台</h1>
+    <div class="warn" id="env-warn">仅限测试环境（TEST ENVIRONMENT ONLY）· 测试密钥 · 禁止用于生产</div>
   </div>
   <div class="header-right">
     <a class="grafana-link" id="grafana-link" href="https://127.0.0.1:23000" target="_blank" rel="noopener noreferrer">监控看板（Grafana）</a>
@@ -90,7 +90,7 @@
         <label>发送金额（聪 / sats）<input id="btc-deposit-sats" type="number" min="1" value="2500" title="以聪（sats）为单位，1 BTC = 100,000,000 聪"></label>
         <button id="btc-send-deposit">2. 发送测试 BTC 充值</button>
       </div>
-      <p class="hint">使用配置中的 signet 水龙头（faucet）WIF（Wallet Import Format，钱包导入格式私钥）。真实钱包也可以直接向上面的地址付款。</p>
+      <p class="hint">使用配置中的测试水龙头（faucet）WIF（Wallet Import Format，钱包导入格式私钥）。真实钱包也可以直接向上面的地址付款。</p>
       <div class="result" id="btc-deposit-status"></div>
 
       <h3>提现（withdraw）</h3>

@@ -393,7 +393,8 @@ async function sendBTCDeposit(sats, statusEl) {
     const r = await api('/api/btc/send-test-deposit', { method: 'POST', body: { user: u.id, sats: sats } });
     let tries = 0;
     setResult(statusEl,
-      'BTC 交易（tx）' + r.txid + ' 已发送到 ' + r.address + '\n等待确认、中继与铸币（signet 出块约 10 分钟）…');
+      'BTC 交易（tx）' + r.txid + ' 已发送到 ' + r.address + '\n等待确认、中继与铸币' +
+      (networkLabelLower() === 'signet' ? '（signet 出块约 10 分钟）' : '') + '…');
     startPoll('btcDeposit', async () => {
       tries++;
       try {
@@ -564,7 +565,8 @@ function startMintPoll() {
         return true;
       }
       setResult('rgb-deposit-status', '请求 ' + id + '：状态 ' + s.status +
-        ' — 等待支付 / 交割凭证 / 待铸（pending mint；signet 确认数门槛）。（第 ' + tries + ' 次）');
+        ' — 等待支付 / 交割凭证 / 待铸（pending mint' +
+        (networkLabelLower() === 'signet' ? '；signet 确认数门槛' : '') + '）。（第 ' + tries + ' 次）');
     } catch (e) {
       setError('rgb-deposit-status', '查询铸币状态失败，请展开“详情”查看原始错误。', e);
     }
@@ -675,7 +677,7 @@ async function simulateRGBPayment(statusEl) {
       body: { invoice: d.invoice, receiveId: d.receiveId, recipientId: d.recipientId },
     });
     setResult(statusEl, 'BTC 交易（tx）' + r.txid + '\n步骤：\n- ' + r.steps.join('\n- ') +
-      '\n\n等待桥铸币（signet 出块约 10 分钟）…');
+      '\n\n等待桥铸币' + (networkLabelLower() === 'signet' ? '（signet 出块约 10 分钟）' : '') + '…');
     let tries = 0;
     startPoll('rgbDeposit', async () => {
       tries++;
@@ -729,6 +731,18 @@ function resetFaucetAutoPay() {
   state.faucetAutoPay = false;
   const btn = $('faucet-usdt-claim');
   if (btn && state.cfg && state.cfg.simulatedPayment) btn.disabled = false;
+}
+
+function networkLabelLower() {
+  const cfg = state.cfg || {};
+  return String((cfg.btc && cfg.btc.network) || 'signet').trim().toLowerCase() || 'signet';
+}
+
+function networkLabel() {
+  const network = networkLabelLower();
+  if (network === 'regtest') return 'Regtest';
+  if (network === 'signet') return 'Signet';
+  return network.charAt(0).toUpperCase() + network.slice(1);
 }
 
 function configureFaucet(cfg) {
@@ -1399,6 +1413,10 @@ async function init() {
   $('btc-withdraw-dest').value = cfg.btc.fundingAddress || '';
   renderGrafanaLink();
   configureFaucet(cfg);
+  const label = networkLabel();
+  document.title = 'RGB / BTC 跨链桥 — ' + label + ' 测试控制台';
+  $('page-title').textContent = 'RGB / BTC 跨链桥 — ' + label + ' 测试控制台';
+  $('env-warn').textContent = '仅限测试环境（TEST ENVIRONMENT ONLY）· ' + label + ' 测试密钥 · 禁止用于生产';
 
   const sel = $('user-select');
   sel.innerHTML = '';
