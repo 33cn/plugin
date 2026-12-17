@@ -126,7 +126,7 @@ func TestBuildWithdrawTx_inputsSignalRBF(t *testing.T) {
 	require.Len(t, locked, 2)
 	require.Len(t, tx.TxIn, 2)
 	for i, txIn := range tx.TxIn {
-		require.Equal(t, uint32(wire.MaxTxInSequenceNum-2), txIn.Sequence, "input %d must signal RBF", i)
+		require.Equal(t, wire.MaxTxInSequenceNum-2, txIn.Sequence, "input %d must signal RBF", i)
 	}
 	require.Zero(t, tx.LockTime, "RBF must not introduce a locktime")
 }

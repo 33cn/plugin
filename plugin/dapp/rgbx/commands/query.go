@@ -246,7 +246,7 @@ func listOperationsCMD() *cobra.Command {
 		Example: "listOperations -s XBTC -k 1 -i 0 -c 20  (k: 1=mint 2=burn)",
 	}
 	cmd.Flags().StringP("symbol", "s", "", "cross-chain asset symbol")
-	cmd.Flags().Int32P("kind", "k", int32(rtypes.OperationKindMint), "operation kind: 1=mint(deposit) 2=burn(withdraw)")
+	cmd.Flags().Int32P("kind", "k", rtypes.OperationKindMint, "operation kind: 1=mint(deposit) 2=burn(withdraw)")
 	cmd.Flags().Int64P("start", "i", 0, "start index (use nextIndex from the previous page)")
 	cmd.Flags().Int32P("count", "c", 20, "max records to return")
 	markRequired(cmd, "symbol")

@@ -180,7 +180,7 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 			if err != nil {
 				return nil, err
 			}
-			return json.RawMessage(raw), nil
+			return raw, nil
 		case "fee":
 			fee, err := a.cachedTxFee(paramString(params, "txid"))
 			if err != nil {

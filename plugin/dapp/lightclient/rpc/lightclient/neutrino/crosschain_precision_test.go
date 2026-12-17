@@ -237,6 +237,6 @@ func TestEnsureCrossChainAssetPrecisions_submitFailureStaysRetryable(t *testing.
 		n.ensureCrossChainAssetPrecisionsWith(ctx, []string{symbol}, map[string]rgb20.ContractAsset{symbol: testContractAsset(6)},
 			chain.query, chain.submit)
 	})
-	require.Equal(t, uint32(rtypes.PrecisionUnknown), chain.precision(symbol))
+	require.Equal(t, rtypes.PrecisionUnknown, chain.precision(symbol))
 	require.Equal(t, 0, chain.submitCount(symbol), "失败的提交不计入「已投递」")
 }

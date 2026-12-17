@@ -1337,7 +1337,7 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 	// UTXO：替换交易必须能把它们重新选回来（否则紧资金池下加价会失败、旧 lease 还会悬挂）。
 	// 这里只把**上一版自己的输入**放进 allow 白名单，其它 lease 仍一律排除。
 	allowLeased := previousWithdrawInputOutpoints(req.bump.prevSignedTx)
-	selected, inputTotal, err := b.selectWithdrawInputs(btcutil.Amount(req.amount), 0, req.stickyUTXO, allowLeased)
+	selected, inputTotal, err := b.selectWithdrawInputs(req.amount, 0, req.stickyUTXO, allowLeased)
 	if err != nil {
 		return nil, nil, nil, err
 	}

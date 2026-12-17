@@ -63,8 +63,8 @@ func TestSelectFeeCandidateUTXOs_ZeroTargetNeedsNothing(t *testing.T) {
 func TestRGB20WithdrawFeeReserveTarget_ConservativeAndBounded(t *testing.T) {
 	// 零费率时仍覆盖收款 dust + RGB 找零封印 dust + 最小非灰尘明文找零。
 	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
-	require.EqualValues(t, 546, int64(rgb20WithdrawRecipientDust), "recipient/change-seal dust")
-	require.EqualValues(t, 294, int64(rgb20WithdrawPlainChangeDust), "P2WPKH plain-change dust")
+	require.EqualValues(t, 546, rgb20WithdrawRecipientDust, "recipient/change-seal dust")
+	require.EqualValues(t, 294, rgb20WithdrawPlainChangeDust, "P2WPKH plain-change dust")
 	require.EqualValues(t, outputs, int64(rgb20WithdrawFeeReserveTarget(0)))
 
 	// 用侧车同样的 4 输出字节模型（10 + 41*n + 31*4 + 68*n，n = 有界输入数）计算最坏情况。
