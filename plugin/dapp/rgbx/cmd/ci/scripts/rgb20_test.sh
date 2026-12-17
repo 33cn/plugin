@@ -408,7 +408,7 @@ function run_rgb20_env() {
     log_step "rgb20 issued contract asset_id=${rgb20_asset_id}"
     export RGB20_ASSET_ID="${rgb20_asset_id}"
 
-    compose_cmd up -d rgb-sidecar
+    up_rgb_sidecar_preserving_btcd
     wait_rgb20_sidecar_grpc
     # 侧车先起来，再重启 para：重启后的桥会立刻连侧车（连不上也能自愈重试，但少一个失败窗口）。
     apply_rgb20_asset_id_and_restart "${rgb20_asset_id}"
@@ -1189,7 +1189,7 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     assert_true "$([ "${new_asset_id}" != "${old_asset_id}" ] && echo true || echo false)" \
         "re-issuing produced the same asset id (${new_asset_id}); the invoice would NOT mismatch and the permanent-failure path would not run"
     log_step "  sidecar ledger rebuilt: asset ${old_asset_id} -> ${new_asset_id}"
-    compose_cmd up -d rgb-sidecar >/dev/null
+    up_rgb_sidecar_preserving_btcd >/dev/null
     wait_rgb20_sidecar_grpc
 
     # 4. Submit the withdraw paying the A1 invoice.
@@ -1297,7 +1297,7 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     compose_cmd run --rm --no-deps -v "${backup_dir}":/backup rgb-sidecar \
         sh -c 'rm -rf /data/* /data/.[!.]* 2>/dev/null || true; tar -C /data -xf /backup/data.tar' \
         >/dev/null 2>&1 || fail "rgb20 unlock: cannot restore the rgb-sidecar data dir"
-    compose_cmd up -d rgb-sidecar >/dev/null
+    up_rgb_sidecar_preserving_btcd >/dev/null
     wait_rgb20_sidecar_grpc
     rm -rf "${backup_dir}"
     # The ledger's asset map is keyed by asset id, so look the entry up by its symbol field.

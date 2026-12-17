@@ -520,6 +520,19 @@ function btcd_container_id() {
     compose_cmd ps -aq btcd 2>/dev/null | head -1 || true
 }
 
+# up_rgb_sidecar_preserving_btcd：只 up/重建 rgb-sidecar，绝不让 compose 顺带重建 btcd。
+# 部分 compose 版本在 `up -d rgb-sidecar` 时会把 depends_on 的 btcd 一起重建；btcd v0.24.2
+# 在 --regtest 下每次启动都清链（见 start_env 注释），所以必须 --no-deps 并在前后核对容器 id。
+function up_rgb_sidecar_preserving_btcd() {
+    local before after
+    before=$(btcd_container_id)
+    compose_cmd up -d --no-deps rgb-sidecar
+    after=$(btcd_container_id)
+    if [ "${before}" != "${after}" ]; then
+        fail "btcd container changed across 'compose up -d --no-deps rgb-sidecar' (${before:0:12} -> ${after:0:12}): btcd v0.24.2 wipes the regtest chain on start. Run './docker-compose.sh reset' for a clean environment."
+    fi
+}
+
 # btcd regtest 链的当前 tip（"<height>:<bestblockhash>"）。btcd 没在跑/查询失败时返回空，
 # 调用方据此跳过比对（探测失败不应阻断流程）。
 function btcd_chain_tip() {

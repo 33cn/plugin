@@ -8,7 +8,7 @@ function log_step() {
 }
 
 function fail() {
-    log_step "ERROR: $*"
+    log_step "ERROR: $*" >&2
     exit 1
 }
 
