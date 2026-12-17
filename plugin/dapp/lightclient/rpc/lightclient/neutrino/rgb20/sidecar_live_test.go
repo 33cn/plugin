@@ -201,4 +201,13 @@ func Test_SidecarLive_GenesisOnlyWithdrawal(t *testing.T) {
 	// 与 Go 桥完全相同的判据（withdraw.go ValidateWithdrawPsbt：v.Amount < expected ⇒ 拒绝提现）。
 	require.GreaterOrEqual(t, v.Amount, amount,
 		"consignment amount must cover the withdrawal; 0 here means the un-broadcast anchor was not resolved")
+
+	// 探针只构建不签名/不广播，必须显式放弃：否则该构建占用的 seal 会一直保留在侧车账本里，
+	// 导致后续流程（如首个充值）选不到 seal。重复调用的幂等性一并校验。
+	released, err := sc.AbandonWithdrawal(ctx, build.Psbt)
+	require.NoError(t, err, "AbandonWithdrawal must succeed")
+	require.True(t, released, "the probe build must release its seal reservation")
+	releasedAgain, err := sc.AbandonWithdrawal(ctx, build.Psbt)
+	require.NoError(t, err, "a repeated AbandonWithdrawal must be idempotent")
+	require.False(t, releasedAgain, "the second abandon has nothing left to release")
 }

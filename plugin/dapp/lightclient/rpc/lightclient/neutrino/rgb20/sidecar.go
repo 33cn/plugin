@@ -241,6 +241,18 @@ func (s *Sidecar) FinalizeWithdrawal(ctx context.Context, req *pb.FinalizeWithdr
 	return s.client.FinalizeWithdrawal(cctx, req)
 }
 
+// AbandonWithdrawal 放弃一笔未签名的提现构建：释放其占用的 RGB seal 并删除重放归档。
+// 仅用于构建后不签名/不广播的放弃路径；重复调用幂等（released=false 不报错）。
+func (s *Sidecar) AbandonWithdrawal(ctx context.Context, psbt []byte) (bool, error) {
+	cctx, cancel := s.ctxHeavy(ctx)
+	defer cancel()
+	rsp, err := s.client.AbandonWithdrawal(cctx, &pb.AbandonWithdrawalRequest{Psbt: psbt})
+	if err != nil {
+		return false, err
+	}
+	return rsp.GetReleased(), nil
+}
+
 // BuildConsolidation 请求侧车把同一资产的多枚 minted seal 合并成一枚（共享 seal 脚本）。
 // psbt 为空表示本轮未达阈值（no-op），不是错误。
 func (s *Sidecar) BuildConsolidation(ctx context.Context, req *pb.BuildConsolidationRequest) (*pb.BuildConsolidationResponse, error) {

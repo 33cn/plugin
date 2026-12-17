@@ -31,6 +31,10 @@ service RgbSidecar {
   // ---- 提现 ----
   rpc BuildWithdrawal(BuildWithdrawalRequest) returns (BuildWithdrawalResponse);
   rpc FinalizeWithdrawal(FinalizeWithdrawalRequest) returns (FinalizeWithdrawalResponse);
+  // AbandonWithdrawal 放弃一笔**未签名**的提现构建：释放它占用的 RGB seal 并删除重放归档。
+  // 仅用于构建后不签名/不广播的放弃路径（例如探针或取消的提现）；对已签名/已 finalize 的
+  // 交易无意义（不会回退消耗）。未知 txid 或已放弃时返回 released=false（幂等不报错）。
+  rpc AbandonWithdrawal(AbandonWithdrawalRequest) returns (AbandonWithdrawalResponse);
   // ---- seal 合并（consolidation）----
   rpc BuildConsolidation(BuildConsolidationRequest) returns (BuildConsolidationResponse);
   rpc FinalizeConsolidation(FinalizeConsolidationRequest) returns (FinalizeConsolidationResponse);
@@ -389,4 +393,11 @@ message ParsedInvoiceResponse {
   // `consignment.post` / `consignment.get` 的路由键。与收款侧 `CreateReceive` 返回的
   // 是同一个值。
   string recipient_id = 9;
+}
+
+message AbandonWithdrawalRequest {
+  bytes psbt = 1;                      // BuildWithdrawal 返回的未签名 PSBT
+}
+message AbandonWithdrawalResponse {
+  bool released = 1;                   // true = 释放了该 pending 构建的占用/归档；false = 无需释放（幂等）
 }

@@ -12,6 +12,9 @@ use bitcoin::OutPoint;
 use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
 use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
+use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
+use rgb_sidecar::pb::AbandonWithdrawalRequest;
+use rgb_sidecar::service::RgbSidecarService;
 use rgb_sidecar::SealStatus;
 use rgbstd::contract::IssuerWrapper;
 use schemata::InflatableFungibleAsset;
@@ -205,5 +208,83 @@ fn two_pending_withdrawals_select_disjoint_seals() -> Result<()> {
         first_inputs.is_disjoint(&second_inputs),
         "two pending withdrawals must not share a seal: {first_inputs:?} vs {second_inputs:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandon_withdrawal_rpc_releases_seal_and_is_idempotent() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let mut engine = open_engine(&data_dir("reserve-rpc"), &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let psbt_bytes = built.psbt.serialize();
+    let first_txid = built.txid;
+    let service = RgbSidecarService::new(engine);
+
+    // Invalid PSBT bytes are a caller error.
+    let err = service
+        .abandon_withdrawal(tonic::Request::new(AbandonWithdrawalRequest {
+            psbt: b"not a psbt".to_vec(),
+        }))
+        .await
+        .expect_err("malformed PSBT must be INVALID_ARGUMENT");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // First abandon releases the reservation; the second is idempotent (released = false).
+    let first = service
+        .abandon_withdrawal(tonic::Request::new(AbandonWithdrawalRequest {
+            psbt: psbt_bytes.clone(),
+        }))
+        .await
+        .expect("abandon must succeed")
+        .into_inner();
+    assert!(first.released);
+    let second = service
+        .abandon_withdrawal(tonic::Request::new(AbandonWithdrawalRequest {
+            psbt: psbt_bytes,
+        }))
+        .await
+        .expect("repeated abandon must stay idempotent")
+        .into_inner();
+    assert!(!second.released);
+
+    // The released seal is selectable again and a fresh build succeeds.
+    let handle = service.engine_handle();
+    let mut engine = handle.lock().await;
+    assert!(!engine.ledger.is_seal_reserved(&genesis.to_string()));
+    let rebuilt = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert_ne!(rebuilt.txid, first_txid);
     Ok(())
 }
