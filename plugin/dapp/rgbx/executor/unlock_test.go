@@ -366,6 +366,91 @@ func Test_rgbx_Exec_Unlock(t *testing.T) {
 	require.Equal(t, int64(0), supply.GetBurned())
 }
 
+// Test_rgbx_Exec_Unlock_rejectsInvalidPayload covers the Exec_Unlock defense-in-depth checks
+// (C2): every bad payload is rejected on the Exec path directly, not only through CheckTx.
+func Test_rgbx_Exec_Unlock_rejectsInvalidPayload(t *testing.T) {
+	resign := func(t *testing.T, f *unlockFixture, mutate func(*rtypes.UnlockAsset)) *rtypes.UnlockAsset {
+		t.Helper()
+		msg := proto.Clone(f.msg).(*rtypes.UnlockAsset)
+		mutate(msg)
+		msg.UnlockSig = signUnlockMsg(t, f.priv, msg)
+		return msg
+	}
+
+	t.Run("empty signature rejected", func(t *testing.T) {
+		f := newUnlockFixture(t)
+		msg := proto.Clone(f.msg).(*rtypes.UnlockAsset)
+		msg.UnlockSig = nil
+		_, err := f.r.Exec_Unlock(msg, &types.Transaction{}, 0)
+		require.ErrorIs(t, err, ErrInvalidThresholdSig)
+	})
+
+	t.Run("signature by a different group key rejected", func(t *testing.T) {
+		f := newUnlockFixture(t)
+		other, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+		msg := proto.Clone(f.msg).(*rtypes.UnlockAsset)
+		msg.UnlockSig = signUnlockMsg(t, other, msg)
+		_, err = f.r.Exec_Unlock(msg, &types.Transaction{}, 0)
+		require.ErrorIs(t, err, ErrInvalidThresholdSig)
+	})
+
+	t.Run("owner mismatch rejected", func(t *testing.T) {
+		f := newUnlockFixture(t)
+		msg := resign(t, f, func(m *rtypes.UnlockAsset) { m.Owner = "someone-else" })
+		_, err := f.r.Exec_Unlock(msg, &types.Transaction{}, 0)
+		require.ErrorIs(t, err, ErrOperationOwnerMismatch)
+	})
+
+	t.Run("amount mismatch rejected", func(t *testing.T) {
+		f := newUnlockFixture(t)
+		msg := resign(t, f, func(m *rtypes.UnlockAsset) { m.Amount++ })
+		_, err := f.r.Exec_Unlock(msg, &types.Transaction{}, 0)
+		require.ErrorIs(t, err, ErrOperationAmountMismatch)
+	})
+
+	t.Run("symbol mismatch rejected", func(t *testing.T) {
+		f := newUnlockFixture(t)
+		setCrossChainInfoForTest(t, f.state, "usdc", rtypes.CrossChainAssetRgb20, 6,
+			f.priv.PubKey().SerializeCompressed())
+		msg := resign(t, f, func(m *rtypes.UnlockAsset) { m.AssetSymbol = "usdc" })
+		_, err := f.r.Exec_Unlock(msg, &types.Transaction{}, 0)
+		require.ErrorIs(t, err, ErrOperationMismatch)
+	})
+}
+
+// Test_rgbx_unlockSymbolMismatchOnCheckPaths covers the cross-symbol negative on both
+// checkUnlock and the CheckTx dispatch path (C2): an Unlock naming another registered asset
+// than the withdrawal payload must be rejected.
+func Test_rgbx_unlockSymbolMismatchOnCheckPaths(t *testing.T) {
+	newMismatch := func(t *testing.T) (*unlockFixture, *rtypes.UnlockAsset) {
+		t.Helper()
+		f := newUnlockFixture(t)
+		setCrossChainInfoForTest(t, f.state, "usdc", rtypes.CrossChainAssetRgb20, 6,
+			f.priv.PubKey().SerializeCompressed())
+		msg := proto.Clone(f.msg).(*rtypes.UnlockAsset)
+		msg.AssetSymbol = "usdc"
+		msg.UnlockSig = signUnlockMsg(t, f.priv, msg)
+		return f, msg
+	}
+
+	t.Run("checkUnlock rejects cross-symbol", func(t *testing.T) {
+		f, msg := newMismatch(t)
+		require.ErrorIs(t, f.r.checkUnlock("tx", msg), ErrOperationMismatch)
+	})
+
+	t.Run("CheckTx rejects cross-symbol", func(t *testing.T) {
+		f, msg := newMismatch(t)
+		action := &rtypes.RgbxAction{
+			Ty:    rtypes.TyUnlockAsset,
+			Value: &rtypes.RgbxAction_Unlock{Unlock: msg},
+		}
+		tx := &types.Transaction{Payload: types.Encode(action)}
+		tx.Sign(types.SECP256K1, testPriv)
+		require.ErrorIs(t, f.r.CheckTx(tx, 0), ErrOperationMismatch)
+	})
+}
+
 // Test_rgbx_Exec_unlockDispatch exercises the framework dispatch path: action name "Unlock"
 // must resolve to Exec_Unlock and the payload must round-trip through CreateTransaction.
 func Test_rgbx_Exec_unlockDispatch(t *testing.T) {

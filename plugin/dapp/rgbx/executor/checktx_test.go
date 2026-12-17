@@ -249,27 +249,27 @@ func Test_checkConfirm(t *testing.T) {
 	tcArr := []*testCase{
 		{
 			expectErr: ErrPendingTxNotExist,
-			action:    &rtypes.ConfirmTx{TxIndex: 1},
+			action:    &rtypes.ConfirmTx{TxIndex: 1, ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: ErrTxAlreadyConfirmed,
-			action:    &rtypes.ConfirmTx{TxBlockHeight: 1},
+			action:    &rtypes.ConfirmTx{TxBlockHeight: 1, ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: ErrConfirmedHashNotEqual,
-			action:    &rtypes.ConfirmTx{TxBlockHeight: 2, TxIndex: 0, TxHash: []byte("hash")},
+			action:    &rtypes.ConfirmTx{TxBlockHeight: 2, TxIndex: 0, TxHash: []byte("hash"), ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: nil,
-			action:    &rtypes.ConfirmTx{Timeout: true},
+			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: ErrWithdrawConfirmTimeoutNotAllowed,
-			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyWithdrawAsset},
+			action:    &rtypes.ConfirmTx{TxBlockHeight: 3, Timeout: true, ActionType: rtypes.TyWithdrawAsset},
 		},
 		{
 			expectErr: ErrInvalidBtcTxProof,
-			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}},
+			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, ActionType: rtypes.TyMintAction},
 		},
 		{
 			// 尾随字节可塑性（A2/E1）：给同一笔花费追加尾部字节后，解析结果与 txid 都不变，
@@ -278,14 +278,14 @@ func Test_checkConfirm(t *testing.T) {
 			// 故这里期望 ErrInvalidBtcTxProof（旧码 ErrNonCanonicalSpendingTx 已无引用）。
 			// 该用例不需要区块头 mock：尾随字节在 getBtcHeader 之前就被拒。
 			expectErr: ErrInvalidBtcTxProof,
-			action: &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, BtcTxProof: &rtypes.BtcTxProof{
+			action: &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, ActionType: rtypes.TyMintAction, BtcTxProof: &rtypes.BtcTxProof{
 				TxData: append(append([]byte{}, buf.Bytes()...), 0x00),
 			}},
 		},
 		{
 			// 解不出来的证明字节 ⇒ ErrInvalidBtcTxProof（上游新增的形态）。
 			expectErr: ErrInvalidBtcTxProof,
-			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, BtcTxProof: &rtypes.BtcTxProof{TxData: []byte("invalid")}},
+			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}, ActionType: rtypes.TyMintAction, BtcTxProof: &rtypes.BtcTxProof{TxData: []byte("invalid")}},
 		},
 	}
 
@@ -298,12 +298,14 @@ func Test_checkConfirm(t *testing.T) {
 	r.SetLocalDB(local)
 	require.Nil(t, state.Set(formatPayloadKey(nil), types.Encode(&rtypes.PendingTx{})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash")), types.Encode(&rtypes.MintAsset{Symbol: "x", TotalAmount: 1})))
-	require.Nil(t, local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{Utxo: &rtypes.OutPoint{Hash: out.Hash.String()}})))
+	require.Nil(t, local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyMintAction, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()}})))
+	require.Nil(t, local.Set(formatPendingTxKey(3, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyWithdrawAsset, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()}})))
 	require.Nil(t, local.Set(formatPendingTxKey(2, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: []byte("other"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     []byte("other"),
 	})))
-	require.Nil(t, local.Set(formatPendingTxKey(1, 0), types.Encode(&rtypes.PendingTx{Confirmed: true})))
+	require.Nil(t, local.Set(formatPendingTxKey(1, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyMintAction, Confirmed: true})))
 
 	for idx, tc := range tcArr {
 		value.Confirm = tc.action.(*rtypes.ConfirmTx)
@@ -330,36 +332,41 @@ func Test_checkConfirm(t *testing.T) {
 
 	// Pending / payload at (10, 0) for the valid proof case
 	require.Nil(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: []byte("hash10"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     []byte("hash10"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash10")), types.Encode(&rtypes.MintAsset{Symbol: "y", TotalAmount: 1})))
 
 	// Pending / payload at (11, 0) for block height mismatch case
 	require.Nil(t, local.Set(formatPendingTxKey(11, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: []byte("hash11"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     []byte("hash11"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash11")), types.Encode(&rtypes.MintAsset{Symbol: "z", TotalAmount: 1})))
 
 	// Pending / payload at (12, 0) for merkle proof mismatch case
 	require.Nil(t, local.Set(formatPendingTxKey(12, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: []byte("hash12"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     []byte("hash12"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash12")), types.Encode(&rtypes.MintAsset{Symbol: "w", TotalAmount: 1})))
 
 	// Pending / payload at (13, 0) for spending input index out of range case
 	require.Nil(t, local.Set(formatPendingTxKey(13, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: []byte("hash13"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     []byte("hash13"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash13")), types.Encode(&rtypes.MintAsset{Symbol: "x13", TotalAmount: 1})))
 
 	// Pending / payload at (14, 0) for spending input utxo mismatch case
 	require.Nil(t, local.Set(formatPendingTxKey(14, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: "1111111111111111111111111111111111111111111111111111111111111111"},
-		TxHash: []byte("hash14"),
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: "1111111111111111111111111111111111111111111111111111111111111111"},
+		TxHash:     []byte("hash14"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash14")), types.Encode(&rtypes.MintAsset{Symbol: "x14", TotalAmount: 1})))
 
@@ -428,6 +435,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 10,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash10"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
 				BtcTxProof:    validProof,
@@ -440,6 +448,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 10,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash10"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: -1},
 				BtcTxProof:    validProof,
@@ -450,6 +459,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 11,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash11"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: -1},
 				BtcTxProof:    heightMismatchProof,
@@ -460,6 +470,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 12,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash12"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: -1},
 				BtcTxProof:    badMerkleProof,
@@ -472,6 +483,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 13,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash13"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 5, OpRetOutputIdx: -1},
 				BtcTxProof:    validProof,
@@ -484,6 +496,7 @@ func Test_checkConfirm(t *testing.T) {
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 14,
 				TxIndex:       0,
+				ActionType:    rtypes.TyMintAction,
 				TxHash:        []byte("hash14"),
 				UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: -1},
 				BtcTxProof:    validProof,

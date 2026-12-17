@@ -120,11 +120,11 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 	tcArr := []*testCase{
 		{
 			expectErr: nil,
-			action:    &rtypes.ConfirmTx{Timeout: true},
+			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: nil,
-			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}},
+			action:    &rtypes.ConfirmTx{ActionType: rtypes.TyMintAction, UtxoProof: &rtypes.UtxoSpendingProof{}},
 		},
 		{
 			expectErr: nil,
@@ -147,6 +147,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		{
 			expectErr: nil,
 			action: &rtypes.ConfirmTx{
+				ActionType: rtypes.TyTransferAction,
 				TxHash:     []byte(normal1),
 				UtxoProof:  &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0},
 				BtcTxProof: &rtypes.BtcTxProof{TxData: buildTxWithOpReturn([]byte(normal1))},
@@ -155,6 +156,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		{
 			expectErr: nil,
 			action: &rtypes.ConfirmTx{
+				ActionType: rtypes.TyTransferAction,
 				TxHash:     []byte(collect1),
 				UtxoProof:  &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0},
 				BtcTxProof: &rtypes.BtcTxProof{TxData: buildTxWithOpReturn([]byte(collect1))},
@@ -352,8 +354,9 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	// Pending payload (MintAsset) in state, pending tx in local db.
 	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
 	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: pendingHash,
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     pendingHash,
 	})))
 
 	tx := &types.Transaction{}
@@ -441,8 +444,9 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r.SetLocalDB(local)
 	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
 	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: pendingHash,
+		ActionType: rtypes.TyMintAction,
+		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:     pendingHash,
 	})))
 
 	tx := &types.Transaction{}

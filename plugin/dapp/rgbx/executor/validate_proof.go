@@ -31,7 +31,8 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  *   - 想领别人那笔付款：得让 program 命中别人的 userID，做不可行（要 sha256 原像）；
  *   - 想给自己记别人的账：得让对方的地址派生出的 program 命中自己那把钥，同样不可行。
  * 于是"付给谁的 P2WSH"就等于"记谁的账"，不再需要额外在 tx 里写承诺。
- * 代价是下面这条不变式必须由桥遵守（链上只能部分兜底）：
+ * 充值地址还必须已通过链上 RegisterDepositScript 登记（A4，见 checkDepositScriptRegistered），
+ * 所以"能被认领的充值脚本"与桥 watch 集里的已登记脚本是同一集合。下面这条不变式仍须由桥遵守：
  *
  *   【不变式·冻结】用户 P2WSH 脚本只允许由**外部充值方**付款；
  *   桥的任何自有付款（提现放款、扫集找零、手续费补贴、批量归集）都不得落到用户 P2WSH 上。
@@ -41,8 +42,9 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  * 区分"外部充值"与"桥的付款"，见 docs/rgbx-bridge/01-系统设计.md 的安全模型）。逐轮记账的净额是：
  * 供给 ±0（烧多少铸多少）、主池 −X、桥控脚本 +X —— 桥的总资产不变、用户也没多拿，
  * 所以它不是"资金被偷"，但会让提现额度与主池流动性被反复抽干（主池被抽干后，
- * 其他用户的提现会因主池不足而失败）。因此活干在两头：
- *   - 提现侧：checkWithdraw 直接拒绝 native P2WSH 目标地址（链上可判定，见 E15-a）；
+ * 其他用户的提现会因主池不足而失败）。因此活干在三头：
+ *   - 充值侧：checkDepositScriptRegistered 只接受已链上登记的充值地址（A4）；
+ *   - 提现侧：checkWithdraw 直接拒绝发起人自己的充值脚本（链上可判定，见 E15-a）；
  *   - 扫集/找零/补贴侧：一律回主池 TSS P2WPKH，不许回用户 P2WSH（C4 落地，约束现在立此存照）。
  *
  * 其它已冻结的边界：

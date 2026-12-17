@@ -1186,9 +1186,10 @@ func (b *btcWallet) withdrawOutputs(req *withdrawRequest) ([]*wire.TxOut, error)
 
 	// 护栏（不动式）：桥的自有付款不得落到用户 P2WSH 充值脚本上。
 	// 违反它的后果见 rgbx/executor/validate_proof.go 的"冻结不变式"：桥自己付出去的那笔交易，
-	// 收款用户可以拿回来当**充值证明**再铸一次（链上分不清付款方）。链上只挡得住"发起人自己的
-	// 充值地址"（checkWithdraw 的 E15-a），用**另一个自己控制的 chain33 地址**当提现目标那一段
-	// 只能由桥侧兜底 —— 就是这里：watch 集里的脚本都是已发放的充值地址，命中即拒。
+	// 收款用户可以拿回来当**充值证明**再铸一次（链上分不清付款方）。链上挡"发起人自己的充值地址"
+	// （checkWithdraw 的 E15-a），并用 RegisterDepositScript 登记门禁要求认领充值的地址必须先登记
+	// （checkDepositScriptRegistered）——所以能认领充值的脚本都会进 watch 集；这里再做一道：
+	// watch 集里的脚本命中即拒。
 	// 只拒"我们自己发放过的脚本"，普通 P2WSH（交易所/多签/闪电通道）不受影响。
 	if userID, ok := b.client.isWatchedDepositScript(pkScript); ok {
 		log.Error("buildWithdrawTx refuse to pay a user deposit script (bridge self-payment invariant)",

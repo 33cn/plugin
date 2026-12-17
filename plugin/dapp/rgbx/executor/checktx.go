@@ -14,16 +14,24 @@ import (
 )
 
 var (
-	ErrInvalidSymbolLength              = errors.New("invalid asset symbol length")
-	ErrInvalidAssetKind                 = errors.New("invalid cross chain asset kind")
-	ErrCrossChainPrecisionAlreadySet    = errors.New("cross chain asset precision already set")
-	ErrInvalidAssetAmount               = errors.New("invalid asset amount")
-	ErrInvalidMetaHashLength            = errors.New("invalid meta hash length")
-	ErrNilGenesisOut                    = errors.New("nil genesis output")
-	ErrDuplicateAssetSymbol             = errors.New("duplicate asset symbol")
-	ErrAssetNotExist                    = errors.New("asset not exist")
-	ErrDecodeBtcTx                      = errors.New("decode btc tx error")
-	ErrPendingTxNotExist                = errors.New("pending tx not exist")
+	ErrInvalidSymbolLength           = errors.New("invalid asset symbol length")
+	ErrInvalidAssetKind              = errors.New("invalid cross chain asset kind")
+	ErrCrossChainPrecisionAlreadySet = errors.New("cross chain asset precision already set")
+	ErrInvalidAssetAmount            = errors.New("invalid asset amount")
+	ErrInvalidMetaHashLength         = errors.New("invalid meta hash length")
+	ErrNilGenesisOut                 = errors.New("nil genesis output")
+	ErrDuplicateAssetSymbol          = errors.New("duplicate asset symbol")
+	ErrAssetNotExist                 = errors.New("asset not exist")
+	ErrDecodeBtcTx                   = errors.New("decode btc tx error")
+	ErrPendingTxNotExist             = errors.New("pending tx not exist")
+	// ErrInvalidConfirmActionType a Confirm carries an action type that no pending record can
+	// have (only mint, transfer and withdraw produce a pending tx that Confirm may settle).
+	ErrInvalidConfirmActionType = errors.New("invalid confirm action type")
+	// ErrConfirmActionTypeMismatch Confirm.ActionType disagrees with the ActionType recorded on
+	// the pending tx it confirms. The payload bytes can decode as more than one action message,
+	// so dispatching on the attacker-supplied Confirm.ActionType alone would settle a pending
+	// tx as a different action than the one it was created for.
+	ErrConfirmActionTypeMismatch        = errors.New("confirm action type mismatch")
 	ErrConfirmPayloadNotExist           = errors.New("confirm payload not exist")
 	ErrTxAlreadyConfirmed               = errors.New("tx already confirmed")
 	ErrConfirmedHashNotEqual            = errors.New("confirmed hash not equal")
@@ -59,6 +67,13 @@ var (
 	// 便于桥侧把"地址不对"与"金额不对"区分开。旧 OP_RETURN 承诺口径（ErrInvalidDepositCommitment）
 	// 已随硬切删除：v1 的绑定完全由派生承担（见 validate_proof.go 的"充值绑定"注释）。
 	ErrInvalidDepositScript = errors.New("invalid deposit p2wsh script")
+	// ErrDepositScriptNotRegistered 充值地址没有经链上 RegisterDepositScript 登记。
+	// 未登记的地址不在桥的 watch 集里；允许它认领充值会让"提现到自己另一个未登记充值地址
+	// → 再用同一笔 BTC 付款认领充值"形成绕开 E15-a 的自循环（主池流动性被抽干）。
+	ErrDepositScriptNotRegistered = errors.New("deposit script not registered")
+	// ErrDepositScriptMismatch 链上登记项与当前 (depositAddress, BTC tssPub) 的派生结果不一致
+	// （脚本 / 规格 / userID 不符，或 tssPub 已换代）。登记记录必须是当前派生脚本的精确快照。
+	ErrDepositScriptMismatch = errors.New("deposit script registration mismatch")
 	// ErrRgbAssetIdentityNotSet the RGB20 asset has no contractId / schemaId / seal-script
 	// version recorded yet. Those are issuance-time facts written once by crossChainAssetMeta;
 	// until they are set the RGB deposit path fails closed (BTC-class assets never read them).
@@ -624,9 +639,11 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 	// （充值金额必须落在按 depositAddress 派生的脚本上，depositAddress 就是发起人的 chain33
 	// 地址）。一般的 P2WSH（交易所/多签/闪电通道）与 P2TR 目标一律放行。
 	//
-	// 覆盖面边界（如实记）：若用**另一个**自己控制的 chain33 地址 B 的充值地址当提现目标
-	// （再以 B 认领充值），链上无法枚举"已发放地址" ⇒ 挡不住；那一段只能由桥侧用 registry
-	// 兜底（属 C2/C4）。链上这条是无白名单、零成本的兜底。
+	// 覆盖面边界（A4 落链后）：用**另一个**自己控制的 chain33 地址 B 的充值地址当提现目标
+	// 这条路径已被链上登记门禁闭合——B 要认领充值，其充值地址必须先经 RegisterDepositScript
+	// 登记（checkDeposit 强制）；登记后桥会把它导入 watch 集，提现输出里的该 P2WSH 会被
+	// withdrawOutputs 的 watched 检查识别。链上这条"不可提现到本人当前充值脚本"仍保留为
+	// 零成本兜底（同一地址立即拒绝，不必等桥侧识别）。
 	if rtypes.IsDepositPkScript(destScript, fromAddr, tssPub) {
 		elog.Error("checkWithdraw destination is own deposit script", "txHash", txHash,
 			"fromAddr", fromAddr, "symbol", symbol, "address", withdraw.GetDestinationAddr(),
@@ -666,6 +683,71 @@ func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset
 	return nil
 }
 
+// checkDepositScriptRegistered enforces the on-chain deposit-address registration gate (A4):
+// a deposit may only be claimed for an address that was registered via RegisterDepositScript,
+// and the stored item must still match the current (depositAddress, BTC tssPub) derivation.
+//
+// Why this is consensus-level: without it, an attacker can use a second address's deposit
+// script as a withdrawal destination (the bridge ignores outputs to unregistered scripts) and
+// then claim a deposit with the same BTC payment, draining the main pool in a loop.
+func (r *rgbx) checkDepositScriptRegistered(txHash string, deposit *rtypes.DepositAsset) error {
+	addr := deposit.GetDepositAddress()
+	item := &rtypes.DepositScriptItem{}
+	err := readDB(r.GetStateDB(), formatDepositScriptKey(addr), item)
+	if err != nil {
+		if errors.Is(err, types.ErrNotFound) {
+			elog.Error("checkDepositScriptRegistered not registered", "txHash", txHash,
+				"depositAddr", addr)
+			return ErrDepositScriptNotRegistered
+		}
+		elog.Error("checkDepositScriptRegistered read registration", "txHash", txHash,
+			"depositAddr", addr, "err", err)
+		return err
+	}
+	if item.GetUserID() != addr || item.GetSpec() != rtypes.P2WSHDepositSpecV1 {
+		elog.Error("checkDepositScriptRegistered item mismatch", "txHash", txHash,
+			"depositAddr", addr, "registeredUserID", item.GetUserID(),
+			"spec", item.GetSpec())
+		return ErrDepositScriptMismatch
+	}
+	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
+	if err != nil {
+		elog.Error("checkDepositScriptRegistered get btc crossChainInfo", "txHash", txHash, "err", err)
+		return ErrGetCrossChainInfo
+	}
+	if err = checkBtcDepositScriptVersion(txHash, info); err != nil {
+		return err
+	}
+	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
+	if err != nil {
+		elog.Error("checkDepositScriptRegistered invalid btc tss pubkey", "txHash", txHash,
+			"pubkeyLen", len(info.GetPubkey()), "err", err)
+		return ErrInvalidCrossChainInfo
+	}
+	expectPkScript, err := rtypes.DeriveDepositPkScript(addr, tssPub)
+	if err != nil {
+		elog.Error("checkDepositScriptRegistered derive pkScript", "txHash", txHash,
+			"depositAddr", addr, "err", err)
+		return ErrInvalidDepositScript
+	}
+	expectRgbPkScript, err := rtypes.DeriveRgbSealPkScript(addr, tssPub)
+	if err != nil {
+		elog.Error("checkDepositScriptRegistered derive rgb seal", "txHash", txHash,
+			"depositAddr", addr, "err", err)
+		return ErrInvalidDepositScript
+	}
+	if item.GetPkScript() != hex.EncodeToString(expectPkScript) ||
+		item.GetRgbPkScript() != hex.EncodeToString(expectRgbPkScript) {
+		elog.Error("checkDepositScriptRegistered derivation mismatch", "txHash", txHash,
+			"depositAddr", addr, "registeredPkScript", item.GetPkScript(),
+			"expectPkScript", hex.EncodeToString(expectPkScript),
+			"registeredRgbPkScript", item.GetRgbPkScript(),
+			"expectRgbPkScript", hex.EncodeToString(expectRgbPkScript))
+		return ErrDepositScriptMismatch
+	}
+	return nil
+}
+
 func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 	if err := r.checkDepositPaused(deposit); err != nil {
 		elog.Error("checkDeposit bridge config", "txHash", txHash,
@@ -701,6 +783,12 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 	btcTx, err := r.validateBtcTxProof(txHash, deposit.GetTxProof())
 	if err != nil {
 		elog.Error("checkDeposit validate btc tx proof", "txHash", txHash, "btcProof", btcProof2String(deposit.GetTxProof()), "err", err)
+		return err
+	}
+	// A4：充值地址必须先经链上 RegisterDepositScript 登记，且登记项与当前派生一致。
+	// 否则攻击者可把提现目标填成自己另一个未登记充值地址（不在桥 watch 集 → 绕开 E15-a
+	// 的 watched 输出检查），再用同一笔 BTC 付款认领充值，循环抽取主池流动性。
+	if err = r.checkDepositScriptRegistered(txHash, deposit); err != nil {
 		return err
 	}
 	// 走哪条分支看**链上登记的资产类别**（见 types.CrossChainAssetKind），不再看 symbol 字面量：
@@ -757,12 +845,32 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 	return r.checkBtcConfirmations("deposit", txHash, deposit.GetTxProof(), extra)
 }
 
+// isValidConfirmActionType returns true only for the action types that create a pending tx
+// Confirm can settle: mint, BTC-utxo transfer, and withdrawal.
+func isValidConfirmActionType(actionType int32) bool {
+	switch actionType {
+	case rtypes.TyMintAction, rtypes.TyTransferAction, rtypes.TyWithdrawAsset:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) error {
 
 	confirmTxHash := hex.EncodeToString(confirm.TxHash)
 	action := rtypes.GetActionName(confirm.GetActionType())
 
-	if rgbxCfg.CommitAddress != "" && fromAddr != rgbxCfg.CommitAddress {
+	// A2: Confirm.ActionType is attacker-supplied and must be one of the action types this
+	// executor defines before any dispatch happens.
+	if !isValidConfirmActionType(confirm.GetActionType()) {
+		elog.Error("checkConfirm invalid action type", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash,
+			"actionType", confirm.GetActionType())
+		return ErrInvalidConfirmActionType
+	}
+	// A3: fail closed when commitAddress is missing, not just skip the authorization check.
+	if rgbxCfg.CommitAddress == "" || fromAddr != rgbxCfg.CommitAddress {
 		elog.Error("checkConfirm fromAddr", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
 			"fromAddr", fromAddr, "commitAddr", rgbxCfg.CommitAddress)
@@ -776,6 +884,17 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
 			"height", confirm.TxBlockHeight, "index", confirm.TxIndex, "err", err)
 		return ErrPendingTxNotExist
+	}
+	// A2: bind Confirm.ActionType to the action that actually created the pending tx. The same
+	// payload bytes can decode as both MintAsset and TransferAsset (proto keeps mismatched
+	// wire-type fields as unknown), so dispatching on Confirm.ActionType alone would let a
+	// confirm settle a pending mint as a transfer (or vice versa).
+	if confirm.GetActionType() != pendingTx.GetActionType() {
+		elog.Error("checkConfirm action type mismatch", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash,
+			"pendingActionType", pendingTx.GetActionType(),
+			"pendingAction", rtypes.GetActionName(pendingTx.GetActionType()))
+		return ErrConfirmActionTypeMismatch
 	}
 
 	// 注意（E14）：这条 **不是** 去重的权威判据。Confirmed 由非共识路径的 ExecLocal_Confirm

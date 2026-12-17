@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 
 	log "github.com/33cn/chain33/common/log/log15"
 	"github.com/33cn/chain33/types"
@@ -142,6 +143,13 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 	if confirm.GetTimeout() {
 		return &types.Receipt{Ty: types.ExecOk}, nil
 	}
+	// Defense in depth: exec may be reached without CheckTx. Reject action types outside the
+	// legal set and dispatch explicitly instead of falling through to transferAsset.
+	if !isValidConfirmActionType(confirm.GetActionType()) {
+		elog.Error("Exec_Confirm invalid action type", "txHash", txHash, "confirmHash", confirmHash,
+			"action", action, "actionType", confirm.GetActionType())
+		return nil, ErrInvalidConfirmActionType
+	}
 	if confirm.ActionType == rtypes.TyWithdrawAsset {
 		return r.confirmWithdrawSettlement(confirm, txHash, confirmHash)
 	}
@@ -186,10 +194,13 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 	// mint 与 transfer 都走上面那份 UtxoProof/SpendingTx 证明，结算成功后统一登记"已消费"键。
 	var settleReceipt *types.Receipt
 	var settleErr error
-	if confirm.ActionType == rtypes.TyMintAction {
+	switch confirm.ActionType {
+	case rtypes.TyMintAction:
 		settleReceipt, settleErr = r.mintAsset(confirm, txHash, confirmHash, spendHash)
-	} else {
+	case rtypes.TyTransferAction:
 		settleReceipt, settleErr = r.transferAsset(confirm, txHash, confirmHash, spendHash)
+	default:
+		return nil, ErrInvalidConfirmActionType
 	}
 	return markConfirmUsed(confirm.GetTxHash(), settleReceipt, settleErr)
 }
@@ -323,6 +334,18 @@ func (r *rgbx) mintAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHa
 	if err != nil {
 		elog.Error("mintAsset readDB", "txHash", txHash,
 			"confirmHash", confirmHash, "err", err)
+		return nil, err
+	}
+	// Reject a second mint settlement for a symbol that already has an asset record. CheckTx's
+	// checkMint guards the original mint; this guards the confirm settlement path as well.
+	existing := &rtypes.RgbxAsset{}
+	if err = readDB(r.GetStateDB(), formatAssetKey(mint.GetSymbol()), existing); err == nil {
+		elog.Error("mintAsset duplicate asset", "txHash", txHash, "confirmHash", confirmHash,
+			"symbol", mint.Symbol)
+		return nil, ErrDuplicateAssetSymbol
+	} else if !errors.Is(err, types.ErrNotFound) {
+		elog.Error("mintAsset read existing asset", "txHash", txHash, "confirmHash", confirmHash,
+			"symbol", mint.Symbol, "err", err)
 		return nil, err
 	}
 	assetTy := rtypes.AssetType(mint.GetType())

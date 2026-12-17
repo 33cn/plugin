@@ -93,6 +93,9 @@ func newB8Fixture(t *testing.T) *b8Fixture {
 	}, nil)
 
 	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(f.user.crossChainInfo(f.pkScript))))
+	f.api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+	setDepositScriptRegisteredForTest(t, f.r, state, f.depositAddr)
 	return f
 }
 
@@ -265,6 +268,9 @@ func Test_checkDeposit_permanentErrorsNotMaskedByConfirmations(t *testing.T) {
 	// 2) 归属不成立：拿另一份 chain33 地址来认领（派生脚本对不上 → 永久性拒绝）
 	badCommit := f.deposit(f.raw)
 	badCommit.DepositAddress = frozenVectorB.userID
+	// B is registered too, so the rejection is the derivation/output mismatch, not the
+	// registration gate.
+	setDepositScriptRegisteredForTest(t, f.r, f.state, frozenVectorB.userID)
 	require.Equal(t, ErrInvalidDepositScript, f.r.checkDeposit("tx", badCommit))
 
 	// 2b) UTXO 形态的"充值地址"不再是合法地址（旧 fromUtxo 承诺路径已硬切删除）

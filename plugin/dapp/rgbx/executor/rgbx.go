@@ -1,9 +1,12 @@
 package executor
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
+	"github.com/33cn/chain33/common/address"
 	log "github.com/33cn/chain33/common/log/log15"
 	drivers "github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
@@ -52,25 +55,61 @@ type config struct {
 
 var rgbxCfg = config{}
 
-func initCfg(sub []byte) {
+// validateCommitAddress 校验 [exec.sub.rgbx].commitAddress：必填且必须是合法的 chain33 地址。
+//
+// A3：checkConfirm 只允许该地址提交确认交易。与 lightclient 的 commitAddress 同源风险——
+// 留空会让确认授权检查被跳过（任何人都能提交任意确认，伪造 mint/transfer 结算）；非法地址
+// 则等于授权检查永远拒绝或匹配到错误账户。与 [exec.sub.lightclient] 保持一致的启动期 fail-closed。
+func validateCommitAddress(commitAddress string) error {
+	if commitAddress == "" {
+		return errors.New("rgbx: [exec.sub.rgbx].commitAddress must not be empty\n" +
+			"  配置方法：在 chain33.toml 的 [exec.sub.rgbx] 段填写一个受控的 chain33 地址，例如\n" +
+			"      [exec.sub.rgbx]\n" +
+			"      commitAddress=\"1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4\"\n" +
+			"  为什么必须填：该地址是唯一有权提交充值/提现/转账确认的账户；留空等于向全网开放确认权。")
+	}
+	if rgbxtypes.IsUtxoAddress(commitAddress) {
+		return fmt.Errorf("rgbx: [exec.sub.rgbx].commitAddress %q is a UTXO outpoint, not a chain33 address",
+			commitAddress)
+	}
+	if err := address.CheckAddress(commitAddress, -1); err != nil {
+		return fmt.Errorf("rgbx: [exec.sub.rgbx].commitAddress %q is not a valid chain33 address: %w",
+			commitAddress, err)
+	}
+	return nil
+}
 
+func initCfg(sub []byte) {
 	cfgInitOnce.Do(func() {
-		types.MustDecode(sub, &rgbxCfg)
-		prefix := strings.TrimSpace(rgbxCfg.CrossChainAssetPrefix)
-		if prefix == "" {
-			prefix = "X"
-		}
-		rgbxCfg.CrossChainAssetPrefix = formatSymbol(prefix)
-		rgbxCfg.GuardianParachainTitle = strings.TrimSpace(rgbxCfg.GuardianParachainTitle)
-		if rgbxCfg.GuardianParachainTitle == "" {
-			rgbxCfg.GuardianParachainTitle = defaultGuardianParachainTitle
-		}
-		// B8：未配置 / 配了非正数一律取默认值。方向是 fail-closed：写 0 想表达"不要链上深度要求"
-		// 时不会意外放宽，只会在下面报"确认数不足"（N=0 语义上等于不校验深度，这里不给这个口子）。
-		if rgbxCfg.MinBtcConfirmations <= 0 {
-			rgbxCfg.MinBtcConfirmations = defaultMinBtcConfirmations
-		}
+		initCfgOnce(sub)
 	})
+}
+
+// initCfgOnce decodes and validates the [exec.sub.rgbx] section. It is split from initCfg so
+// tests can exercise the startup validation without touching the process-wide sync.Once.
+func initCfgOnce(sub []byte) {
+	types.MustDecode(sub, &rgbxCfg)
+	// sub 为空 = 本链没有 [exec.sub.rgbx] 段（执行器未启用，fork 关闭），不做必填校验。
+	// 与 lightclient initCfg 一致。
+	if len(sub) > 0 {
+		if err := validateCommitAddress(rgbxCfg.CommitAddress); err != nil {
+			panic(err)
+		}
+	}
+	prefix := strings.TrimSpace(rgbxCfg.CrossChainAssetPrefix)
+	if prefix == "" {
+		prefix = "X"
+	}
+	rgbxCfg.CrossChainAssetPrefix = formatSymbol(prefix)
+	rgbxCfg.GuardianParachainTitle = strings.TrimSpace(rgbxCfg.GuardianParachainTitle)
+	if rgbxCfg.GuardianParachainTitle == "" {
+		rgbxCfg.GuardianParachainTitle = defaultGuardianParachainTitle
+	}
+	// B8：未配置 / 配了非正数一律取默认值。方向是 fail-closed：写 0 想表达"不要链上深度要求"
+	// 时不会意外放宽，只会在下面报"确认数不足"（N=0 语义上等于不校验深度，这里不给这个口子）。
+	if rgbxCfg.MinBtcConfirmations <= 0 {
+		rgbxCfg.MinBtcConfirmations = defaultMinBtcConfirmations
+	}
 }
 
 // Init register dapp

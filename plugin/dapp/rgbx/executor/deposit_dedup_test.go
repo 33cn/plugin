@@ -77,6 +77,9 @@ func newE1DepositFixture(t *testing.T) *e1DepositFixture {
 	}, nil)
 
 	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(user.crossChainInfo(f.pkScript))))
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+	setDepositScriptRegisteredForTest(t, f.r, state, f.depositAddr)
 	return f
 }
 

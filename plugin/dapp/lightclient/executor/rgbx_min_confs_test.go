@@ -23,7 +23,7 @@ func TestRgbxMinBtcConfirmationsFromSub(t *testing.T) {
 		want int64
 	}{
 		{name: "configured", sub: `{"minBtcConfirmations":9}`, want: 9},
-		{name: "configured with other keys", sub: `{"commitAddress":"x","minBtcConfirmations":3}`, want: 3},
+		{name: "configured with other keys", sub: `{"commitAddress":"1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4","minBtcConfirmations":3}`, want: 3},
 		{name: "empty section", sub: `{}`, want: rgbxMinBtcConfirmationsDefault},
 		{name: "absent section", sub: "", want: rgbxMinBtcConfirmationsDefault},
 		{name: "zero falls back (fail-closed)", sub: `{"minBtcConfirmations":0}`, want: rgbxMinBtcConfirmationsDefault},
@@ -51,9 +51,9 @@ func TestQueryGetRgbxMinBtcConfirmations(t *testing.T) {
 		sub  string
 		want int64
 	}{
-		{name: "configured", sub: "\n[exec.sub.rgbx]\ncommitAddress=\"x\"\nminBtcConfirmations=9\n", want: 9},
+		{name: "configured", sub: "\n[exec.sub.rgbx]\ncommitAddress=\"1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4\"\nminBtcConfirmations=9\n", want: 9},
 		{name: "absent section", sub: "", want: rgbxMinBtcConfirmationsDefault},
-		{name: "zero falls back", sub: "\n[exec.sub.rgbx]\nminBtcConfirmations=0\n", want: rgbxMinBtcConfirmationsDefault},
+		{name: "zero falls back", sub: "\n[exec.sub.rgbx]\ncommitAddress=\"1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4\"\nminBtcConfirmations=0\n", want: rgbxMinBtcConfirmationsDefault},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

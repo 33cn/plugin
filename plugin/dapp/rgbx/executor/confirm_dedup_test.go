@@ -331,7 +331,6 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	// transfer 的账户 id 与被花费的 btc utxo 对齐（prevB:0）
 	require.NoError(t, state.Set(formatPayloadKey(transferHash),
 		types.Encode(&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: rtypes.FormatUtxo(prevB.String(), 0), To: addr})))
-	require.NoError(t, state.Set(formatAssetKey(symbol), types.Encode(&rtypes.RgbxAsset{})))
 	acc, err := r.newAccount(symbol)
 	require.NoError(t, err)
 	_, err = acc.Mint(rtypes.FormatUtxo(prevB.String(), 0), 5)
