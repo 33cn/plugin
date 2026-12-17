@@ -54,3 +54,39 @@ jobs:
         if: always()
         run: |
           make docker-compose-down dapp=rgbx
+
+  rust-sidecar-tests:
+    name: rust-sidecar-tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      # Same toolchain as the sidecar Dockerfile image (rust:1.98-bookworm); the explicit env
+      # override also overrides the repo's rust-toolchain.toml (which names an Apple target).
+      RUSTUP_TOOLCHAIN: "1.98.0"
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
+      - name: Cache Cargo registry, git checkouts and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/target
+          key: ${{ runner.os }}-rust-sidecar-${{ hashFiles('plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-sidecar-
+      - name: cargo test (lib + integration tests)
+        run: cargo test --locked --lib --tests
