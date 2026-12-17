@@ -115,6 +115,8 @@ bootstrap（链上还没有任何 BTC 头）时，首个头的父块必须正好
 
 - `commitAddress`
   - 含义：提交 RGBX 关键交易（如确认交易）的授权地址
+  - **必填**：只要配置了 `[exec.sub.rgbx]` 段，`commitAddress` 必须非空且为合法的 chain33 地址；
+    留空或非法将导致**节点启动失败**（与 `[exec.sub.lightclient].commitAddress` 同一校验口径）
   - 要求：应与对应签名私钥匹配
 - `crossChainAssetPrefix`
   - 含义：跨链映射资产前缀
@@ -1104,6 +1106,8 @@ peerblockfilters=1
 - 主链 `guardianParachainTitle == 平行链 Title`
 - `commitAddress/commitAddr/authAccount` 与私钥管理匹配
 - 主链 `[exec.sub.lightclient].commitAddress` **非空**（留空节点起不来）
+- 主链 `[exec.sub.rgbx].commitAddress` **非空且为合法 chain33 地址**（留空或非法节点起不来，
+  与 `[exec.sub.lightclient].commitAddress` 对齐）
 - **所有节点同一个 build**（锚点表由 btcd 内置，见 2.1.1；不同 build 的锚点集合不同，头链会在某个
   高度静默停滞）
 - 头链提交起点 = 本网络最高锚点 + 1，由中继与执行器各自由同一份 checkpoint 表本地推出，**不需要配置**；
@@ -1196,8 +1200,9 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - 多官方节点：多个 `isOfficialNode=true` 节点并行处理，导致重复提交/状态竞争
 - 确认数过低：测试通过但生产抗重组能力不足
 - 授权地址不匹配：`commitAddress/commitAddr/authAccount` 与私钥不对应
-- `commitAddress` 留空：节点启动失败（`[exec.sub.lightclient].commitAddress must not be empty`），
-  见 2.1；不是 bug，是防止头链写入权对全网开放
+- `commitAddress` 留空或非法：节点启动失败（`[exec.sub.lightclient].commitAddress must not be empty` /
+  `[exec.sub.rgbx].commitAddress must not be empty`），见 2.1 / 2.2；不是 bug，是防止头链写入权
+  或确认交易提交权对全网开放
 - 首个 BTC 头被拒（`ErrBtcHeaderNoAnchor`）：bootstrap 起点既不是创世、也没命中锚点表；按 2.1.1 的锚点
   规则处置（错误信息已给出本网络已知锚点与期望的首个提交高度）
 - 启动期 ERROR "the locally derived bootstrap start height does not match the on-chain btc checkpoint,
