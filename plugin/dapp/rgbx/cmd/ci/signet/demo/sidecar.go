@@ -21,10 +21,11 @@ import (
 //   - the test-only HTTP simulation endpoints for the signet E2E (user_pay, provide_consignment,
 //     user_invoice). Those endpoints exist only when RGB_SIDECAR_TEST_LISTEN is set.
 type Sidecar struct {
-	conn     *grpc.ClientConn
-	client   pb.RgbSidecarClient
-	testHTTP string
-	hc       *http.Client
+	conn      *grpc.ClientConn
+	client    pb.RgbSidecarClient
+	testHTTP  string
+	authToken string
+	hc        *http.Client
 }
 
 func newSidecar(grpcAddr, testHTTP string) (*Sidecar, error) {
@@ -41,10 +42,11 @@ func newSidecar(grpcAddr, testHTTP string) (*Sidecar, error) {
 		return nil, fmt.Errorf("连接侧车（sidecar）%s 失败：%w", grpcAddr, err)
 	}
 	return &Sidecar{
-		conn:     conn,
-		client:   pb.NewRgbSidecarClient(conn),
-		testHTTP: strings.TrimRight(testHTTP, "/"),
-		hc:       &http.Client{Timeout: 120 * time.Second},
+		conn:      conn,
+		client:    pb.NewRgbSidecarClient(conn),
+		testHTTP:  strings.TrimRight(testHTTP, "/"),
+		authToken: token,
+		hc:        &http.Client{Timeout: 120 * time.Second},
 	}, nil
 }
 
@@ -84,6 +86,9 @@ func (s *Sidecar) testPost(ctx context.Context, path string, in any) (sidecarTes
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if s.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.authToken)
+	}
 	resp, err := s.hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("sidecar %s: %w", path, err)

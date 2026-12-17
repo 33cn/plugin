@@ -1033,11 +1033,13 @@ watch 集也能独立验证充值。`closed_seals` 依赖 stock 中**已接受�
 视图，validator 上始终 `UNIMPLEMENTED`；提现签名核对里的 sealed 覆盖度与 `ListSeals` 仍需要账本，
 目前仍由官方节点的 full 侧车提供（或将来的 validator 自有只读账本）。
 
-#### 4.4.12 侧车 gRPC 鉴权（`RGB_SIDECAR_AUTH_TOKEN` / `sidecarAuthToken`）
+#### 4.4.12 侧车鉴权（`RGB_SIDECAR_AUTH_TOKEN` / `sidecarAuthToken`）
 
-侧车 gRPC（`sidecarAddr`）必须鉴权：每个请求带 metadata
-`authorization: Bearer <token>`。桥（协调者与每个签名节点）以及运维工具（`reconcile`、signet
-`_grpc` / `demo`）都从 **`RGB_SIDECAR_AUTH_TOKEN`** 环境变量读取共享 token；桥的 TOML 也支持
+侧车必须鉴权：gRPC（`sidecarAddr`）每个请求带 metadata `authorization: Bearer <token>`；
+启用 test-sim HTTP（`RGB_SIDECAR_TEST_LISTEN`，测试专用）时，`/sim/*` 的每个 HTTP 请求也要求
+`Authorization: Bearer <token>` 请求头（同一声明式 token，不是独立密钥）。桥（协调者与每个签名节点）
+以及运维工具（`reconcile`、signet `_grpc` / `demo`）、E2E 脚本都从 **`RGB_SIDECAR_AUTH_TOKEN`**
+环境变量读取共享 token；桥的 TOML 也支持
 `[rpc.sub.light.neutrino.rgb20]` 下的 `sidecarAuthToken`（显式配置优先，空则回退到环境变量）。
 同一部署内的所有 bridge 节点与侧车（以及 `full` / `validator` 侧车实例）必须使用**同一个** token。
 

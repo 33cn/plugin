@@ -538,6 +538,7 @@ function scenario_rgb20_deposit() {
     # 2. 侧车 test-sim 构建用户付款（未签 PSBT + consignment）
     local pay_json
     pay_json=$(curl -s -X POST http://127.0.0.1:50064/sim/user_pay \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' -d "{\"invoice\":\"${invoice}\"}")
     local psbt_hex cons_hex
     psbt_hex=$(echo "${pay_json}" | jq -r '.psbt // empty')
@@ -559,6 +560,7 @@ function scenario_rgb20_deposit() {
     # 4. 侧车 test-sim 广播已签 PSBT + provide consignment → settle
     local settle_json settle_status
     settle_json=$(curl -s -X POST http://127.0.0.1:50064/sim/user_pay_submit \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"psbt\":\"${signed_psbt}\",\"consignment\":\"${cons_hex}\",\"receive_id\":\"${receive_id}\"}")
     settle_status=$(echo "${settle_json}" | jq -r '.status // empty')
@@ -646,6 +648,7 @@ function scenario_rgb20_consignment_hint_mismatch() {
     # 拿"对应 R1 的 consignment"去结算 R2。
     local out
     out=$(curl -s -X POST http://127.0.0.1:50064/sim/provide_consignment \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"consignment\":\"${RGB20_SETTLED_CONSIGNMENT}\",\"receive_id\":\"${receive2}\"}")
 
@@ -664,6 +667,7 @@ function scenario_rgb20_consignment_hint_mismatch() {
     # 没有这一条，上面的"被拒"可能只是端点坏了或永远报错 —— 那样断言就没有判别力。
     local ok
     ok=$(curl -s -X POST http://127.0.0.1:50064/sim/provide_consignment \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"consignment\":\"${RGB20_SETTLED_CONSIGNMENT}\",\"receive_id\":\"${RGB20_SETTLED_RECEIVE_ID}\"}")
     echo "${ok}" | grep -q '"status":"settled"' ||
@@ -700,6 +704,7 @@ function rgb20_withdraw_once() {
         "rgb20 withdraw amount ${amount} does not cover the configured fee ${RGB20_WITHDRAW_FEE} (${label})"
     local user_invoice
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${payout}}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 user invoice empty (${label})"
@@ -969,6 +974,7 @@ function scenario_rgb20_truncation_withdraw() {
     # 1. 侧车 test-sim 发票：金额用精确的最小单位数（应发额 = burn − 配置手续费，见 rgb20_withdraw_once
     #    的注释：桥核对"实际发给用户 == 链上 pending − 手续费"，发票不扣手续费会被正确拒掉）
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":$((RGB20_TRUNCATION_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE))}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 truncation user invoice empty"
@@ -1060,6 +1066,7 @@ function scenario_rgb20_withdraw_fee_mismatch() {
     # 1. 发票按**完整提现额**开（手续费没扣）：桥应发的是 ${expected_payout}，实际会发 ${amount}。
     local user_invoice
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${amount}}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 fee-mismatch user invoice empty"
@@ -1181,6 +1188,7 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     #    longer has.
     local user_invoice old_asset_id
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${payout}}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 unlock user invoice empty"
@@ -1371,6 +1379,7 @@ function run_rgb20_sidecar_genesis_withdraw_probe() {
     log_step "RGB20 genesis-only withdrawal probe: consignment amount must be resolved from the local anchor"
     local user_invoice tss_address
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${RGB20_WITHDRAW_AMOUNT}}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 genesis probe user invoice empty"
@@ -1882,6 +1891,7 @@ function scenario_rgbx_manual_abandon_withdraw() {
     # ---- 1. 发票不扣手续费：桥会每轮拒绝（可重试），永远不会签名/广播 ----
     local user_invoice
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${amount}}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "abandon case: user invoice empty"

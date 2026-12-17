@@ -1654,6 +1654,7 @@ deposit_rgb() {
         fi
         await_btc_rpc "$SIGNET_RPC_OUTAGE_GRACE_SEC" || true
         pay_json="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/user_pay" \
+            -H "Authorization: Bearer ${SIGNET_SIDECAR_AUTH_TOKEN}" \
             -H 'Content-Type: application/json' -d "{\"invoice\":\"${invoice}\"}")"
         psbt_hex="$(echo "$pay_json" | jq -r '.psbt // empty' 2>/dev/null || true)"
         cons_hex="$(echo "$pay_json" | jq -r '.consignment // empty' 2>/dev/null || true)"
@@ -1686,6 +1687,7 @@ deposit_rgb() {
     assert_non_empty "$txid" "broadcast-psbt failed (is the PSBT fully signed?)"
     log "RGB deposit payment broadcast by harness: tx=$txid (sidecar test-sim mining is regtest-only)"
     settle_json="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/provide_consignment" \
+        -H "Authorization: Bearer ${SIGNET_SIDECAR_AUTH_TOKEN}" \
         -H 'Content-Type: application/json' \
         -d "{\"consignment\":\"${cons_hex}\",\"receive_id\":\"${receive_id}\"}")"
     settle_status="$(echo "$settle_json" | jq -r '.status // empty')"
@@ -1779,6 +1781,7 @@ withdraw_rgb() {
     log "RGB20 withdraw ($label): effective fee=${fee}, recipient invoice=${invoice_amount}, chain33 amount=${amount}"
 
     invoice="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/user_invoice" \
+        -H "Authorization: Bearer ${SIGNET_SIDECAR_AUTH_TOKEN}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${SIGNET_SIDECAR_SYMBOL}\",\"amount\":${invoice_amount}}" | jq -r '.invoice // empty')"
     assert_non_empty "$invoice" "user invoice empty"

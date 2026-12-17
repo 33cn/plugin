@@ -350,6 +350,7 @@ function gov_normal_withdraw() {
         "governance: user balance ${balance_units} is below the normal withdraw ${amount}"
 
     invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
+        -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
         -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":${payout}}" | jq -r '.invoice // empty')
     assert_non_empty "${invoice}" "governance: normal withdraw invoice empty"
