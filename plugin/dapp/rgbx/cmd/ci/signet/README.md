@@ -29,6 +29,11 @@ signet/
   _grpc/              host helper: sidecar ListAssets health probe
 ```
 
+Sidecar gRPC is authenticated: `run.sh` generates `SIGNET_SIDECAR_AUTH_TOKEN` (or uses the value
+from `.env`), exports it as `RGB_SIDECAR_AUTH_TOKEN` to the host helpers, and injects it into
+`rgb-sidecar` and every chain33 node container. Set a fixed value in `.env` only if you need the
+token to survive across runs; `openssl rand -hex 32` is recommended.
+
 ## Prerequisites
 
 * Docker + Docker Compose v2 (Docker Desktop on macOS is fine).

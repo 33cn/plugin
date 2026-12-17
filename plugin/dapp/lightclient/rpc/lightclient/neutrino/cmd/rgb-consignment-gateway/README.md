@@ -82,6 +82,10 @@ Protocol errors use the JSON-RPC error object and the v0.2 codes:
 | `-304` | Missing TXID |
 | `-400` | Consignment file not found |
 
+Bridge consumer note: when the bridge's sidecar reports `FAILED_PRECONDITION` (a consignment that
+does not settle that receive), the bridge posts a NACK for that txid so the entry is deferred
+behind fresh entries; it does not write a final ACK on the stale receive, which keeps polling.
+
 Validation rules:
 
 - `recipient_id` is a non-empty string of at most 256 bytes.

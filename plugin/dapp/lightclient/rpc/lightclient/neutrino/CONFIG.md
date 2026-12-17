@@ -579,9 +579,9 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
 
 ### 4.4 `[rpc.sub.light.neutrino.rgb20]`
 
-RGB20（跨链 USDT）桥的侧车/合约配置（`sidecarAddr` / `contracts` / `changeAddress` /
-`consignmentPublish` / `transportEndpoint` / `transportGateway` / `gatewayToken` /
-`gatewayMetricsInterval`）见 4.4.7 与 `docs/rgbx-bridge/` 的交付文档；本节描述充值重试行为
+RGB20（跨链 USDT）桥的侧车/合约配置（`sidecarAddr` / `sidecarAuthToken` / `contracts` /
+`changeAddress` / `consignmentPublish` / `transportEndpoint` / `transportGateway` /
+`gatewayToken` / `gatewayMetricsInterval`）见 4.4.7 与 `docs/rgbx-bridge/` 的交付文档；本节描述充值重试行为
 （4.4.1–4.4.2）、精度落链（4.4.3）、链上 CLI 金额口径（4.4.4）与**提现手续费**（4.4.5）。
 
 **桥不提供任何对外 HTTP API**：充值请求由网关通过桥发起的 SSE 长连接推送，consignment 由桥
@@ -721,10 +721,14 @@ chain33-cli rgbx get-effective-bridge-config --asset-symbol RGB20_USDT
 只会给超收/少收留口子。
 
 拒绝点在**签名与广播之前**（`rgb20.Adapter.Withdraw`）：不下发签名请求、不广播、不落 sticky 绑定。
-一处需要说清的口径：判据比对的是「构建出来的转移实际发给谁多少」，因为侧车**不把解析出的发票金额
-回传给桥**（`BuildWithdrawalResponse` 只有 psbt / input_amounts / consignment，也没有 ParseInvoice
-这类 RPC），所以到这一步 `BuildWithdrawal` 已经跑过一次（它只读、不写侧车账本，见
-`finalize_withdrawal` 才落账）。典型触发形态是前端没按手续费扣减、发票按完整提现额开 —— 此时
+一处需要说清的口径：判据比对的是「构建出来的转移实际发给谁多少」。桥在构建前后用侧车
+`ParseInvoice` 解析链上 pending 的 `TargetAddress`（用户 invoice），把收款脚本（WitnessVout）、
+合约 id 与 invoice 金额绑定到本次交付：PSBT 唯一非 TSS 收款输出脚本、consignment 的 recipient
+seal script 都必须等于用户 invoice 收款脚本，consignment asset id 必须等于该资产在注册表里的
+合约 id，`ExpectedRecipientSeal` 为空时提现路径 fail-closed 拒绝（不会退回侧车按"任一已登记
+seal 脚本"的宽松模式）。协调者自检与每个签名节点各自独立解析，签名节点用的是自己从链上 pending
+取到的 `TargetAddress`，不采信协调者声称的脚本；payload 里的 `RecipientInvoice` 仍与链上
+`TargetAddress` 逐字节比对。典型触发形态是前端没按手续费扣减、发票按完整提现额开 —— 此时
 "发出额 ≤ pending"的上界判据不会拦，只有这条会计较。
 
 **副作用（拒绝发生在链上锁定之后）**：用户提交 `rgbx withdraw` 时链上 `Exec_Withdraw` 已经把这笔
@@ -840,6 +844,11 @@ Failure semantics:
 
 - Validation failure (sidecar answered and refused) → `ack.post(false)`. The bridge never ACKs
   true for a consignment the sidecar did not accept.
+- `FAILED_PRECONDITION` (`NotForReceive`: bytes valid but do not settle this receive) →
+  `ack.post(false)` keyed by the transport txid **without** storing a final `gatewayAck` on the
+  receive record. The gateway keeps NACKed entries queued but defers them behind fresh entries, so
+  a mismatched/foreign consignment at the head of a shared `recipient_id` queue cannot block the
+  real consignment; the receive keeps polling until it gets its own bytes and ACKs true.
 - Gateway unreachable / HTTP 5xx / sidecar `Unavailable` → **no ACK at all**; the round is retried
   with exponential backoff from 5s up to 60s. This never blocks settlement or other receives.
 - `ack.post` repeating the same value is idempotent (the gateway answers `false`); a conflicting
@@ -1024,6 +1033,26 @@ watch 集也能独立验证充值。`closed_seals` 依赖 stock 中**已接受�
 视图，validator 上始终 `UNIMPLEMENTED`；提现签名核对里的 sealed 覆盖度与 `ListSeals` 仍需要账本，
 目前仍由官方节点的 full 侧车提供（或将来的 validator 自有只读账本）。
 
+#### 4.4.12 侧车 gRPC 鉴权（`RGB_SIDECAR_AUTH_TOKEN` / `sidecarAuthToken`）
+
+侧车 gRPC（`sidecarAddr`）必须鉴权：每个请求带 metadata
+`authorization: Bearer <token>`。桥（协调者与每个签名节点）以及运维工具（`reconcile`、signet
+`_grpc` / `demo`）都从 **`RGB_SIDECAR_AUTH_TOKEN`** 环境变量读取共享 token；桥的 TOML 也支持
+`[rpc.sub.light.neutrino.rgb20]` 下的 `sidecarAuthToken`（显式配置优先，空则回退到环境变量）。
+同一部署内的所有 bridge 节点与侧车（以及 `full` / `validator` 侧车实例）必须使用**同一个** token。
+
+- **生成**：`openssl rand -hex 32`，放在部署密钥管理 / 环境变量注入（compose 用
+  `${RGB_SIDECAR_AUTH_TOKEN}` 注入 `rgb-sidecar` 与所有 chain33 节点）；文档、仓库与日志里只放占位符。
+- **空 token 默认拒绝**：侧车在 token 为空时**启动失败**；Go 侧车客户端在缺少 token 时也拒绝建立
+  连接（fail-closed，日志/错误会提示配置 `RGB_SIDECAR_AUTH_TOKEN` 或 `sidecarAuthToken`）。
+- **测试逃生阀**：仅测试可用 `RGB_SIDECAR_ALLOW_INSECURE=true` 允许空 token（侧车与 Go 客户端两侧都
+  认同一开关），生产部署禁止设置。
+- **网络隔离**：侧车 gRPC 端口只应监听/发布在受控内网或 unix socket 上（不经公网暴露）；即便已启用
+  token，也应把 `50061` 限制在 compose 内部网络 / 部署内网，或用 mTLS/反向代理做传输层保护。
+  不要把侧车端口直接映射到公网。
+- **故障症状**：token 不一致/缺失时 gRPC 返回 `Unauthenticated`，桥无法连接侧车（启动期精度核对
+  失败或后台轮询报错）。检查两侧环境变量与 TOML 配置是否一致后重启对应进程即可。
+
 ## 5. Bitcoin 节点关键配置项
 
 以下示例使用 `bitcoin.conf` 格式说明关键配置（btcd/bitcoin-core 参数名有差异时，以节点实现文档为准）。
@@ -1200,6 +1229,8 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - 多官方节点：多个 `isOfficialNode=true` 节点并行处理，导致重复提交/状态竞争
 - 确认数过低：测试通过但生产抗重组能力不足
 - 授权地址不匹配：`commitAddress/commitAddr/authAccount` 与私钥不对应
+- 侧车 gRPC 返回 `Unauthenticated` / 启动报 `sidecar auth token not configured`：桥节点与侧车的
+  `RGB_SIDECAR_AUTH_TOKEN`（或 TOML `rgb20.sidecarAuthToken`）缺失或不一致，见 4.4.12
 - `commitAddress` 留空或非法：节点启动失败（`[exec.sub.lightclient].commitAddress must not be empty` /
   `[exec.sub.rgbx].commitAddress must not be empty`），见 2.1 / 2.2；不是 bug，是防止头链写入权
   或确认交易提交权对全网开放
