@@ -225,6 +225,7 @@ func (n *neutrinoClient) initRgb20Adapter() error {
 	}
 	rgbCfg := rgb20.Config{
 		SidecarAddr:      n.cfg.Rgb20.SidecarAddr,
+		SidecarAuthToken: n.cfg.Rgb20.SidecarAuthToken,
 		TestListen:       n.cfg.Rgb20.TestListen,
 		ChangeAddress:    n.cfg.Rgb20.ChangeAddress,
 		MinConfirmations: n.cfg.BlockConfirmations,

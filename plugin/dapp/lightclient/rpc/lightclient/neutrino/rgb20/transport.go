@@ -123,10 +123,14 @@ func (a *Adapter) pollTransportGatewayOnce(ctx context.Context, gw transportGate
 // pollTransportReceive fetches, validates and ACKs one receive.
 //
 // Funds correctness: ACK true only after the sidecar accepted the consignment. ACK false only for
-// an explicit sidecar rejection. A consignment that belongs to a different receive gets no ACK at
-// all — address-based invoices share one recipient_id, so fetching someone else's consignment is a
-// normal result for a stale receive, and it must stay queued for the receive it actually settles.
-// Transport/sidecar-unavailable errors are not ACKed either: the bridge cannot conclude the bytes
+// an explicit sidecar rejection or a consignment that does not settle this receive.
+//
+// B7: a consignment belonging to another receive (address-based invoices share one recipient_id)
+// is NACKed (ack false) at the gateway without persisting a final ack on this receive record. The
+// gateway's NACK semantics keep the entry queued but defer it behind never-rejected entries, so
+// a mismatched/fake consignment at the head of the queue can no longer block the real one for the
+// same recipient_id; the stale receive keeps polling and eventually gets its own consignment.
+// Transport/sidecar-unavailable errors are still not ACKed: the bridge cannot conclude the bytes
 // are invalid, so it retries later instead of telling the payer "rejected".
 func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway, rec *ReceiveRecord) error {
 	res, err := gw.ConsignmentGet(ctx, rec.RecipientID)
@@ -141,11 +145,11 @@ func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway,
 	if err != nil {
 		switch consignmentVerdictOf(err) {
 		case consignmentNotForReceive:
-			// No ACK, no GatewayAck write: this receive keeps polling, and the consignment stays
-			// available for the receive it does settle.
-			log.Debug("rgb20 transport: consignment does not settle this receive; leaving it queued",
+			// Defer it behind fresh entries at the gateway (NACK is not final) but do NOT write
+			// GatewayAck on this receive: this receive must keep polling for its own consignment.
+			log.Debug("rgb20 transport: consignment does not settle this receive; deferring it at the gateway",
 				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
-			return nil
+			return a.nackForeignConsignment(ctx, gw, rec, res.TxID)
 		case consignmentRejected:
 			log.Error("rgb20 transport: sidecar rejected the consignment, recording ACK false",
 				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
@@ -208,6 +212,22 @@ func ackTxidMismatch(transportTxid string, st *pb.TransferState) error {
 		return nil
 	}
 	return fmt.Errorf("sidecar settled txid %s differs from transport txid %s", st.Txid, transportTxid)
+}
+
+// nackForeignConsignment posts a NACK for a consignment that does not settle rec, without marking
+// rec as finally ACKed. The gateway keeps NACKed entries queued but defers them behind fresh ones,
+// so the head-of-line mismatch cannot block the consignment that actually belongs here. A NACK is
+// keyed by the transport txid (same key as the positive ACK).
+func (a *Adapter) nackForeignConsignment(ctx context.Context, gw transportGateway, rec *ReceiveRecord,
+	txid string) error {
+
+	if txid == "" {
+		return fmt.Errorf("refusing to nack a non-matching consignment without the transport txid")
+	}
+	if _, err := gw.AckPost(ctx, rec.RecipientID, txid, false); err != nil {
+		return fmt.Errorf("ack.post(false) for non-matching consignment: %w", err)
+	}
+	return nil
 }
 
 // recordTransportAck posts the ACK and persists it. A repeated ACK with the same value is

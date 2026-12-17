@@ -119,11 +119,13 @@ func p2wshWithdrawAdapter(t *testing.T, psbtBytes []byte, inputScript []byte,
 
 func p2wshWithdrawRequest(psbtBytes []byte) *ValidateWithdrawRequest {
 	return &ValidateWithdrawRequest{
-		Psbt:            psbtBytes,
-		Consignment:     []byte("consignment"),
-		ExpectedAmount:  1000,
-		MinSyncedHeight: 100,
-		FeeRate:         1,
+		ExpectedRecipientSeal: []byte{0x51},
+		ExpectedAssetID:       mockSidecarAssetID,
+		Psbt:                  psbtBytes,
+		Consignment:           []byte("consignment"),
+		ExpectedAmount:        1000,
+		MinSyncedHeight:       100,
+		FeeRate:               1,
 	}
 }
 

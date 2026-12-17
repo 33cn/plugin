@@ -127,3 +127,95 @@ func Test_Withdraw_RefreshRegistersFreshSealBeforeSelecting(t *testing.T) {
 	require.Equal(t, 1, bridge.reserveCallCount())
 	require.True(t, adapter.IsSealOutpoint(freshSeal), "侧车已知的 seal 必须登记进本地排除集")
 }
+
+// B5：sticky 重放会返回**上一次构建**的旧费输入（不在本次新预留的候选里）。协调者必须在签名前
+// 重新为旧费输入取得 lease 并保持到签名结束/失败释放；期间另一路径不得再选走它。
+func Test_Withdraw_ReplayReleasesReplayFeeInputsToFreshCandidates(t *testing.T) {
+	req := withdrawReq("chain33-replay-fee-lease")
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	oldFee := &FeeInputCandidate{Outpoint: feeCandidateA, PkScript: []byte{0x51}, Amount: 1000}
+	newFee := &FeeInputCandidate{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}
+
+	var leased []string
+	bridge.setLeaseFeeFn(func(outpoints []string) ([]*FeeInputCandidate, error) {
+		require.Equal(t, []string{oldFee.Outpoint}, outpoints)
+		leased = append(leased, outpoints...)
+		return []*FeeInputCandidate{oldFee}, nil
+	})
+
+	// 第一次尝试：预留候选 A 并被使用；签名失败 ⇒ A 的 lease 被释放，sticky 已落盘。
+	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{oldFee}, nil
+	})
+	bridge.signErr = errors.New("sign timeout")
+	_, err := adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "sign psbt")
+	require.Equal(t, []string{oldFee.Outpoint}, bridge.releasedOutpoints(), "failed signing releases the fee lease")
+
+	// 第二次（重放）：本次只预留到候选 B；侧车重放返回旧 PSBT 的 used_fee_inputs = A。
+	// A 必须被精确重租（且 B 在未用时释放）。
+	bridge.signErr = nil
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{newFee}, nil
+	})
+	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
+	res, err := adapter.Withdraw(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "tx-replay", res.Txid)
+	require.Equal(t, [][]string{{oldFee.Outpoint}}, bridge.leaseRequests(),
+		"replayed fee input from the old build must be re-leased by exact outpoint")
+	require.Contains(t, leased, oldFee.Outpoint)
+
+	// 失败路径同样必须释放重租到的旧费输入（lease 生命周期与候选一致）。
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{newFee}, nil
+	})
+	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
+	bridge.signErr = errors.New("sign timeout again")
+	before := len(bridge.releasedOutpoints())
+	_, err = adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+	released := bridge.releasedOutpoints()[before:]
+	require.Contains(t, released, oldFee.Outpoint, "replayed fee input lease must be released on sign failure")
+}
+
+// B5：重放返回的旧费输入已不可用（已花 / 不在主池 / 被其它路径租用）时，必须在签名前失败，
+// 不能静默继续签一笔永远广播不出去的重放交易。
+func Test_Withdraw_ReplayUnavailableFeeInputFailsBeforeSigning(t *testing.T) {
+	req := withdrawReq("chain33-replay-fee-unavailable")
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	armWithdrawBuild(t, mock, stickySealA, "tx-old")
+	mock.BuildResp.UsedFeeInputs = []string{feeCandidateA}
+	bridge.signErr = errors.New("sign timeout")
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{{Outpoint: feeCandidateA, PkScript: []byte{0x51}, Amount: 1000}}, nil
+	})
+	_, err := adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+
+	// 重放时旧费输入已被另一路径花掉/租走。
+	bridge.signErr = nil
+	signsBefore := bridge.signCallCount()
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}}, nil
+	})
+	bridge.setLeaseFeeFn(func([]string) ([]*FeeInputCandidate, error) {
+		return nil, errors.New("replayed fee input used: already spent")
+	})
+	_, err = adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "re-lease replayed withdrawal fee inputs")
+	require.Equal(t, signsBefore, bridge.signCallCount(), "must fail before signing a dead replay transaction")
+}

@@ -181,11 +181,12 @@ type btcWallet struct {
 	// 但都从这里挑主池 UTXO。若选择过程并发交错，两条路径会选中同一笔 UTXO（LeaseOutput 用同一个
 	// utxoLockID，不会拒绝重复租约）。因此在这里统一串行。
 	selectMu sync.Mutex
-	// 以下三个函数**仅测试注入**：主池 UTXO 列表、当前有效 lease 集合、单笔 lease。
-	// 生产默认分别走 listUnspent / wtxmgr.ListLockedOutputs / Wallet.LeaseOutput。
+	// 以下四个函数**仅测试注入**：主池 UTXO 列表、当前有效 lease 集合、单笔 lease / release。
+	// 生产默认分别走 listUnspent / wtxmgr.ListLockedOutputs / Wallet.LeaseOutput / Wallet.ReleaseOutput。
 	listUnspentFn     func() ([]*UTXO, error)
 	leasedOutpointsFn func() (map[wire.OutPoint]struct{}, error)
 	leaseOutputFn     func(wire.OutPoint) error
+	releaseOutputFn   func(wire.OutPoint) error
 	// sendRawTxFn 可选：注入 sendrawtransaction 实现（默认走 rpcClient / chainClient），仅测试用。
 	sendRawTxFn func(tx *wire.MsgTx) error
 	// walletBirthday is the wallet manager's birthday; walletFreshlyCreated is true when this
@@ -1851,6 +1852,63 @@ func (b *btcWallet) reserveMainPoolUTXOs(target btcutil.Amount, maxInputs int) (
 	return locked, nil
 }
 
+// leaseMainPoolOutpoints 按 outpoint 精确锁定主池（TSS 脚本）UTXO，供 sticky 重放的旧费输入使用。
+//
+// 与 reserveMainPoolUTXOs 共用 selectMu，并逐项核验：outpoint 必须仍在主池未花列表里
+// （listUnspent 已排除 RGB seal / 非 TSS 脚本），且当前没有有效 lease（避免另一条路径已经
+// 选中它）。任一 outpoint 不满足或 lease 失败 → 释放本次已锁定的部分并返回错误（fail-closed）。
+func (b *btcWallet) leaseMainPoolOutpoints(outpoints []string) ([]*UTXO, error) {
+	b.selectMu.Lock()
+	defer b.selectMu.Unlock()
+
+	var all []*UTXO
+	var err error
+	if b.listUnspentFn != nil {
+		all, err = b.listUnspentFn()
+	} else {
+		all, err = b.listUnspent()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list unspent for replayed fee inputs: %w", err)
+	}
+	byOp := make(map[wire.OutPoint]*UTXO, len(all))
+	for _, u := range all {
+		byOp[u.OutPoint] = u
+	}
+	leased, err := b.leasedOutpoints()
+	if err != nil {
+		return nil, fmt.Errorf("read live utxo leases: %w", err)
+	}
+	seen := make(map[wire.OutPoint]struct{}, len(outpoints))
+	selected := make([]*UTXO, 0, len(outpoints))
+	for _, raw := range outpoints {
+		op, err := wire.NewOutPointFromString(raw)
+		if err != nil {
+			b.releaseUTXOsExcept(selected, nil)
+			return nil, fmt.Errorf("invalid replayed fee input outpoint %q: %w", raw, err)
+		}
+		if _, dup := seen[*op]; dup {
+			continue
+		}
+		seen[*op] = struct{}{}
+		if _, busy := leased[*op]; busy {
+			b.releaseUTXOsExcept(selected, nil)
+			return nil, fmt.Errorf("replayed fee input %s is leased by another path", raw)
+		}
+		u, ok := byOp[*op]
+		if !ok {
+			b.releaseUTXOsExcept(selected, nil)
+			return nil, fmt.Errorf("replayed fee input %s is no longer an unspent main-pool utxo", raw)
+		}
+		if _, err := b.leaseOutput(u.OutPoint); err != nil {
+			b.releaseUTXOsExcept(selected, nil)
+			return nil, fmt.Errorf("lease replayed fee input %s: %w", raw, err)
+		}
+		selected = append(selected, u)
+	}
+	return selected, nil
+}
+
 // releaseUTXOsExcept 释放UTXO锁定，可选保留指定输入不释放
 func (b *btcWallet) releaseUTXOsExcept(utxos []*UTXO, keep *UTXO) {
 	if len(utxos) == 0 {
@@ -1864,7 +1922,16 @@ func (b *btcWallet) releaseUTXOsExcept(utxos []*UTXO, keep *UTXO) {
 			log.Debug("releaseUTXOsExcept keep sticky UTXO", "outpoint", utxo.OutPoint.String(), "amount", utxo.Amount)
 			continue
 		}
-		err := b.Wallet.ReleaseOutput(utxoLockID, utxo.OutPoint)
+		release := func(op wire.OutPoint) error {
+			if b.releaseOutputFn != nil {
+				return b.releaseOutputFn(op)
+			}
+			if b.Wallet == nil {
+				return fmt.Errorf("btc wallet not started")
+			}
+			return b.Wallet.ReleaseOutput(utxoLockID, op)
+		}
+		err := release(utxo.OutPoint)
 		if err != nil {
 			log.Error("releaseUTXOs release output failed",
 				"outpoint", utxo.OutPoint.String(),

@@ -194,9 +194,10 @@ func TestPollTransport_ValidationFailureAcksFalse(t *testing.T) {
 }
 
 // A consignment that belongs to another receive is a normal result for a stale consumer: every
-// address-based invoice shares one recipient_id. It must not be ACKed (a positive ACK would
-// consume the consignment and the receive it really settles would never see it), must not freeze
-// the stale receive, and the next receive in the same round must still be processed.
+// address-based invoice shares one recipient_id. It must not be positively ACKed (that would
+// consume the consignment and the receive it really settles would never see it). B7: it is
+// NACKed (ack false) at the gateway so the gateway defers it behind fresh entries, while the stale
+// receive record stays un-frozen and keeps polling.
 func TestPollTransport_NotForThisReceiveLeavesItForTheNextReceive(t *testing.T) {
 	mock := NewMockSidecar()
 	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
@@ -218,7 +219,8 @@ func TestPollTransport_NotForThisReceiveLeavesItForTheNextReceive(t *testing.T) 
 	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
 	gets, acks := gw.counts()
 	require.Equal(t, 2, gets, "both receives are polled in the same round")
-	require.Equal(t, []bool{true}, acks, "only the receive the consignment settles is ACKed")
+	require.ElementsMatch(t, []bool{true, false}, acks,
+		"the matching receive ACKs true; the stale receive NACKs the mismatch to defer it")
 
 	staleStored, err := adapter.receives.Get(stale.ReceiveID)
 	require.NoError(t, err)
@@ -229,11 +231,129 @@ func TestPollTransport_NotForThisReceiveLeavesItForTheNextReceive(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, "true", matchingStored.GatewayAck)
 
-	// The stale receive keeps polling: it may still receive a consignment of its own.
+	// The stale receive keeps polling (and keeps NACKing a still-mismatched head entry).
 	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
 	gets, acks = gw.counts()
 	require.Equal(t, 3, gets)
-	require.Equal(t, []bool{true}, acks)
+	require.Len(t, acks, 3)
+	require.False(t, acks[2], "the remaining stale receive keeps NACKing the mismatch")
+}
+
+// queueTransportGateway is a stateful fake of the gateway's queue semantics for B7:
+// consignment.get returns the oldest fresh (never-ACKed) entry, or the oldest NACKed entry when no
+// fresh remains; a positive ACK consumes the entry; a NACK keeps it queued but deferred behind
+// fresh entries.
+type queueTransportGateway struct {
+	mu      sync.Mutex
+	entries []queueEntry
+}
+
+type queueEntry struct {
+	txid        string
+	consignment []byte
+	ack         *bool
+	consumed    bool
+}
+
+func (q *queueTransportGateway) ConsignmentGet(_ context.Context, recipientID string) (*ConsignmentResult, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var fresh, rejected *queueEntry
+	for i := range q.entries {
+		e := &q.entries[i]
+		if e.consumed {
+			continue
+		}
+		if e.ack == nil {
+			if fresh == nil {
+				fresh = e
+			}
+		} else if !*e.ack && rejected == nil {
+			rejected = e
+		}
+	}
+	pick := fresh
+	if pick == nil {
+		pick = rejected
+	}
+	if pick == nil {
+		return nil, ErrConsignmentNotFound
+	}
+	return &ConsignmentResult{Consignment: pick.consignment, TxID: pick.txid}, nil
+}
+
+func (q *queueTransportGateway) AckPost(_ context.Context, _, txid string, ack bool) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.entries {
+		e := &q.entries[i]
+		if e.txid != txid {
+			continue
+		}
+		if e.ack != nil && *e.ack {
+			if ack {
+				return false, nil
+			}
+			return false, nil
+		}
+		changed := e.ack == nil || *e.ack != ack
+		v := ack
+		e.ack = &v
+		if ack {
+			e.consumed = true
+		}
+		return changed, nil
+	}
+	return false, nil
+}
+
+// B7 head-of-line blocking: a mismatched consignment ahead of the real one in the gateway queue
+// must not block the real consignment. The stale attempt NACKs the head entry (deferring it), and
+// the next poll reaches the real consignment and ACKs it true.
+func TestPollTransport_MismatchedHeadDoesNotBlockRealConsignment(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+
+	const realTxid = "2222222222222222222222222222222222222222222222222222222222222222"
+	// First call (head entry) is not for this receive; the real consignment is behind it.
+	calls := 0
+	mock.OnProvide = func(_ context.Context, req *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		calls++
+		if calls == 1 {
+			return nil, status.Error(codes.FailedPrecondition, "consignment does not correspond to hinted receive")
+		}
+		return &pb.TransferState{
+			ReceiveId: req.ReceiveIdHint, Status: "settled", Amount: rec.Amount,
+			AssetId: mockSidecarAssetID, Txid: realTxid,
+		}, nil
+	}
+	gw := &queueTransportGateway{entries: []queueEntry{
+		{txid: strings111, consignment: []byte("mismatched")},
+		{txid: realTxid, consignment: []byte("real")},
+	}}
+
+	// Round 1: gets the mismatched head entry → NACK defers it; receive stays pollable.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	stored, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Empty(t, stored.GatewayAck, "a NACK must not freeze the receive record")
+
+	// Round 2: the deferred entry no longer hides the real consignment → ACK true consumes it.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	stored, err = adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, "true", stored.GatewayAck)
+	require.Equal(t, []byte("real"), stored.Consignment)
+
+	// The mismatched entry remains queued as NACKed (not consumed) for a later consumer.
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	require.NotNil(t, gw.entries[0].ack)
+	require.False(t, *gw.entries[0].ack)
+	require.False(t, gw.entries[0].consumed)
+	require.True(t, gw.entries[1].consumed)
 }
 
 // INTERNAL is an infrastructure failure, not a verdict: it must neither become a NACK nor be

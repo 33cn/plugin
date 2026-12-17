@@ -86,10 +86,18 @@ type WithdrawSignReject struct {
 
 // ValidateWithdrawRequest RGB20 提现交叉核对请求（BL-4/HR-3，签名节点用）。
 type ValidateWithdrawRequest struct {
-	Psbt                  []byte
-	Consignment           []byte
-	ExpectedAmount        int64
-	ExpectedRecipientSeal string
+	Psbt           []byte
+	Consignment    []byte
+	ExpectedAmount int64
+	// ExpectedRecipientSeal 用户 invoice 解析出的收款脚本（raw pkScript）。提现路径必须非空：
+	// 唯一非 TSS 收款输出与 consignment 的 recipient seal script 都必须逐字节等于它（A1）。
+	ExpectedRecipientSeal []byte
+	// ExpectedAssetID 该提现资产的权威合约 id（本节点注册表/链上口径）；consignment 的 asset_id
+	// 必须等于它（A1）。提现路径必须非空。
+	ExpectedAssetID string
+	// ExpectedInvoiceAmount invoice 声明的资产金额（0 = 未指定）。>0 时与 ExpectedPayout（若配置）
+	// 及 pending 金额核对，防止用另一金额的 invoice 顶替交付。
+	ExpectedInvoiceAmount int64
 	ExpectedClosedSeals   []string
 	MinSyncedHeight       uint64
 	// FeeRate sat/vB：协调者在签名轮次里声称的、本笔构建使用的桥选费率。签名节点据此核对
@@ -295,6 +303,15 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if !ok {
 		return nil, fmt.Errorf("asset not registered: %s", req.AssetSymbol)
 	}
+	if strings.TrimSpace(contract.AssetID) == "" {
+		return nil, fmt.Errorf("asset %s has no contract id configured", req.AssetSymbol)
+	}
+	// A1：用户 invoice 的收款脚本 / 合约 id / 金额必须绑定到实际交付。协调者自检与每个签名节点
+	// 都独立解析（签名节点解析链上 pending 的 TargetAddress），不采信对方声称的脚本。
+	invoiceBinding, err := a.ResolveWithdrawInvoice(req.RecipientInvoice, contract.AssetID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve withdraw invoice: %w", err)
+	}
 
 	// 选 seal（仅 minted）：侧车 BuildWithdrawal 内部按资产余额选择关闭的 seal；
 	// Go 侧通过 ValidateWithdrawPsbt 交叉核对 closed_seals 里没有 pending-mint。
@@ -393,11 +410,15 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		return nil, fmt.Errorf("sidecar BuildWithdrawal: %w", classifyWithdrawSidecarError(err))
 	}
 	// 释放未被使用的候选；被使用的继续锁定到 broadcast/放弃。
+	// B5：sticky 重放会返回**上一次构建**的 used_fee_inputs，那些 outpoint 可能不在本次新预留的
+	// 候选集合里（例如上次签名失败后 lease 已释放、本次预留换了一批 UTXO）。旧费输入同样必须
+	// 持有 lease 直到签名结束，否则另一条路径可在这段窗口花掉它、导致重放交易永久无法广播。
 	usedCandidate := make(map[string]struct{}, len(rsp.GetUsedFeeInputs()))
 	for _, op := range rsp.GetUsedFeeInputs() {
 		usedCandidate[op] = struct{}{}
 	}
 	var unusedCandidates []*FeeInputCandidate
+	var replayFeeOutpoints []string
 	for _, c := range candidates {
 		if _, ok := usedCandidate[c.Outpoint]; ok {
 			keptCandidates = append(keptCandidates, c)
@@ -405,7 +426,30 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 			unusedCandidates = append(unusedCandidates, c)
 		}
 	}
+	// 不在本次候选里的 used_fee_inputs（重放旧费输入）逐笔重新取得 lease。
+	candidateSet := make(map[string]struct{}, len(candidates))
+	for _, c := range candidates {
+		candidateSet[c.Outpoint] = struct{}{}
+	}
+	for _, op := range rsp.GetUsedFeeInputs() {
+		if op == "" {
+			continue
+		}
+		if _, ok := candidateSet[op]; !ok {
+			replayFeeOutpoints = append(replayFeeOutpoints, op)
+		}
+	}
 	a.bridge.ReleaseWithdrawFeeInputs(unusedCandidates)
+	if len(replayFeeOutpoints) > 0 {
+		extra, leaseErr := a.bridge.LeaseWithdrawFeeInputs(replayFeeOutpoints)
+		if leaseErr != nil {
+			// 旧费输入已不可用（已花 / 不在主池 / 被其它路径租用）：在签名之前失败，绝不签死交易。
+			a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
+			keptCandidates = nil
+			return nil, fmt.Errorf("re-lease replayed withdrawal fee inputs: %w", leaseErr)
+		}
+		keptCandidates = append(keptCandidates, extra...)
+	}
 
 	// 构造签名节点交叉核对所需参数，先由主节点做一遍相同校验。
 	// stickySeals 必须由**同一份已验证事实**推出（PSBT 输入 ∩ consignment 关闭的 seal）：
@@ -413,13 +457,16 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// 自己的合法提现也拒掉（见 CheckSpentSeals 的注释）。
 	var stickySeals []string
 	valReq := &ValidateWithdrawRequest{
-		Psbt:            rsp.Psbt,
-		Consignment:     rsp.Consignment,
-		ExpectedAmount:  req.Amount,
-		ExpectedPayout:  expectedPayout,
-		MinSyncedHeight: uint64(req.TxBlockHeight),
-		FeeRate:         feeRate,
-		MaxFeeRate:      maxFeeRate,
+		Psbt:                  rsp.Psbt,
+		Consignment:           rsp.Consignment,
+		ExpectedAmount:        req.Amount,
+		ExpectedPayout:        expectedPayout,
+		ExpectedRecipientSeal: invoiceBinding.RecipientSealScript,
+		ExpectedAssetID:       contract.AssetID,
+		ExpectedInvoiceAmount: invoiceBinding.Amount,
+		MinSyncedHeight:       uint64(req.TxBlockHeight),
+		FeeRate:               feeRate,
+		MaxFeeRate:            maxFeeRate,
 		CheckSpentSeals: func(spentSeals []string) error {
 			stickySeals = spentSeals
 			return nil
@@ -587,6 +634,28 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if req == nil || len(req.Psbt) == 0 || len(req.Consignment) == 0 {
 		return fmt.Errorf("invalid validate request")
 	}
+	// A1（fail-closed）：提现路径必须把用户 invoice 的收款脚本与资产合约 id 交给校验；
+	// 空值不得退回侧车的宽松模式（该模式下任何已登记 seal 脚本或共享 TSS 脚本都会被接受）。
+	if len(req.ExpectedRecipientSeal) == 0 {
+		return fmt.Errorf("withdraw validation requires the invoice recipient seal script")
+	}
+	if strings.TrimSpace(req.ExpectedAssetID) == "" {
+		return fmt.Errorf("withdraw validation requires the withdrawal asset contract id")
+	}
+	if req.ExpectedInvoiceAmount < 0 {
+		return fmt.Errorf("invalid expected invoice amount %d", req.ExpectedInvoiceAmount)
+	}
+	if req.ExpectedInvoiceAmount > 0 && req.ExpectedInvoiceAmount > req.ExpectedAmount {
+		return fmt.Errorf("invoice amount %d exceeds pending amount %d", req.ExpectedInvoiceAmount, req.ExpectedAmount)
+	}
+	if req.ExpectedInvoiceAmount > 0 && req.ExpectedPayout > 0 && req.ExpectedInvoiceAmount != req.ExpectedPayout {
+		return &WithdrawPayoutMismatchError{
+			Payout:   req.ExpectedInvoiceAmount,
+			Expected: req.ExpectedPayout,
+			Pending:  req.ExpectedAmount,
+			Fee:      req.ExpectedAmount - req.ExpectedPayout,
+		}
+	}
 	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
 	if err != nil {
 		return fmt.Errorf("decode psbt: %w", err)
@@ -620,7 +689,7 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	v, err := a.sidecar.Load().ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
 		Consignment:           req.Consignment,
 		ExpectedAmount:        req.ExpectedAmount,
-		ExpectedRecipientSeal: []byte(req.ExpectedRecipientSeal),
+		ExpectedRecipientSeal: req.ExpectedRecipientSeal,
 		ExpectedClosedSeals:   req.ExpectedClosedSeals,
 	})
 	if err != nil {
@@ -628,6 +697,24 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	}
 	if !v.Valid {
 		return fmt.Errorf("consignment invalid: %s", v.ErrorMessage)
+	}
+	// A1：consignment 必须属于本笔提现的资产合约，且其收款脚本就是用户 invoice 的收款脚本。
+	if v.GetAssetId() != req.ExpectedAssetID {
+		return fmt.Errorf("consignment asset contract %q does not match withdrawal asset contract %q",
+			v.GetAssetId(), req.ExpectedAssetID)
+	}
+	if len(v.GetRecipientSealScript()) == 0 {
+		return fmt.Errorf("consignment reports no recipient seal script")
+	}
+	if !bytes.Equal(v.GetRecipientSealScript(), req.ExpectedRecipientSeal) {
+		return fmt.Errorf("consignment recipient seal script %x does not match the invoice recipient script %x",
+			v.GetRecipientSealScript(), req.ExpectedRecipientSeal)
+	}
+	for _, seal := range v.GetOpenedSeals() {
+		if aid := seal.GetAssetId(); aid != "" && aid != req.ExpectedAssetID {
+			return fmt.Errorf("opened seal %s belongs to asset contract %q, expected %q",
+				seal.GetOutpoint(), aid, req.ExpectedAssetID)
+		}
 	}
 
 	// ---- 输入侧交叉核对 ----
@@ -690,6 +777,7 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	// 这样 fee 输入（可能很大）的余额只会回流 TSS，桥不会被抽走。
 	extIdx := -1
 	var extVal int64
+	var extScript []byte
 	for i, out := range p.UnsignedTx.TxOut {
 		if isOpReturnScript(out.PkScript) {
 			continue
@@ -702,12 +790,18 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		}
 		extIdx = i
 		extVal = out.Value
+		extScript = out.PkScript
 	}
 	if extIdx < 0 {
 		return fmt.Errorf("no recipient (non-TSS) output in psbt")
 	}
 	if extVal > rgb20RecipientDustCap {
 		return fmt.Errorf("non-TSS output value %d exceeds dust cap %d", extVal, rgb20RecipientDustCap)
+	}
+	// A1：唯一离开桥控制的输出必须付给用户 invoice 指定的收款脚本，不能是攻击者脚本。
+	if !bytes.Equal(extScript, req.ExpectedRecipientSeal) {
+		return fmt.Errorf("recipient output script %x does not match the invoice recipient script %x",
+			extScript, req.ExpectedRecipientSeal)
 	}
 
 	// ---- 手续费合理范围（防费输入被超收）----

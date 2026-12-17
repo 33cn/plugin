@@ -128,6 +128,7 @@ func rgb20ConsignmentWithChange(t *testing.T, psbtBytes []byte, sealOutpoint str
 	v.OpenedSeals = append(v.OpenedSeals, &rgb20pb.OpenedSeal{
 		Outpoint: p.UnsignedTx.TxHash().String() + ":2",
 		Amount:   change,
+		AssetId:  mockSidecarAssetID,
 	})
 	return v
 }

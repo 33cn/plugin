@@ -179,6 +179,31 @@ func (n *neutrinoClient) ReleaseWithdrawFeeInputs(candidates []*rgb20.FeeInputCa
 	log.Debug("ReleaseWithdrawFeeInputs", "count", len(utxos))
 }
 
+// LeaseWithdrawFeeInputs 见 rgb20.Chain33Bridge：sticky 重放返回的旧费输入不在本次候选集合里时，
+// 按 outpoint 精确重新取得主池 lease（校验未花 / 主池 TSS 脚本 / 未被其它路径租用）。
+func (n *neutrinoClient) LeaseWithdrawFeeInputs(outpoints []string) ([]*rgb20.FeeInputCandidate, error) {
+	if len(outpoints) == 0 {
+		return nil, nil
+	}
+	if n == nil || n.bw == nil || n.bw.Wallet == nil {
+		return nil, fmt.Errorf("btc wallet not started")
+	}
+	utxos, err := n.bw.leaseMainPoolOutpoints(outpoints)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*rgb20.FeeInputCandidate, 0, len(utxos))
+	for _, u := range utxos {
+		out = append(out, &rgb20.FeeInputCandidate{
+			Outpoint: u.OutPoint.String(),
+			PkScript: append([]byte(nil), u.PkScript...),
+			Amount:   int64(u.Amount),
+		})
+	}
+	log.Debug("LeaseWithdrawFeeInputs", "count", len(out))
+	return out, nil
+}
+
 // ReserveConsolidationFeeInputs 见 rgb20.Chain33Bridge：为 seal 合并预留主池费输入候选。
 // 与提现共用同一个费池/锁定机制，目标金额按 maxInputs 枚 P2WSH seal 输入 + 有界费输入的最坏
 // 体积计算；费率取「链上上限」与本次费率的较大者，保证覆盖最坏情况。

@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const mockSidecarAssetID = "rgb:asset-RGB20_USDT"
+
 const testKnownRgbTxid = "0000000000000000000000000000000000000000000000000000000000000001"
 
 func btcutilNewWitnessAddr(pub *btcec.PublicKey, params *chaincfg.Params) (btcutil.Address, error) {
@@ -566,12 +568,14 @@ func rgb20Consignment(t *testing.T, psbtBytes []byte, sealOutpoint string, amoun
 	require.NoError(t, err)
 	anchor := p.UnsignedTx.TxHash().String()
 	return &rgb20pb.ConsignmentValidation{
-		Valid:        true,
-		Amount:       amount,
-		SyncedHeight: 200,
-		ClosedSeals:  []string{sealOutpoint},
+		Valid:               true,
+		Amount:              amount,
+		AssetId:             mockSidecarAssetID,
+		SyncedHeight:        200,
+		ClosedSeals:         []string{sealOutpoint},
+		RecipientSealScript: []byte{0x51},
 		OpenedSeals: []*rgb20pb.OpenedSeal{
-			{Outpoint: anchor + ":1", Amount: amount},
+			{Outpoint: anchor + ":1", Amount: amount, AssetId: mockSidecarAssetID},
 		},
 	}
 }
@@ -580,12 +584,15 @@ func rgb20Consignment(t *testing.T, psbtBytes []byte, sealOutpoint string, amoun
 func newTestSignerService(t *testing.T) (*tssService, *rgb20.MockSidecar, *rgb20.Adapter) {
 	t.Helper()
 	mock := rgb20.NewMockSidecar()
+	mock.Assets = append(mock.Assets, &rgb20pb.AssetInfo{
+		AssetId: mockSidecarAssetID, AssetSymbol: "USDT", Schema: "InflatableFungibleAsset", Precision: 6,
+	})
 	sock, cleanup := rgb20.StartTestSidecar(t, mock)
 	t.Cleanup(cleanup)
 	adapter, err := rgb20.NewAdapter(rgb20.Config{
 		SidecarAddr: sock,
 		Contracts: []rgb20.Contract{
-			{Symbol: "RGB20_USDT", MinDeposit: 100, MinWithdraw: 100},
+			{Symbol: "RGB20_USDT", AssetID: mockSidecarAssetID, MinDeposit: 100, MinWithdraw: 100},
 		},
 		ChangeAddress: "bcrt1qxxxx",
 	}, rgb20.NewMemStore())
@@ -609,6 +616,7 @@ func Test_validateRgb20WithdrawSign(t *testing.T) {
 		FeeRate:       0,
 		TxBlockHeight: 100,
 		TargetAddress: "rgb:invoice",
+		AssetSymbol:   "RGB20_USDT",
 	}
 	claim := &rgb20.WithdrawSignPayload{
 		Chain33TxHash:    chain33Hash,

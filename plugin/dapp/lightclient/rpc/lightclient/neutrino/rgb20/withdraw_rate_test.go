@@ -78,12 +78,14 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 		adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
 		defer cleanup()
 		return adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-			Psbt:            psbtBytes,
-			Consignment:     []byte("consignment"),
-			ExpectedAmount:  leaving,
-			MinSyncedHeight: 100,
-			FeeRate:         claimRate,
-			MaxFeeRate:      maxFeeRate,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        leaving,
+			MinSyncedHeight:       100,
+			FeeRate:               claimRate,
+			MaxFeeRate:            maxFeeRate,
 		})
 	}
 
@@ -145,12 +147,14 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 		adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
 		defer cleanup()
 		return adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-			Psbt:            psbtBytes,
-			Consignment:     []byte("consignment"),
-			ExpectedAmount:  1000,
-			MinSyncedHeight: 100,
-			FeeRate:         1,
-			MaxFeeRate:      50,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        1000,
+			MinSyncedHeight:       100,
+			FeeRate:               1,
+			MaxFeeRate:            50,
 		})
 	}
 

@@ -153,6 +153,12 @@ func (f *fakeSelectionWallet) install(b *btcWallet) {
 		f.leased[op] = struct{}{}
 		return nil
 	}
+	b.releaseOutputFn = func(op wire.OutPoint) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		delete(f.leased, op)
+		return nil
+	}
 }
 
 func (f *fakeSelectionWallet) leaseCount() int {
@@ -265,6 +271,51 @@ func TestSelection_ConcurrentBTCAndRgbDoNotOverlap(t *testing.T) {
 	}
 	require.Equal(t, 2, f.leaseCount(), "both selections must lease exactly one distinct UTXO")
 	require.NotEqual(t, btcOut[0], rgbOut[0], "concurrent selection must not return the same UTXO")
+}
+
+// B5：重放返回的旧费输入不在本次候选集合里时，leaseMainPoolOutpoints 按 outpoint 精确租用，
+// 期间另一条路径的选择必须看不到它；已花 / 已被租用的旧费输入必须失败。
+func TestLeaseMainPoolOutpoints_LeasesExactOutpointAndBlocksOtherPath(t *testing.T) {
+	f := newFakeSelectionWallet(100_000, 100_000)
+	w := &btcWallet{}
+	f.install(w)
+
+	target := f.utxos[0].OutPoint
+	leased, err := w.leaseMainPoolOutpoints([]string{target.String()})
+	require.NoError(t, err)
+	require.Len(t, leased, 1)
+	require.Equal(t, target, leased[0].OutPoint)
+	require.Equal(t, 1, f.leaseCount())
+
+	// 另一条路径（BTC 提现选择）不得再选中已重租的旧费输入。
+	sel, _, err := w.selectWithdrawInputs(50_000, 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, sel, 1)
+	require.Equal(t, f.utxos[1].OutPoint, sel[0].OutPoint)
+
+	// 再次精确租用同一已租用 outpoint 必须失败（已被别的路径占用）。
+	_, err = w.leaseMainPoolOutpoints([]string{target.String()})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "leased by another path")
+}
+
+func TestLeaseMainPoolOutpoints_RejectsSpentOrUnknownOutpoint(t *testing.T) {
+	f := newFakeSelectionWallet(100_000)
+	w := &btcWallet{}
+	f.install(w)
+
+	// 已花掉 / 不在主池未花列表里的 outpoint。
+	spent := testFeeUTXO(9, 0, 1).OutPoint
+	_, err := w.leaseMainPoolOutpoints([]string{spent.String()})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no longer an unspent main-pool utxo")
+
+	// 不存在但格式合法。
+	missing := testFeeUTXO(8, 1, 1).OutPoint
+	_, err = w.leaseMainPoolOutpoints([]string{missing.String()})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no longer an unspent main-pool utxo")
+	require.Equal(t, 0, f.leaseCount())
 }
 
 // 没有可用钱包（db/TxStore 为空）时 lease 过滤降级为"不过滤"，但不能 panic。

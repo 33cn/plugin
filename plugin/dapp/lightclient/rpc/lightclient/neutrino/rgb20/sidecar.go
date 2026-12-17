@@ -4,13 +4,62 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 )
+
+// 侧车 gRPC 鉴权的环境变量约定（与侧车进程共用）：
+//   - RGB_SIDECAR_AUTH_TOKEN：共享 bearer token；每个 gRPC 请求带
+//     metadata `authorization: Bearer <token>`。
+//   - RGB_SIDECAR_ALLOW_INSECURE：仅测试用逃生阀；为 true/1 时允许空 token 直连。
+const (
+	SidecarAuthTokenEnv     = "RGB_SIDECAR_AUTH_TOKEN"
+	SidecarAllowInsecureEnv = "RGB_SIDECAR_ALLOW_INSECURE"
+)
+
+// SidecarAuthTokenFromEnv 读取环境变量里的侧车 bearer token。
+func SidecarAuthTokenFromEnv() string {
+	return strings.TrimSpace(os.Getenv(SidecarAuthTokenEnv))
+}
+
+// SidecarAllowInsecureFromEnv 判断是否显式开启了空 token 逃生阀。
+func SidecarAllowInsecureFromEnv() bool {
+	v := strings.TrimSpace(os.Getenv(SidecarAllowInsecureEnv))
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
+// ResolveSidecarAuthToken 返回生效的侧车 token：显式配置优先，否则读环境变量。
+// token 为空且未开启 RGB_SIDECAR_ALLOW_INSECURE 时返回错误（fail-closed）。
+func ResolveSidecarAuthToken(configured string) (string, error) {
+	token := strings.TrimSpace(configured)
+	if token == "" {
+		token = SidecarAuthTokenFromEnv()
+	}
+	if token == "" && !SidecarAllowInsecureFromEnv() {
+		return "", fmt.Errorf("sidecar auth token not configured: set %s or rgb20.sidecarAuthToken "+
+			"(set %s=true only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
+	}
+	return token, nil
+}
+
+// SidecarAuthUnaryInterceptor 为每个 unary gRPC 请求附带 `authorization: Bearer <token>`。
+// token 为空（仅 allow-insecure 测试路径）时原样透传。
+func SidecarAuthUnaryInterceptor(token string) grpc.UnaryClientInterceptor {
+	token = strings.TrimSpace(token)
+	return func(ctx context.Context, method string, req, reply interface{},
+		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if token != "" {
+			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
 
 // SidecarConfig 侧车连接配置。
 type SidecarConfig struct {
@@ -19,6 +68,10 @@ type SidecarConfig struct {
 	Addr string
 	// Timeout 单次 RPC 超时（默认 10s）。
 	Timeout time.Duration
+	// AuthToken 侧车 gRPC bearer token；空则回退到环境变量 RGB_SIDECAR_AUTH_TOKEN。
+	AuthToken string
+	// AllowInsecure 仅测试用：显式允许空 token 直连（也可用 RGB_SIDECAR_ALLOW_INSECURE）。
+	AllowInsecure bool
 }
 
 // Sidecar 是 RGB 侧车的 gRPC 客户端封装，向侧车发起全部 RGB 共识操作。
@@ -42,11 +95,22 @@ func NewSidecar(ctx context.Context, cfg SidecarConfig) (*Sidecar, error) {
 	if dialTimeout > 5*time.Second {
 		dialTimeout = 5 * time.Second
 	}
+	token := strings.TrimSpace(cfg.AuthToken)
+	if token == "" {
+		token = SidecarAuthTokenFromEnv()
+	}
+	if token == "" && !cfg.AllowInsecure && !SidecarAllowInsecureFromEnv() {
+		return nil, fmt.Errorf("sidecar auth token not configured: set %s or rgb20.sidecarAuthToken "+
+			"(set %s=true only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
+	}
+	if token != "" {
+		opts = append(opts, grpc.WithUnaryInterceptor(SidecarAuthUnaryInterceptor(token)))
 	}
 	target := cfg.Addr
 	if strings.HasPrefix(cfg.Addr, "/") {

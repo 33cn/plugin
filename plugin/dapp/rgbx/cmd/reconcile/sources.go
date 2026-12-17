@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"google.golang.org/grpc"
@@ -192,10 +193,18 @@ type sidecarClient struct {
 }
 
 func dialSidecar(ctx context.Context, addr string) (*sidecarClient, error) {
-	conn, err := grpc.DialContext(ctx, addr,
+	token, err := rgb20.ResolveSidecarAuthToken("")
+	if err != nil {
+		return nil, err
+	}
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
-	)
+	}
+	if token != "" {
+		opts = append(opts, grpc.WithUnaryInterceptor(rgb20.SidecarAuthUnaryInterceptor(token)))
+	}
+	conn, err := grpc.DialContext(ctx, addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("dial sidecar %s: %w", addr, err)
 	}

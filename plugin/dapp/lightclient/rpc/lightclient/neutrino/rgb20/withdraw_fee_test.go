@@ -96,12 +96,14 @@ func Test_WithdrawValidate_PayoutMustEqualPendingMinusFee(t *testing.T) {
 			defer cleanup()
 
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-				Psbt:            psbtBytes,
-				Consignment:     []byte("consignment"),
-				ExpectedAmount:  testWithdrawPending,
-				ExpectedPayout:  expected,
-				MinSyncedHeight: 100,
-				FeeRate:         1,
+				ExpectedRecipientSeal: []byte{0x51},
+				ExpectedAssetID:       mockSidecarAssetID,
+				Psbt:                  psbtBytes,
+				Consignment:           []byte("consignment"),
+				ExpectedAmount:        testWithdrawPending,
+				ExpectedPayout:        expected,
+				MinSyncedHeight:       100,
+				FeeRate:               1,
 			})
 			if !tc.wantErr {
 				require.NoError(t, err)

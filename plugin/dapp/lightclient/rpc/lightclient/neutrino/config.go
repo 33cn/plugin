@@ -186,6 +186,9 @@ type userDepositSweepConfig struct {
 type rgb20Config struct {
 	// SidecarAddr RGB 侧车地址：unix socket 路径优先，否则 tcp host:port。
 	SidecarAddr string `json:"sidecarAddr"`
+	// SidecarAuthToken 侧车 gRPC bearer token；留空回退到环境变量 RGB_SIDECAR_AUTH_TOKEN。
+	// 侧车要求每个 gRPC 请求带 metadata `authorization: Bearer <token>`。
+	SidecarAuthToken string `json:"sidecarAuthToken"`
 	// TestListen 仅 E2E 使用的监听地址（127.0.0.1:port 或 unix 路径），必须与 testSignPsbt
 	// 同时打开。生产留空：桥不提供任何 HTTP API，充值请求由桥主动从网关拉取。
 	TestListen string `json:"testListen"`

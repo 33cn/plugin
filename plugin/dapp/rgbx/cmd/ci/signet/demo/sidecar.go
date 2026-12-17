@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -27,7 +28,15 @@ type Sidecar struct {
 }
 
 func newSidecar(grpcAddr, testHTTP string) (*Sidecar, error) {
-	conn, err := grpc.Dial(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	token, err := rgb20.ResolveSidecarAuthToken("")
+	if err != nil {
+		return nil, err
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if token != "" {
+		opts = append(opts, grpc.WithUnaryInterceptor(rgb20.SidecarAuthUnaryInterceptor(token)))
+	}
+	conn, err := grpc.Dial(grpcAddr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("连接侧车（sidecar）%s 失败：%w", grpcAddr, err)
 	}

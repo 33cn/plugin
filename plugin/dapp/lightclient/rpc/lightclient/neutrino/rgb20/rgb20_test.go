@@ -114,6 +114,10 @@ type fakeBridge struct {
 	ensureRgbSealCalls []string
 	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
 	reserveFeeFn func(feeRate int64) ([]*FeeInputCandidate, error)
+	// leaseFeeFn 可选：sticky 重放旧费输入按 outpoint 精确重租（B5）；默认返回错误。
+	leaseFeeFn func(outpoints []string) ([]*FeeInputCandidate, error)
+	// leaseCalls 记录 LeaseWithdrawFeeInputs 收到的 outpoint 列表。
+	leaseCalls [][]string
 	// reserveConsolidationFn 可选：合并预留候选（默认复用 reserveFeeFn）。
 	reserveConsolidationFn func(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error)
 	// consolidationSignReq 最近一次合并签名请求；signConsolidateErr 注入拒签。
@@ -473,6 +477,36 @@ func (f *fakeBridge) ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandida
 		return fn(feeRate)
 	}
 	return nil, nil
+}
+
+// LeaseWithdrawFeeInputs 记录精确重租调用；leaseFeeFn 可注入结果或错误（B5）。
+func (f *fakeBridge) LeaseWithdrawFeeInputs(outpoints []string) ([]*FeeInputCandidate, error) {
+	f.mu.Lock()
+	cp := append([]string(nil), outpoints...)
+	f.leaseCalls = append(f.leaseCalls, cp)
+	fn := f.leaseFeeFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(outpoints)
+	}
+	return nil, errors.New("leaseFeeFn not configured")
+}
+
+// leaseRequests 返回全部 LeaseWithdrawFeeInputs 调用参数（副本）。
+func (f *fakeBridge) leaseRequests() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]string, len(f.leaseCalls))
+	for i := range f.leaseCalls {
+		out[i] = append([]string(nil), f.leaseCalls[i]...)
+	}
+	return out
+}
+
+func (f *fakeBridge) setLeaseFeeFn(fn func(outpoints []string) ([]*FeeInputCandidate, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leaseFeeFn = fn
 }
 
 // ReleaseWithdrawFeeInputs 记录释放调用（副本）。
@@ -1112,10 +1146,12 @@ func Test_WithdrawValidate_RefreshSealStatusFromSidecar(t *testing.T) {
 			}))
 
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-				Psbt:            psbtBytes,
-				Consignment:     []byte("consignment"),
-				ExpectedAmount:  1000,
-				MinSyncedHeight: 100,
+				ExpectedRecipientSeal: []byte{0x51},
+				ExpectedAssetID:       mockSidecarAssetID,
+				Psbt:                  psbtBytes,
+				Consignment:           []byte("consignment"),
+				ExpectedAmount:        1000,
+				MinSyncedHeight:       100,
 			})
 			if tc.wantErr == "" {
 				require.NoError(t, err)

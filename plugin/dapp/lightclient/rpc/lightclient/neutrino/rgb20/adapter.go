@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
@@ -15,6 +17,9 @@ import (
 type Config struct {
 	// SidecarAddr 侧车地址（unix socket 或 tcp host:port）。
 	SidecarAddr string
+	// SidecarAuthToken 侧车 gRPC bearer token（环境变量 RGB_SIDECAR_AUTH_TOKEN 同值）。
+	// 空则回退到环境变量；两者都空且未开 RGB_SIDECAR_ALLOW_INSECURE 时拒绝连接（fail-closed）。
+	SidecarAuthToken string
 	// TestListen **仅测试用**监听地址（127.0.0.1:port 或 unix 路径），且必须同时打开
 	// TestSignPsbt；生产留空。它只提供 E2E 的 sign-psbt 端点，桥不对外提供任何 HTTP API。
 	TestListen string
@@ -240,6 +245,11 @@ type Chain33Bridge interface {
 	// 未被侧车使用的候选应立即释放；已使用的保留到 broadcast/放弃（与既有 lease 生命周期一致）。
 	// seal 合并（consolidation）复用同一个释放入口。
 	ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate)
+	// LeaseWithdrawFeeInputs 为 sticky 重放返回的**旧费输入**（不在本次候选集合里的 outpoint）
+	// 按 outpoint 精确重新取得主池 lease（校验未花、仍属主池 TSS、未被其它路径租用）。
+	// 任一 outpoint 不可用即返回错误（调用方在签名前失败）；成功后返回的候选须由调用方在
+	// 失败路径上经 ReleaseWithdrawFeeInputs 释放（与普通候选同一生命周期）。
+	LeaseWithdrawFeeInputs(outpoints []string) ([]*FeeInputCandidate, error)
 	// ReserveConsolidationFeeInputs 为 seal 合并预留主池费输入候选。与提现同一个费池、
 	// 同一条约束（只由 Go 侧 btcwallet 选池/锁池），但金额目标按 maxInputs 枚 P2WSH seal
 	// 输入 + 有界费输入的最坏体积计算。
@@ -434,7 +444,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sc, err := NewSidecar(ctx, SidecarConfig{Addr: a.cfg.SidecarAddr})
+	sc, err := NewSidecar(ctx, SidecarConfig{Addr: a.cfg.SidecarAddr, AuthToken: a.cfg.SidecarAuthToken})
 	if err != nil {
 		return err
 	}
@@ -455,6 +465,60 @@ func (a *Adapter) Connect(ctx context.Context) error {
 // IsConnected 侧车连接是否已建立。
 func (a *Adapter) IsConnected() bool {
 	return a.sidecar.Load() != nil
+}
+
+// AssetIDForSymbol 返回某资产符号在本节点注册表里的合约 id（未配置/未知返回空）。
+// 提现交叉核对用它钉住 consignment 与待提现资产的合约身份。
+func (a *Adapter) AssetIDForSymbol(symbol string) string {
+	if a == nil || a.reg == nil {
+		return ""
+	}
+	c, ok := a.reg.Get(symbol)
+	if !ok {
+		return ""
+	}
+	return c.AssetID
+}
+
+// WithdrawInvoiceBinding 从用户提现 invoice 解析出的、必须与实际交付逐项绑定的字段。
+type WithdrawInvoiceBinding struct {
+	RecipientSealScript []byte // WitnessVout 收款脚本（PSBT 收款输出与 consignment recipient seal script 必须等于它）
+	ContractID          string // invoice 指定的合约 id（空 = invoice 未指定；非空必须等于资产注册的 assetId）
+	Amount              int64  // invoice 请求的资产金额（最小单位；0 = 未指定）
+}
+
+// ResolveWithdrawInvoice 用侧车解析用户 invoice 并取出收款脚本 / 合约 id / 金额。
+// expectedAssetID 是本节点该提现资产的合约 id（权威值）；invoice 若声明了合约必须与它一致。
+// 只支持 WitnessVout（与侧车 build_withdrawal 一致）：无 witness_script 一律拒绝（fail-closed）。
+func (a *Adapter) ResolveWithdrawInvoice(invoice, expectedAssetID string) (*WithdrawInvoiceBinding, error) {
+	if strings.TrimSpace(invoice) == "" {
+		return nil, fmt.Errorf("withdraw invoice empty")
+	}
+	if strings.TrimSpace(expectedAssetID) == "" {
+		return nil, fmt.Errorf("withdraw asset contract id not configured")
+	}
+	sc := a.sidecar.Load()
+	if sc == nil {
+		return nil, fmt.Errorf("sidecar unavailable")
+	}
+	parsed, err := sc.ParseInvoice(a.ctx, &pb.ParseInvoiceRequest{Invoice: invoice})
+	if err != nil {
+		return nil, fmt.Errorf("parse withdraw invoice: %w", err)
+	}
+	if len(parsed.GetWitnessScript()) == 0 {
+		return nil, fmt.Errorf("withdraw invoice has no witness script (blinded invoices unsupported)")
+	}
+	if cid := strings.TrimSpace(parsed.GetContractId()); cid != "" && cid != expectedAssetID {
+		return nil, fmt.Errorf("withdraw invoice contract %s does not match asset contract %s", cid, expectedAssetID)
+	}
+	if parsed.GetAmount() < 0 {
+		return nil, fmt.Errorf("withdraw invoice amount invalid: %d", parsed.GetAmount())
+	}
+	return &WithdrawInvoiceBinding{
+		RecipientSealScript: append([]byte(nil), parsed.GetWitnessScript()...),
+		ContractID:          parsed.GetContractId(),
+		Amount:              parsed.GetAmount(),
+	}, nil
 }
 
 // Start 启动充值轮询 + HTTP（仅官方节点调用）。非阻塞：

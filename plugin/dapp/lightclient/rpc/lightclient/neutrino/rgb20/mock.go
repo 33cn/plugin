@@ -28,7 +28,12 @@ type MockSidecar struct {
 	BuildErr     error // 非空则 BuildWithdrawal 返回该错误（驱动不可恢复失败路径）
 	FinalizeResp *pb.FinalizeWithdrawalResponse
 	ParseResp    *pb.ParseBtcTxResponse
-	ListSealsErr error // 非空则 ListSeals 返回该错误（驱动 fail-closed 降级路径）
+	// ParseInvoiceResp 非空则 ParseInvoice 返回它；默认返回 WitnessScript=0x51（与提现测试 PSBT 的
+	// 非 TSS 收款输出脚本一致）。
+	ParseInvoiceResp *pb.ParsedInvoiceResponse
+	ParseInvoiceFn   func(ctx context.Context, req *pb.ParseInvoiceRequest) (*pb.ParsedInvoiceResponse, error)
+	parseInvoiceReqs []*pb.ParseInvoiceRequest
+	ListSealsErr     error // 非空则 ListSeals 返回该错误（驱动 fail-closed 降级路径）
 	// ListAssetsErr 非空则 ListAssets 返回该错误（驱动"精度核对时侧车查询失败"这条可重试路径）。
 	ListAssetsErr error
 	// Assets ListAssets 返回的资产（精度核对读它；默认空 = 侧车不认识任何合约）。
@@ -92,6 +97,14 @@ func seedMockAsset(mock *MockSidecar, assetID string, precision uint32) {
 // 注意：unix socket 路径长度受限（~104），需用短临时目录。
 func StartTestSidecar(t testing.TB, mock *MockSidecar) (string, func()) {
 	t.Helper()
+	// 侧车 gRPC 客户端默认要求 bearer token（fail-closed）；单测用固定测试 token。
+	if os.Getenv(SidecarAuthTokenEnv) == "" {
+		if setter, ok := t.(interface{ Setenv(string, string) }); ok {
+			setter.Setenv(SidecarAuthTokenEnv, "test-sidecar-auth-token")
+		} else {
+			_ = os.Setenv(SidecarAuthTokenEnv, "test-sidecar-auth-token")
+		}
+	}
 	dir, err := os.MkdirTemp("", "rgb")
 	if err != nil {
 		t.Fatalf("mkdir temp: %v", err)
@@ -269,6 +282,30 @@ func (m *MockSidecar) consolidationRequests() []*pb.BuildConsolidationRequest {
 	defer m.mu.Unlock()
 	out := make([]*pb.BuildConsolidationRequest, len(m.buildConsolidationReqs))
 	copy(out, m.buildConsolidationReqs)
+	return out
+}
+
+func (m *MockSidecar) ParseInvoice(ctx context.Context, req *pb.ParseInvoiceRequest) (*pb.ParsedInvoiceResponse, error) {
+	m.mu.Lock()
+	m.parseInvoiceReqs = append(m.parseInvoiceReqs, proto.Clone(req).(*pb.ParseInvoiceRequest))
+	m.mu.Unlock()
+	if m.ParseInvoiceFn != nil {
+		return m.ParseInvoiceFn(ctx, req)
+	}
+	m.mu.Lock()
+	resp := m.ParseInvoiceResp
+	m.mu.Unlock()
+	if resp != nil {
+		return proto.Clone(resp).(*pb.ParsedInvoiceResponse), nil
+	}
+	return &pb.ParsedInvoiceResponse{WitnessScript: []byte{0x51}}, nil
+}
+
+func (m *MockSidecar) parseInvoiceRequests() []*pb.ParseInvoiceRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*pb.ParseInvoiceRequest, len(m.parseInvoiceReqs))
+	copy(out, m.parseInvoiceReqs)
 	return out
 }
 

@@ -47,15 +47,18 @@ func anchoredConsignment(t *testing.T, psbtBytes []byte, amount int64, closedSea
 	t.Helper()
 	anchor := psbtTxid(t, psbtBytes)
 	v := &pb.ConsignmentValidation{
-		Valid:        true,
-		Amount:       amount,
-		SyncedHeight: 200,
-		ClosedSeals:  closedSeals,
+		Valid:               true,
+		Amount:              amount,
+		AssetId:             mockSidecarAssetID,
+		SyncedHeight:        200,
+		ClosedSeals:         closedSeals,
+		RecipientSealScript: []byte{0x51},
 	}
 	for _, s := range seals {
 		v.OpenedSeals = append(v.OpenedSeals, &pb.OpenedSeal{
 			Outpoint: fmt.Sprintf("%s:%d", anchor, s.vout),
 			Amount:   s.amount,
+			AssetId:  mockSidecarAssetID,
 		})
 	}
 	return v
@@ -134,11 +137,13 @@ func Test_WithdrawValidate_Coverage(t *testing.T) {
 			defer cleanup()
 
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-				Psbt:            psbtBytes,
-				Consignment:     []byte("consignment"),
-				ExpectedAmount:  tc.expected,
-				MinSyncedHeight: 100,
-				FeeRate:         1,
+				ExpectedRecipientSeal: []byte{0x51},
+				ExpectedAssetID:       mockSidecarAssetID,
+				Psbt:                  psbtBytes,
+				Consignment:           []byte("consignment"),
+				ExpectedAmount:        tc.expected,
+				MinSyncedHeight:       100,
+				FeeRate:               1,
 			})
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -180,11 +185,13 @@ func Test_WithdrawValidate_GenesisOnlySealCoverage(t *testing.T) {
 	defer cleanup()
 
 	require.NoError(t, adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-		Psbt:            psbtBytes,
-		Consignment:     []byte("consignment"),
-		ExpectedAmount:  withdraw,
-		MinSyncedHeight: 100,
-		FeeRate:         1,
+		ExpectedRecipientSeal: []byte{0x51},
+		ExpectedAssetID:       mockSidecarAssetID,
+		Psbt:                  psbtBytes,
+		Consignment:           []byte("consignment"),
+		ExpectedAmount:        withdraw,
+		MinSyncedHeight:       100,
+		FeeRate:               1,
 	}), "纯 genesis seal 的合法提现必须通过（被花 seal 面额 %d ≥ 提现额 %d）", supply, withdraw)
 }
 
@@ -226,21 +233,25 @@ func Test_WithdrawValidate_CoverageFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockSidecar()
 			mock.ValidateResp = []*pb.ConsignmentValidation{{
-				Valid:        true,
-				Amount:       withdraw,
-				SyncedHeight: 200,
-				ClosedSeals:  []string{coverageSealOutpoint},
-				OpenedSeals:  tc.opened,
+				Valid:               true,
+				Amount:              withdraw,
+				AssetId:             mockSidecarAssetID,
+				SyncedHeight:        200,
+				ClosedSeals:         []string{coverageSealOutpoint},
+				OpenedSeals:         tc.opened,
+				RecipientSealScript: []byte{0x51},
 			}}
 			adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
 			defer cleanup()
 
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-				Psbt:            psbtBytes,
-				Consignment:     []byte("consignment"),
-				ExpectedAmount:  withdraw,
-				MinSyncedHeight: 100,
-				FeeRate:         1,
+				ExpectedRecipientSeal: []byte{0x51},
+				ExpectedAssetID:       mockSidecarAssetID,
+				Psbt:                  psbtBytes,
+				Consignment:           []byte("consignment"),
+				ExpectedAmount:        withdraw,
+				MinSyncedHeight:       100,
+				FeeRate:               1,
 			})
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.wantErr)
@@ -294,11 +305,13 @@ func Test_WithdrawValidate_LedgerFaceCrossCheck(t *testing.T) {
 			defer cleanup()
 
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-				Psbt:            psbtBytes,
-				Consignment:     []byte("consignment"),
-				ExpectedAmount:  500000,
-				MinSyncedHeight: 100,
-				FeeRate:         1,
+				ExpectedRecipientSeal: []byte{0x51},
+				ExpectedAssetID:       mockSidecarAssetID,
+				Psbt:                  psbtBytes,
+				Consignment:           []byte("consignment"),
+				ExpectedAmount:        500000,
+				MinSyncedHeight:       100,
+				FeeRate:               1,
 			})
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -329,6 +342,8 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not a TSS-controlled utxo")
@@ -351,6 +366,8 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "more than one non-TSS output")
@@ -372,6 +389,8 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "exceeds dust cap")
@@ -481,11 +500,13 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 
 		var got []string
 		require.NoError(t, adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-			Psbt:            psbtBytes,
-			Consignment:     []byte("consignment"),
-			ExpectedAmount:  withdraw,
-			MinSyncedHeight: 100,
-			FeeRate:         1,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        withdraw,
+			MinSyncedHeight:       100,
+			FeeRate:               1,
 			CheckSpentSeals: func(spentSeals []string) error {
 				got = spentSeals
 				return nil
@@ -505,11 +526,13 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 		defer cleanup()
 
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-			Psbt:            psbtBytes,
-			Consignment:     []byte("consignment"),
-			ExpectedAmount:  withdraw,
-			MinSyncedHeight: 100,
-			FeeRate:         1,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        withdraw,
+			MinSyncedHeight:       100,
+			FeeRate:               1,
 			CheckSpentSeals: func([]string) error {
 				return NewStickySealMismatchError(errors.New("sticky seal mismatch: recorded=a spending=b"))
 			},
@@ -532,11 +555,13 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 
 		called := false
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-			Psbt:            psbtBytes,
-			Consignment:     []byte("consignment"),
-			ExpectedAmount:  withdraw - 100000, // 链上 pending 低于发出去的资产额 ⇒ 超付拒绝
-			MinSyncedHeight: 100,
-			FeeRate:         1,
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        withdraw - 100000, // 链上 pending 低于发出去的资产额 ⇒ 超付拒绝
+			MinSyncedHeight:       100,
+			FeeRate:               1,
 			CheckSpentSeals: func([]string) error {
 				called = true
 				return nil
