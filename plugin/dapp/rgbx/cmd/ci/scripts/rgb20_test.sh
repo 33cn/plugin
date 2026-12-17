@@ -444,7 +444,11 @@ function wait_bridge_signing_ready() {
     log_step "wait bridge rgb20 HTTP ready (CGGMP: the mandatory refresh phase must finish first)"
     local i code
     for ((i = 0; i < 300; i++)); do
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:17000/" 2>/dev/null || echo 000)
+        code=$(compose_cmd exec -T para1 curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:17000/ 2>/dev/null | tail -1 || true)
+        case "${code}" in
+        [0-9][0-9][0-9]) ;;
+        *) code=000 ;;
+        esac
         if [ "${code}" != "000" ] && [ "${code}" -lt 500 ]; then
             log_step "bridge rgb20 HTTP ready (status=${code}, after ~${i}s)"
             return 0

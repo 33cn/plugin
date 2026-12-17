@@ -15,7 +15,7 @@ ACTION=""
 PROJECT=""
 if [ "$#" -gt 0 ]; then
     case "${1}" in
-    run | up | down | reset | init | config | test | native | all)
+    run | up | down | reset | init | config | test | native | all | env)
         ACTION="${1}"
         PROJECT="${2:-rgbx-ci}"
         ;;
@@ -36,7 +36,7 @@ else
         fi
         ACTION="run"
     else
-        fail "no action given; pass one explicitly, e.g. './docker-compose.sh run' (run|up|down|reset|init|config|test)"
+        fail "no action given; pass one explicitly, e.g. './docker-compose.sh run' (run|up|down|reset|init|config|test|native|all|env)"
     fi
 fi
 if [ -z "${PROJECT}" ]; then
@@ -494,6 +494,20 @@ function build_gateway_binary() {
 function init_env() {
     log_step "init realistic topology config (main + 4 para + btcd)"
     build_gateway_binary
+    # make build_ci_dapp puts chain33 / chain33-cli in <repo>/build, while the Dockerfile
+    # copies them from ${ROOT_DIR} (the generated build/ci/<dapp> dir). Stage them here.
+    log_step "stage chain33 binaries into ${ROOT_DIR}"
+    local bin_src_dir
+    bin_src_dir="$(repo_root)/build"
+    local bin_name
+    for bin_name in chain33 chain33-cli; do
+        if [ ! -f "${ROOT_DIR}/${bin_name}" ]; then
+            if [ ! -f "${bin_src_dir}/${bin_name}" ]; then
+                fail "missing ${bin_name}: run 'make build_ci_dapp dapp=rgbx' first"
+            fi
+            cp "${bin_src_dir}/${bin_name}" "${ROOT_DIR}/${bin_name}"
+        fi
+    done
     config_main
     config_para_file chain33.para1.toml "${AUTH_ADDR1}" 0 true
     config_para_file chain33.para2.toml "${AUTH_ADDR2}" 1 false
@@ -1360,7 +1374,7 @@ function ensure_btcd_network_consistency() {
 # =====================================================================
 
 
-function run_tests() {
+function bootstrap_dkg_env() {
     # ===== 环境初始化（保留）：chain33 主链 + 4 para TSS + btcd + DKG =====
     ensure_btcd_network_consistency
     prepare_btcd_mining_identity
@@ -1380,6 +1394,10 @@ function run_tests() {
     prepare_para_accounts
 
     wait_auto_dkg_commit
+}
+
+function run_tests() {
+    bootstrap_dkg_env
 
     # ===== 测试入口（testcase.sh）：屏蔽旧 BTC + RGB20 全部（env/充值/提现/smoke）=====
     # 旧 BTC 功能用例已屏蔽（函数定义在 scripts/btc_test.sh，入口见 testcase.sh）。
@@ -1427,6 +1445,23 @@ function do_run_all() {
     print_logs_hint
 }
 
+function print_env_access_hint() {
+    log_step "chain33 main JSON-RPC: http://127.0.0.1:8801 (chain title ${PARA_TITLE})"
+    log_step "RGB20 gateway: http://127.0.0.1:${RGB20_GATEWAY_PORT}, bearer token=${RGB20_GATEWAY_TOKEN}"
+    log_step "rgb-sidecar gRPC: 127.0.0.1:50061, test HTTP: http://127.0.0.1:50064"
+    log_step "btcd regtest RPC: ${HOST_BTC_RPC_ADDR} (user ${BTCD_RPC_USER} / pass ${BTCD_RPC_PASS}), rpc.cert: ${ROOT_DIR}/btcd-data/rpc.cert"
+    log_step "RGB20 asset id: ${RGB20_ASSET_ID:-}"
+    log_step "no testcases were executed; for a demo config see plugin/dapp/rgbx/cmd/ci/signet/demo/README.md (replace ports/container names with the ones above)"
+}
+
+function do_env_only() {
+    do_up_only
+    bootstrap_dkg_env
+    source "${ROOT_DIR}/testcase.sh"
+    run_rgb20_env
+    print_env_access_hint
+}
+
 function do_down() {
     compose_cmd down --remove-orphans
 }
@@ -1456,6 +1491,9 @@ all)
     ;;
 up)
     do_up_only
+    ;;
+env)
+    do_env_only
     ;;
 init)
     init_env
