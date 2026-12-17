@@ -80,7 +80,8 @@ uses different users.
 | `btc.rpcHost` | **host-side** BTC JSON-RPC (host + tunnel port) | `SIGNET_BTC_RPC_HOST_LOCAL` (e.g. `127.0.0.1:28443`), **not** the container-side `SIGNET_BTC_RPC_HOST` |
 | `btc.rpcUser` / `btc.rpcPass` | BTC RPC credentials | `SIGNET_BTC_RPC_USER` / `SIGNET_BTC_RPC_PASS` |
 | `btc.rpcCert` | BTC RPC TLS certificate | `SIGNET_BTC_RPC_CERT` |
-| `btc.fundingWif` | faucet key used by "send test BTC deposit" | `SIGNET_FUNDING_WIF` |
+| `btc.fundingWif` | faucet key used by "send test BTC deposit" and the faucet panel's BTC button | `SIGNET_FUNDING_WIF` |
+| `btc.faucetUrl` | optional public-testnet faucet web page; displayed in the browser only (hidden on regtest), not used by the backend | e.g. `https://bitcoinsignetfaucet.com/` |
 | `simulatedPayment.enabled` | enable the test-only RGB payment helper | set `true` only on the signet harness |
 | `simulatedPayment.paraContainer` | official node container | `signet-para1` |
 | `simulatedPayment.signPsbtUrl` | in-container test sign-psbt endpoint | `http://127.0.0.1:17000/rgbx/v1/sign-psbt` |
@@ -147,6 +148,22 @@ POST /api/rgb/pay-test
 POST /api/rgb/user-invoice
 GET  /api/user/history?user=
 ```
+
+## Test faucet panel
+
+The User tab has a full-width **领取测试币** (test faucet) card at the top:
+
+- **BTC**: sends test BTC from the configured `btc.fundingWif` wallet to the user's registered
+  P2WSH deposit address through `POST /api/btc/send-test-deposit` and polls for the XBTC balance
+  to increase. On public testnets it also shows the `btc.faucetUrl` link in a new tab while
+  keeping the built-in sender; on `regtest` the external link is hidden and the built-in
+  mining-funded sender is used directly. Register the deposit script first; the button asks for
+  a registered deposit address when none is loaded.
+- **USDT**: enabled only when `simulatedPayment.enabled` is true. It requests a gateway deposit
+  invoice, verifies it, then runs the same test-only simulated payment flow as the USDT deposit
+  card (`/api/rgb/pay-test`: `/sim/user_pay` → `sign-psbt` → broadcast → `provide_consignment`
+  → `consignment.post`) and polls for the mint. There is no public USDT faucet; when simulated
+  payment is disabled the button is disabled and the hint points to the real-wallet invoice flow.
 
 ## Role tabs
 

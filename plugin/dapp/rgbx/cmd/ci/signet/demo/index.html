@@ -44,6 +44,30 @@
     </div>
   </section>
 
+  <section class="card" id="faucet-panel">
+    <h2>领取测试币</h2>
+    <p class="hint">仅测试环境，BTC 与 USDT 均为测试资产。领取 BTC 前需先在下方 BTC 充值卡片点击“注册充值脚本”获取 P2WSH 充值地址；USDT 走模拟支付并完成充值铸币。</p>
+
+    <h3>测试 BTC</h3>
+    <div class="row">
+      <label>数量（聪 / sats）<input id="faucet-btc-sats" type="number" min="1" value="10000" title="以聪（sats）为单位，1 BTC = 100,000,000 聪"></label>
+      <button id="faucet-btc-send">领取测试 BTC</button>
+    </div>
+    <div id="faucet-btc-external" hidden>
+      外部 BTC 水龙头（faucet）：<a id="faucet-btc-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+    </div>
+    <p class="hint" id="faucet-btc-hint"></p>
+    <div class="result" id="faucet-btc-status"></div>
+
+    <h3>测试 USDT（RGB20）</h3>
+    <div class="row">
+      <label>数量（最小单位 / minimum units）<input id="faucet-usdt-amount" type="number" min="1" value="100000" title="以资产最小单位计；精度（precision）为 8 时，1 USDT = 100,000,000 最小单位"></label>
+      <button id="faucet-usdt-claim">领取测试 USDT</button>
+    </div>
+    <p class="hint" id="faucet-usdt-hint"></p>
+    <div class="result" id="faucet-usdt-status"></div>
+  </section>
+
   <main class="columns">
     <section class="card">
       <h2>BTC → XBTC</h2>

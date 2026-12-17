@@ -11,6 +11,7 @@ const state = {
   withdraw: { verified: false, payout: 0, fee: 0 },
   polls: {},
   lastVerify: null,
+  faucetAutoPay: false,
 };
 
 // ---------- small helpers ----------
@@ -375,23 +376,23 @@ async function registerBTCDeposit() {
   }
 }
 
-async function sendBTCDeposit() {
+async function sendBTCDeposit(sats, statusEl) {
+  statusEl = statusEl || 'btc-deposit-status';
   const u = currentUser();
-  const sats = Number($('btc-deposit-sats').value);
   if (!u || !(sats > 0)) return;
   stopPoll('btcDeposit');
-  setResult('btc-deposit-status', '正在广播水龙头（faucet）支付…');
+  setResult(statusEl, '正在广播水龙头（faucet）支付…');
   let before;
   try {
     before = (await loadBalance(state.cfg.assets.btc.mappedSymbol)).balance;
   } catch (e) {
-    setError('btc-deposit-status', '无法读取 XBTC 余额，请展开“详情”查看原始错误。', e);
+    setError(statusEl, '无法读取 XBTC 余额，请展开“详情”查看原始错误。', e);
     return;
   }
   try {
     const r = await api('/api/btc/send-test-deposit', { method: 'POST', body: { user: u.id, sats: sats } });
     let tries = 0;
-    setResult('btc-deposit-status',
+    setResult(statusEl,
       'BTC 交易（tx）' + r.txid + ' 已发送到 ' + r.address + '\n等待确认、中继与铸币（signet 出块约 10 分钟）…');
     startPoll('btcDeposit', async () => {
       tries++;
@@ -399,27 +400,27 @@ async function sendBTCDeposit() {
         const b = await loadBalance(state.cfg.assets.btc.mappedSymbol);
         const target = Number(before) + sats;
         if (Number(b.balance) >= target) {
-          setResult('btc-deposit-status',
+          setResult(statusEl,
             '已铸币（minted）✓ XBTC ' + formatUnits(before, b.precision) + ' → ' + formatUnits(b.balance, b.precision) + ' XBTC' +
             '\nBTC 交易：' + r.txid, 'ok');
           await loadBalances();
           return true;
         }
         const rec = await api('/api/btc/received?address=' + encodeURIComponent(r.address));
-        setResult('btc-deposit-status',
+        setResult(statusEl,
           'BTC 交易（tx）' + r.txid + ' 已广播；该地址累计收到 ' + rec.receivedSats + ' 聪（sats）。' +
           '\nXBTC 余额 ' + formatUnits(b.balance, b.precision) + '，等待铸币…（第 ' + tries + ' 次）');
       } catch (e) {
-        setError('btc-deposit-status', '查询充值状态失败，请展开“详情”查看原始错误。', e);
+        setError(statusEl, '查询充值状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 240) {
-        setResult('btc-deposit-status', '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
+        setResult(statusEl, '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
         return true;
       }
       return false;
     }, 15000);
   } catch (e) {
-    setError('btc-deposit-status', '充值失败，请展开“详情”查看原始错误。', e);
+    setError(statusEl, '充值失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -501,6 +502,7 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
     result = await verifyInvoice(invoice, amount, mode, true);
   } catch (e) {
     hideInvoiceBox();
+    resetFaucetAutoPay();
     setError(statusEl, '已拒绝（REFUSED）：无法校验发票，请展开“详情”查看原始错误。', e);
     return false;
   }
@@ -522,6 +524,7 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
     $('rgb-invoice-box').hidden = false; // show only the refusal, no QR/invoice
     $('rgb-invoice').value = '';
     $('rgb-pay-test').disabled = true;
+    resetFaucetAutoPay();
     setResult(statusEl, '已拒绝（REFUSED）：发票与期望的封存 / 合约 / 金额不匹配，请勿支付。', 'bad');
     return false;
   }
@@ -533,6 +536,10 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
   $('rgb-pay-test').title = state.cfg.simulatedPayment ? '' : '配置中已禁用模拟支付（simulated payment）';
   setResult(statusEl, '发票校验通过，可以支付。', 'ok');
   startMintPoll();
+  if (state.faucetAutoPay) {
+    state.faucetAutoPay = false;
+    await simulateRGBPayment('faucet-usdt-status');
+  }
   return true;
 }
 
@@ -574,6 +581,8 @@ function setDepositMode() {
   $('rgb-api-controls').hidden = mode !== 'api';
   $('rgb-local-controls').hidden = mode !== 'local';
   state.deposit = { requestId: null, invoice: null, receiveId: null, recipientId: null, amount: 0 };
+  state.faucetAutoPay = false;
+  if (state.cfg && state.cfg.simulatedPayment) $('faucet-usdt-claim').disabled = false;
   stopPoll('rgbRequest');
   stopPoll('rgbMint');
   hideInvoiceBox();
@@ -582,20 +591,22 @@ function setDepositMode() {
   setResult('rgb-deposit-status', '');
 }
 
-async function requestRGBInvoice() {
+async function requestRGBInvoice(statusEl) {
+  statusEl = statusEl || 'rgb-request-status';
   const u = currentUser();
   const amount = Number($('rgb-deposit-amount').value);
   if (!u || !(amount > 0)) {
-    setResult('rgb-request-status', '数量必须大于 0。', 'bad');
+    resetFaucetAutoPay();
+    setResult(statusEl, '数量必须大于 0。', 'bad');
     return;
   }
   stopPoll('rgbRequest');
   hideInvoiceBox();
-  setResult('rgb-request-status', '正在签名充值请求并提交到网关（gateway）…');
+  setResult(statusEl, '正在签名充值请求并提交到网关（gateway）…');
   try {
     const r = await api('/api/deposit/request', { method: 'POST', body: { user: u.id, amount: amount } });
     state.deposit.requestId = r.request_id;
-    setResult('rgb-request-status',
+    setResult(statusEl,
       '请求 ' + r.request_id + ' 已被网关（gateway）保存（created=' + (r.gateway && r.gateway.created) + '）。' +
       '\n等待桥签发发票（invoice）…');
     let tries = 0;
@@ -604,30 +615,34 @@ async function requestRGBInvoice() {
       try {
         const s = await api('/api/deposit/status?id=' + encodeURIComponent(r.request_id));
         if (s.status === 'rejected') {
-          setResult('rgb-request-status', '桥已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
+          resetFaucetAutoPay();
+          setResult(statusEl, '桥已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
           return true;
         }
         if (s.invoice) {
-          const ok = await useInvoice(s.invoice, s.receive_id, s.recipient_id, amount, 'api', 'rgb-request-status');
+          const ok = await useInvoice(s.invoice, s.receive_id, s.recipient_id, amount, 'api', statusEl);
           return ok || true;
         }
         if (s.status === 'minted') {
-          setResult('rgb-request-status', '异常：发票尚未出现却已铸币', 'warn');
+          resetFaucetAutoPay();
+          setResult(statusEl, '异常：发票尚未出现却已铸币', 'warn');
           await loadBalances();
           return true;
         }
-        setResult('rgb-request-status', '状态 ' + s.status + '，等待发票…（第 ' + tries + ' 次）');
+        setResult(statusEl, '状态 ' + s.status + '，等待发票…（第 ' + tries + ' 次）');
       } catch (e) {
-        setError('rgb-request-status', '查询发票状态失败，请展开“详情”查看原始错误。', e);
+        setError(statusEl, '查询发票状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 150) {
-        setResult('rgb-request-status', '约 5 分钟后仍无发票。请检查桥 / 网关日志。', 'bad');
+        resetFaucetAutoPay();
+        setResult(statusEl, '约 5 分钟后仍无发票。请检查桥 / 网关日志。', 'bad');
         return true;
       }
       return false;
     }, 2000);
   } catch (e) {
-    setError('rgb-request-status', '申请发票失败，请展开“详情”查看原始错误。', e);
+    resetFaucetAutoPay();
+    setError(statusEl, '申请发票失败，请展开“详情”查看原始错误。', e);
   }
 }
 
@@ -641,23 +656,25 @@ async function verifyLocalInvoice() {
   await useInvoice(invoice, null, null, amount, 'local', 'rgb-local-status');
 }
 
-async function simulateRGBPayment() {
+async function simulateRGBPayment(statusEl) {
+  statusEl = statusEl || 'rgb-pay-status';
   const d = state.deposit;
   if (!d.invoice || !d.receiveId || !d.recipientId) {
-    setResult('rgb-pay-status', '模拟支付需要 API 模式生成的发票（含 receiveId / recipientId）。', 'bad');
+    resetFaucetAutoPay();
+    setResult(statusEl, '模拟支付需要 API 模式生成的发票（含 receiveId / recipientId）。', 'bad');
     return;
   }
   stopPoll('rgbMint');
   stopPoll('rgbDeposit');
   $('rgb-pay-test').disabled = true;
-  setResult('rgb-pay-status', '正在执行仅测试用的支付流程：user_pay → TSS 签名 PSBT → 广播 → 交割（consignment）…');
+  setResult(statusEl, '正在执行仅测试用的支付流程：user_pay → TSS 签名 PSBT → 广播 → 交割（consignment）…');
   try {
     const before = (await loadBalance(state.cfg.assets.rgb20.mappedSymbol)).balance;
     const r = await api('/api/rgb/pay-test', {
       method: 'POST',
       body: { invoice: d.invoice, receiveId: d.receiveId, recipientId: d.recipientId },
     });
-    setResult('rgb-pay-status', 'BTC 交易（tx）' + r.txid + '\n步骤：\n- ' + r.steps.join('\n- ') +
+    setResult(statusEl, 'BTC 交易（tx）' + r.txid + '\n步骤：\n- ' + r.steps.join('\n- ') +
       '\n\n等待桥铸币（signet 出块约 10 分钟）…');
     let tries = 0;
     startPoll('rgbDeposit', async () => {
@@ -666,7 +683,8 @@ async function simulateRGBPayment() {
         const b = await loadBalance(state.cfg.assets.rgb20.mappedSymbol);
         const target = Number(before) + Number(d.amount);
         if (Number(b.balance) >= target) {
-          setResult('rgb-pay-status', '已铸币（minted）✓ 余额 ' + formatUnits(before, b.precision) + ' → ' +
+          resetFaucetAutoPay();
+          setResult(statusEl, '已铸币（minted）✓ 余额 ' + formatUnits(before, b.precision) + ' → ' +
             formatUnits(b.balance, b.precision), 'ok');
           setResult('rgb-deposit-status', '已铸币（minted）✓', 'ok');
           await loadBalances();
@@ -675,30 +693,101 @@ async function simulateRGBPayment() {
         if (state.deposit.requestId) {
           const s = await api('/api/deposit/status?id=' + encodeURIComponent(state.deposit.requestId));
           if (s.status === 'minted') {
-            setResult('rgb-pay-status', '已铸币（minted）✓（网关状态）', 'ok');
+            resetFaucetAutoPay();
+            setResult(statusEl, '已铸币（minted）✓（网关状态）', 'ok');
             await loadBalances();
             return true;
           }
           if (s.status === 'rejected') {
-            setResult('rgb-pay-status', '已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
+            resetFaucetAutoPay();
+            setResult(statusEl, '已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
             return true;
           }
-          setResult('rgb-pay-status', 'BTC 交易（tx）' + r.txid + ' 已广播；网关状态 ' + s.status +
+          setResult(statusEl, 'BTC 交易（tx）' + r.txid + ' 已广播；网关状态 ' + s.status +
             '，等待铸币…（第 ' + tries + ' 次）');
         }
       } catch (e) {
-        setError('rgb-pay-status', '查询支付 / 铸币状态失败，请展开“详情”查看原始错误。', e);
+        setError(statusEl, '查询支付 / 铸币状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 240) {
-        setResult('rgb-pay-status', '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
+        resetFaucetAutoPay();
+        setResult(statusEl, '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
         return true;
       }
       return false;
     }, 15000);
   } catch (e) {
-    setError('rgb-pay-status', '模拟支付失败，请展开“详情”查看原始错误。', e);
+    resetFaucetAutoPay();
+    setError(statusEl, '模拟支付失败，请展开“详情”查看原始错误。', e);
     $('rgb-pay-test').disabled = false;
   }
+}
+
+// ---------- test faucet (BTC / USDT) ----------
+
+function resetFaucetAutoPay() {
+  state.faucetAutoPay = false;
+  const btn = $('faucet-usdt-claim');
+  if (btn && state.cfg && state.cfg.simulatedPayment) btn.disabled = false;
+}
+
+function configureFaucet(cfg) {
+  const network = String((cfg.btc && cfg.btc.network) || 'signet').toLowerCase();
+  const external = $('faucet-btc-external');
+  const link = $('faucet-btc-link');
+  const btcHint = $('faucet-btc-hint');
+  if (network === 'regtest') {
+    external.hidden = true;
+    btcHint.textContent = '当前为本地 regtest：直接点“领取测试 BTC”，从配置的测试水龙头钱包发送挖矿币，即时到账。';
+  } else {
+    const url = cfg.btc && cfg.btc.faucetUrl ? String(cfg.btc.faucetUrl).trim() : '';
+    if (url) {
+      external.hidden = false;
+      link.href = url;
+      link.textContent = url;
+      btcHint.textContent = '可打开外部水龙头（faucet）领币，领到的 BTC 请发到下方 BTC 充值卡片注册得到的 P2WSH 充值地址；内置按钮仍可用（前提是配置的水龙头钱包有余额）。';
+    } else {
+      external.hidden = true;
+      btcHint.textContent = '未配置外部水龙头链接；可使用内置按钮从配置的水龙头钱包领取测试 BTC（前提是该钱包有余额）。';
+    }
+  }
+  const usdtHint = $('faucet-usdt-hint');
+  if (cfg.simulatedPayment) {
+    $('faucet-usdt-claim').disabled = false;
+    usdtHint.textContent = '没有公开的 USDT 水龙头：点击后会自动申请网关充值发票 → 侧车模拟支付 → TSS 签名 → 广播 → 充值铸币（regtest 即时，signet 约 10 分钟一个块）。';
+  } else {
+    $('faucet-usdt-claim').disabled = true;
+    usdtHint.textContent = '当前配置禁用了模拟支付（simulated payment）；请在下方 USDT 充值区申请发票，由真实钱包支付。';
+  }
+}
+
+async function claimFaucetBTC() {
+  if (!state.btcAddress || !state.btcAddress.address) {
+    setResult('faucet-btc-status', '请先在 BTC 充值卡片点击注册充值脚本获取充值地址。', 'warn');
+    return;
+  }
+  const sats = Number($('faucet-btc-sats').value);
+  if (!(sats > 0)) {
+    setResult('faucet-btc-status', '数量必须大于 0。', 'bad');
+    return;
+  }
+  await sendBTCDeposit(sats, 'faucet-btc-status');
+}
+
+async function claimFaucetUSDT() {
+  if (!state.cfg || !state.cfg.simulatedPayment) return;
+  const amount = Number($('faucet-usdt-amount').value);
+  if (!(amount > 0)) {
+    setResult('faucet-usdt-status', '数量必须大于 0。', 'bad');
+    return;
+  }
+  $('rgb-deposit-mode').value = 'api';
+  setDepositMode();
+  $('rgb-deposit-amount').value = amount;
+  state.faucetAutoPay = true;
+  $('faucet-usdt-claim').disabled = true;
+  setResult('faucet-usdt-status', '');
+  await requestRGBInvoice('faucet-usdt-status');
 }
 
 // ---------- RGB / USDT withdraw ----------
@@ -1281,6 +1370,9 @@ async function onUserChange() {
   setResult('rgb-deposit-status', '');
   setResult('rgb-pay-status', '');
   setResult('rgb-withdraw-status', '');
+  setResult('faucet-btc-status', '');
+  setResult('faucet-usdt-status', '');
+  resetFaucetAutoPay();
   try { await refreshDepositAddress(false); } catch (e) { /* ignore until register */ }
   await loadBalances().catch(() => {});
   await loadWithdrawalFee();
@@ -1306,6 +1398,7 @@ async function init() {
   $('seal-source').textContent = cfg.expectedSealSource;
   $('btc-withdraw-dest').value = cfg.btc.fundingAddress || '';
   renderGrafanaLink();
+  configureFaucet(cfg);
 
   const sel = $('user-select');
   sel.innerHTML = '';
@@ -1374,13 +1467,15 @@ async function init() {
   $('prefer-wasm').addEventListener('change', updateParserStatus);
 
   $('btc-register').addEventListener('click', registerBTCDeposit);
-  $('btc-send-deposit').addEventListener('click', sendBTCDeposit);
+  $('btc-send-deposit').addEventListener('click', () => sendBTCDeposit(Number($('btc-deposit-sats').value), 'btc-deposit-status'));
+  $('faucet-btc-send').addEventListener('click', claimFaucetBTC);
+  $('faucet-usdt-claim').addEventListener('click', claimFaucetUSDT);
   $('btc-withdraw-submit').addEventListener('click', submitBTCWithdraw);
   $('btc-copy').addEventListener('click', () => state.btcAddress && copyText(state.btcAddress.address));
 
-  $('rgb-request-invoice').addEventListener('click', requestRGBInvoice);
+  $('rgb-request-invoice').addEventListener('click', () => requestRGBInvoice());
   $('rgb-local-verify').addEventListener('click', verifyLocalInvoice);
-  $('rgb-pay-test').addEventListener('click', simulateRGBPayment);
+  $('rgb-pay-test').addEventListener('click', () => simulateRGBPayment());
   $('rgb-copy').addEventListener('click', () => copyText($('rgb-invoice').value));
 
   $('rgb-withdraw-amount').addEventListener('change', loadWithdrawalFee);

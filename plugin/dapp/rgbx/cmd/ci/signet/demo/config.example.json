@@ -75,7 +75,8 @@
     "rpcUser": "",
     "rpcPass": "",
     "rpcCert": "/path/to/rpc.cert",
-    "fundingWif": ""
+    "fundingWif": "",
+    "faucetUrl": "https://bitcoinsignetfaucet.com/"
   },
   "simulatedPayment": {
     "enabled": true,

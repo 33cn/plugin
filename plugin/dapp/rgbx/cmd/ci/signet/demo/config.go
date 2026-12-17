@@ -128,6 +128,9 @@ type BTCConfig struct {
 	RPCPass    string `json:"rpcPass"`
 	RPCCert    string `json:"rpcCert"`
 	FundingWIF string `json:"fundingWif"`
+	// FaucetURL is an optional public-testnet faucet web page URL. It is shown in the browser
+	// only and does not participate in backend logic.
+	FaucetURL string `json:"faucetUrl"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -311,6 +314,7 @@ type safeLocalCompute struct {
 type safeBTC struct {
 	Network        string `json:"network"`
 	FundingAddress string `json:"fundingAddress,omitempty"`
+	FaucetURL      string `json:"faucetUrl,omitempty"`
 }
 
 func (c *Config) safe() safeConfig {
@@ -325,7 +329,7 @@ func (c *Config) safe() safeConfig {
 		SealLegacy:       c.ExpectedSeal.AllowLegacyFallback,
 		SimulatedPayment: c.SimulatedPayment.Enabled,
 		LocalCompute:     safeLocalCompute{AllowSidecarFallback: c.LocalCompute.AllowSidecarFallback},
-		BTC:              safeBTC{Network: c.BTC.Network},
+		BTC:              safeBTC{Network: c.BTC.Network, FaucetURL: c.BTC.FaucetURL},
 	}
 	out.Assets.BTC = c.Assets.BTC.toSafeAsset()
 	out.Assets.RGB20 = c.Assets.RGB20.toSafeAsset()
