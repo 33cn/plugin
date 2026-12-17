@@ -321,7 +321,7 @@ function wait_rgb20_sidecar_grpc() {
 # 充值付款交易因此广播失败、E2E 卡在第一步。实测 h=290 仍 lockedin、h=490 active，故先把链挖到
 # 500 以上再进 E2E（regtest 挖块是秒级的，代价可忽略）。
 function ensure_btcd_segwit_active() {
-    local target_height="${1:-500}"
+    local target_height=500
     local height status
     height=$(${BTC_CTL} --"${BTC_NETWORK}" getblockcount)
     while [ "${height}" -lt "${target_height}" ]; do
@@ -2111,7 +2111,7 @@ function run_rgb20_all() {
     # 走的就是这条已就绪的 P2WSH 通道（不消耗 RGB20 流动性）。
     scenario_rgbx_deposit_address_binding
     run_rgb20_sidecar_genesis_withdraw_probe
-    scenario_rgb20_deposit
+    scenario_rgb20_deposit "rgb20-dep-1" "${RGB20_DEPOSIT_AMOUNT}"
     # E16 紧跟充值场景：它复用那笔已 settle 的 consignment 与 receive（不额外消耗流动性），
     # 且断言的是充值刚走过的同一条归属路径。
     scenario_rgb20_consignment_hint_mismatch

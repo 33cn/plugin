@@ -607,7 +607,14 @@ function start_env() {
     fi
 
     # 只 up（不 down）：见上方注释，btcd --regtest 每次启动清链，down + up 必废头链。
-    compose_cmd up --build -d --remove-orphans
+    # RGBX_CI_USE_EXISTING_SIDECAR_IMAGE is only set by .github/workflows/build_rgbx.yml.
+    if [ "${RGBX_CI_USE_EXISTING_SIDECAR_IMAGE:-}" = "true" ]; then
+        # CI 已预构建/恢复 rgb-sidecar 镜像（带 compose 标签）：不带 --build，复用该镜像；
+        # compose 仍会自动构建其余缺失镜像（main/para/btcd）。
+        compose_cmd up -d --remove-orphans
+    else
+        compose_cmd up --build -d --remove-orphans
+    fi
     sleep 8
     compose_cmd ps
 
@@ -1274,7 +1281,7 @@ function scenario_native_asset_mint() {
 
     # 1. Get a mature coinbase UTXO
     local utxo
-    utxo=$(build_mature_coinbase_utxo)
+    utxo=$(build_mature_coinbase_utxo 0)
     assert_non_empty "${utxo}" "native mint funding utxo empty"
 
     local utxo_txid

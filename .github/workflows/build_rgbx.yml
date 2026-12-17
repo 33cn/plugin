@@ -17,10 +17,44 @@ jobs:
         with:
           go-version-file: 'go.mod'
         id: go
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Restore rgb-sidecar image cache
+        id: sidecar-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/rgb-sidecar-image.tar
+          key: rgb-sidecar-image-${{ runner.os }}-${{ hashFiles('plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/**') }}
       - name: deploy
+        env:
+          SIDECAR_CACHE_HIT: ${{ steps.sidecar-cache.outputs.cache-hit }}
         run: |
+          sidecar_image=build-rgb-sidecar:latest
+          sidecar_dir=plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar
+          if [ "$SIDECAR_CACHE_HIT" = "true" ]; then
+            docker load -i "$HOME/rgb-sidecar-image.tar"
+          else
+            docker build -t "$sidecar_image" "$sidecar_dir" &
+            sidecar_build_pid=$!
+          fi
           make build_ci_dapp dapp=rgbx
-          make docker-compose dapp=rgbx
+          if [ -n "${sidecar_build_pid:-}" ]; then
+            wait "$sidecar_build_pid"
+          fi
+          RGBX_CI_USE_EXISTING_SIDECAR_IMAGE=true make docker-compose dapp=rgbx
+      - name: Save rgb-sidecar image for cache
+        if: always()
+        run: |
+          if [ ! -f "$HOME/rgb-sidecar-image.tar" ] && docker image inspect build-rgb-sidecar:latest >/dev/null 2>&1; then
+            docker save -o "$HOME/rgb-sidecar-image.tar" build-rgb-sidecar:latest
+          fi
       - name: cleanup
         if: always()
         run: |
