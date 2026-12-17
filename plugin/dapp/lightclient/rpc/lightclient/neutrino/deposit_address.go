@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -535,7 +536,22 @@ func (b *btcWallet) notifyAddrs(addrs []btcutil.Address) error {
 	if b.chainClient == nil {
 		return fmt.Errorf("chain client not started")
 	}
-	return b.chainClient.NotifyReceived(addrs)
+	err := b.chainClient.NotifyReceived(addrs)
+	if err == nil {
+		return nil
+	}
+	// btcwallet never clears its scanning state after the initial rescan ends, so a later
+	// NotifyReceived tries to update a finished rescan and neutrino rejects it. The address is
+	// already in the wallet database; restarting the rescan from the wallet's synced tip brings
+	// all watched addresses (including the new one) back into a live rescan.
+	if !strings.Contains(err.Error(), "Rescan is already done and cannot be updated") {
+		return err
+	}
+	log.Warn("NotifyReceived rejected because the rescan is already done; restarting wallet rescan", "err", err)
+	if rerr := b.restartWalletRescanErr(); rerr != nil {
+		return fmt.Errorf("restart wallet rescan after NotifyReceived: %w (notify error: %v)", rerr, err)
+	}
+	return nil
 }
 
 // loadDepositScripts 从本节点的持久化 bucket 载入 watch 集，并**按当前群公钥重新派生**每条记录的 program：

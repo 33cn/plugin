@@ -609,17 +609,23 @@ func (b *btcWallet) maybeRestartWalletRescan(now time.Time) {
 // such a death would block forever. The chain client call replaces the dead rescan and the wallet
 // still receives the rescan's notifications, so external transactions flow into wtxmgr again.
 func (b *btcWallet) restartWalletRescan() {
+	if err := b.restartWalletRescanErr(); err != nil {
+		log.Error("restartWalletRescan failed", "err", err)
+	}
+}
+
+// restartWalletRescanErr is restartWalletRescan with the failure surfaced to the caller. A nil
+// return means the rescan was restarted (or there was no chain client / manager to restart with).
+func (b *btcWallet) restartWalletRescanErr() error {
 	if b.chainClient == nil || b.Manager == nil {
-		return
+		return nil
 	}
 	addrs, outpoints, err := b.rescanWatchData()
 	if err != nil {
-		log.Error("restartWalletRescan read wallet watch data", "err", err)
-		return
+		return fmt.Errorf("read wallet watch data: %w", err)
 	}
 	if len(addrs) == 0 {
-		log.Error("restartWalletRescan no watched addresses; refusing to restart")
-		return
+		return fmt.Errorf("no watched addresses; refusing to restart")
 	}
 
 	synced := b.Manager.SyncedTo()
@@ -638,18 +644,17 @@ func (b *btcWallet) restartWalletRescan() {
 			startHeight--
 		}
 		if hashErr != nil {
-			log.Error("restartWalletRescan synced block is not canonical and no replacement was found",
-				"height", synced.Height, "hash", synced.Hash.String(), "err", err)
-			return
+			return fmt.Errorf("synced block is not canonical and no replacement was found (height=%d hash=%s): %w",
+				synced.Height, synced.Hash.String(), err)
 		}
 		startHash = *canonical
 	}
 	if err := b.chainClient.Rescan(&startHash, addrs, outpoints); err != nil {
-		log.Error("restartWalletRescan chain rescan failed", "startHash", startHash.String(), "err", err)
-		return
+		return fmt.Errorf("chain rescan failed (startHash=%s): %w", startHash.String(), err)
 	}
 	log.Info("wallet rescan restarted", "startHeight", startHeight,
 		"startHash", startHash.String(), "addrs", len(addrs), "outpoints", len(outpoints))
+	return nil
 }
 
 // rescanWatchData returns the addresses and unspent outpoints the restarted rescan must watch.

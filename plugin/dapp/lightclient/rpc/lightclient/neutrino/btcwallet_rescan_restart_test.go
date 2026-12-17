@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -19,10 +20,17 @@ import (
 // embedded interface supplies the methods the restart path does not use.
 type rescanRecordingChain struct {
 	chain.Interface
-	called    bool
-	start     chainhash.Hash
-	addresses []btcutil.Address
-	outpoints map[wire.OutPoint]btcutil.Address
+	called       bool
+	notifyCalled bool
+	notifyErr    error
+	start        chainhash.Hash
+	addresses    []btcutil.Address
+	outpoints    map[wire.OutPoint]btcutil.Address
+}
+
+func (c *rescanRecordingChain) NotifyReceived([]btcutil.Address) error {
+	c.notifyCalled = true
+	return c.notifyErr
 }
 
 func (c *rescanRecordingChain) GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error) {
@@ -118,6 +126,59 @@ func TestRestartWalletRescanSkipsWithoutChainClient(t *testing.T) {
 
 	require.NotPanics(t, b.restartWalletRescan,
 		"a wallet without a chain client must skip the restart instead of panicking")
+}
+
+// TestNotifyAddrsRestartsRescanAfterAlreadyDone pins the deposit registration recovery path:
+// btcwallet's neutrino client never leaves its "rescan finished" state, so NotifyReceived for a
+// newly imported deposit address is rejected. The wallet must restart the rescan from its synced
+// tip with the full watch set (including the address just imported) instead of failing the
+// registration.
+func TestNotifyAddrsRestartsRescanAfterAlreadyDone(t *testing.T) {
+	vectors := loadDepositVectors(t)
+	v := vectors[0]
+	pub, err := btcec.ParsePubKey(vectorPub(t, v))
+	require.NoError(t, err)
+
+	b, _, _ := newTestWallet(t, pub, config{})
+	syncedHash := chainhash.Hash{0x03}
+	require.NoError(t, walletdb.Update(b.db, func(tx walletdb.ReadWriteTx) error {
+		return b.Manager.SetSyncedTo(tx.ReadWriteBucket([]byte(waddrmgrNamespaceKey)),
+			&waddrmgr.BlockStamp{Height: 700, Hash: syncedHash, Timestamp: time.Now()})
+	}))
+	fake := &rescanRecordingChain{
+		notifyErr: errors.New("Rescan is already done and cannot be updated. " +
+			"It returned error: did not get response before timeout"),
+	}
+	b.chainClient = fake
+
+	addrStr, err := b.ensureUserDepositScript(v.UserID)
+	require.NoError(t, err, "registration must recover by restarting the finished rescan")
+	depositAddr := mustWitnessAddr(t, addrStr)
+	require.True(t, fake.notifyCalled, "the new address must still be submitted to the chain client")
+	require.True(t, fake.called, "a finished rescan must be restarted through the chain client")
+	require.Equal(t, syncedHash, fake.start,
+		"the restarted rescan must resume from the wallet's synced tip")
+	require.Contains(t, fake.addresses, depositAddr,
+		"the restarted rescan must watch the newly imported deposit address")
+}
+
+// TestNotifyAddrsPropagatesOtherChainErrors ensures only the "rescan already done" rejection is
+// recovered; any other NotifyReceived error is returned unchanged and no rescan is started.
+func TestNotifyAddrsPropagatesOtherChainErrors(t *testing.T) {
+	vectors := loadDepositVectors(t)
+	v := vectors[0]
+	pub, err := btcec.ParsePubKey(vectorPub(t, v))
+	require.NoError(t, err)
+
+	b, _, _ := newTestWallet(t, pub, config{})
+	fake := &rescanRecordingChain{notifyErr: errors.New("some other chain error")}
+	b.chainClient = fake
+
+	_, err = b.ensureUserDepositScript(v.UserID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "some other chain error")
+	require.True(t, fake.notifyCalled)
+	require.False(t, fake.called, "an unrelated NotifyReceived error must not trigger a rescan restart")
 }
 
 var _ chain.Interface = (*rescanRecordingChain)(nil)
