@@ -781,6 +781,35 @@ function rgb20_ledger_consumed_units() {
     rgb20_ledger_json | jq -r '[.seals[]? | select((.status | ascii_downcase) == "consumed") | .amount] | add // 0'
 }
 
+# wait_rgb20_ledger_seal_status <outpoint> <want> [retries]：有界轮询侧车账本的 seal 状态
+# （大小写不敏感）。finalize/链上确认与 ledger.json 落盘之间存在异步窗口，断言不应只读一次。
+function wait_rgb20_ledger_seal_status() {
+    local outpoint="$1" want="$2" retries="${3:-30}" i status
+    for ((i = 0; i < retries; i++)); do
+        status=$(rgb20_ledger_seal_field "${outpoint}" status | tr 'A-Z' 'a-z')
+        if [ "${status}" = "${want}" ]; then
+            printf '%s' "${status}"
+            return 0
+        fi
+        sleep 1
+    done
+    printf '%s' "${status}"
+}
+
+# wait_rgb20_ledger_consumed_delta <before> [retries]：有界轮询，直到已消费面额和相对 before 增长，打印差值（超时打印最后一次差值，可能为 0）。
+function wait_rgb20_ledger_consumed_delta() {
+    local before="$1" retries="${2:-30}" i delta=0
+    for ((i = 0; i < retries; i++)); do
+        delta=$(( $(rgb20_ledger_consumed_units) - before ))
+        if [ "${delta}" -gt 0 ]; then
+            printf '%s' "${delta}"
+            return 0
+        fi
+        sleep 1
+    done
+    printf '%s' "${delta}"
+}
+
 # BTC 交易所在高度（未确认返回 0）。
 function btc_tx_block_height() {
     local txid="$1"
@@ -845,7 +874,7 @@ function scenario_rgb20_two_withdrawals() {
     # 注意不是减提现额：提现额是链上 burn 掉的数，真正离开桥的是发票金额 `提现额 − 手续费`，
     # 差额（手续费）作为找零留在桥手里 —— 找到这里正的差额就是"桥把手续费留下了"的直接证据。
     local spent_min_unit expect_change_min_unit
-    spent_min_unit=$(( $(rgb20_ledger_consumed_units) - consumed_before ))
+    spent_min_unit=$(wait_rgb20_ledger_consumed_delta "${consumed_before}")
     expect_change_min_unit=$((spent_min_unit - (RGB20_TWO_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE)))
     assert_eq "$(rgb20_ledger_seal_field "${change_seal}" amount)" "${expect_change_min_unit}" \
         "change seal amount mismatch"
@@ -878,7 +907,7 @@ function scenario_rgb20_two_withdrawals() {
     rgb20_withdraw_once "${RGB20_TWO_WITHDRAW_AMOUNT}" "two-withdrawals #2"
 
     # 断言 1：侧车账本中该 change seal 最终为 Consumed（第二笔把它闭合了）
-    assert_eq "$(rgb20_ledger_seal_field "${change_seal}" status | tr 'A-Z' 'a-z')" "consumed" \
+    assert_eq "$(wait_rgb20_ledger_seal_status "${change_seal}" consumed)" "consumed" \
         "change seal ${change_seal} is not consumed after the second withdrawal"
 
     # 断言 2：第二笔提现的 BTC 交易输入包含该 change seal，且它在首个输入位
