@@ -234,7 +234,7 @@ function drill_destroy_state() {
 
 function drill_stop_services() {
     log_step "stop the six data-writing services (btcd stays up on purpose)"
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086,SC2046
     compose_cmd stop $(drill_services_list) >/dev/null
     local svc cid
     for svc in $(drill_services_list); do
@@ -247,7 +247,7 @@ function drill_stop_services() {
 
 function drill_start_services() {
     log_step "start the six services again"
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086,SC2046
     compose_cmd start $(drill_services_list) >/dev/null
 }
 

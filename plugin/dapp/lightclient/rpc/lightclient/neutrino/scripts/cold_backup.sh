@@ -242,7 +242,7 @@ done
     printf 'package:  %s\n' "${PACKAGE_NAME}"
     printf 'created:  %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'manifest: manifest.tsv (%s file entries)\n' "$(manifest_file_count "${MANIFEST}")"
-    printf 'members:  %s\n' "$(cd "${STAGING_DIR}" && ls -1 ./*.tar.gz 2>/dev/null | xargs -n1 basename | tr '\n' ' ')"
+    printf 'members:  %s\n' "$(cd "${STAGING_DIR}" && find . -maxdepth 1 -type f -name '*.tar.gz' -exec basename {} \; | sort | tr '\n' ' ')"
     printf 'versions: chain33=%s sidecar=%s plugin=%s\n' \
         "$(manifest_header "${MANIFEST}" version.chain33)" \
         "$(manifest_header "${MANIFEST}" version.sidecar)" \

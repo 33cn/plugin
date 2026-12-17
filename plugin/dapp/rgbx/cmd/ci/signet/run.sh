@@ -136,13 +136,16 @@ AUTH_ADDR2="1JRNjdEqp4LJ5fqycUBm9ayCKSeeskgMKR"
 AUTH_ADDR3="1NLHPEcbTWWxxU3dGUZBhayjrCHD3psX7k"
 AUTH_ADDR4="1MCftFynyvG2F4ED5mdHYgziDxx6vDrScs"
 AUTH_KEY1="0x6da92a632ab7deb67d38c0f6560bcfed28167998f6496db64c258d5e8393a81b"
+# AUTH_KEY2..4 are referenced indirectly via `eval echo \$AUTH_KEY$i`.
+# shellcheck disable=SC2034
 AUTH_KEY2="0x19c069234f9d3e61135fefbeb7791b149cdf6af536f26bebb310d4cd22c3fee4"
+# shellcheck disable=SC2034
 AUTH_KEY3="0x7a80a1f75d7360c6123c32a78ecf978c1ac55636f87892df38d8b85a9aeff115"
+# shellcheck disable=SC2034
 AUTH_KEY4="0xcacb1f5d51700aea07fca2246ab43b0917d70405c65edea9b5063d72eb5c6b71"
 USER_MAIN_ADDR="14KEKbYtKKQm4wMthSK9J4La4nAiidGozt"
 USER_MAIN_KEY="$GENESIS_KEY"
 USER_B_ADDR="$AUTH_ADDR2"
-USER_B_KEY="$AUTH_KEY2"
 WALLET_PASS="1314fuzamei"
 WALLET_MNEMONIC="tortoise main civil member grace happy century convince father cage beach hip maid merry rib"
 # Autonomy total-vote account (chain33 default `[exec.sub.autonomy] total`). It must hold coins
@@ -1472,7 +1475,10 @@ deposit_btc() {
             after="$WAIT_CONVERGED_OUT"
             rl "BTC deposit ($label): minted, XBTC (min units) $before -> $after"
             log "BTC deposit minted: XBTC $before -> $after (min units)"
+            # Harness observability state: last successful BTC deposit tx/address.
+            # shellcheck disable=SC2034
             BTC_LAST_DEPOSIT_TX="$txid"
+            # shellcheck disable=SC2034
             BTC_LAST_DEPOSIT_ADDR="$dep_addr"
             return 0
             ;;
@@ -1540,7 +1546,10 @@ withdraw_btc() {
             delta=$(( ${received_after:-0} - ${received_before:-0} ))
             rl "BTC withdrawal ($label): payout tx confirmed, destination \`$dest\` +${delta} sats; XBTC (min units) $before -> $after"
             log "BTC withdraw settled: received +${delta} sats, XBTC $before -> $after (min units)"
+            # Harness observability state: last successful BTC withdrawal tx/amount.
+            # shellcheck disable=SC2034
             BTC_LAST_WITHDRAW_TX="$tx_hash"
+            # shellcheck disable=SC2034
             BTC_LAST_WITHDRAW_RECEIVED="$delta"
             return 0
             ;;
@@ -1607,7 +1616,8 @@ gateway_deposit_invoice() {
 
 deposit_rgb() {
     local label="$1" amount="${2:-$SIGNET_RGB_DEPOSIT_UNITS}"
-    local request_id="signet-${label}-$(date +%s)"
+    local request_id
+    request_id="signet-${label}-$(date +%s)"
     log "RGB20 deposit ($label): ${amount} min units (request ${request_id})"
     local rec invoice receive_id recipient_id pay_json psbt_hex cons_hex signed_psbt settle_json settle_status
     local txid cons_file cons_up before want got i
@@ -1697,6 +1707,8 @@ deposit_rgb() {
             got="$WAIT_CONVERGED_OUT"
             rl "RGB deposit ($label): btcTx \`$txid\` amount=${amount} units; chain33 balance ${before:-0} -> ${got}"
             log "RGB20 deposit minted: ${before:-0} -> ${got}"
+            # Harness observability state: last successful RGB deposit BTC tx.
+            # shellcheck disable=SC2034
             RGB_LAST_DEPOSIT_TX="$txid"
             return 0
             ;;

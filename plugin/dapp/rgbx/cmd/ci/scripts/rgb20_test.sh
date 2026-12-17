@@ -1661,10 +1661,9 @@ function scenario_rgbx_deposit_address_binding() {
     reg_started_at=$(date +%s)
     reg_hash=$(send_main_rgbx_action "RegisterDepositScript" '{}' "${key}")
     reg_bare=$(normalize_tx_hash "${reg_hash}")
-    local reg_pos reg_height reg_index
+    local reg_pos reg_height
     reg_pos=$(wait_main_tx_committed "${reg_bare}")
     reg_height=${reg_pos%% *}
-    reg_index=${reg_pos##* }
     assert_eq "$(main_tx_receipt_ty "${reg_bare}")" "ExecOk" "RegisterDepositScript receipt"
 
     # ---- 3. 回执日志必须带 address/pkScript/spec（执行器写的就是这三样）----
@@ -1887,13 +1886,13 @@ function scenario_rgbx_manual_abandon_withdraw() {
     log_step "  the pending can never be paid: $(echo "${reason}" | head -c 300)"
 
     # ---- 3. 非白名单提案：链上存证，但桥必须忽略（不发起 unlock）----
-    local nonwl_started_at nonwl_hash nonwl_bare nonwl_pos
+    local nonwl_started_at nonwl_hash nonwl_bare
     nonwl_started_at=$(date +%s)
     nonwl_hash=$(send_main_rgbx_action "Abandon" \
         "{\"burnTxHash\":\"0x${burn_hash}\",\"owner\":\"${USER_MAIN_ADDR}\",\"reason\":\"e2e non-whitelist proposer\"}" \
         "${GENESIS_KEY}")
     nonwl_bare=$(normalize_tx_hash "${nonwl_hash}")
-    nonwl_pos=$(wait_main_tx_committed "${nonwl_bare}")
+    wait_main_tx_committed "${nonwl_bare}" >/dev/null
     assert_eq "$(main_tx_receipt_ty "${nonwl_bare}")" "ExecOk" "non-whitelist Abandon receipt"
     assert_non_empty "$(main_tx_receipt_log "${nonwl_bare}" "AbandonWithdrawLog")" \
         "the non-whitelist proposal must still be recorded on chain (the chain only stores it)"
@@ -1922,13 +1921,13 @@ function scenario_rgbx_manual_abandon_withdraw() {
     log_step "  non-whitelist proposer ignored: ${rejected}"
 
     # ---- 4. 白名单提案：受理 -> abandoning 落盘 -> 组签名 Unlock ----
-    local wl_started_at wl_hash wl_bare wl_pos accept_at accepted=""
+    local wl_started_at wl_hash wl_bare accept_at accepted=""
     wl_started_at=$(date +%s)
     wl_hash=$(send_main_rgbx_action "Abandon" \
         "{\"burnTxHash\":\"0x${burn_hash}\",\"owner\":\"${USER_MAIN_ADDR}\",\"reason\":\"e2e operator abandonment\"}" \
         "${operator_key}")
     wl_bare=$(normalize_tx_hash "${wl_hash}")
-    wl_pos=$(wait_main_tx_committed "${wl_bare}")
+    wait_main_tx_committed "${wl_bare}" >/dev/null
     assert_eq "$(main_tx_receipt_ty "${wl_bare}")" "ExecOk" "whitelisted Abandon receipt"
 
     for ((i = 0; i < 90; i++)); do

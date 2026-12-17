@@ -1365,6 +1365,8 @@ function scenario_native_asset_mint() {
                 log_step "native asset NATIVE1 created, totalAmount=${total_amount}"
                 # 导出给 testcase.sh 的重复确认负例用（E14：同一笔确认提交两次必须被去重拒绝）。
                 # 只做记录，不改变本场景的任何判定。
+                # shellcheck disable=SC2034
+                # testcase.sh's E14 scenario reads NATIVE_MINT_TX_HASH after sourcing.
                 NATIVE_MINT_TX_HASH="${mint_hash}"
                 return 0
             fi

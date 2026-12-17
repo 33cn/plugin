@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # P2WSH 充值（C1/C2）与扫集（C4）的 E2E 场景。
 #
 # 两个场景共用 p2wsh_deposit_once：领地址 -> 用户付 BTC 到派生的 P2WSH -> 桥按 program 归因 -> mint。
@@ -32,10 +33,10 @@ function p2wsh_deposit_once() {
         jq -r '.result.address // empty' 2>/dev/null || true)
     if [ -z "${registered_before}" ]; then
         reg_started_at=$(date +%s)
-        local reg_hash reg_bare reg_pos
+        local reg_hash reg_bare
         reg_hash=$(send_main_rgbx_action "RegisterDepositScript" '{}' "${USER_MAIN_KEY}")
         reg_bare=$(normalize_tx_hash "${reg_hash}")
-        reg_pos=$(wait_main_tx_committed "${reg_bare}")
+        wait_main_tx_committed "${reg_bare}" >/dev/null
         assert_eq "$(main_tx_receipt_ty "${reg_bare}")" "ExecOk" "RegisterDepositScript receipt (BTC deposit case)"
         # 官方节点按 worker 周期导入；等它真正进入 watch 集再让用户付款。
         local i

@@ -113,7 +113,8 @@ manifest_path_for() { printf '%s/manifest.tsv' "$1"; }
 version_header_lines() {
     local key
     for key in chain33 sidecar plugin plugin_commit; do
-        local var="BACKUP_VERSION_$(printf '%s' "${key}" | tr '[:lower:]-' '[:upper:]_')"
+        local var
+        var="BACKUP_VERSION_$(printf '%s' "${key}" | tr '[:lower:]-' '[:upper:]_')"
         local val="${!var:-}"
         [ -n "${val}" ] || val="unknown"
         printf '# version.%s=%s\n' "${key}" "${val}"
@@ -341,7 +342,6 @@ verify_tree_against_manifest() {
     fi
 
     local n=0
-    local range
     while IFS="${BACKUP_LIB_TAB}" read -r _ l rel size sha; do
         [ "${l}" = "${label}" ] || continue
         case "${rel}" in extra/*) continue ;; esac

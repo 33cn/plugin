@@ -110,7 +110,7 @@ func sweepOutpoint(t *testing.T, seed string, idx uint32) wire.OutPoint {
 // Test_SweepValidate_SeveralUserScriptsIntoTheMainPool 两个不同用户脚本输入、输出回主池 ⇒ 通过。
 // 这正是扫集存在的形态：一笔交易合并多个不同 witnessScript 的输入。
 func Test_SweepValidate_SeveralUserScriptsIntoTheMainPool(t *testing.T) {
-	userID, _, _, pkA := loadP2WSHVector(t)
+	userID, _, _, _ := loadP2WSHVector(t)
 	pkA, wsA, pkB, wsB := sweepDepositScripts(t)
 	require.Equal(t, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", userID)
 
@@ -132,7 +132,7 @@ func Test_SweepValidate_SeveralUserScriptsIntoTheMainPool(t *testing.T) {
 // Test_SweepValidate_OutputToUserScriptRejected **不变式**：桥的自有付款不得落到用户 P2WSH。
 // 扫集的输出就是"桥付给自己"，付给任何用户脚本都会被该用户回头当充值证明再认领一次。
 func Test_SweepValidate_OutputToUserScriptRejected(t *testing.T) {
-	userID, _, _, pkA := loadP2WSHVector(t)
+	userID, _, _, _ := loadP2WSHVector(t)
 	pkA, wsA, _, _ := sweepDepositScripts(t)
 
 	// 一个"看起来很正常"的扫集，只是输出地址被换成了用户自己的充值脚本。
@@ -153,7 +153,7 @@ func Test_SweepValidate_OutputToUserScriptRejected(t *testing.T) {
 // Test_SweepValidate_MainPoolInputRejected 主池输入不是"待归集的充值"：扫集只花用户充值脚本，
 // 接受主池输入会把扫集变成"谁都能发起的花主池 UTXO 的交易"。
 func Test_SweepValidate_MainPoolInputRejected(t *testing.T) {
-	userID, _, _, pkA := loadP2WSHVector(t)
+	userID, _, _, _ := loadP2WSHVector(t)
 	pkA, wsA, _, _ := sweepDepositScripts(t)
 	tss := (&fakeBridge{}).TSSPkScript()
 
@@ -194,7 +194,7 @@ func Test_SweepValidate_RejectsRgbSealInput(t *testing.T) {
 // witnessScript 也拒（没有它就没有 BIP143 scriptCode，签出来的必然无效）。
 func Test_SweepValidate_UnregisteredAndWitnessScriptMissingRejected(t *testing.T) {
 	userID, _, _, pkA := loadP2WSHVector(t)
-	pkA, wsA, _, _ := sweepDepositScripts(t)
+	_, wsA, _, _ := sweepDepositScripts(t)
 	registered := registeredScript{pkA, userID}
 
 	// (a) 完全没登记。
@@ -221,7 +221,7 @@ func Test_SweepValidate_UnregisteredAndWitnessScriptMissingRejected(t *testing.T
 // Test_SweepValidate_FeeCeiling 手续费上界：唯一允许离开桥控制的东西，不能被协调者抽干。
 func Test_SweepValidate_FeeCeiling(t *testing.T) {
 	userID, _, _, pkA := loadP2WSHVector(t)
-	pkA, wsA, _, _ := sweepDepositScripts(t)
+	_, wsA, _, _ := sweepDepositScripts(t)
 	tss := (&fakeBridge{}).TSSPkScript()
 
 	// 输入 1_000_000，只留 1 sat 给主池：其余全成了矿工费。
