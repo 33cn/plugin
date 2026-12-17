@@ -67,8 +67,8 @@ var (
 	// 便于桥侧把"地址不对"与"金额不对"区分开。旧 OP_RETURN 承诺口径（ErrInvalidDepositCommitment）
 	// 已随硬切删除：v1 的绑定完全由派生承担（见 validate_proof.go 的"充值绑定"注释）。
 	ErrInvalidDepositScript = errors.New("invalid deposit p2wsh script")
-	// ErrDepositScriptNotRegistered 充值地址没有经链上 RegisterDepositScript 登记。
-	// 未登记的地址不在桥的 watch 集里；允许它认领充值会让"提现到自己另一个未登记充值地址
+	// ErrDepositScriptNotRegistered BTC 充值地址没有经链上 RegisterDepositScript 登记。
+	// 未登记的地址不在桥的 watch 集里；允许它认领 BTC 充值会让"提现到自己另一个未登记充值地址
 	// → 再用同一笔 BTC 付款认领充值"形成绕开 E15-a 的自循环（主池流动性被抽干）。
 	ErrDepositScriptNotRegistered = errors.New("deposit script not registered")
 	// ErrDepositScriptMismatch 链上登记项与当前 (depositAddress, BTC tssPub) 的派生结果不一致
@@ -683,11 +683,13 @@ func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset
 	return nil
 }
 
-// checkDepositScriptRegistered enforces the on-chain deposit-address registration gate (A4):
-// a deposit may only be claimed for an address that was registered via RegisterDepositScript,
-// and the stored item must still match the current (depositAddress, BTC tssPub) derivation.
+// checkDepositScriptRegistered enforces the on-chain BTC deposit-address registration gate
+// (A4): a BTC-class (P2WSH) deposit may only be claimed for an address that was registered via
+// RegisterDepositScript, and the stored item must still match the current
+// (depositAddress, BTC tssPub) derivation. RGB20 deposits are bound by their signed deposit
+// request, thresholdSig and sealScript instead and do not go through this gate.
 //
-// Why this is consensus-level: without it, an attacker can use a second address's deposit
+// Why this is consensus-level: without it, an attacker can use a second address's BTC deposit
 // script as a withdrawal destination (the bridge ignores outputs to unregistered scripts) and
 // then claim a deposit with the same BTC payment, draining the main pool in a loop.
 func (r *rgbx) checkDepositScriptRegistered(txHash string, deposit *rtypes.DepositAsset) error {
@@ -785,12 +787,6 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 		elog.Error("checkDeposit validate btc tx proof", "txHash", txHash, "btcProof", btcProof2String(deposit.GetTxProof()), "err", err)
 		return err
 	}
-	// A4：充值地址必须先经链上 RegisterDepositScript 登记，且登记项与当前派生一致。
-	// 否则攻击者可把提现目标填成自己另一个未登记充值地址（不在桥 watch 集 → 绕开 E15-a
-	// 的 watched 输出检查），再用同一笔 BTC 付款认领充值，循环抽取主池流动性。
-	if err = r.checkDepositScriptRegistered(txHash, deposit); err != nil {
-		return err
-	}
 	// 走哪条分支看**链上登记的资产类别**（见 types.CrossChainAssetKind），不再看 symbol 字面量：
 	// 类别未知 / 记录缺失都 fail-closed。先把两套拼写归一到登记符号，后续 Exec 才用同一个
 	// 拼写派生台账/限额键。
@@ -831,6 +827,13 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 			return err
 		}
 	} else {
+		// A4：BTC 充值地址必须先经链上 RegisterDepositScript 登记，且登记项与当前派生一致。
+		// 否则攻击者可把提现目标填成自己另一个未登记 BTC 充值地址（不在桥 watch 集 → 绕开
+		// E15-a 的 watched 输出检查），再用同一笔 BTC 付款认领充值，循环抽取主池流动性。
+		// RGB20 分支不走这里：其归属由 signed request + thresholdSig + sealScript 绑定。
+		if err = r.checkDepositScriptRegistered(txHash, deposit); err != nil {
+			return err
+		}
 		// 硬切：充值只认 P2WSH 派生脚本（金额 + 归属一次判定），不再有 OP_RETURN 承诺。
 		if err = r.validateDepositTxContent(txHash, deposit, btcTx); err != nil {
 			return err

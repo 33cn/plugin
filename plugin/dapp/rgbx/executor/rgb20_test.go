@@ -265,13 +265,12 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	setRgbAssetIdentityForTest(t, state, rtypes.RGB20USDTSymbol,
 		[]byte("contract-id"), []byte("schema-id"), rtypes.RgbSealScriptVersionV1)
 
-	// A4：未登记的充值地址一律拒绝，登记后才走后续门禁。
+	// RGB20 充值不要求 BTC 充值地址登记（A4 登记门禁只作用于 BTC/P2WSH 分支）；
+	// 其归属由 signed request + thresholdSig + sealScript 绑定。
 	value.Deposit = dep
 	tx.Payload = types.Encode(action)
-	require.ErrorIs(t, r.CheckTx(tx, 0), ErrDepositScriptNotRegistered)
-	setDepositScriptRegisteredForTest(t, r.(*rgbx), state, depAddr)
-
-	// RGB20 分支：SPV 通过 + thresholdSig 验签通过，CheckTx 返回 nil。
+	_, err = state.Get(formatDepositScriptKey(depAddr))
+	require.ErrorIs(t, err, types.ErrNotFound, "test premise: RGB20 address is not registered")
 	require.NoError(t, r.CheckTx(tx, 0))
 
 	// 篡改 thresholdSig 应失败
