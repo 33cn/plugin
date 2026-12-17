@@ -13,6 +13,7 @@ services:
       context: .
     environment:
       ChainConfig: "chain33.test.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
     ports:
       - "8801:8801"
       - "8802:8802"
@@ -26,6 +27,7 @@ services:
       context: .
     environment:
       ChainConfig: "chain33.para1.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
     depends_on:
       main:
         condition: service_started
@@ -45,6 +47,7 @@ services:
       context: .
     environment:
       ChainConfig: "chain33.para2.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
     depends_on:
       - main
     restart: unless-stopped
@@ -58,6 +61,7 @@ services:
       context: .
     environment:
       ChainConfig: "chain33.para3.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
     depends_on:
       - main
     restart: unless-stopped
@@ -71,6 +75,7 @@ services:
       context: .
     environment:
       ChainConfig: "chain33.para4.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
     depends_on:
       - main
     restart: unless-stopped

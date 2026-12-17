@@ -1352,6 +1352,7 @@ function run_rgb20_sidecar_smoke() {
     (
         cd "${repo_root}"
         RGB_SIDECAR_ADDR=127.0.0.1:50061 \
+        RGB_SIDECAR_AUTH_TOKEN="${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
             go test ./plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/ -run Test_SidecarLive_RoundTrip -v 2>&1 | tail -20
     ) || fail "rgb20 sidecar smoke failed"
     log_step "RGB20 sidecar smoke OK"
@@ -1381,6 +1382,7 @@ function run_rgb20_sidecar_genesis_withdraw_probe() {
     (
         cd "${repo_root}"
         RGB_SIDECAR_ADDR=127.0.0.1:50061 \
+        RGB_SIDECAR_AUTH_TOKEN="${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         RGB_SIDECAR_ASSET_SYMBOL="${RGB20_SIDECAR_SYMBOL}" \
         RGB_SIDECAR_USER_INVOICE="${user_invoice}" \
         RGB_SIDECAR_TSS_ADDRESS="${tss_address}" \

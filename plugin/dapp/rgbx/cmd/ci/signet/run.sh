@@ -57,6 +57,8 @@ case "$SIGNET_PLATFORM" in
 esac
 SIGNET_GOARCH="${SIGNET_GOARCH:-$_host_arch}"
 SIGNET_BTC_NETWORK="${SIGNET_BTC_NETWORK:-signet}"
+SIGNET_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN:-}"
+RGB_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN}"
 SIGNET_BTC_RPC_CERT_IN_CONTAINER="${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}"
 SIGNET_BTC_RPC_HOST_LOCAL="${SIGNET_BTC_RPC_HOST_LOCAL:-127.0.0.1:28443}"
 SIGNET_BTC_P2P_HOST="${SIGNET_BTC_P2P_HOST:-host.docker.internal:28444}"
@@ -330,6 +332,7 @@ save_runtime() {
     tmp="$(mktemp "$ENV_DIR/runtime.env.XXXXXX")"
     {
         echo "SIGNET_GATEWAY_TOKEN='${SIGNET_GATEWAY_TOKEN:-}'"
+        echo "SIGNET_SIDECAR_AUTH_TOKEN='${SIGNET_SIDECAR_AUTH_TOKEN:-}'"
         echo "SIGNET_TSS_PUBKEY='${SIGNET_TSS_PUBKEY:-}'"
         echo "SIGNET_TSS_ADDRESS='${SIGNET_TSS_ADDRESS:-}'"
         echo "SIGNET_RGB20_ASSET_ID='${SIGNET_RGB20_ASSET_ID:-}'"
@@ -359,6 +362,11 @@ preflight() {
         SIGNET_GATEWAY_TOKEN="$(openssl rand -hex 16)"
         export SIGNET_GATEWAY_TOKEN
     fi
+    if [ -z "${SIGNET_SIDECAR_AUTH_TOKEN:-}" ]; then
+        SIGNET_SIDECAR_AUTH_TOKEN="$(openssl rand -hex 32)"
+        export SIGNET_SIDECAR_AUTH_TOKEN
+    fi
+    export RGB_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN}"
     mkdir -p "$SIGNET_SIDECAR_DATA_DIR"
     command -v jq >/dev/null || fail "jq is required"
     command -v docker >/dev/null || fail "docker is required"

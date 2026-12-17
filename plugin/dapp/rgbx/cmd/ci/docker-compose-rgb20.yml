@@ -53,6 +53,8 @@ services:
       RGB_SIDECAR_TSS_PUBKEY: ${RGB20_TSS_PUBKEY:-}
       RGB_SIDECAR_LISTEN: 0.0.0.0:50061
       RGB_SIDECAR_TEST_LISTEN: 0.0.0.0:50064
+      # gRPC bearer token shared with every chain33 node (they send authorization: Bearer <token>).
+      RGB_SIDECAR_AUTH_TOKEN: ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}
       RGB_BITCOIND_RPC: ${RGB20_BITCOIND_RPC:-btcd:18443}
       RGB_BITCOIND_USER: ${RGB20_BITCOIND_USER:-root}
       RGB_BITCOIND_PASS: ${RGB20_BITCOIND_PASS:-1314}

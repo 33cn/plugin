@@ -25,6 +25,7 @@ services:
     container_name: signet-main
     environment:
       ChainConfig: "chain33.test.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
     ports:
       - "${SIGNET_MAIN_JRPC_PORT:-28801}:8801"
       - "${SIGNET_MAIN_GRPC_PORT:-28802}:8802"
@@ -42,6 +43,7 @@ services:
     container_name: signet-para1
     environment:
       ChainConfig: "chain33.para1.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
     depends_on:
       main:
         condition: service_healthy
@@ -59,6 +61,7 @@ services:
     container_name: signet-para2
     environment:
       ChainConfig: "chain33.para2.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
     depends_on:
       main:
         condition: service_healthy
@@ -74,6 +77,7 @@ services:
     container_name: signet-para3
     environment:
       ChainConfig: "chain33.para3.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
     depends_on:
       main:
         condition: service_healthy
@@ -89,6 +93,7 @@ services:
     container_name: signet-para4
     environment:
       ChainConfig: "chain33.para4.toml"
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
     depends_on:
       main:
         condition: service_healthy
@@ -139,6 +144,7 @@ services:
       RGB_SIDECAR_TSS_PUBKEY: ${SIGNET_TSS_PUBKEY:-}
       RGB_SIDECAR_LISTEN: 0.0.0.0:50061
       RGB_SIDECAR_TEST_LISTEN: 0.0.0.0:50064
+      RGB_SIDECAR_AUTH_TOKEN: ${SIGNET_SIDECAR_AUTH_TOKEN:-}
       RGB_BITCOIND_RPC: ${SIGNET_BTC_RPC_HOST:?set SIGNET_BTC_RPC_HOST}
       RGB_BITCOIND_USER: ${SIGNET_BTC_RPC_USER:?set SIGNET_BTC_RPC_USER}
       RGB_BITCOIND_PASS: ${SIGNET_BTC_RPC_PASS:?set SIGNET_BTC_RPC_PASS}

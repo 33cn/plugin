@@ -136,6 +136,9 @@ RGB20_SIDECAR_SYMBOL="${RGB20_SIDECAR_SYMBOL:-USDT}"
 #   deposit asset contract mismatch: contract assetId not configured: symbol=RGB20_USDT declares no assetId ...
 RGB20_ASSET_ID="${RGB20_ASSET_ID:-}"
 RGB20_SIDECAR_ADDR="${RGB20_SIDECAR_ADDR:-rgb-sidecar:50061}"
+# 侧车 gRPC 鉴权共享 token：compose 同时注入 rgb-sidecar 与所有 chain33 节点；宿主侧
+# sidecar smoke / genesis 探针也继承它。CI 用固定测试值，生产部署必须换成随机密钥。
+export RGB_SIDECAR_AUTH_TOKEN="${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}"
 RGB20_SIDECAR_TEST_ADDR="${RGB20_SIDECAR_TEST_ADDR:-127.0.0.1:50064}"
 # RGB20 资产精度：**不是配置项**，是 issue_usdt 发行出来的合约自述精度（本 harness 里写死 8，
 # engine.issue_asset 的入参）。它在这里只作为**断言期望值**与 `-a` 的换算口径。
