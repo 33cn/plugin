@@ -64,6 +64,18 @@ func TestConfirmActionTypeMismatchRejected(t *testing.T) {
 			ErrConfirmActionTypeMismatch)
 	})
 
+	t.Run("confirmed tombstone returns already confirmed before mismatch", func(t *testing.T) {
+		for _, tombstoneAction := range []int32{0, rtypes.TyDepositAsset, rtypes.TyConfirmAction} {
+			f := newE14ConfirmFixture(t, "legalmint3", rtypes.TyMintAction)
+			require.NoError(t, f.local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{
+				ActionType: tombstoneAction,
+				Confirmed:  true,
+			})))
+			require.ErrorIsf(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
+				ErrTxAlreadyConfirmed, "tombstone actionType=%d", tombstoneAction)
+		}
+	})
+
 	t.Run("illegal confirm action types", func(t *testing.T) {
 		f := newE14ConfirmFixture(t, "legalmint2", rtypes.TyMintAction)
 		f.setPayload(t, &rtypes.MintAsset{Symbol: "legalmint2", TotalAmount: 7})

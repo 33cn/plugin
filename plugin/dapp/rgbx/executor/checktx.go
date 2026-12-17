@@ -888,18 +888,6 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 			"height", confirm.TxBlockHeight, "index", confirm.TxIndex, "err", err)
 		return ErrPendingTxNotExist
 	}
-	// A2: bind Confirm.ActionType to the action that actually created the pending tx. The same
-	// payload bytes can decode as both MintAsset and TransferAsset (proto keeps mismatched
-	// wire-type fields as unknown), so dispatching on Confirm.ActionType alone would let a
-	// confirm settle a pending mint as a transfer (or vice versa).
-	if confirm.GetActionType() != pendingTx.GetActionType() {
-		elog.Error("checkConfirm action type mismatch", "action", action,
-			"txHash", txHash, "confirmTxHash", confirmTxHash,
-			"pendingActionType", pendingTx.GetActionType(),
-			"pendingAction", rtypes.GetActionName(pendingTx.GetActionType()))
-		return ErrConfirmActionTypeMismatch
-	}
-
 	// 注意（E14）：这条 **不是** 去重的权威判据。Confirmed 由非共识路径的 ExecLocal_Confirm
 	// 写进节点私有的 LocalDB —— 该写可被 exec.disableExecLocal 整块跳过、
 	// localdb 与 stateDB 又是两次独立提交（存在崩溃窗口），因此它可能"陈旧"（该为 true 却为 false）。
@@ -910,6 +898,20 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		elog.Error("checkConfirm tx already confirmed", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash)
 		return ErrTxAlreadyConfirmed
+	}
+
+	// A2: bind Confirm.ActionType to the action that actually created the pending tx. The same
+	// payload bytes can decode as both MintAsset and TransferAsset (proto keeps mismatched
+	// wire-type fields as unknown), so dispatching on Confirm.ActionType alone would let a
+	// confirm settle a pending mint as a transfer (or vice versa).
+	// 放在 pendingTx.Confirmed 之后：已结算 pending 的 tombstone 由 ExecLocal_Confirm 写入，
+	// 不带原始 ActionType（为 0），必须先走 "already confirmed" 诊断，不能报成类型不匹配。
+	if confirm.GetActionType() != pendingTx.GetActionType() {
+		elog.Error("checkConfirm action type mismatch", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash,
+			"pendingActionType", pendingTx.GetActionType(),
+			"pendingAction", rtypes.GetActionName(pendingTx.GetActionType()))
+		return ErrConfirmActionTypeMismatch
 	}
 
 	_, err = r.GetStateDB().Get(formatPayloadKey(confirm.GetTxHash()))
