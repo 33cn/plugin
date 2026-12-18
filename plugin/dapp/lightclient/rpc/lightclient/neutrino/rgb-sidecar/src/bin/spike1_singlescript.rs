@@ -26,14 +26,21 @@ fn main() {
     let expected = Address::p2wpkh(&pubkey, Network::Regtest);
     println!("wallet address:   {}", addr.address);
     println!("expected address: {}", expected);
-    assert_eq!(addr.address, expected, "address must equal the TSS P2WPKH script");
+    assert_eq!(
+        addr.address, expected,
+        "address must equal the TSS P2WPKH script"
+    );
 
     let revealed: Vec<_> = wallet
         .reveal_addresses_to(KeychainKind::External, 10)
         .collect();
     let distinct: BTreeSet<_> = revealed.iter().map(|a| a.address.clone()).collect();
     println!("derived addresses (10 indexes): {:?}", distinct);
-    assert_eq!(distinct.len(), 1, "zero derivation: all indexes same address");
+    assert_eq!(
+        distinct.len(),
+        1,
+        "zero derivation: all indexes same address"
+    );
 
     println!("SPIKE1-PASS: single-script watch-only wallet OK");
 }

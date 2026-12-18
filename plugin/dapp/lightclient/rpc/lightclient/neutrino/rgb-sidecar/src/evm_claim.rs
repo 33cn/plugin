@@ -1245,7 +1245,7 @@ fn parse_fixed_hex<const N: usize>(value: &str, what: &str) -> Result<[u8; N], S
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string ({} digits)", value.len()));
     }
     let mut out = Vec::with_capacity(value.len() / 2);

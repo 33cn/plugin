@@ -348,7 +348,6 @@ fn a_tampered_declaration_fails_the_start() -> Result<()> {
 /// exactly the case adoption has to get right.
 #[test]
 fn a_non_default_precision_is_carried_through_adoption() -> Result<()> {
-    use bitcoin::hashes::Hash;
     use rgbinvoice::Precision;
     use rgbstd::contract::{ContractBuilder, IssuerWrapper};
     use rgbstd::invoice::Amount;
@@ -360,7 +359,7 @@ fn a_non_default_precision_is_carried_through_adoption() -> Result<()> {
     let (rpc, chain) = start_mock_btcd();
     let tss_pubkey = pubkey_hex(&TSS_SECRET);
     let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
-    let (genesis_funding, genesis_outpoint) = funding_tx(&tss_script, GENESIS_BTC, 7);
+    let (genesis_funding, _genesis_outpoint) = funding_tx(&tss_script, GENESIS_BTC, 7);
     chain.lock().unwrap().add_tx(genesis_funding);
 
     let (_issuer_addr, issuer_script) = p2wpkh(&[0x33; 32]);

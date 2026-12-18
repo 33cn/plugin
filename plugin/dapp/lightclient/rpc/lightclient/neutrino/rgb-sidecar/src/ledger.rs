@@ -229,8 +229,7 @@ impl Ledger {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let data = fs::read(path)
-            .with_context(|| format!("read ledger {}", path.display()))?;
+        let data = fs::read(path).with_context(|| format!("read ledger {}", path.display()))?;
         let file: LedgerFile = serde_json::from_slice(&data)
             .with_context(|| format!("parse ledger {}", path.display()))?;
         Ok(Self {
@@ -343,7 +342,11 @@ impl Ledger {
     /// Select spendable (minted, not consumed, not reserved by an in-flight withdrawal) seals for
     /// `symbol` covering at least `need`.
     /// Returns (chosen seals, total amount).
-    pub fn select_seals<'a>(&'a self, symbol: &'a str, need: i64) -> Result<(Vec<&'a SealTxOut>, i64)> {
+    pub fn select_seals<'a>(
+        &'a self,
+        symbol: &'a str,
+        need: i64,
+    ) -> Result<(Vec<&'a SealTxOut>, i64)> {
         let mut chosen = Vec::new();
         let mut total = 0i64;
         for s in self.seals_for(symbol) {
@@ -375,7 +378,14 @@ impl Ledger {
         self.receives.get(id)
     }
 
-    pub fn mark_settled(&mut self, id: &str, amount: i64, asset_id: &str, txid: &str, vout: u32) -> Result<()> {
+    pub fn mark_settled(
+        &mut self,
+        id: &str,
+        amount: i64,
+        asset_id: &str,
+        txid: &str,
+        vout: u32,
+    ) -> Result<()> {
         let rec = self
             .receives
             .get_mut(id)
@@ -494,9 +504,16 @@ mod tests {
         l.save(&path).unwrap();
         let back = Ledger::load(&path).unwrap();
         assert_eq!(back.seals.len(), 1);
-        assert_eq!(back.seals.get(&seal(1).outpoint).map(|s| s.status), Some(SealStatus::Minted));
         assert_eq!(
-            back.finalized_withdrawals.values().next().unwrap().seal_set_digest,
+            back.seals.get(&seal(1).outpoint).map(|s| s.status),
+            Some(SealStatus::Minted)
+        );
+        assert_eq!(
+            back.finalized_withdrawals
+                .values()
+                .next()
+                .unwrap()
+                .seal_set_digest,
             Some("d".repeat(64))
         );
         // The hot file must not mention the build archive at all any more.
@@ -524,9 +541,18 @@ mod tests {
 
         let mut l = Ledger::load(&path).unwrap();
         assert_eq!(l.seals.len(), 1, "the hot state must still load");
-        assert_eq!(l.legacy_builds.len(), 1, "the pre-O3 archive must be picked up");
-        let err = l.save(&path).expect_err("an un-migrated ledger must refuse to save");
-        assert!(format!("{err:#}").contains("un-migrated"), "unexpected: {err:#}");
+        assert_eq!(
+            l.legacy_builds.len(),
+            1,
+            "the pre-O3 archive must be picked up"
+        );
+        let err = l
+            .save(&path)
+            .expect_err("an un-migrated ledger must refuse to save");
+        assert!(
+            format!("{err:#}").contains("un-migrated"),
+            "unexpected: {err:#}"
+        );
 
         let legacy = l.take_legacy_builds();
         assert_eq!(legacy.len(), 1);
@@ -569,7 +595,8 @@ mod tests {
 
     /// A record written before O3 (no `seal_set_digest`) must still load — `serde(default)`.
     #[test]
-    fn finalized_record_without_digest_still_loads() {        let dir = temp_dir("oldfin");
+    fn finalized_record_without_digest_still_loads() {
+        let dir = temp_dir("oldfin");
         let path = dir.join("ledger.json");
         fs::create_dir_all(&dir).unwrap();
         let node = serde_json::json!({
@@ -602,7 +629,12 @@ mod tests {
         let dir = temp_dir("assetprec");
         let path = dir.join("ledger.json");
         fs::create_dir_all(&dir).unwrap();
-        for (field, want) in [("null", None), ("0", Some(0)), ("6", Some(6)), ("8", Some(8))] {
+        for (field, want) in [
+            ("null", None),
+            ("0", Some(0)),
+            ("6", Some(6)),
+            ("8", Some(8)),
+        ] {
             let node = serde_json::json!({
                 "assets": {"USDT": asset(field)}, "seals": {}, "receives": {},
                 "settled_by_outpoint": {}, "finalized_withdrawals": {}

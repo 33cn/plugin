@@ -221,8 +221,8 @@ impl BtcdRpc {
             "method": method,
             "params": params,
         });
-        let auth =
-            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", self.user, self.pass));
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", self.user, self.pass));
         let resp = self
             .agent
             .post(&self.url)
@@ -230,7 +230,9 @@ impl BtcdRpc {
             .set("Authorization", &format!("Basic {auth}"))
             .send_string(&body.to_string())
             .with_context(|| format!("btcd rpc {method}"))?;
-        let text = resp.into_string().with_context(|| format!("btcd rpc {method} read"))?;
+        let text = resp
+            .into_string()
+            .with_context(|| format!("btcd rpc {method} read"))?;
         let v: serde_json::Value = serde_json::from_str(&text).context("btcd rpc json parse")?;
         if let Some(err) = v.get("error") {
             if !err.is_null() {
@@ -325,7 +327,10 @@ impl BtcdRpc {
     /// Fetch a transaction by txid (btcd `--txindex` required). `Ok(None)` when unknown —
     /// mirrors electrum `transaction_get` semantics callers rely on for polling/optional lookups.
     pub fn get_transaction(&self, txid: &Txid) -> Result<Option<Transaction>> {
-        let hex = match self.call("getrawtransaction", serde_json::json!([txid.to_string(), 0])) {
+        let hex = match self.call(
+            "getrawtransaction",
+            serde_json::json!([txid.to_string(), 0]),
+        ) {
             Ok(serde_json::Value::String(s)) => s,
             Ok(_) => return Err(anyhow!("getrawtransaction {}: unexpected reply", txid)),
             Err(e) => {
@@ -350,7 +355,10 @@ impl BtcdRpc {
         &self,
         txid: &Txid,
     ) -> Result<Option<TransactionConfirmation>> {
-        let res = match self.call("getrawtransaction", serde_json::json!([txid.to_string(), 1])) {
+        let res = match self.call(
+            "getrawtransaction",
+            serde_json::json!([txid.to_string(), 1]),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -373,8 +381,7 @@ impl BtcdRpc {
             return Err(anyhow!("getrawtransaction verbose {}: no hex", txid));
         };
         let bytes = Vec::<u8>::from_hex(hex).context("getrawtransaction hex decode")?;
-        let tx: Transaction =
-            encode::deserialize(&bytes).context("getrawtransaction tx decode")?;
+        let tx: Transaction = encode::deserialize(&bytes).context("getrawtransaction tx decode")?;
         let confirmations = obj
             .get("confirmations")
             .and_then(|v| v.as_i64())
@@ -406,7 +413,9 @@ impl BtcdRpc {
     pub fn send_raw_transaction(&self, tx: &Transaction) -> Result<Txid> {
         let hex = encode::serialize_hex(tx);
         let res = self.call("sendrawtransaction", serde_json::json!([hex]))?;
-        let s = res.as_str().ok_or_else(|| anyhow!("sendrawtransaction: unexpected reply"))?;
+        let s = res
+            .as_str()
+            .ok_or_else(|| anyhow!("sendrawtransaction: unexpected reply"))?;
         Txid::from_str(s).context("sendrawtransaction txid parse")
     }
 

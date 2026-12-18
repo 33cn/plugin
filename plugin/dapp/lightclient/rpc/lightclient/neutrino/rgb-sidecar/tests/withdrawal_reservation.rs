@@ -9,7 +9,7 @@ mod common;
 
 use anyhow::Result;
 use bitcoin::OutPoint;
-use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
+use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
 use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
@@ -126,34 +126,35 @@ fn two_pending_withdrawals_select_disjoint_seals() -> Result<()> {
     let mut engine = open_engine(&data_dir("reserve-disjoint"), &rpc, &tss_pubkey)?;
     let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
 
-    let deposit = |engine: &mut RgbEngine, input: OutPoint, amount: i64| -> Result<(OutPoint, OutPoint)> {
-        let created = engine.create_receive(SYMBOL, amount, None, None)?;
-        let pay = engine.build_transfer(
-            SYMBOL,
-            &[input],
-            &created.invoice,
-            &tss_script,
-            FEE_RATE,
-            RECIPIENT_BTC,
-        )?;
-        {
-            let mut c = chain.lock().unwrap();
-            c.add_tx(pay.psbt.unsigned_tx.clone());
-            for txin in &pay.psbt.unsigned_tx.input {
-                c.spend(txin.previous_output);
+    let deposit =
+        |engine: &mut RgbEngine, input: OutPoint, amount: i64| -> Result<(OutPoint, OutPoint)> {
+            let created = engine.create_receive(SYMBOL, amount, None, None)?;
+            let pay = engine.build_transfer(
+                SYMBOL,
+                &[input],
+                &created.invoice,
+                &tss_script,
+                FEE_RATE,
+                RECIPIENT_BTC,
+            )?;
+            {
+                let mut c = chain.lock().unwrap();
+                c.add_tx(pay.psbt.unsigned_tx.clone());
+                for txin in &pay.psbt.unsigned_tx.input {
+                    c.spend(txin.previous_output);
+                }
             }
-        }
-        engine.provide_consignment(&pay.consignment, Some(&created.receive_id))?;
-        let recipient = OutPoint {
-            txid: pay.txid,
-            vout: pay.recipient_vout,
+            engine.provide_consignment(&pay.consignment, Some(&created.receive_id))?;
+            let recipient = OutPoint {
+                txid: pay.txid,
+                vout: pay.recipient_vout,
+            };
+            let change = OutPoint {
+                txid: pay.txid,
+                vout: pay.change_vout.expect("deposit leaves change"),
+            };
+            Ok((recipient, change))
         };
-        let change = OutPoint {
-            txid: pay.txid,
-            vout: pay.change_vout.expect("deposit leaves change"),
-        };
-        Ok((recipient, change))
-    };
 
     // Two deposits give two recipient seals plus the last change seal; all minted after sync.
     let (_r1, c1) = deposit(&mut engine, genesis, 10_000)?;
@@ -164,7 +165,10 @@ fn two_pending_withdrawals_select_disjoint_seals() -> Result<()> {
         .into_iter()
         .filter(|s| s.status == SealStatus::Minted)
         .count();
-    assert!(minted >= 2, "fixture needs at least two minted seals, got {minted}");
+    assert!(
+        minted >= 2,
+        "fixture needs at least two minted seals, got {minted}"
+    );
 
     let tss_addr = tss_addr.to_string();
     let fee = FeeInputCandidate {

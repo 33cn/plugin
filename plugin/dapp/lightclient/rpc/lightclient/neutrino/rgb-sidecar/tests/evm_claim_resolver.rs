@@ -581,8 +581,9 @@ fn a_timed_out_endpoint_is_an_error_not_a_pass() {
 fn config_requires_two_distinct_rpc_endpoints() {
     let node = start_node(node_with_logs(Vec::new()));
 
-    let config = EvmClaimConfig::from_json_str(&logs_config(&[node.clone()], false, 500))
-        .expect("config parses");
+    let config =
+        EvmClaimConfig::from_json_str(&logs_config(std::slice::from_ref(&node), false, 500))
+            .expect("config parses");
     let error = EvmClaimResolver::from_config(config)
         .err()
         .expect("one endpoint is not enough");

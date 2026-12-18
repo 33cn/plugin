@@ -171,7 +171,8 @@ impl BuildStore {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
+        let raw =
+            fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
         let file: BuildFile = serde_json::from_slice(&raw)
             .map_err(|e| anyhow!("build archive {}: {e}", path.display()))?;
         if file.format != FORMAT {
@@ -310,9 +311,7 @@ impl BuildStore {
             consignment_len: consignment.len() as u64,
             fascia_len: fascia.len() as u64,
             codec: CODEC_DEFLATE.to_string(),
-            payload_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(deflate(&raw)?),
-            ),
+            payload_b64: Some(base64::engine::general_purpose::STANDARD.encode(deflate(&raw)?)),
             pruned: None,
             built_at_unix: now_unix(),
         };
@@ -329,7 +328,8 @@ impl BuildStore {
         if !path.exists() {
             return Ok(false);
         }
-        let raw = fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
+        let raw =
+            fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
         let file: BuildFile = serde_json::from_slice(&raw)
             .map_err(|e| anyhow!("build archive {}: {e}", path.display()))?;
         if key_digest(&file.seal_set_key) != digest {
@@ -349,7 +349,8 @@ impl BuildStore {
         if !path.exists() {
             return Ok(false);
         }
-        let raw = fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
+        let raw =
+            fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
         let mut file: BuildFile = serde_json::from_slice(&raw)
             .map_err(|e| anyhow!("build archive {}: {e}", path.display()))?;
         if file.format != FORMAT {
@@ -384,14 +385,17 @@ impl BuildStore {
         if !path.exists() {
             return Ok(false);
         }
-        fs::remove_file(&path).with_context(|| format!("remove build archive {}", path.display()))?;
+        fs::remove_file(&path)
+            .with_context(|| format!("remove build archive {}", path.display()))?;
         crate::ledger::sync_dir(Some(&self.dir));
         Ok(true)
     }
 
     /// 单条归档的磁盘占用（裁剪后应显著变小）；不存在 = `None`。
     pub fn file_len(&self, seal_set_key: &str) -> Option<u64> {
-        fs::metadata(self.path_for(seal_set_key)).ok().map(|m| m.len())
+        fs::metadata(self.path_for(seal_set_key))
+            .ok()
+            .map(|m| m.len())
     }
 }
 
@@ -601,22 +605,30 @@ mod tests {
         let key = key_of(3);
         store.put(&key, &rec(3)).unwrap();
         let path = store.path_for(&key);
-        let mut file: BuildFile =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut file: BuildFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         file.payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"not deflate"));
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let err = store.get(&key).expect_err("corrupt payload must be an error");
-        assert!(format!("{err:#}").contains("inflate"), "unexpected: {err:#}");
+        let err = store
+            .get(&key)
+            .expect_err("corrupt payload must be an error");
+        assert!(
+            format!("{err:#}").contains("inflate"),
+            "unexpected: {err:#}"
+        );
 
         // 载荷被截短（deflate 流本身合法，但长度对不上）也要炸。
         fs::remove_file(&path).unwrap();
         store.put(&key, &rec(3)).unwrap();
-        let mut file: BuildFile =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut file: BuildFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         file.consignment_len = 1;
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let err = store.get(&key).expect_err("length mismatch must be an error");
-        assert!(format!("{err:#}").contains("declares"), "unexpected: {err:#}");
+        let err = store
+            .get(&key)
+            .expect_err("length mismatch must be an error");
+        assert!(
+            format!("{err:#}").contains("declares"),
+            "unexpected: {err:#}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -627,11 +639,12 @@ mod tests {
         let store = BuildStore::new(dir.clone());
         store.put(&key_of(4), &rec(4)).unwrap();
         let path = store.path_for(&key_of(4));
-        let mut file: BuildFile =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut file: BuildFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         file.input_outpoints = vec!["9999:9".into()];
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let err = store.get(&key_of(4)).expect_err("mismatch must be an error");
+        let err = store
+            .get(&key_of(4))
+            .expect_err("mismatch must be an error");
         assert!(
             format!("{err:#}").contains("do not hash to the lookup key"),
             "unexpected: {err:#}"
@@ -691,13 +704,22 @@ mod tests {
         assert!(!store
             .prune(
                 &key,
-                Pruned { btc_height: 901, confirm_height: 700, reason: "again".into() }
+                Pruned {
+                    btc_height: 901,
+                    confirm_height: 700,
+                    reason: "again".into()
+                }
             )
             .unwrap());
-        let err = store.get(&key).expect_err("a pruned build must fail loudly");
+        let err = store
+            .get(&key)
+            .expect_err("a pruned build must fail loudly");
         let msg = format!("{err:#}");
         assert!(msg.contains("was pruned"), "unexpected: {msg}");
-        assert!(msg.contains(&rec(5).txid), "the error must name the txid: {msg}");
+        assert!(
+            msg.contains(&rec(5).txid),
+            "the error must name the txid: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

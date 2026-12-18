@@ -226,7 +226,7 @@ impl BtcWallet {
         let pubkey = CompressedPublicKey::from_str(hex)
             .map_err(|e| anyhow!("invalid TSS pubkey {tss_pubkey_hex}: {e}"))?;
         let address = Address::p2wpkh(&pubkey, network);
-        let script = ScriptBuf::from(address.script_pubkey());
+        let script = address.script_pubkey();
         let shared_seal_witness_script = shared_seal_witness_script(&pubkey)?;
         let shared_seal_script = ScriptBuf::new_p2wsh(&shared_seal_witness_script.wscript_hash());
         Ok(Self {
@@ -789,9 +789,8 @@ mod tests {
 
     /// 不联网的 BtcWallet（btcd agent 是惰性的；任何 RPC 调用失败时 list_unspent 返回空）。
     fn test_wallet_with(pubkey_hex: &str, user_scripts_path: Option<PathBuf>) -> BtcWallet {
-        let rpc = Arc::new(
-            BtcdRpc::connect("127.0.0.1:1", "", "", None, Network::Regtest).unwrap(),
-        );
+        let rpc =
+            Arc::new(BtcdRpc::connect("127.0.0.1:1", "", "", None, Network::Regtest).unwrap());
         let w = BtcWallet::new(rpc, pubkey_hex, Network::Regtest).unwrap();
         match user_scripts_path {
             Some(p) => w.with_user_scripts_path(p),
@@ -800,10 +799,7 @@ mod tests {
     }
 
     fn test_wallet(user_scripts_path: Option<PathBuf>) -> BtcWallet {
-        let hex = bitcoin::hex::DisplayHex::to_hex_string(
-            &[0x02u8; 33],
-            bitcoin::hex::Case::Lower,
-        );
+        let hex = bitcoin::hex::DisplayHex::to_hex_string(&[0x02u8; 33], bitcoin::hex::Case::Lower);
         test_wallet_with(&hex, user_scripts_path)
     }
 
@@ -812,7 +808,8 @@ mod tests {
     /// Rust 侧车）必须对同一组输入产出同一串字节，这是唯一能防"三份实现漂移"的手段 —— 谁把
     /// 模板改坏了，这里就红。
     const VECTOR_USER_ID: &str = "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u";
-    const VECTOR_TSS_PUB: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const VECTOR_TSS_PUB: &str =
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const VECTOR_WITNESS_SCRIPT: &str = "2231416d525963555266444778426869614a4176454764526b766b6f4d377a746e317575210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac";
     const VECTOR_PK_SCRIPT: &str =
         "002078d9392c30b67443d288c548adde74e0eff45454048cf3e7cc2f82f43da70465";
@@ -824,7 +821,11 @@ mod tests {
     #[test]
     fn derivation_matches_the_frozen_vector() {
         let ws = deposit_witness_script(VECTOR_USER_ID, &vector_pubkey()).unwrap();
-        assert_eq!(hex_of(ws.as_bytes()), VECTOR_WITNESS_SCRIPT, "witnessScript 漂移了");
+        assert_eq!(
+            hex_of(ws.as_bytes()),
+            VECTOR_WITNESS_SCRIPT,
+            "witnessScript 漂移了"
+        );
         assert_eq!(
             hex_of(ScriptBuf::new_p2wsh(&ws.wscript_hash()).as_bytes()),
             VECTOR_PK_SCRIPT,
@@ -893,7 +894,11 @@ mod tests {
         // 侧车配的就是冻结向量里那把群公钥（真实部署里两边的群公钥必须一致，见下一条测试）。
         let mut w = test_wallet_with(VECTOR_TSS_PUB, None);
         let pk_script = ScriptBuf::from_bytes(decode_hex(VECTOR_PK_SCRIPT).unwrap());
-        assert!(w.register_deposit_script(VECTOR_USER_ID, &pk_script).unwrap(), "首次登记 = 新增");
+        assert!(
+            w.register_deposit_script(VECTOR_USER_ID, &pk_script)
+                .unwrap(),
+            "首次登记 = 新增"
+        );
         assert_eq!(
             hex_of(w.witness_script_for(&pk_script).unwrap().as_bytes()),
             VECTOR_WITNESS_SCRIPT,
@@ -901,7 +906,9 @@ mod tests {
         );
         assert_eq!(w.user_id_for(&pk_script).as_deref(), Some(VECTOR_USER_ID));
         // 幂等：重复登记不新增、不报错。
-        assert!(!w.register_deposit_script(VECTOR_USER_ID, &pk_script).unwrap());
+        assert!(!w
+            .register_deposit_script(VECTOR_USER_ID, &pk_script)
+            .unwrap());
         assert_eq!(w.user_scripts().len(), 1);
     }
 
@@ -974,8 +981,13 @@ mod tests {
                 .unwrap()
                 .wscript_hash(),
         );
-        let err = w.register_deposit_script(VECTOR_USER_ID, &other).unwrap_err();
-        assert!(format!("{err}").contains("the two derivations disagree"), "{err}");
+        let err = w
+            .register_deposit_script(VECTOR_USER_ID, &other)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("the two derivations disagree"),
+            "{err}"
+        );
         assert!(w.user_scripts().is_empty(), "对不上的条目一律不落地");
     }
 
@@ -985,18 +997,32 @@ mod tests {
         let (pk_script, ws) = deposit_scripts(2);
         assert!(w.witness_script_for(&pk_script).is_none(), "未登记时查不到");
         assert!(!w.is_watched(&pk_script));
-        assert!(w.is_watched(&w.script().clone()), "主池脚本始终在 watch 集里");
+        assert!(
+            w.is_watched(&w.script().clone()),
+            "主池脚本始终在 watch 集里"
+        );
 
-        w.register_user_script(pk_script.clone(), "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u".into(), ws.clone())
-            .unwrap();
+        w.register_user_script(
+            pk_script.clone(),
+            "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u".into(),
+            ws.clone(),
+        )
+        .unwrap();
         assert_eq!(w.witness_script_for(&pk_script), Some(ws.clone()));
         assert!(w.is_watched(&pk_script));
         assert_eq!(w.user_scripts().len(), 1);
-        assert_eq!(w.user_scripts()[0].1.user_id, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u");
+        assert_eq!(
+            w.user_scripts()[0].1.user_id,
+            "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"
+        );
 
         // 幂等：重复登记不增条目、不报错。
-        w.register_user_script(pk_script.clone(), "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u".into(), ws)
-            .unwrap();
+        w.register_user_script(
+            pk_script.clone(),
+            "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u".into(),
+            ws,
+        )
+        .unwrap();
         assert_eq!(w.user_scripts().len(), 1);
     }
 
@@ -1023,7 +1049,8 @@ mod tests {
 
     #[test]
     fn registry_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!("rgb-sidecar-wallet-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rgb-sidecar-wallet-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("user_scripts.json");
         let (pk_script, ws) = deposit_scripts(2);
@@ -1047,7 +1074,8 @@ mod tests {
 
     #[test]
     fn load_fails_closed_on_a_corrupted_entry() {
-        let dir = std::env::temp_dir().join(format!("rgb-sidecar-wallet-bad-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rgb-sidecar-wallet-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("user_scripts.json");

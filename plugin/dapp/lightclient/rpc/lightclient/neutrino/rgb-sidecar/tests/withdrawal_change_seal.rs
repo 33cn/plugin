@@ -138,7 +138,7 @@ fn two_seal_inputs_with_change_pull_a_fee_candidate() -> Result<()> {
         &f.tss_addr,
         FEE_RATE,
         &[r1.to_string(), r2.to_string()],
-        &[cand.clone()],
+        std::slice::from_ref(&cand),
     )?;
 
     assert_eq!(
@@ -242,7 +242,7 @@ fn single_seal_input_still_pulls_a_candidate_and_builds_valid_change() -> Result
         &f.tss_addr,
         FEE_RATE,
         &[r1.to_string()],
-        &[cand.clone()],
+        std::slice::from_ref(&cand),
     )?;
 
     assert_eq!(built.used_fee_inputs, vec![cand.outpoint.to_string()]);

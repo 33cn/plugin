@@ -27,7 +27,6 @@ use rgb_sidecar::invoice::build_address_invoice;
 use rgbstd::contract::IssuerWrapper;
 use schemata::InflatableFungibleAsset;
 
-const ELECTRUM: &str = "127.0.0.1:60401";
 const DATA_DIR: &str = "/tmp/rgb-spike/sidecar-e2e";
 const TSS_SECRET: [u8; 32] = [0x11; 32];
 const USER_SECRET: [u8; 32] = [0x22; 32];
@@ -57,7 +56,12 @@ fn mine_blocks(n: u32) -> Result<()> {
 }
 
 fn fund(address: &str, btc: f64) -> Result<()> {
-    bitcoin_cli(&["-rpcwallet=spike", "sendtoaddress", address, &btc.to_string()])?;
+    bitcoin_cli(&[
+        "-rpcwallet=spike",
+        "sendtoaddress",
+        address,
+        &btc.to_string(),
+    ])?;
     mine_blocks(1)?;
     Ok(())
 }
@@ -147,7 +151,10 @@ async fn main() -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow!("no genesis seal"))?;
     let genesis_outpoint = OutPoint::from_str(&genesis.outpoint)?;
-    println!("E2E: issued USDT {} genesis_seal={}", asset.asset_id, genesis.outpoint);
+    println!(
+        "E2E: issued USDT {} genesis_seal={}",
+        asset.asset_id, genesis.outpoint
+    );
 
     // 3. CreateReceive 1 USDT.
     let created = engine.create_receive("USDT", 100_000_000, None, None)?; // 1.0 USDT
@@ -173,7 +180,10 @@ async fn main() -> Result<()> {
 
     // 5. ProvideConsignment -> settle + attribute.
     let rec = engine.provide_consignment(&outcome.consignment, Some(&receive_id))?;
-    println!("E2E: provide_consignment -> status={} amount={}", rec.status, rec.settled_amount);
+    println!(
+        "E2E: provide_consignment -> status={} amount={}",
+        rec.status, rec.settled_amount
+    );
     assert_eq!(rec.status, "settled");
     assert_eq!(rec.settled_amount, 100_000_000);
 
@@ -193,7 +203,11 @@ async fn main() -> Result<()> {
         None,
     )?;
     let w = engine.build_withdrawal("USDT", 50_000_000, &user_invoice, &tss_addr, 2, &[], &[])?;
-    println!("E2E: build_withdrawal txid={} inputs={}", w.txid, w.input_amounts.len());
+    println!(
+        "E2E: build_withdrawal txid={} inputs={}",
+        w.txid,
+        w.input_amounts.len()
+    );
 
     // 8. Sign (external test key = TSS seam), broadcast, mine.
     let signed_w = sign_psbt(&w.psbt, &TSS_SECRET)?;

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bitcoin::{OutPoint, ScriptBuf};
-use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd, MockChain};
+use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
 use rgb_sidecar::engine::{AnchorPending, RgbEngine};
 use rgb_sidecar::SealStatus;
 use std::sync::Mutex;
@@ -133,7 +133,10 @@ fn min_confirmations_from_create_receive_is_honoured() -> Result<()> {
         .ledger
         .seal(&recipient.to_string())
         .expect("recipient seal recorded");
-    assert_eq!(seal.min_confirmations, 6, "threshold carried from CreateReceive");
+    assert_eq!(
+        seal.min_confirmations, 6,
+        "threshold carried from CreateReceive"
+    );
 
     h.engine.sync()?;
     assert_eq!(
@@ -196,10 +199,7 @@ fn mempool_anchored_consignment_does_not_settle_and_is_retryable() -> Result<()>
         RECIPIENT_BTC,
     )?;
     // Present in the mempool only (confirmations = 0).
-    h.chain
-        .lock()
-        .unwrap()
-        .add_tx(pay.psbt.unsigned_tx.clone());
+    h.chain.lock().unwrap().add_tx(pay.psbt.unsigned_tx.clone());
 
     let err = h
         .engine

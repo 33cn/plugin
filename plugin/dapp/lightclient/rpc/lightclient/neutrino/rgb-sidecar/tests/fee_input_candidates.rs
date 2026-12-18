@@ -9,6 +9,7 @@
 //!   3. **even when the wallet holds a fat main-pool UTXO**, an empty candidate set still fails —
 //!      the sidecar must never top itself up (this is the regression test for the old behaviour);
 //!   4. a candidate that cannot cover the gap is rejected rather than silently topped up.
+//!
 //! Seal selection itself is unchanged (covered by `withdrawal_replay.rs`).
 
 mod common;
@@ -108,7 +109,7 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
         &f.tss_addr,
         FEE_RATE,
         &[],
-        &[cand.clone()],
+        std::slice::from_ref(&cand),
     )?;
     assert_eq!(
         inputs_of(&built.psbt),

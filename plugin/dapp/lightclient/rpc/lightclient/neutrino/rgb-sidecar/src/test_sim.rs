@@ -5,7 +5,7 @@
 //!   - `POST /sim/user_pay`          build an UNSIGNED transfer (bridge USDT -> receive invoice)
 //!   - `POST /sim/user_pay_submit`   broadcast a TSS-signed PSBT + provide consignment (settle)
 //!   - `POST /sim/provide_consignment`  provide a consignment with no broadcast (drives the
-//!                                  attribution path and its refusals on their own)
+//!     attribution path and its refusals on their own)
 //!   - `POST /sim/user_invoice`      create a user-side RGB invoice (withdraw E2E)
 //!   - `GET  /sim/status`            debug status (assets / balance / seal count)
 //!
@@ -133,7 +133,7 @@ impl SimulateExt for RgbEngine {
             &input_outpoints,
             invoice,
             &change_script,
-            2,  // sat/vB
+            2,   // sat/vB
             546, // dust to the receive output
         )?;
         Ok(SimPayOutcome {
@@ -199,7 +199,6 @@ impl SimulateExt for RgbEngine {
             amount as u64,
             None,
         )
-        .map_err(Into::into)
     }
 }
 
@@ -232,9 +231,7 @@ fn http_error(code: u16, msg: &str) -> Vec<u8> {
 
 /// Locate `needle` inside `haystack`; return the byte offset or `None`.
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|win| win == needle)
+    haystack.windows(needle.len()).position(|win| win == needle)
 }
 
 /// Read one HTTP request from the socket using Content-Length framing
@@ -360,7 +357,8 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
     let mut eng = engine.lock().await;
     match (method, path) {
         ("POST", "/sim/user_pay") => {
-            let req: serde_json::Value = serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
             let invoice = req["invoice"].as_str().unwrap_or("");
             if invoice.is_empty() {
                 return http_error(400, "invoice required");
@@ -379,7 +377,8 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
             }
         }
         ("POST", "/sim/provide_consignment") => {
-            let req: serde_json::Value = serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
             let cons_hex = req["consignment"].as_str().unwrap_or("");
             let receive_id = req["receive_id"].as_str().unwrap_or("");
             if cons_hex.is_empty() || receive_id.is_empty() {
@@ -396,7 +395,8 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
             }
         }
         ("POST", "/sim/user_pay_submit") => {
-            let req: serde_json::Value = serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
             let psbt_hex = req["psbt"].as_str().unwrap_or("");
             let cons_hex = req["consignment"].as_str().unwrap_or("");
             let receive_id = req["receive_id"].as_str().unwrap_or("");
@@ -414,12 +414,14 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
             }
         }
         ("POST", "/sim/user_invoice") => {
-            let req: serde_json::Value = serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_str(&body_str).unwrap_or(serde_json::json!({}));
             let symbol = req["asset_symbol"].as_str().unwrap_or("");
             let amount = req["amount"].as_i64().unwrap_or(0);
             match eng.build_user_invoice(symbol, amount) {
                 Ok(invoice) => http_response(
-                    &serde_json::to_vec(&serde_json::json!({"invoice": invoice})).unwrap_or_default(),
+                    &serde_json::to_vec(&serde_json::json!({"invoice": invoice}))
+                        .unwrap_or_default(),
                 ),
                 Err(e) => http_error(500, &format!("{e:#}")),
             }

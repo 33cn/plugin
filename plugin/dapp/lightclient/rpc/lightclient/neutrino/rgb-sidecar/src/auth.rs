@@ -81,7 +81,9 @@ impl BearerAuth {
         match &self.token {
             None => true,
             Some(expected) => {
-                let Some(value) = authorization else { return false };
+                let Some(value) = authorization else {
+                    return false;
+                };
                 let value = value.trim();
                 let Some((scheme, presented)) = value.split_once(' ') else {
                     return false;
@@ -141,18 +143,16 @@ mod tests {
     #[test]
     fn interceptor_accepts_the_bearer_token() {
         let mut auth = BearerAuth::new(Some("s3cret".into()));
-        assert!(auth
-            .call(request_with_auth(Some("Bearer s3cret")))
-            .is_ok());
-        assert!(auth
-            .call(request_with_auth(Some("bearer s3cret")))
-            .is_ok());
+        assert!(auth.call(request_with_auth(Some("Bearer s3cret"))).is_ok());
+        assert!(auth.call(request_with_auth(Some("bearer s3cret"))).is_ok());
     }
 
     #[test]
     fn insecure_mode_is_opt_in_only() {
-        assert_eq!(resolve_auth_token(None, false).unwrap_err().contains(ALLOW_INSECURE_ENV), true);
-        assert_eq!(resolve_auth_token(Some("   ".into()), false).is_err(), true);
+        assert!(resolve_auth_token(None, false)
+            .unwrap_err()
+            .contains(ALLOW_INSECURE_ENV));
+        assert!(resolve_auth_token(Some("   ".into()), false).is_err());
         assert_eq!(resolve_auth_token(None, true).unwrap(), None);
         assert_eq!(
             resolve_auth_token(Some("tok".into()), false).unwrap(),

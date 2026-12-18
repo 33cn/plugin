@@ -30,7 +30,7 @@ mod common;
 use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{Network, OutPoint, Psbt, ScriptBuf, Witness};
-use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
+use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
 use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgbstd::contract::IssuerWrapper;
@@ -67,12 +67,18 @@ fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
             .clone()
             .ok_or_else(|| anyhow!("input {i}: no witness_utxo"))?;
         let mut cache = SighashCache::new(&psbt.unsigned_tx);
-        let sh =
-            cache.p2wpkh_signature_hash(i, &txout.script_pubkey, txout.value, EcdsaSighashType::All)?;
+        let sh = cache.p2wpkh_signature_hash(
+            i,
+            &txout.script_pubkey,
+            txout.value,
+            EcdsaSighashType::All,
+        )?;
         let msg = bitcoin::secp256k1::Message::from(sh);
         let sig = secp.sign_ecdsa(&msg, &sk);
         let btc_sig = bitcoin::ecdsa::Signature::sighash_all(sig);
-        psbt.inputs[i].partial_sigs.insert(bitcoin::PublicKey::new(pk), btc_sig);
+        psbt.inputs[i]
+            .partial_sigs
+            .insert(bitcoin::PublicKey::new(pk), btc_sig);
         let mut w = Witness::new();
         w.push(btc_sig.to_vec());
         w.push(pk.serialize());
@@ -83,7 +89,11 @@ fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
 }
 
 fn inputs_of(psbt: &Psbt) -> Vec<String> {
-    psbt.unsigned_tx.input.iter().map(|i| i.previous_output.to_string()).collect()
+    psbt.unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output.to_string())
+        .collect()
 }
 
 /// The bridge-reserved fee-input candidate the withdrawal is allowed to spend.
@@ -105,7 +115,6 @@ fn seal_view(engine: &RgbEngine) -> Vec<(String, String, i64)> {
     v.sort();
     v
 }
-
 
 // =====================================================================
 // The test
@@ -202,7 +211,11 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let first_txid = first.txid.to_string();
     let signed = sign_psbt(&first.psbt, &TSS_SECRET)?;
     let (txid, _recipient, change_outpoint) = engine.finalize_withdrawal(&signed)?;
-    assert_eq!(txid.to_string(), first_txid, "finalize keeps the built txid (segwit)");
+    assert_eq!(
+        txid.to_string(),
+        first_txid,
+        "finalize keeps the built txid (segwit)"
+    );
     let change_outpoint = change_outpoint.expect("withdrawal leaves a change seal");
 
     // ---- 2. the accident: the tx lands on chain, the ledger advances, the bridge
@@ -241,7 +254,8 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         "without input_seals the rebuild picks the change seal ⇒ a second, different payment"
     );
     assert_eq!(
-        inputs_of(&naive.psbt)[0], change_outpoint,
+        inputs_of(&naive.psbt)[0],
+        change_outpoint,
         "the naive rebuild spends the change seal instead of the original one"
     );
 
@@ -281,7 +295,11 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     // still resolves the transition's closed seal *after* the first finalize consumed it in the
     // Stock — otherwise the retry would come back empty and be judged unrecoverable.
     let insp = engine.validate_consignment(&replay.consignment, None, None)?;
-    assert!(insp.valid, "the replayed consignment must still validate: {:?}", insp.error);
+    assert!(
+        insp.valid,
+        "the replayed consignment must still validate: {:?}",
+        insp.error
+    );
     assert!(
         insp.closed_seals.contains(&seal_outpoint.to_string()),
         "closed seals must still resolve after the transition was consumed: {:?}",
@@ -293,7 +311,10 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let (txid2, recipient2, change2) = engine.finalize_withdrawal(&signed)?;
     assert_eq!(txid2.to_string(), first_txid);
     assert_eq!(change2.as_deref(), Some(change_outpoint.as_str()));
-    assert!(recipient2.ends_with(":1"), "recipient outpoint: {recipient2}");
+    assert!(
+        recipient2.ends_with(":1"),
+        "recipient outpoint: {recipient2}"
+    );
     assert_eq!(
         seal_view(&engine),
         seals_before,
@@ -328,7 +349,10 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             &[],
         )
         .expect_err("an unknown outpoint must be rejected");
-    assert!(format!("{err:#}").contains("has no rgb:"), "unexpected error: {err:#}");
+    assert!(
+        format!("{err:#}").contains("has no rgb:"),
+        "unexpected error: {err:#}"
+    );
     // The replay list is only meaningful for the asset it was recorded for.
     let err = engine
         .build_withdrawal(
@@ -341,7 +365,10 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             &[],
         )
         .expect_err("an unknown asset must be rejected");
-    assert!(format!("{err:#}").contains("not issued"), "unexpected error: {err:#}");
+    assert!(
+        format!("{err:#}").contains("not issued"),
+        "unexpected error: {err:#}"
+    );
 
     // A record is never handed out for a request it does not match: the same seals with a
     // different invoice (i.e. a different withdrawal that happens to share the seal set) is an
@@ -456,8 +483,14 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     )?;
     let first_txid = first.txid.to_string();
     let seal_key = seal_outpoint.to_string();
-    let files: Vec<_> = std::fs::read_dir(&archive_dir)?.map(|e| e.unwrap().path()).collect();
-    assert_eq!(files.len(), 1, "one build ⇒ exactly one archive file: {files:?}");
+    let files: Vec<_> = std::fs::read_dir(&archive_dir)?
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "one build ⇒ exactly one archive file: {files:?}"
+    );
     let full_len = std::fs::metadata(&files[0])?.len();
     let hot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("ledger.json"))?)?;
@@ -474,7 +507,11 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
         signed
     };
     engine.sync()?;
-    assert_eq!(engine.prune_build_archives()?, 0, "an unfinalized build must never be pruned");
+    assert_eq!(
+        engine.prune_build_archives()?,
+        0,
+        "an unfinalized build must never be pruned"
+    );
 
     // ---- 3. finalize 但**未确认** ⇒ 仍然不裁 ----
     engine.finalize_withdrawal(&broadcast)?;
@@ -494,7 +531,11 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     // ---- 4. 已 finalize + 已确认 ⇒ 裁成墓碑；重放响亮失败 ----
     chain.lock().unwrap().confirmations = 100;
     engine.sync()?;
-    assert_eq!(engine.prune_build_archives()?, 1, "a confirmed, finalized build must be pruned");
+    assert_eq!(
+        engine.prune_build_archives()?,
+        1,
+        "a confirmed, finalized build must be pruned"
+    );
     let tomb = std::fs::metadata(&files[0])?.len();
     let tombstone: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0])?)?;
     assert!(
@@ -525,16 +566,30 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
         .expect_err("a pruned build must fail loudly, never silently rebuild");
     let msg = format!("{err:#}");
     assert!(msg.contains("was pruned"), "unexpected error: {msg}");
-    assert!(msg.contains(&first_txid), "the error must name the txid: {msg}");
+    assert!(
+        msg.contains(&first_txid),
+        "the error must name the txid: {msg}"
+    );
 
     // ---- 5. 重启后墓碑仍在：裁剪结果活得比进程久 ----
     drop(engine);
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
     engine.set_build_retain_confirmations(0);
     let err = engine
-        .build_withdrawal(SYMBOL, WITHDRAW, &user_invoice, &tss_addr, FEE_RATE, &[format!("{}", seal_outpoint)], &[])
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[format!("{}", seal_outpoint)],
+            &[],
+        )
         .expect_err("the tombstone must survive a restart");
-    assert!(format!("{err:#}").contains("was pruned"), "unexpected: {err:#}");
+    assert!(
+        format!("{err:#}").contains("was pruned"),
+        "unexpected: {err:#}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -594,8 +649,7 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
         "fascia_hex": "abcd",
     });
     let ledger_path = dir.join("ledger.json");
-    let mut hot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&ledger_path)?)?;
+    let mut hot: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ledger_path)?)?;
     hot["withdrawal_builds"] = serde_json::json!({ seal_key.clone(): legacy_rec });
     std::fs::write(&ledger_path, serde_json::to_vec_pretty(&hot)?)?;
 
@@ -606,8 +660,14 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
         !hot_after.contains("withdrawal_builds"),
         "the hot ledger must be rewritten without the build archive"
     );
-    let files: Vec<_> = std::fs::read_dir(dir.join("builds"))?.map(|e| e.unwrap().path()).collect();
-    assert_eq!(files.len(), 1, "the legacy record must land in the archive: {files:?}");
+    let files: Vec<_> = std::fs::read_dir(dir.join("builds"))?
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "the legacy record must land in the archive: {files:?}"
+    );
     let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0])?)?;
     assert_eq!(rec["txid"].as_str().unwrap(), first.txid.to_string());
     assert_eq!(rec["seal_set_key"].as_str().unwrap(), seal_key);

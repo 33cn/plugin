@@ -32,7 +32,9 @@ impl RgbSidecarService {
     }
 
     pub fn new(engine: RgbEngine) -> Self {
-        Self { engine: Arc::new(Mutex::new(engine)) }
+        Self {
+            engine: Arc::new(Mutex::new(engine)),
+        }
     }
 }
 
@@ -267,7 +269,8 @@ impl RgbSidecar for RgbSidecarService {
             )));
         }
         let mut engine = self.engine.lock().await;
-        let endpoint = (!req.transport_endpoint.is_empty()).then_some(req.transport_endpoint.as_str());
+        let endpoint =
+            (!req.transport_endpoint.is_empty()).then_some(req.transport_endpoint.as_str());
         let created = engine
             .create_receive_with_min_confirmations(
                 &req.asset_symbol,
@@ -413,11 +416,14 @@ impl RgbSidecar for RgbSidecarService {
         let mut engine = self.engine.lock().await;
         // Empty string = "no expectation declared"; the same RPC serves a caller that only has
         // the bytes and a caller that knows which contract it means.
-        let expected = (!req.expected_asset_id.is_empty()).then_some(req.expected_asset_id.as_str());
+        let expected =
+            (!req.expected_asset_id.is_empty()).then_some(req.expected_asset_id.as_str());
         let asset = engine
             .adopt_contract(&req.genesis_consignment, &req.symbol, expected)
             .map_err(err)?;
-        Ok(Response::new(AdoptContractResponse { asset: Some(asset_info(asset)) }))
+        Ok(Response::new(AdoptContractResponse {
+            asset: Some(asset_info(asset)),
+        }))
     }
 
     async fn build_withdrawal(
@@ -642,9 +648,17 @@ impl RgbSidecar for RgbSidecarService {
         }
         Ok(Response::new(ParseBtcTxResponse {
             has_rgb_commitment: has_opret,
-            commitment_type: if has_opret { "opret".to_string() } else { String::new() },
+            commitment_type: if has_opret {
+                "opret".to_string()
+            } else {
+                String::new()
+            },
             asset_id: String::new(),
-            seal_output_index: if seal_output_index == u32::MAX { 0 } else { seal_output_index },
+            seal_output_index: if seal_output_index == u32::MAX {
+                0
+            } else {
+                seal_output_index
+            },
         }))
     }
 
@@ -890,7 +904,12 @@ mod tests {
         for issued in [0u32, 2, 8] {
             assert_ne!(PRECISION_UNKNOWN, issued);
         }
-        assert!(PRECISION_UNKNOWN > 8, "must be above the bridge's MaxPrecision");
+        const {
+            assert!(
+                PRECISION_UNKNOWN > 8,
+                "must be above the bridge's MaxPrecision"
+            );
+        }
     }
 
     /// A contract that declares a precision must report exactly that precision — the non-8 case
@@ -898,7 +917,11 @@ mod tests {
     #[test]
     fn declared_precision_is_reported_verbatim() {
         for p in [0u8, 1, 2, 3, 6, 8, 18] {
-            assert_eq!(asset_info(asset(Some(p))).precision, u32::from(p), "precision {p}");
+            assert_eq!(
+                asset_info(asset(Some(p))).precision,
+                u32::from(p),
+                "precision {p}"
+            );
         }
     }
 
@@ -908,7 +931,10 @@ mod tests {
     fn undeclared_precision_is_unknown_and_never_zero() {
         let info = asset_info(asset(None));
         assert_eq!(info.precision, PRECISION_UNKNOWN);
-        assert_ne!(info.precision, 0, "unknown must not look like an indivisible asset");
+        assert_ne!(
+            info.precision, 0,
+            "unknown must not look like an indivisible asset"
+        );
         // And the record's other fields still travel as usual.
         assert_eq!(info.asset_symbol, "USDT");
         assert_eq!(info.asset_id, "rgb:test-contract");

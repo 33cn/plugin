@@ -144,7 +144,8 @@ impl LegacyLedger {
         use std::io::Write as _;
         let tmp = path.with_extension("json.tmp");
         let mut f = std::fs::File::create(&tmp).unwrap();
-        f.write_all(&serde_json::to_vec_pretty(self).unwrap()).unwrap();
+        f.write_all(&serde_json::to_vec_pretty(self).unwrap())
+            .unwrap();
         f.sync_all().unwrap();
         std::fs::rename(&tmp, path).unwrap();
     }
@@ -184,12 +185,15 @@ fn perf_ledger_save_load() {
     println!("{}", "-".repeat(96));
     for n in [100usize, 1_000, 10_000, 50_000] {
         // ---- 改前 ----
-        let legacy_dir = std::env::temp_dir().join(format!("perf-legacy-{n}-{}", std::process::id()));
+        let legacy_dir =
+            std::env::temp_dir().join(format!("perf-legacy-{n}-{}", std::process::id()));
         std::fs::create_dir_all(&legacy_dir).unwrap();
         let legacy_path = legacy_dir.join("ledger.json");
         let legacy = LegacyLedger {
             assets: BTreeMap::new(),
-            seals: (0..n).map(|i| (seal_rec(i).outpoint.clone(), seal_rec(i))).collect(),
+            seals: (0..n)
+                .map(|i| (seal_rec(i).outpoint.clone(), seal_rec(i)))
+                .collect(),
             receives: BTreeMap::new(),
             settled_by_outpoint: BTreeMap::new(),
             finalized_withdrawals: (0..n)
@@ -299,8 +303,7 @@ fn perf_build_archive_footprint() {
     let store = BuildStore::new(dir.clone());
     let rec = withdrawal_rec(0);
     let key = rgb_sidecar::engine::seal_set_key_of_strs(&rec.input_outpoints);
-    let hex_bytes =
-        (rec.psbt_hex.len() + rec.consignment_hex.len() + rec.fascia_hex.len()) as u64;
+    let hex_bytes = (rec.psbt_hex.len() + rec.consignment_hex.len() + rec.fascia_hex.len()) as u64;
     // 取 20 次平均：单次 put 里 fsync/rename 的抖动很大（本机实测 0.2–15 ms），一次采样说明不了问题。
     const ROUNDS: u32 = 20;
     let t = Instant::now();
@@ -314,7 +317,10 @@ fn perf_build_archive_footprint() {
         back = store.get(&key).unwrap().unwrap();
     }
     let read = t.elapsed() / ROUNDS;
-    assert_eq!(back.consignment_hex, rec.consignment_hex, "归档必须逐字节可逆");
+    assert_eq!(
+        back.consignment_hex, rec.consignment_hex,
+        "归档必须逐字节可逆"
+    );
     let archived = store.file_len(&key).unwrap();
     println!(
         "  1 笔：热账本内联（改前）{:>6} B → 归档 {:>5} B（{:.1}× 小）| 写 {:>5.2} ms 读 {:>5.2} ms",

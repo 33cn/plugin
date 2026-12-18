@@ -75,7 +75,7 @@ fn bfa_genesis(outpoint: OutPoint) -> Result<Vec<u8>> {
     .add_rights("mintRight", mint_right)?;
     let contract: rgbstd::containers::Contract =
         builder.issue_contract()?.into_consignment().into_contract();
-    Ok(rgb_sidecar::invoice::consignment_to_bytes(&contract)?)
+    rgb_sidecar::invoice::consignment_to_bytes(&contract)
 }
 
 struct MintInputs {

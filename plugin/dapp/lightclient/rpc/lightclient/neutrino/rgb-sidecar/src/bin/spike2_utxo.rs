@@ -15,12 +15,11 @@
 use std::str::FromStr;
 
 use bdk_electrum::{electrum_client, BdkElectrumClient};
-use bdk_wallet::bitcoin::{Address, CompressedPublicKey, Network, ScriptBuf};
+use bdk_wallet::bitcoin::{Address, CompressedPublicKey, Network};
 use bdk_wallet::KeychainKind;
 use bdk_wallet::Wallet;
 
-const TSS_PUBKEY_HEX: &str =
-    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const TSS_PUBKEY_HEX: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const ELECTRUM_URL: &str = "127.0.0.1:60401";
 
 fn main() -> anyhow::Result<()> {
@@ -43,20 +42,30 @@ fn main() -> anyhow::Result<()> {
 
     // --- 3. Reveal the shared script (single-script: every index == the same script),
     // then sync all revealed spks. ---
-    wallet.reveal_addresses_to(KeychainKind::External, 5).for_each(drop);
+    wallet
+        .reveal_addresses_to(KeychainKind::External, 5)
+        .for_each(drop);
     let request = wallet.start_sync_with_revealed_spks().build();
     let response = client.sync(request, 10, true)?;
     wallet.apply_update(response)?;
 
     // --- 4. Assert the UTXO is recognized as owned ---
     let balance = wallet.balance();
-    println!("balance:         total={} confirmed={} trusted_pending={} immature={}",
-        balance.total(), balance.confirmed, balance.trusted_pending, balance.immature);
-    assert!(balance.total().to_sat() > 0, "SPIKE2-FAIL: no balance recognized");
+    println!(
+        "balance:         total={} confirmed={} trusted_pending={} immature={}",
+        balance.total(),
+        balance.confirmed,
+        balance.trusted_pending,
+        balance.immature
+    );
+    assert!(
+        balance.total().to_sat() > 0,
+        "SPIKE2-FAIL: no balance recognized"
+    );
 
     let unspents: Vec<_> = wallet.list_unspent().collect();
     println!("list_unspent:    {} UTXOs", unspents.len());
-    let shared_spk = ScriptBuf::from(expected.script_pubkey());
+    let shared_spk = expected.script_pubkey();
     for u in &unspents {
         println!(
             "  outpoint={} amount={} is_spent={} spk==shared={}",
@@ -71,11 +80,17 @@ fn main() -> anyhow::Result<()> {
         );
         assert!(!u.is_spent);
     }
-    assert!(!unspents.is_empty(), "SPIKE2-FAIL: no unspent outputs found");
+    assert!(
+        !unspents.is_empty(),
+        "SPIKE2-FAIL: no unspent outputs found"
+    );
 
     // --- 5. Peek index 0 and confirm derivation stays on the same script ---
     let addr0 = wallet.peek_address(KeychainKind::External, 0).address;
-    assert_eq!(addr0, expected, "SPIKE2-FAIL: derivation index 0 changed script");
+    assert_eq!(
+        addr0, expected,
+        "SPIKE2-FAIL: derivation index 0 changed script"
+    );
     println!("derivation:      all indexes still resolve to the same shared script");
 
     println!("SPIKE2-PASS: single-script watch-only wallet synced and owns the UTXO");

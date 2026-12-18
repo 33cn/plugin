@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use rgb_sidecar::auth::{
-    resolve_auth_token, BearerAuth, ALLOW_INSECURE_ENV, AUTH_TOKEN_ENV,
-};
+use rgb_sidecar::auth::{resolve_auth_token, BearerAuth, ALLOW_INSECURE_ENV, AUTH_TOKEN_ENV};
 use rgb_sidecar::config::{Config, SidecarMode};
 use rgb_sidecar::engine::RgbEngine;
 use rgb_sidecar::evm_claim::{EvmClaimConfig, EvmClaimResolver, CONFIG_ENV};
@@ -66,7 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .filter(|s| !s.is_empty())
         // Dev default = test key 0x11... (E2E key); production MUST set the real TSS pubkey.
-        .unwrap_or_else(|| "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string());
+        .unwrap_or_else(|| {
+            "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string()
+        });
     let grpc_listen = env_or("RGB_SIDECAR_LISTEN", "0.0.0.0:50061");
     let allow_insecure = std::env::var(ALLOW_INSECURE_ENV)
         .ok()
@@ -86,7 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let contracts = match std::env::var("RGB_SIDECAR_CONTRACTS") {
         Ok(path) if !path.trim().is_empty() => {
             let decls = rgb_sidecar::config::load_contract_declarations(Path::new(path.trim()))?;
-            println!("RGB_SIDECAR_CONTRACTS: {} contract(s) declared", decls.len());
+            println!(
+                "RGB_SIDECAR_CONTRACTS: {} contract(s) declared",
+                decls.len()
+            );
             decls
         }
         _ => Vec::new(),

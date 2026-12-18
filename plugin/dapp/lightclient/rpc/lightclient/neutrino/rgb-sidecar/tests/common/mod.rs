@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use bitcoin::consensus::encode;
 use bitcoin::hex::{Case, DisplayHex};
-use bitcoin::{
-    Address, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut,
-};
+use bitcoin::{Address, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
 use rgb_sidecar::config::Config;
 use rgb_sidecar::engine::RgbEngine;
 use serde_json::{json, Value};
@@ -52,8 +50,13 @@ impl MockChain {
     pub fn add_tx(&mut self, tx: Transaction) {
         let txid = tx.compute_txid().to_string();
         for (vout, out) in tx.output.iter().enumerate() {
-            self.utxos
-                .insert(OutPoint { txid: tx.compute_txid(), vout: vout as u32 }, (out.value.to_sat(), out.script_pubkey.clone()));
+            self.utxos.insert(
+                OutPoint {
+                    txid: tx.compute_txid(),
+                    vout: vout as u32,
+                },
+                (out.value.to_sat(), out.script_pubkey.clone()),
+            );
         }
         self.txs.insert(txid, tx);
     }
@@ -116,7 +119,9 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
         "gettxout" => {
             let txid = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
             let vout = params.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let op = bitcoin::Txid::from_str(txid).ok().map(|txid| OutPoint { txid, vout });
+            let op = bitcoin::Txid::from_str(txid)
+                .ok()
+                .map(|txid| OutPoint { txid, vout });
             // NOTE: the guard from `lock()` lives until the end of the enclosing statement (the whole
             // `match`), so read `confirmations` *before* it — locking twice would deadlock.
             let confirmations = chain.lock().unwrap().confirmations;
@@ -151,7 +156,9 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
             let chain = chain.lock().unwrap();
             let mut out = Vec::new();
             for (txid, tx) in chain.txs.iter() {
-                let Some(script) = script.as_ref() else { continue };
+                let Some(script) = script.as_ref() else {
+                    continue;
+                };
                 let outputs: Vec<Value> = tx
                     .output
                     .iter()
@@ -186,60 +193,58 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
 
 fn handle_conn(mut stream: TcpStream, chain: Arc<Mutex<MockChain>>) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut len = 0usize;
     loop {
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
             return;
         }
-        let mut len = 0usize;
-        loop {
-            let mut header = String::new();
-            if reader.read_line(&mut header).unwrap_or(0) == 0 {
-                return;
-            }
-            let header = header.trim().to_ascii_lowercase();
-            if header.is_empty() {
-                break;
-            }
-            if let Some(v) = header.strip_prefix("content-length:") {
-                len = v.trim().parse().unwrap_or(0);
-            }
+        let header = header.trim().to_ascii_lowercase();
+        if header.is_empty() {
+            break;
         }
-        let mut body = vec![0u8; len];
-        if len > 0 && reader.read_exact(&mut body).is_err() {
-            return;
+        if let Some(v) = header.strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
         }
-        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-            return;
-        };
-        // JSON-RPC batch: an array of requests gets an array of replies (one HTTP round-trip).
-        let response = if let Some(batch) = req.as_array() {
-            if chain.lock().unwrap().batch_supported {
-                Value::Array(batch.iter().map(|r| handle_request(&chain, r)).collect())
-            } else {
-                // A node without batch support rejects the whole array; the client must fall back
-                // to single calls and still return the same set.
-                json!({
-                    "result": Value::Null,
-                    "error": {"code": -32600, "message": "JSON-RPC batch not supported"},
-                    "id": Value::Null,
-                })
-            }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+        return;
+    };
+    // JSON-RPC batch: an array of requests gets an array of replies (one HTTP round-trip).
+    let response = if let Some(batch) = req.as_array() {
+        if chain.lock().unwrap().batch_supported {
+            Value::Array(batch.iter().map(|r| handle_request(&chain, r)).collect())
         } else {
-            handle_request(&chain, &req)
-        };
-        {
-            chain.lock().unwrap().http_requests += 1;
+            // A node without batch support rejects the whole array; the client must fall back
+            // to single calls and still return the same set.
+            json!({
+                "result": Value::Null,
+                "error": {"code": -32600, "message": "JSON-RPC batch not supported"},
+                "id": Value::Null,
+            })
         }
-        let text = response.to_string();
-        let response = format!(
+    } else {
+        handle_request(&chain, &req)
+    };
+    {
+        chain.lock().unwrap().http_requests += 1;
+    }
+    let text = response.to_string();
+    let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
             text.len()
         );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-        return; // Connection: close
-    }
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+    // Connection: close; this handler serves a single request.
 }
 
 /// Start the mock node; returns its `host:port` and the shared chain state.
@@ -277,7 +282,8 @@ pub fn pubkey_hex(secret: &[u8; 32]) -> String {
 pub fn p2wpkh(secret: &[u8; 32]) -> (Address, ScriptBuf) {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sk = bitcoin::secp256k1::SecretKey::from_slice(secret).expect("secret key");
-    let pk = bitcoin::CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk));
+    let pk =
+        bitcoin::CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk));
     let addr = Address::p2wpkh(&pk, Network::Regtest);
     let script = addr.script_pubkey();
     (addr, script)
@@ -299,7 +305,10 @@ pub fn funding_tx(script: &ScriptBuf, value: u64, marker: u32) -> (Transaction, 
             script_pubkey: script.clone(),
         }],
     };
-    let outpoint = OutPoint { txid: tx.compute_txid(), vout: 0 };
+    let outpoint = OutPoint {
+        txid: tx.compute_txid(),
+        vout: 0,
+    };
     (tx, outpoint)
 }
 
@@ -328,7 +337,8 @@ pub fn declarations_file(name: &str, contracts: serde_json::Value) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rgb-sidecar-decls-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create declarations dir");
     let path = dir.join("contracts.json");
-    std::fs::write(&path, json!({ "contracts": contracts }).to_string()).expect("write declarations");
+    std::fs::write(&path, json!({ "contracts": contracts }).to_string())
+        .expect("write declarations");
     path
 }
 

@@ -16,7 +16,7 @@ mod common;
 use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
-use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd, MockChain};
+use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
 use rgb_sidecar::engine::{FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals, RgbEngine};
 use rgb_sidecar::SealStatus;
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,12 @@ fn harness(name: &str) -> Result<Harness> {
 
     let mut engine = open_engine(&data_dir(name), &rpc, &tss_pubkey)?;
     engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
-    Ok(Harness { engine, chain, tss_script, genesis })
+    Ok(Harness {
+        engine,
+        chain,
+        tss_script,
+        genesis,
+    })
 }
 
 impl Harness {
@@ -70,7 +75,10 @@ impl Harness {
         }
         self.engine
             .provide_consignment(&pay.consignment, Some(&created.receive_id))?;
-        let recipient = OutPoint { txid: pay.txid, vout: pay.recipient_vout };
+        let recipient = OutPoint {
+            txid: pay.txid,
+            vout: pay.recipient_vout,
+        };
         let change = OutPoint {
             txid: pay.txid,
             vout: pay.change_vout.expect("deposit leaves change"),
@@ -122,10 +130,7 @@ fn three_seals(name: &str) -> Result<(Harness, Vec<OutPoint>)> {
     h.engine.sync()?;
     for seal in [r1, r2, r3] {
         assert_eq!(
-            h.engine
-                .ledger
-                .seal(&seal.to_string())
-                .map(|s| s.status),
+            h.engine.ledger.seal(&seal.to_string()).map(|s| s.status),
             Some(SealStatus::Minted),
             "deposit seal {seal} must be spendable"
         );
@@ -164,13 +169,22 @@ fn n_seals_become_one_and_the_amount_is_conserved() -> Result<()> {
         built.input_seals, expected,
         "smallest-first selection must pick exactly the three deposit seals"
     );
-    assert_eq!(built.total_amount, 6_000, "amount conserved into the new seal");
+    assert_eq!(
+        built.total_amount, 6_000,
+        "amount conserved into the new seal"
+    );
     assert_eq!(built.input_amounts.iter().sum::<i64>(), built.total_amount);
-    assert_eq!(built.shared_seal_script, h.engine.shared_seal_script().to_bytes());
+    assert_eq!(
+        built.shared_seal_script,
+        h.engine.shared_seal_script().to_bytes()
+    );
     assert!(
-        built.psbt.unsigned_tx.output.iter().any(|o| o.script_pubkey
-            == *h.engine.shared_seal_script()
-            && o.value.to_sat() == 546),
+        built
+            .psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .any(|o| o.script_pubkey == *h.engine.shared_seal_script() && o.value.to_sat() == 546),
         "the consolidated seal must be a 546-sat output on the shared seal script"
     );
     assert_eq!(built.used_fee_inputs, vec![fee_outpoint.to_string()]);

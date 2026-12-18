@@ -79,7 +79,7 @@ pub struct ParsedInvoice {
 
 pub fn parse_invoice(s: &str) -> Result<ParsedInvoice> {
     let invoice = RgbInvoice::from_str(s).map_err(|e| anyhow!("parse invoice: {e}"))?;
-    let beneficiary = invoice.beneficiary.clone().into_inner();
+    let beneficiary = invoice.beneficiary.into_inner();
     let (witness_script, secret_seal) = match beneficiary {
         Beneficiary::WitnessVout(pay2vout, _) => (Some(pay2vout.to_script()), None),
         Beneficiary::BlindedSeal(secret) => (None, Some(secret)),

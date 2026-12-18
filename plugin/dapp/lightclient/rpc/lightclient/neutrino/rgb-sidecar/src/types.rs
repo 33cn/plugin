@@ -23,11 +23,17 @@ impl SealStatus {
             SealStatus::Consumed => "consumed",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+}
+
+impl std::str::FromStr for SealStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "pending-mint" => SealStatus::PendingMint,
-            "consumed" => SealStatus::Consumed,
-            _ => SealStatus::Minted,
+            "pending-mint" => Ok(SealStatus::PendingMint),
+            "minted" => Ok(SealStatus::Minted),
+            "consumed" => Ok(SealStatus::Consumed),
+            other => Err(format!("unknown seal status: {other:?}")),
         }
     }
 }

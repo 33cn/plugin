@@ -6,7 +6,7 @@ mod common;
 use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{Network, Psbt, ScriptBuf, Witness};
-use common::{data_dir, funding_tx, open_engine, pubkey_hex, p2wpkh, start_mock_btcd};
+use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
 use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgb_sidecar::SealStatus;
@@ -65,8 +65,7 @@ fn finalize_withdrawal_rejects_unsigned_and_bad_signature_psbts() -> Result<()> 
         c.add_tx(seal_funding);
         c.add_tx(fee_funding);
     }
-    let mut engine: RgbEngine =
-        open_engine(&data_dir("finalize-unsigned"), &rpc, &tss_pubkey)?;
+    let mut engine: RgbEngine = open_engine(&data_dir("finalize-unsigned"), &rpc, &tss_pubkey)?;
     let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, seal_outpoint)?;
     let user_invoice = build_address_invoice(
         Network::Regtest,
@@ -100,7 +99,10 @@ fn finalize_withdrawal_rejects_unsigned_and_bad_signature_psbts() -> Result<()> 
     );
     assert!(engine.ledger.finalized_withdrawals.is_empty());
     assert_eq!(
-        engine.ledger.seal(&seal_outpoint.to_string()).map(|s| s.status),
+        engine
+            .ledger
+            .seal(&seal_outpoint.to_string())
+            .map(|s| s.status),
         Some(SealStatus::Minted),
         "a rejected finalize must not consume the seal"
     );

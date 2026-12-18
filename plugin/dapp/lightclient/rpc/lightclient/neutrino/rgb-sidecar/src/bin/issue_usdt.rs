@@ -91,7 +91,7 @@ fn fund_tss_address(
     // The test harness mines regtest to the key derived from privHex=...0001 (btcctl generate);
     // that WIF must be the one passed via BTC_FUNDING_WIF or no coinbase is spendable.
     let pk = key.public_key(&secp);
-    let miner_addr = Address::p2pkh(&pk, network);
+    let miner_addr = Address::p2pkh(pk, network);
     let miner_script = miner_addr.script_pubkey();
 
     // Find a mature coinbase output paying the mining key; warm the chain up first if needed.
@@ -118,7 +118,10 @@ fn fund_tss_address(
         }
         for (vout, o) in &t.outputs {
             if o.value > fund_total {
-                let outpoint = OutPoint { txid: t.txid, vout: *vout };
+                let outpoint = OutPoint {
+                    txid: t.txid,
+                    vout: *vout,
+                };
                 // Skip already-spent coinbases (a previous run may have used them).
                 if rpc.get_txout(&outpoint)?.is_some() {
                     chosen = Some((outpoint, o.value));
@@ -243,7 +246,10 @@ async fn main() -> Result<()> {
         let fund_txid = fund_tss_address(&rpc, &funding_wif, &tss_script, network)?;
         println!("funded TSS address, txid={fund_txid}");
         engine.sync()?;
-        println!("TSS BTC unspents after fund: {}", engine.list_unspent_btc()?.len());
+        println!(
+            "TSS BTC unspents after fund: {}",
+            engine.list_unspent_btc()?.len()
+        );
     } else {
         println!("TSS already funded: {} unspent UTXO(s)", unspents.len());
     }
@@ -324,7 +330,9 @@ async fn main() -> Result<()> {
         println!(
             "asset: symbol={} precision={} issued={}",
             a.symbol,
-            a.precision.map(|p| p.to_string()).unwrap_or_else(|| "unknown".to_string()),
+            a.precision
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
             a.issued_supply
         );
     }

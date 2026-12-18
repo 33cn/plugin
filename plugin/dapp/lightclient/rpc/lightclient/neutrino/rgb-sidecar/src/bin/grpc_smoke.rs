@@ -12,7 +12,6 @@ use rgb_sidecar::pb::rgb_sidecar_client::RgbSidecarClient;
 use rgb_sidecar::pb::*;
 use rgb_sidecar::service::RgbSidecarService;
 
-const ELECTRUM: &str = "127.0.0.1:60401";
 const DATA_DIR: &str = "/tmp/rgb-spike/sidecar-smoke";
 
 fn bitcoin_cli(args: &[&str]) -> Result<String> {
@@ -23,7 +22,10 @@ fn bitcoin_cli(args: &[&str]) -> Result<String> {
         .args(args)
         .output()?;
     if !out.status.success() {
-        return Err(anyhow!("bitcoin-cli failed: {}", String::from_utf8_lossy(&out.stderr)));
+        return Err(anyhow!(
+            "bitcoin-cli failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -74,7 +76,9 @@ async fn main() -> Result<()> {
     let service = RgbSidecarService::new(engine);
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(rgb_sidecar::pb::rgb_sidecar_server::RgbSidecarServer::new(service))
+            .add_service(rgb_sidecar::pb::rgb_sidecar_server::RgbSidecarServer::new(
+                service,
+            ))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .expect("serve");
@@ -96,18 +100,29 @@ async fn main() -> Result<()> {
         })
         .await?
         .into_inner();
-    println!("create_receive -> {} invoice.len={}", recv.receive_id, recv.invoice.len());
+    println!(
+        "create_receive -> {} invoice.len={}",
+        recv.receive_id,
+        recv.invoice.len()
+    );
     assert!(recv.receive_id.starts_with("rcv-"));
 
     let bal = client
-        .get_balance(GetBalanceRequest { asset_symbol: "USDT".into() })
+        .get_balance(GetBalanceRequest {
+            asset_symbol: "USDT".into(),
+        })
         .await?
         .into_inner();
-    println!("get_balance -> settled={} pending={}", bal.settled, bal.pending);
+    println!(
+        "get_balance -> settled={} pending={}",
+        bal.settled, bal.pending
+    );
     assert_eq!(bal.settled, 10_000_000_000); // genesis minted
 
     let seals = client
-        .list_seals(ListSealsRequest { asset_symbol: "USDT".into() })
+        .list_seals(ListSealsRequest {
+            asset_symbol: "USDT".into(),
+        })
         .await?
         .into_inner();
     println!("list_seals -> {} seals", seals.seals.len());
@@ -130,11 +145,17 @@ async fn main() -> Result<()> {
         })
         .await?
         .into_inner();
-    println!("parse_btc_tx -> commitment={} type={}", parsed.has_rgb_commitment, parsed.commitment_type);
+    println!(
+        "parse_btc_tx -> commitment={} type={}",
+        parsed.has_rgb_commitment, parsed.commitment_type
+    );
     assert!(parsed.has_rgb_commitment);
 
     let transfers = client
-        .list_transfers(ListTransfersRequest { asset_symbol: "USDT".into(), status_filter: "".into() })
+        .list_transfers(ListTransfersRequest {
+            asset_symbol: "USDT".into(),
+            status_filter: "".into(),
+        })
         .await?
         .into_inner();
     println!("list_transfers -> {} transfers", transfers.transfers.len());

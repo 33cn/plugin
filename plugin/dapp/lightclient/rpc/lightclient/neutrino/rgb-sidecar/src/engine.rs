@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use bitcoin::absolute::LockTime;
-use bitcoin::Network;
 use bitcoin::hashes::Hash as _;
-use bitcoin::sighash::SighashCache;
 use bitcoin::script::Instruction;
+use bitcoin::sighash::SighashCache;
+use bitcoin::Network;
 use bitcoin::{Address, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use psrgbt::{RgbOutExt, RgbPsbtExt};
 use rand::Rng;
@@ -587,7 +587,7 @@ pub(crate) fn install_builtin_schemas(stock: &mut SqliteStock) -> Result<()> {
 impl RgbEngine {
     pub fn open(cfg: Config) -> Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
-        std::fs::create_dir_all(&cfg.stock_dir())?;
+        std::fs::create_dir_all(cfg.stock_dir())?;
 
         // The RGB consensus state is the one thing that cannot be recomputed (see store.rs). A
         // database that cannot be opened must abort the start; only a genuinely absent one may be
@@ -1000,12 +1000,15 @@ impl RgbEngine {
                 .clone();
             // 这里必须只认 **BTC 充值脚本**：`witness_script_for` 现在还认识共享 seal 脚本
             // （合并 output 的 scriptCode），但共享 seal 承载 RGB 状态，扫走它会直接丢状态。
-            let registered = self.wallet.btc_deposit_witness_script_for(&prev).ok_or_else(|| {
-                anyhow!(
-                    "sweep input {i} pays {} which is not a registered BTC deposit script",
-                    hex_encode(prev.as_bytes())
-                )
-            })?;
+            let registered = self
+                .wallet
+                .btc_deposit_witness_script_for(&prev)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "sweep input {i} pays {} which is not a registered BTC deposit script",
+                        hex_encode(prev.as_bytes())
+                    )
+                })?;
             // 这一步判的是"**真正会被执行的那个脚本**就是登记的那份"。两种承载形态都要认：
             //
             //   - 未 finalize 的 PSBT：脚本在 `PSBT_IN_WITNESS_SCRIPT` 里（TSS 签名器拿它当
@@ -2192,10 +2195,8 @@ impl RgbEngine {
             );
             return Ok((false, Vec::new()));
         }
-        let unspent_outpoints: std::collections::BTreeSet<String> = unspents
-            .iter()
-            .map(|u| u.outpoint.to_string())
-            .collect();
+        let unspent_outpoints: std::collections::BTreeSet<String> =
+            unspents.iter().map(|u| u.outpoint.to_string()).collect();
         let by_outpoint: HashMap<String, &WalletUtxo> = unspents
             .iter()
             .map(|u| (u.outpoint.to_string(), u))
@@ -2314,6 +2315,7 @@ impl RgbEngine {
     /// Build an unsigned transfer. `fee_candidates = Some(..)` restricts the extra BTC fee inputs
     /// to exactly those outpoints (the withdrawal path, where the Go btcwallet is the only
     /// selector); `None` keeps the legacy self-selection used by test-sim / E2E user payments.
+    #[allow(clippy::too_many_arguments)] // Mirrors the fields of the transfer parameters without churn.
     fn build_transfer_inner(
         &mut self,
         symbol: &str,
@@ -2464,7 +2466,7 @@ impl RgbEngine {
             Some(c) => c.iter().collect(),
             None => Vec::new(),
         };
-        ordered_candidates.sort_by(|a, b| b.value.cmp(&a.value));
+        ordered_candidates.sort_by_key(|c| std::cmp::Reverse(c.value));
         // Output model: with RGB change (change_amount > 0) the tx carries 4 outputs —
         // OP_RETURN, recipient, RGB change seal (dust), plain change — so the funding target must
         // include both the change-seal dust and a non-dust plain change (P2WPKH dust limit, the
@@ -2493,9 +2495,10 @@ impl RgbEngine {
                 Some(_) => ordered_candidates
                     .iter()
                     .copied()
-                    .filter(|c| !input_outpoints.contains(&c.outpoint))
-                    .filter(|c| !extra_fee_inputs.iter().any(|(o, _, _)| o == &c.outpoint))
-                    .next()
+                    .find(|c| {
+                        !input_outpoints.contains(&c.outpoint)
+                            && !extra_fee_inputs.iter().any(|(o, _, _)| o == &c.outpoint)
+                    })
                     .map(|c| (c.outpoint, c.value, c.script_pubkey.clone())),
                 // Test-sim / E2E 用户付款：模拟用户自己出费，保持既有的钱包自选行为。
                 None => wallet_utxos
@@ -2728,6 +2731,7 @@ impl RgbEngine {
     /// never select a main-pool UTXO itself (that would race the BTC withdrawal path). If the seal
     /// BTC plus these candidates cannot cover recipient dust + fee, the build fails with
     /// [`FeeInputsInsufficient`].
+    #[allow(clippy::too_many_arguments)] // Public entry point; callers pass the request fields directly.
     pub fn build_withdrawal(
         &mut self,
         symbol: &str,
@@ -3246,13 +3250,15 @@ impl RgbEngine {
                 ))
                 .into());
             }
-            total_amount = total_amount.checked_add(seal.amount).ok_or_else(|| {
-                NotEnoughSeals(format!("consolidation amount overflow at {s}"))
-            })?;
+            total_amount = total_amount
+                .checked_add(seal.amount)
+                .ok_or_else(|| NotEnoughSeals(format!("consolidation amount overflow at {s}")))?;
             outpoints.push(outpoint);
         }
         if outpoints.len() < 2 {
-            return Err(NotEnoughSeals("a consolidation needs at least two distinct seals".into()).into());
+            return Err(
+                NotEnoughSeals("a consolidation needs at least two distinct seals".into()).into(),
+            );
         }
 
         // Everything the input seals carry moves to the shared seal script: no recipient invoice,
@@ -3364,7 +3370,9 @@ impl RgbEngine {
             }
             if out.script_pubkey == self.shared_seal_script {
                 if seal_output.is_some() {
-                    return Err(anyhow!("consolidation has more than one shared-seal output"));
+                    return Err(anyhow!(
+                        "consolidation has more than one shared-seal output"
+                    ));
                 }
                 seal_output = Some((i, out.value.to_sat()));
                 continue;
@@ -3378,8 +3386,8 @@ impl RgbEngine {
                 hex_encode(out.script_pubkey.as_bytes())
             ));
         }
-        let (seal_vout, seal_btc) = seal_output
-            .ok_or_else(|| anyhow!("consolidation has no shared-seal output"))?;
+        let (seal_vout, seal_btc) =
+            seal_output.ok_or_else(|| anyhow!("consolidation has no shared-seal output"))?;
 
         // Merge the transition before mutating the ledger, exactly like withdrawals: a failure
         // here leaves the consolidation retryable rather than half-applied.
@@ -4685,11 +4693,7 @@ fn split_outpoint(s: &str) -> Result<(String, u32)> {
 /// Only the two script types this bridge owns are supported: P2WPKH (TSS main pool) and our
 /// single-key P2WSH template (`<label> OP_DROP <pubkey> OP_CHECKSIG` — per-user deposit/RGB seal
 /// scripts and the shared seal script).
-pub(crate) fn verify_signed_psbt(
-    psbt: &Psbt,
-    tx: &Transaction,
-    context: &str,
-) -> Result<()> {
+pub(crate) fn verify_signed_psbt(psbt: &Psbt, tx: &Transaction, context: &str) -> Result<()> {
     if psbt.inputs.len() != tx.input.len() {
         return Err(anyhow!(
             "{context}: PSBT has {} inputs but the transaction has {}",
@@ -4823,7 +4827,10 @@ fn p2wsh_program(script: &ScriptBuf) -> Option<&[u8]> {
 /// (`<label> OP_DROP <pubkey> OP_CHECKSIG`, or the bare `<pubkey> OP_CHECKSIG`).
 fn single_key_witness_script_pubkey(ws: &ScriptBuf) -> Option<&[u8]> {
     use bitcoin::opcodes::all::{OP_CHECKSIG, OP_DROP};
-    let insns: Vec<Instruction> = ws.instructions().collect::<std::result::Result<_, _>>().ok()?;
+    let insns: Vec<Instruction> = ws
+        .instructions()
+        .collect::<std::result::Result<_, _>>()
+        .ok()?;
     let pk = match insns.as_slice() {
         [Instruction::PushBytes(_), Instruction::Op(op), Instruction::PushBytes(pk), Instruction::Op(chk)]
             if *op == OP_DROP && *chk == OP_CHECKSIG =>

@@ -106,9 +106,9 @@ impl ContractDecl {
         let hex = match (&self.genesis_consignment, &self.genesis_consignment_file) {
             (Some(_), Some(_)) => {
                 return Err(anyhow!(
-                    "contract {}: set either genesisConsignment or genesisConsignmentFile, not both",
-                    self.symbol
-                ))
+                "contract {}: set either genesisConsignment or genesisConsignmentFile, not both",
+                self.symbol
+            ))
             }
             (None, None) => {
                 return Err(anyhow!(
@@ -130,10 +130,17 @@ impl ContractDecl {
         // config puzzle, not a safety property.
         let compact: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
         if compact.is_empty() {
-            return Err(anyhow!("contract {}: the genesis consignment is empty", self.symbol));
+            return Err(anyhow!(
+                "contract {}: the genesis consignment is empty",
+                self.symbol
+            ));
         }
-        Vec::<u8>::from_hex(&compact)
-            .map_err(|e| anyhow!("contract {}: genesis consignment is not valid hex: {e}", self.symbol))
+        Vec::<u8>::from_hex(&compact).map_err(|e| {
+            anyhow!(
+                "contract {}: genesis consignment is not valid hex: {e}",
+                self.symbol
+            )
+        })
     }
 }
 
@@ -152,10 +159,17 @@ pub fn load_contract_declarations(path: &Path) -> Result<Vec<ContractDecl>> {
         .with_context(|| format!("parse RGB_SIDECAR_CONTRACTS file {}", path.display()))?;
     for c in &parsed.contracts {
         if c.symbol.is_empty() {
-            return Err(anyhow!("{}: a contract entry has an empty symbol", path.display()));
+            return Err(anyhow!(
+                "{}: a contract entry has an empty symbol",
+                path.display()
+            ));
         }
         if c.asset_id.is_empty() {
-            return Err(anyhow!("{}: contract {} has an empty assetId", path.display(), c.symbol));
+            return Err(anyhow!(
+                "{}: contract {} has an empty assetId",
+                path.display(),
+                c.symbol
+            ));
         }
     }
     Ok(parsed.contracts)
@@ -238,7 +252,10 @@ mod test {
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0].symbol, "USDT");
         assert_eq!(decls[0].asset_id, "rgb:v_TEST-1");
-        assert_eq!(decls[0].genesis_bytes().unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            decls[0].genesis_bytes().unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
 
         // A file source, with the newlines + indent a wrapped hex invites.
         let hex_path = decl_file("consignment.hex", "dead\n  beef\n");
@@ -285,7 +302,10 @@ mod test {
             genesis_consignment_file: Some("/nonexistent/consignment.hex".into()),
         };
         let err = missing.genesis_bytes().unwrap_err();
-        assert!(format!("{err:#}").contains("read genesisConsignmentFile"), "got: {err:#}");
+        assert!(
+            format!("{err:#}").contains("read genesisConsignmentFile"),
+            "got: {err:#}"
+        );
     }
 
     #[test]
@@ -296,25 +316,39 @@ mod test {
             r#"{"contracts":[{"symbol":"USDT","assetID":"rgb:v_X","genesisConsignment":"00"}]}"#,
         );
         let err = load_contract_declarations(&path).unwrap_err();
-        assert!(format!("{err:#}").contains("parse RGB_SIDECAR_CONTRACTS file"), "got: {err:#}");
+        assert!(
+            format!("{err:#}").contains("parse RGB_SIDECAR_CONTRACTS file"),
+            "got: {err:#}"
+        );
 
         let path = decl_file(
             "empty-symbol.json",
             r#"{"contracts":[{"symbol":"","assetId":"rgb:v_X","genesisConsignment":"00"}]}"#,
         );
-        assert!(format!("{:#}", load_contract_declarations(&path).unwrap_err()).contains("empty symbol"));
+        assert!(
+            format!("{:#}", load_contract_declarations(&path).unwrap_err())
+                .contains("empty symbol")
+        );
 
         let path = decl_file(
             "empty-asset.json",
             r#"{"contracts":[{"symbol":"USDT","assetId":"","genesisConsignment":"00"}]}"#,
         );
-        assert!(format!("{:#}", load_contract_declarations(&path).unwrap_err()).contains("empty assetId"));
+        assert!(
+            format!("{:#}", load_contract_declarations(&path).unwrap_err())
+                .contains("empty assetId")
+        );
 
         let path = decl_file(
             "not-hex.json",
             r#"{"contracts":[{"symbol":"USDT","assetId":"rgb:v_X","genesisConsignment":"zz"}]}"#,
         );
-        assert!(format!("{:#}", load_contract_declarations(&path).unwrap()[0].genesis_bytes().unwrap_err())
-            .contains("not valid hex"));
+        assert!(format!(
+            "{:#}",
+            load_contract_declarations(&path).unwrap()[0]
+                .genesis_bytes()
+                .unwrap_err()
+        )
+        .contains("not valid hex"));
     }
 }
