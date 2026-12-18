@@ -1644,8 +1644,17 @@ function scenario_btc_header_guard_armed() {
     assert_non_empty "${ok_probe}" \
         "E6(b)：构造不出窗口外查询（tip=${tip_height}，试过 ${probe_heights}）—— 头链太短或 localdb 缺该高度，无法取证"
 
-    guard_logs=$(main_log_file_since_line "${log_path}" "$((line_before + 1))")
-    if ! echo "${guard_logs}" | grep -q "checkBtcHeaderCanonical height not in canonical window"; then
+    # The node's file logger flushes asynchronously, so the debug line can land a few ms after the
+    # query response. Poll briefly instead of reading once (avoids a race on loaded CI runners).
+    local guard_logs="" guard_retries=40 guard_i
+    for ((guard_i = 0; guard_i < guard_retries; guard_i++)); do
+        guard_logs=$(main_log_file_since_line "${log_path}" "$((line_before + 1))")
+        if grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
+            break
+        fi
+        sleep 0.25
+    done
+    if ! grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
         fail "E6(b)：窗口外查询被服务了（${ok_probe}）但护栏没有留下诊断 —— 说明护栏没在活跃路径上执行（例如 checkBtcHeaderCanonical 被摘掉/绕过）。判失败。本窗口新日志：$(echo "${guard_logs}" | tail -5)"
     fi
     log_step "  guard entered: out-of-window probe ${ok_probe} left the guard's own diagnostic (window miss -> pass through)"
