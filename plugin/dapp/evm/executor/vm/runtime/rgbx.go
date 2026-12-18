@@ -96,7 +96,6 @@ func (r *rgbxPrecompile) registeredSymbol(evm *EVM, caller ContractRef) (string,
 // empty address (empty success, all gas returned), matching the historical
 // state so replaying old blocks cannot diverge.
 func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, suppliedGas uint64) (ret []byte, remainingGas uint64, err error) {
-	remainingGas = suppliedGas
 	if evm == nil || evm.StateDB == nil {
 		return nil, suppliedGas, errors.New("rgbx precompile: missing state")
 	}
