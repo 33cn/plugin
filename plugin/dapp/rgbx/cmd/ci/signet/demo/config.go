@@ -42,6 +42,10 @@ type Config struct {
 	Sidecar struct {
 		GRPC     string `json:"grpc"`
 		TestHTTP string `json:"testHttp"`
+		// AuthToken is an optional explicit sidecar bearer token. When empty the demo
+		// falls back to RGB_SIDECAR_AUTH_TOKEN, then SIGNET_SIDECAR_AUTH_TOKEN (the variable
+		// written to the signet harness runtime.env).
+		AuthToken string `json:"authToken"`
 		// DataDir is the host-side RGB sidecar data directory (the `data/sidecar` bind mount).
 		// When set, the demo waits for a freshly registered deposit script to appear in
 		// <dataDir>/user_scripts before paying it. Optional.

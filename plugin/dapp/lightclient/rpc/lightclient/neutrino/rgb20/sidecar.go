@@ -17,7 +17,7 @@ import (
 // 侧车 gRPC 鉴权的环境变量约定（与侧车进程共用）：
 //   - RGB_SIDECAR_AUTH_TOKEN：共享 bearer token；每个 gRPC 请求带
 //     metadata `authorization: Bearer <token>`。
-//   - RGB_SIDECAR_ALLOW_INSECURE：仅测试用逃生阀；为 true/1 时允许空 token 直连。
+//   - RGB_SIDECAR_ALLOW_INSECURE：仅测试用逃生阀；为 true 或 1 时允许空 token 直连。
 const (
 	SidecarAuthTokenEnv     = "RGB_SIDECAR_AUTH_TOKEN"
 	SidecarAllowInsecureEnv = "RGB_SIDECAR_ALLOW_INSECURE"
@@ -43,7 +43,7 @@ func ResolveSidecarAuthToken(configured string) (string, error) {
 	}
 	if token == "" && !SidecarAllowInsecureFromEnv() {
 		return "", fmt.Errorf("sidecar auth token not configured: set %s or rgb20.sidecarAuthToken "+
-			"(set %s=true only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
+			"(set %s=true or 1 only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
 	}
 	return token, nil
 }
@@ -101,7 +101,7 @@ func NewSidecar(ctx context.Context, cfg SidecarConfig) (*Sidecar, error) {
 	}
 	if token == "" && !cfg.AllowInsecure && !SidecarAllowInsecureFromEnv() {
 		return nil, fmt.Errorf("sidecar auth token not configured: set %s or rgb20.sidecarAuthToken "+
-			"(set %s=true only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
+			"(set %s=true or 1 only for tests)", SidecarAuthTokenEnv, SidecarAllowInsecureEnv)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()

@@ -1047,7 +1047,7 @@ watch 集也能独立验证充值。`closed_seals` 依赖 stock 中**已接受�
   `${RGB_SIDECAR_AUTH_TOKEN}` 注入 `rgb-sidecar` 与所有 chain33 节点）；文档、仓库与日志里只放占位符。
 - **空 token 默认拒绝**：侧车在 token 为空时**启动失败**；Go 侧车客户端在缺少 token 时也拒绝建立
   连接（fail-closed，日志/错误会提示配置 `RGB_SIDECAR_AUTH_TOKEN` 或 `sidecarAuthToken`）。
-- **测试逃生阀**：仅测试可用 `RGB_SIDECAR_ALLOW_INSECURE=true` 允许空 token（侧车与 Go 客户端两侧都
+- **测试逃生阀**：仅测试可用 `RGB_SIDECAR_ALLOW_INSECURE=true`（或 `1`）允许空 token（侧车与 Go 客户端两侧都
   认同一开关），生产部署禁止设置。
 - **网络隔离**：侧车 gRPC 端口只应监听/发布在受控内网或 unix socket 上（不经公网暴露）；即便已启用
   token，也应把 `50061` 限制在 compose 内部网络 / 部署内网，或用 mTLS/反向代理做传输层保护。

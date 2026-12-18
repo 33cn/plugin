@@ -508,8 +508,61 @@ func (a *app) handleSidecarAssets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+const (
+	// rgbPayProvideTimeout bounds how long /api/rgb/pay-test waits for the broadcast anchor
+	// transaction to be mined before give up (signet block time is ~10 minutes; ~2 blocks).
+	rgbPayProvideTimeout = 20 * time.Minute
+	// rgbPayProvideRetryInterval is the delay between AnchorPending retries of provide_consignment.
+	rgbPayProvideRetryInterval = 10 * time.Second
+)
+
+// isAnchorPendingProvideError reports whether provide_consignment failed only because the
+// anchor transaction is still unconfirmed (sidecar AnchorPending / HTTP 500 "not confirmed").
+func isAnchorPendingProvideError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"not confirmed",
+		"anchorpending",
+		"anchor tx",
+		"retry once it is mined",
+		"not mined",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryProvideConsignment retries provide_consignment only for AnchorPending-class errors,
+// bounded by ctx. A transaction confirmation on signet can take ~10 minutes; other errors
+// (invalid consignment, wrong receive, transport failure) return immediately.
+func retryProvideConsignment(ctx context.Context, interval time.Duration,
+	provide func(context.Context) (string, error)) (string, error) {
+	for {
+		settle, err := provide(ctx)
+		if err == nil {
+			return settle, nil
+		}
+		if !isAnchorPendingProvideError(err) {
+			return "", err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("waiting for anchor confirmation: %w (last error: %v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
+}
+
 // handleRGBPayTest drives the signet harness' test-only payment path: sidecar user_pay ->
-// in-container TSS sign-psbt -> broadcast -> provide_consignment -> consignment.post.
+// in-container TSS sign-psbt -> broadcast -> wait for anchor confirmation ->
+// provide_consignment -> consignment.post.
 func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 	if !a.cfg.SimulatedPayment.Enabled {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("配置中已禁用模拟支付（simulated payment）"))
@@ -575,14 +628,21 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("广播 psbt 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
-	steps = append(steps, "已广播 BTC 交易（tx）："+txid)
-	settle, err := a.sidecar.provideConsignment(ctx, consignmentHex, in.ReceiveID)
+	steps = append(steps, "已广播 BTC 交易（tx）："+txid+"；等待至少 1 个 BTC 确认后交割")
+	provideCtx, cancelProvide := context.WithTimeout(r.Context(), rgbPayProvideTimeout)
+	defer cancelProvide()
+	settle, err := retryProvideConsignment(provideCtx, rgbPayProvideRetryInterval,
+		func(c context.Context) (string, error) {
+			return a.sidecar.provideConsignment(c, consignmentHex, in.ReceiveID)
+		})
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("provide_consignment 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("provide_consignment 失败（等待 BTC 确认超时或出错）：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
 	steps = append(steps, "侧车已完成接收（settled receive）："+settle)
-	if _, err := a.gateway.postConsignment(ctx, in.RecipientID, txid, 1, consignmentHex); err != nil {
+	postCtx, cancelPost := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancelPost()
+	if _, err := a.gateway.postConsignment(postCtx, in.RecipientID, txid, 1, consignmentHex); err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("consignment.post 失败：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
 	}
@@ -591,7 +651,7 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		"txid":   txid,
 		"settle": settle,
 		"steps":  steps,
-		"note":   "铸币仍需等待该 BTC 交易在 signet 上达到 minBtcConfirmations 确认数",
+		"note":   "交割已在这笔 BTC 交易确认后完成；铸币仍需等待该交易在 signet 上达到 minBtcConfirmations 确认数",
 	})
 }
 

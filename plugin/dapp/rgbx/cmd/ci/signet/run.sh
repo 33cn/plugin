@@ -1686,12 +1686,33 @@ deposit_rgb() {
         --rpc-cert "$SIGNET_BTC_RPC_CERT" --psbt "$signed_psbt" 2>/dev/null || true)"
     assert_non_empty "$txid" "broadcast-psbt failed (is the PSBT fully signed?)"
     log "RGB deposit payment broadcast by harness: tx=$txid (sidecar test-sim mining is regtest-only)"
-    settle_json="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/provide_consignment" \
-        -H "Authorization: Bearer ${SIGNET_SIDECAR_AUTH_TOKEN}" \
-        -H 'Content-Type: application/json' \
-        -d "{\"consignment\":\"${cons_hex}\",\"receive_id\":\"${receive_id}\"}")"
-    settle_status="$(echo "$settle_json" | jq -r '.status // empty')"
-    [ "$settle_status" = "settled" ] || fail "provide_consignment status=$settle_status: $(echo "$settle_json" | head -c 500)"
+    # The sidecar settles a consignment only once its anchor transaction is confirmed in the
+    # active chain (AnchorPending otherwise). Signet cannot mine, so wait for at least one BTC
+    # confirmation before provide_consignment; retry AnchorPending with bounded extra block waits.
+    local anchor_round settle_retry
+    settle_status=""
+    for ((anchor_round = 1; anchor_round <= 4; anchor_round++)); do
+        wait_btc_blocks "$h0" 1 "RGB deposit anchor confirm (round ${anchor_round})"
+        for ((settle_retry = 1; settle_retry <= 3; settle_retry++)); do
+            settle_json="$(curl -s --noproxy '*' -X POST "http://127.0.0.1:${SIGNET_SIDECAR_TEST_PORT}/sim/provide_consignment" \
+                -H "Authorization: Bearer ${SIGNET_SIDECAR_AUTH_TOKEN}" \
+                -H 'Content-Type: application/json' \
+                -d "{\"consignment\":\"${cons_hex}\",\"receive_id\":\"${receive_id}\"}")"
+            settle_status="$(echo "$settle_json" | jq -r '.status // empty' 2>/dev/null || true)"
+            if [ "$settle_status" = "settled" ]; then
+                break 2
+            fi
+            if echo "$settle_json" | grep -qiE "not confirmed|AnchorPending|anchor tx|retry once it is mined|not mined|mempool or unknown"; then
+                log "provide_consignment: anchor tx ${txid} not confirmed yet (round ${anchor_round}, attempt ${settle_retry}); waiting"
+                sleep 10
+                continue
+            fi
+            fail "provide_consignment status=$settle_status: $(echo "$settle_json" | head -c 500)"
+        done
+        h0="$(btc_height)"
+        [ -n "$h0" ] || fail "cannot read BTC height while waiting for RGB deposit anchor confirmation"
+    done
+    [ "$settle_status" = "settled" ] || fail "provide_consignment status=$settle_status after anchor confirmation retries: $(echo "$settle_json" | head -c 500)"
 
     cons_file="$(mktemp "${TMPDIR:-/tmp}/signet-consignment.XXXXXX")"
     echo "$cons_hex" | xxd -r -p >"$cons_file"

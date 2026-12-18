@@ -38,7 +38,7 @@ func main() {
 
 	chain := newChain33(cfg.Chain33.RPC)
 	gateway := newGateway(cfg.Gateway.BaseURL)
-	sidecar, err := newSidecar(cfg.Sidecar.GRPC, cfg.Sidecar.TestHTTP)
+	sidecar, err := newSidecar(cfg.Sidecar.GRPC, cfg.Sidecar.TestHTTP, cfg.Sidecar.AuthToken)
 	if err != nil {
 		log.Fatalf("demo: %v", err)
 	}

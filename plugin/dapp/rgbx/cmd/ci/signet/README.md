@@ -30,10 +30,14 @@ signet/
 ```
 
 Sidecar gRPC and the test-sim HTTP endpoints (`/sim/*`) are authenticated with the same bearer
-token: `run.sh` generates `SIGNET_SIDECAR_AUTH_TOKEN` (or uses the value from `.env`), exports it
-as `RGB_SIDECAR_AUTH_TOKEN` to the host helpers/demo, and injects it into `rgb-sidecar` and every
-chain33 node container. Set a fixed value in `.env` only if you need the token to survive across
-runs; `openssl rand -hex 32` is recommended.
+token: `run.sh` generates `SIGNET_SIDECAR_AUTH_TOKEN` (or uses the value from `.env`), writes it
+to `runtime.env`, exports it as `RGB_SIDECAR_AUTH_TOKEN` for commands it starts, and injects it
+into `rgb-sidecar` and every chain33 node container. A separately started helper or the demo
+console must load the token itself (`set -a; . ./runtime.env; set +a`, or export
+`RGB_SIDECAR_AUTH_TOKEN`); the demo accepts either `RGB_SIDECAR_AUTH_TOKEN` or
+`SIGNET_SIDECAR_AUTH_TOKEN` (and optional `sidecar.authToken` in `config.json`). Set a fixed value
+in `.env` only if you need the token to survive across runs; `openssl rand -hex 32` is
+recommended.
 
 ## Prerequisites
 
@@ -72,7 +76,9 @@ Phases (the runner stops at the first failure):
   deposit-address derivation. **No BTC transaction is broadcast.**
 * `phase1` — fund the TSS address, issue the RGB asset, wait for the BTC header relay to catch
   up, run a minimal BTC deposit + BTC withdrawal.
-* `phase2` — RGB (USDT) deposit + withdrawal.
+* `phase2` — RGB (USDT) deposit + withdrawal. (The pending consignment is not provided to the
+  sidecar until its anchor BTC transaction has at least one confirmation; the harness waits for
+  blocks and retries `AnchorPending` a bounded number of rounds.)
 * `phase3` — combined production-shaped flow: BTC deposit → RGB deposit → BTC withdraw →
   RGB withdraw.
 * `phase4` — on-chain bridge governance: apply a `BridgeConfig` change, approve it through

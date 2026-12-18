@@ -50,6 +50,11 @@ ports (`28801`, `28080`, `28061`, `28064`) plus the host-side BTC RPC tunnel
 cd plugin/dapp/rgbx/cmd/ci/signet/demo
 cp config.example.json config.json
 $EDITOR config.json          # fill in the test keys, BTC RPC and faucet WIF
+# The sidecar bearer token comes from config `sidecar.authToken`, else
+# RGB_SIDECAR_AUTH_TOKEN, else SIGNET_SIDECAR_AUTH_TOKEN. The signet harness writes the
+# token to ../runtime.env, so either source it or export it explicitly:
+set -a; . ../runtime.env; set +a        # provides SIGNET_SIDECAR_AUTH_TOKEN
+# or: export RGB_SIDECAR_AUTH_TOKEN="$(. ../runtime.env; printf %s "$SIGNET_SIDECAR_AUTH_TOKEN")"
 go run . -config config.json
 # open http://127.0.0.1:8099
 ```
@@ -72,7 +77,8 @@ uses different users.
 | `ops.paraNodes` | para nodes queried with `docker exec … chain33-cli` | `signet-para1..4` + their `chain33.paraN.toml` |
 | `ops.maxEvents` | maximum ledger events loaded by the console | default 5000 |
 | `sidecar.grpc` | sidecar gRPC (ParseInvoice / ListAssets / Sync) | `SIGNET_SIDECAR_GRPC_PORT` (28061) |
-| `sidecar.testHttp` | sidecar test-sim HTTP (test-only; requests send `Authorization: Bearer $RGB_SIDECAR_AUTH_TOKEN`) | `SIGNET_SIDECAR_TEST_PORT` (28064) |
+| `sidecar.testHttp` | sidecar test-sim HTTP (test-only; requests send `Authorization: Bearer <resolved token>`) | `SIGNET_SIDECAR_TEST_PORT` (28064) |
+| `sidecar.authToken` | optional explicit sidecar bearer token; when empty the demo falls back to `RGB_SIDECAR_AUTH_TOKEN`, then `SIGNET_SIDECAR_AUTH_TOKEN` | `.env` / `runtime.env` (`SIGNET_SIDECAR_AUTH_TOKEN`) |
 | `sidecar.dataDir` | host path of the sidecar `data` bind mount; used to wait for a new deposit script to be imported | `SIGNET_SIDECAR_DATA_DIR` |
 | `assets.rgb20.contractId` | RGB contract id (`rgb:...`) | `SIGNET_RGB20_ASSET_ID` in `runtime.env`; leave empty to read it from the sidecar's `ListAssets` |
 | `users[].privKey` | signet TEST chain33 private key | harness `GENESIS_KEY` / `USER_MAIN_KEY` (test-only) |

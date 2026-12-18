@@ -669,7 +669,7 @@ async function simulateRGBPayment(statusEl) {
   stopPoll('rgbMint');
   stopPoll('rgbDeposit');
   $('rgb-pay-test').disabled = true;
-  setResult(statusEl, '正在执行仅测试用的支付流程：user_pay → TSS 签名 PSBT → 广播 → 交割（consignment）…');
+  setResult(statusEl, '正在执行仅测试用的支付流程：user_pay → TSS 签名 PSBT → 广播 → 等待 BTC 确认（signet 约 10 分钟）→ 交割（consignment）…');
   try {
     const before = (await loadBalance(state.cfg.assets.rgb20.mappedSymbol)).balance;
     const r = await api('/api/rgb/pay-test', {

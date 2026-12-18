@@ -39,6 +39,7 @@
   "sidecar": {
     "grpc": "127.0.0.1:28061",
     "testHttp": "http://127.0.0.1:28064",
+    "authToken": "",
     "dataDir": "/absolute/path/to/33cn/plugin/plugin/dapp/rgbx/cmd/ci/signet/data/sidecar"
   },
   "assets": {
