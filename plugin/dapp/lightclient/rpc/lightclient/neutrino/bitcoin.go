@@ -823,6 +823,11 @@ func (n *neutrinoClient) withdrawalProcessor() {
 				log.Debug("withdrawalProcessor hasWithdrawState", "txHash", hex.EncodeToString(pending.GetTxHash()), "state", string(state))
 				continue
 			}
+			// 已解锁在链上 released：终态退回，绝不再走结算（否则会为新构建签一笔收不回来的付款）。
+			if bytes.Equal(state, withdrawStatusReleased) {
+				log.Debug("withdrawalProcessor skip released withdraw", "txHash", hex.EncodeToString(pending.GetTxHash()), "state", string(state))
+				continue
+			}
 			// 已判定不可恢复的提现（旧版本落盘的 withdrawStatusUnrecoverable）：链上 pending
 			// 因为当时不做自动退款而仍然存在，pullPendingTx 每次全量重扫（StartHeight 恒为 0）
 			// 都会重新投递它，这里按落盘状态短路，避免每轮重扫都重试一次、无限刷屏。
@@ -832,6 +837,21 @@ func (n *neutrinoClient) withdrawalProcessor() {
 			}
 			// 已请求解锁、尚未提交成功：每轮重扫补一次（签名/提交失败不在本地判终态）。
 			if bytes.Equal(state, withdrawStatusUnlockPending) {
+				// 链上可能已经 released（本地状态没跟上）：先看终态，避免对已终态 burn 重复签名提交。
+				if terminal, finalErr := n.getWithdrawFinalState(pending.GetTxHash()); finalErr == nil {
+					switch terminal {
+					case withdrawFinalReleased:
+						// 释放由 releaseWorker 周期对账执行（不在这里同步调侧车 RPC，避免拖住主循环）。
+						log.Debug("withdrawalProcessor withdraw already released, skip unlock",
+							"txHash", hex.EncodeToString(pending.GetTxHash()))
+						continue
+					case withdrawFinalSettled:
+						if n.rgb20 != nil {
+							_ = n.rgb20.ClearWithdrawPsbt(pending.GetTxHash())
+						}
+						continue
+					}
+				}
 				log.Debug("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()))
 				if err := n.tryUnlockWithdraw(pending); err != nil {
 					log.Error("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()), "err", err)

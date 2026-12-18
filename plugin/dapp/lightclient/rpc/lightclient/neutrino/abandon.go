@@ -52,8 +52,9 @@ func isAbandoningState(state []byte) bool {
 }
 
 // settlementAllowed 结算重试是否仍被允许。两类重试路径（BTC / RGB20）都过这一道门。
+// 已被 Unlock 在链上 released 的提现同样不允许再回到结算（终态只能结算或退回之一）。
 func settlementAllowed(state []byte) bool {
-	return !isAbandoningState(state)
+	return !isAbandoningState(state) && !bytes.Equal(state, withdrawStatusReleased)
 }
 
 // isAbandonOperator 提案人是否在本地白名单内。地址区分大小写，按原样逐字比对。
@@ -473,10 +474,24 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 	}
 	switch terminal {
 	case withdrawFinalSettled:
-		// The payment won: settlement is the outcome, stop unlocking for good.
+		// The payment won: settlement is the outcome, stop unlocking for good. Never call
+		// AbandonWithdrawal here: the sidecar replay archive backs the settled payment.
+		if n.rgb20 != nil {
+			if err := n.rgb20.ClearWithdrawPsbt(burnTxHash); err != nil {
+				log.Warn("abandon: clear build record for settled withdraw failed",
+					"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
+		}
 		log.Info("abandon: withdraw settled on chain, stop unlocking", "burnTxHash", hex.EncodeToString(burnTxHash))
 		return false
 	case withdrawFinalReleased:
+		// Release the sidecar seal reservation for the unsigned build before finishing. Keep
+		// retrying this burn until the release succeeds (records stay on failure, next cycle retries).
+		if err := n.releaseRgb20WithdrawBuild(burnTxHash); err != nil {
+			log.Error("abandon: release rgb20 sidecar build failed, will retry",
+				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			return true
+		}
 		log.Info("abandon: withdraw already released on chain", "burnTxHash", hex.EncodeToString(burnTxHash))
 		return false
 	}

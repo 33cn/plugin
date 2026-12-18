@@ -45,12 +45,30 @@ type MockSidecar struct {
 	buildReqs []*pb.BuildWithdrawalRequest
 	// validateReqs 依次记录收到的 ValidateConsignment 请求（断言 expected_recipient_seal 是派生的 pkScript）。
 	validateReqs []*pb.ValidateConsignmentRequest
+	// AbandonErr 非空则 AbandonWithdrawal 返回该错误（驱动释放失败保留记录重试路径）。
+	AbandonErr error
+	// AbandonReleases 依次作为 AbandonWithdrawal 的 released 返回值；耗尽后返回 true。
+	// 设为 []bool{false} 可模拟幂等重放（侧车已无占用）。
+	AbandonReleases []bool
+	// abandonReqs 记录 AbandonWithdrawal 收到的 PSBT（断言传入的是构建 PSBT）。
+	abandonReqs [][]byte
 	// 合并（consolidation）的假响应与记录。
 	BuildConsolidationResp    *pb.BuildConsolidationResponse
 	BuildConsolidationErr     error
 	FinalizeConsolidationResp *pb.FinalizeConsolidationResponse
 	FinalizeConsolidationErr  error
 	buildConsolidationReqs    []*pb.BuildConsolidationRequest
+}
+
+// AbandonRequests 返回 AbandonWithdrawal 收到的 PSBT 列表（副本）。
+func (m *MockSidecar) AbandonRequests() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]byte, len(m.abandonReqs))
+	for i, r := range m.abandonReqs {
+		out[i] = append([]byte(nil), r...)
+	}
+	return out
 }
 
 // buildRequests 返回全部 BuildWithdrawal 请求（副本）。
@@ -249,6 +267,21 @@ func (m *MockSidecar) FinalizeWithdrawal(_ context.Context, _ *pb.FinalizeWithdr
 		return m.FinalizeResp, nil
 	}
 	return nil, fmt.Errorf("FinalizeWithdrawal not configured in mock")
+}
+
+func (m *MockSidecar) AbandonWithdrawal(_ context.Context, req *pb.AbandonWithdrawalRequest) (*pb.AbandonWithdrawalResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.abandonReqs = append(m.abandonReqs, append([]byte(nil), req.GetPsbt()...))
+	if m.AbandonErr != nil {
+		return nil, m.AbandonErr
+	}
+	released := true
+	if len(m.AbandonReleases) > 0 {
+		released = m.AbandonReleases[0]
+		m.AbandonReleases = m.AbandonReleases[1:]
+	}
+	return &pb.AbandonWithdrawalResponse{Released: released}, nil
 }
 
 func (m *MockSidecar) BuildConsolidation(_ context.Context, req *pb.BuildConsolidationRequest) (*pb.BuildConsolidationResponse, error) {

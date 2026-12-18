@@ -353,6 +353,8 @@ func (n *neutrinoClient) Start() {
 	go n.withdrawalProcessor()
 	// 手工放弃提现：与结算重试跑在同一个协调者进程里（见 abandon.go）。
 	go n.abandonWorker()
+	// 已 released 提现的侧车占用释放对账（独立 goroutine，侧车慢/失败不阻塞主循环，见 release.go）。
+	go n.releaseWorker()
 	// 链上充值地址登记 → 钱包 watch 集（见 deposit_registry.go）。
 	go n.depositRegistryWorker()
 	// Address-index deposit discovery (depositSource=addrindex, see deposit_addrindex.go). In the

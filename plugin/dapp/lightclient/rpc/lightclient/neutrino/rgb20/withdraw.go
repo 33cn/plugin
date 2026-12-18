@@ -13,6 +13,7 @@ import (
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -23,6 +24,11 @@ var (
 	withdrawTxidBucket = []byte("rgb20-withdraw-txid")
 	// withdrawStickySealBucket 保存 chain33 提现哈希 -> 绑定的 sticky seal outpoint。
 	withdrawStickySealBucket = []byte("rgb20-withdraw-sticky-seal")
+	// withdrawPsbtBucket 保存 chain33 提现哈希 -> BuildWithdrawal 返回的**未签名** PSBT。
+	// 与 sticky seal 同一时机写入、同一键：侧车对未签名构建占住输入 seal（按未签名 BTC
+	// txid），只有 Finalize 成功或 AbandonWithdrawal(psbt) 才释放；本记录让解锁/放弃路径
+	// 在跨进程重启后仍能按 PSBT 调 AbandonWithdrawal 释放侧车占用与归档。
+	withdrawPsbtBucket = []byte("rgb20-withdraw-psbt")
 )
 
 // knownRgbWithdrawTxid 是已知 RGB txid 集合里"提现交易"的标记值（充值交易存的是 receiveID）。
@@ -490,11 +496,13 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		}
 		return nil, fmt.Errorf("validate withdrawal: %w", err)
 	}
-	// sticky-seal：持久化该笔提现绑定的 seal（重试时不可改选；已有记录必须一致，绝不覆盖）。
-	// 这一层同时是「构建后比对」：stickySeals 由**本份**已验证的 PSBT 与 consignment 推出
-	// （PSBT 输入 ∩ closed_seals），与既有记录不一致即判不可恢复——即使侧车没有按 input_seals
-	// 重放（旧版侧车/记录缺失导致重选），也绝不会让同一笔 burn 换一组 seal 悄悄付第二次。
-	if err := a.persistStickySeal(req.Chain33TxHash, stickySeals); err != nil {
+	// sticky-seal + 未签名 PSBT：持久化该笔提现绑定的 seal 与构建产物（重试时不可改选；
+	// 已有记录必须一致，绝不覆盖）。这一层同时是「构建后比对」：stickySeals 由**本份**已验证
+	// 的 PSBT 与 consignment 推出（PSBT 输入 ∩ closed_seals），与既有记录不一致即判不可恢复
+	// ——即使侧车没有按 input_seals 重放（旧版侧车/记录缺失导致重选），也绝不会让同一笔 burn
+	// 换一组 seal 悄悄付第二次。PSBT 落盘是为了提现被 Unlock/released 后调用侧车
+	// AbandonWithdrawal 释放其占住的 seal（见 ReleaseWithdrawBuild）。
+	if err := a.RecordWithdrawBuild(req.Chain33TxHash, rsp.Psbt, stickySeals); err != nil {
 		return nil, err
 	}
 
@@ -1127,6 +1135,126 @@ func (a *Adapter) persistStickySeal(chain33Hash []byte, spentSeals []string) err
 		return NewStickySealMismatchError(fmt.Errorf("sticky seal changed: recorded=%s spending=%s", recorded, want))
 	}
 	return a.store.Put(withdrawStickySealBucket, chain33Hash, []byte(want))
+}
+
+// RecordWithdrawBuild persists the verified withdraw build for a chain33 burn: the sticky seal
+// binding and the unsigned PSBT returned by BuildWithdrawal, under the same key and lock.
+//
+// Existing records are never overwritten (E9): the same seals + same PSBT is idempotent replay;
+// any difference is a sticky-seal-mismatch (unrecoverable) so a burn can never silently switch
+// to another build. Ordering: the PSBT is written before the sticky seal so a crash in between
+// leaves the build releaseable (and a retry must replay the same PSBT); the reverse order would
+// leave a sticky binding with no PSBT to release.
+func (a *Adapter) RecordWithdrawBuild(chain33Hash, psbtBytes []byte, spentSeals []string) error {
+	if len(chain33Hash) == 0 {
+		return fmt.Errorf("empty chain33 withdraw hash")
+	}
+	want := encodeStickySeals(spentSeals)
+	if want == "" {
+		// fail-closed：算不出本笔绑定的 seal 就不提现（否则本记录与签名侧的核对都形同虚设）。
+		return NewStickySealMismatchError(fmt.Errorf("no rgb seal is spent by this withdrawal"))
+	}
+	if len(psbtBytes) == 0 {
+		return fmt.Errorf("empty unsigned withdraw psbt")
+	}
+	a.stickySealMu.Lock()
+	defer a.stickySealMu.Unlock()
+	recorded := a.GetStickySeal(chain33Hash)
+	switch {
+	case recorded == want:
+		// same binding: fall through to verify/record the PSBT
+	case recorded != "":
+		return NewStickySealMismatchError(fmt.Errorf("sticky seal changed: recorded=%s spending=%s", recorded, want))
+	}
+	psbtRecorded, err := a.store.Get(withdrawPsbtBucket, chain33Hash)
+	switch {
+	case err == nil:
+		if !bytes.Equal(psbtRecorded, psbtBytes) {
+			return NewStickySealMismatchError(fmt.Errorf(
+				"refuse to overwrite withdrawal psbt for %s: recorded=%d bytes new=%d bytes",
+				hex.EncodeToString(chain33Hash), len(psbtRecorded), len(psbtBytes)))
+		}
+	case errors.Is(err, walletdb.ErrBucketNotFound):
+		if err := a.store.Put(withdrawPsbtBucket, chain33Hash, psbtBytes); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	if recorded == want {
+		return nil
+	}
+	return a.store.Put(withdrawStickySealBucket, chain33Hash, []byte(want))
+}
+
+// GetWithdrawPsbt returns the persisted unsigned withdrawal PSBT for a chain33 burn (nil if none).
+func (a *Adapter) GetWithdrawPsbt(chain33Hash []byte) []byte {
+	val, err := a.store.Get(withdrawPsbtBucket, chain33Hash)
+	if err != nil {
+		return nil
+	}
+	return val
+}
+
+// WithdrawPsbtHashes returns the chain33 burn hashes that still have a persisted unsigned
+// withdrawal PSBT (used to reconcile sidecar reservations after a burn becomes terminal).
+func (a *Adapter) WithdrawPsbtHashes() [][]byte {
+	var out [][]byte
+	_ = a.store.ForEach(withdrawPsbtBucket, func(k, _ []byte) error {
+		out = append(out, append([]byte(nil), k...))
+		return nil
+	})
+	return out
+}
+
+// ReleaseWithdrawBuild releases the sidecar seal reservation/archive for an unsigned withdrawal
+// build of a burn whose on-chain terminal state is released: calls AbandonWithdrawal(psbt),
+// then removes the persisted PSBT and sticky seal. Idempotent: released=false is success (the
+// sidecar had nothing left to release). On RPC failure the records are kept so the caller can
+// retry later. Returns false without error when no persisted PSBT exists; the sticky seal (if
+// any) is still cleared because the burn's released terminal state can never be built again.
+func (a *Adapter) ReleaseWithdrawBuild(ctx context.Context, chain33Hash []byte) (bool, error) {
+	if len(chain33Hash) == 0 {
+		return false, fmt.Errorf("empty chain33 withdraw hash")
+	}
+	a.withdrawReleaseMu.Lock()
+	defer a.withdrawReleaseMu.Unlock()
+	psbtBytes, err := a.store.Get(withdrawPsbtBucket, chain33Hash)
+	if err != nil && !errors.Is(err, walletdb.ErrBucketNotFound) {
+		return false, err
+	}
+	if len(psbtBytes) == 0 {
+		// The burn is already released on chain; drop any leftover sticky binding.
+		a.stickySealMu.Lock()
+		_ = a.store.Delete(withdrawStickySealBucket, chain33Hash)
+		a.stickySealMu.Unlock()
+		return false, nil
+	}
+	a.stickySealMu.Lock()
+	sc := a.sidecar.Load()
+	a.stickySealMu.Unlock()
+	if sc == nil {
+		return false, fmt.Errorf("sidecar not available to abandon withdrawal build")
+	}
+	if _, err := sc.AbandonWithdrawal(ctx, psbtBytes); err != nil {
+		return false, fmt.Errorf("sidecar AbandonWithdrawal: %w", err)
+	}
+	a.stickySealMu.Lock()
+	defer a.stickySealMu.Unlock()
+	if err := a.store.Delete(withdrawPsbtBucket, chain33Hash); err != nil {
+		return true, fmt.Errorf("delete persisted withdraw psbt: %w", err)
+	}
+	if err := a.store.Delete(withdrawStickySealBucket, chain33Hash); err != nil {
+		return true, fmt.Errorf("delete sticky seal: %w", err)
+	}
+	return true, nil
+}
+
+// ClearWithdrawPsbt drops only the persisted unsigned PSBT build record (used when the
+// withdrawal settled on chain: AbandonWithdrawal must NOT be called because the replay archive
+// backs the signed/settled payment; the sticky seal is kept as the E9 binding).
+func (a *Adapter) ClearWithdrawPsbt(chain33Hash []byte) error {
+	return a.store.Delete(withdrawPsbtBucket, chain33Hash)
 }
 
 // GetStickySeal 读取该笔提现绑定的 sticky seal。

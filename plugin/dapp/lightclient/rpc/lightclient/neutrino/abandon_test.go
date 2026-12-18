@@ -149,6 +149,7 @@ func Test_isAbandoningState(t *testing.T) {
 		{withdrawStatusUnlockPending, false, true},
 		{withdrawStatusUnlockSubmitted, false, true},
 		{withdrawStatusAbandoning, true, false},
+		{withdrawStatusReleased, false, false},
 	}
 	for _, tc := range cases {
 		require.Equal(t, tc.wantAbandoning, isAbandoningState(tc.state), "state=%q", tc.state)

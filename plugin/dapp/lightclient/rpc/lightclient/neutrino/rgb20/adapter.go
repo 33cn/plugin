@@ -396,6 +396,9 @@ type Adapter struct {
 	// stickySealMu 串行 sticky seal 记录的「读-比对-写」（两个调用方各自都在提现串行区内，
 	// 这层锁只保证记录本身不会被交叉读改写）。**不可跨签名/构建调用持有**：它只保护记录。
 	stickySealMu sync.Mutex
+	// withdrawReleaseMu 串行「释放一笔已 released 提现的侧车占用」（ReleaseWithdrawBuild），
+	// 避免自动对账与手工 abandon 路径并发对同一 PSBT 重复调用 AbandonWithdrawal。
+	withdrawReleaseMu sync.Mutex
 }
 
 // NewAdapter 构造适配器。
