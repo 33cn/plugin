@@ -59,6 +59,7 @@ func main() {
 		sidecar:    sidecar,
 		btc:        btc,
 		monitoring: newMonitoringClient(cfg),
+		evm:        newEVMClient(cfg),
 	}
 
 	mux := http.NewServeMux()

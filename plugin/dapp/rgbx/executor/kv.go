@@ -27,7 +27,6 @@ const (
 	KeyPrefixLocalDB = "LODB-rgbx-"
 
 	dkgConfirmationsKeyPrefix = KeyPrefixStateDB + "dkg-confirmations-"
-	crossChainInfoKeyPrefix   = KeyPrefixStateDB + "crosschain-info-"
 	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress。
 	depositUsedTxIDKeyPrefix = KeyPrefixStateDB + "deposited-txid-"
 	// withdrawFinalKeyPrefix indexes the terminal state of a withdrawal burn (S3).
@@ -47,8 +46,6 @@ const (
 	// operationRecordKeyPrefix 全局操作台账的单条**不可变**记录前缀（S2）：
 	// key = 前缀 + 32 字节 operationId，value = types.Encode(operationRecord)。
 	operationRecordKeyPrefix = KeyPrefixStateDB + "oprec-"
-	// operationSupplyKeyPrefix 每 symbol 的铸造/销毁累计计数前缀（S2，单调累加，可回滚不可改写历史）。
-	operationSupplyKeyPrefix = KeyPrefixStateDB + "opsupply-"
 	// operationIndexKeyPrefix 每 symbol 每类操作的下标前缀（S2）：
 	// key = 前缀 + symbol + "-" + kindTag + "-" + 20 位十进制下标，value = operationId。
 	// 为什么需要它：执行期 stateDB 只有 Get/Set（没有 List），枚举某个 symbol 的操作必须靠
@@ -82,7 +79,7 @@ type dkgConfirmations struct {
 }
 
 func formatCrossChainInfoKey(symbol string) []byte {
-	return []byte(crossChainInfoKeyPrefix + formatSymbol(symbol))
+	return rtypes.FormatCrossChainInfoKey(symbol)
 }
 
 // formatDepositUsedTxIDKey 以解析后 btc 交易的 (txid, depositAddress) 作为充值唯一标识。
@@ -234,7 +231,7 @@ func formatOperationRecordKey(operationID []byte) []byte {
 // 写入侧用账户符号（台账与账户口径一致），查询侧也必须先做同一归一化，否则会读到空计数。
 // 本函数只做机械大小写归一（不做前缀补全），避免键的形态依赖节点配置。
 func formatOperationSupplyKey(symbol string) []byte {
-	return []byte(operationSupplyKeyPrefix + formatSymbol(symbol))
+	return rtypes.FormatOperationSupplyKey(symbol)
 }
 
 // formatOperationIndexKey 按 (symbol, kind, index) 索引 operationId（S2），
@@ -270,17 +267,7 @@ func operationNetwork(symbol string) string {
 // 且不同字符不会映射到同一结果），可排除 "ſ"→"S"、"ı"→"I"、全角/带音调字符等别名化输入。
 // 下划线是既有合法 symbol 的一部分（rtypes.RGB20USDTSymbol = "RGB20_USDT"），故保留。
 func isValidSymbolCharset(symbol string) bool {
-	if symbol == "" {
-		return false
-	}
-	for i := 0; i < len(symbol); i++ {
-		c := symbol[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
+	return rtypes.IsValidSymbolCharset(symbol)
 }
 
 func isCrossChainSymbol(symbol string) bool {

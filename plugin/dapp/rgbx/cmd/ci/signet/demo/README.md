@@ -2,8 +2,8 @@
 
 A test-only, role-based console for the signet end-to-end environment at
 `plugin/dapp/rgbx/cmd/ci/signet/`. It exercises the real APIs: chain33 transactions, the RGB
-consignment gateway, the RGB sidecar, and the external BTC node. The UI has three tabs: **User**,
-**Governance** (submits apply/approve), and **Developer / Integration**. Read-only ops and finance
+consignment gateway, the RGB sidecar, and the external BTC node. The UI has four tabs: **User**,
+**EVM Wallet**, **Governance** (submits apply/approve), and **Developer / Integration**. Read-only ops and finance
 views live in the Grafana dashboards `rgbx-funds` / `rgbx-finance`; the header links to it.
 
 **This is not production software.** The backend holds signet test private keys, the faucet WIF,
@@ -31,10 +31,11 @@ demo/
   finance.go           fee revenue, bridge costs, coverage (derived, labelled estimates; Grafana source)
   gov.go               BridgeConfig read/apply/approve + TSS/seal derivation
   dev.go               allowlisted API explorer + deposit-request SSE proxy
+  evm.go               EVM wallet / wrapped RGBX ERC20 reads (eth_call), transfer calldata, receipt proxy
   userhistory.go       on-chain operations + pending + user-related events
   seal_test.go         unit tests for the per-user RGB seal match / fail-closed logic
   server.go            HTTP handlers (see the API table below)
-  index.html/app.js/styles.css   static single-page UI (three role tabs, no build step)
+  index.html/app.js/styles.css   static single-page UI (four role tabs, no build step)
   assets/qrcode.min.js           vendored node-qrcode 1.5.1 (MIT)
   assets/rgb-invoice-parser.example.js   contract for a future browser WASM parser
   config.example.json  template; copy to config.json (gitignored)
@@ -87,13 +88,22 @@ uses different users.
 | `btc.rpcUser` / `btc.rpcPass` | BTC RPC credentials | `SIGNET_BTC_RPC_USER` / `SIGNET_BTC_RPC_PASS` |
 | `btc.rpcCert` | BTC RPC TLS certificate | `SIGNET_BTC_RPC_CERT` |
 | `btc.fundingWif` | faucet key used by "send test BTC deposit" and the faucet panel's BTC button | `SIGNET_FUNDING_WIF` |
-| `btc.faucetUrl` | optional public-testnet faucet web page; displayed in the browser only (hidden on regtest), not used by the backend | e.g. `https://bitcoinsignetfaucet.com/` |
+| `btc.faucetUrl` | external BTC faucet link. On non-regtest networks (signet/testnet) `POST /api/btc/faucet` returns this link instead of sending from the local WIF; on regtest it is shown as an alternative link while direct send stays active | e.g. `https://bitcoinsignetfaucet.com/` |
 | `simulatedPayment.enabled` | enable the test-only RGB payment helper | set `true` only on the signet harness |
 | `simulatedPayment.paraContainer` | official node container | `signet-para1` |
 | `simulatedPayment.signPsbtUrl` | in-container test sign-psbt endpoint | `http://127.0.0.1:17000/rgbx/v1/sign-psbt` |
 | `expectedSeal.source` | `per-user-rgb-seal` (default) or `crosschain-pkScript` (legacy; requires the next flag) | see below |
 | `expectedSeal.allowLegacyFallback` | allow the old shared TSS script **only** when the chain has no per-user RGB seal field; default `false` (fail closed) | set `true` only for an old chain, together with `source=crosschain-pkScript` |
 | `localCompute.allowSidecarFallback` | let local-compute mode use the sidecar parser when no browser WASM parser is loaded | default `true` in the example |
+| `evm.chainId` / `evm.chainName` / `evm.nativeSymbol` / `evm.nativePrecision` | EVM network metadata shown in the wallet panel and passed to `wallet_addEthereumChain`; `nativePrecision` is the chain33 native coin precision (default `8`, 100 BTY = `10000000000` minimum units) | chain Id of the chain33 EVM RPC (example uses `2999`; the signet harness may differ) |
+| `evm.rpcUrl` | chain33 EVM JSON-RPC endpoint used for read-only `eth_call` / receipt proxy; also offered to the wallet when adding the network | deployer's EVM RPC URL (must be reachable from both the demo backend and the browser wallet). Regtest CI one-click env: `http://127.0.0.1:8545` |
+| `evm.explorerUrl` | optional block explorer link passed to `wallet_addEthereumChain` | deployer |
+| `evm.assets[]` | wrapped RGBX ERC20 wrappers: `symbol`, `name`, `sourceSymbol`, `address` | regtest CI `./docker-compose.sh env` deploys/prints the wrapper address; production deploys `RgbxToken` with the SuperManager account (see `docs/rgbx-bridge/02-1-部署与配置.md`), then paste the deployed address |
+| `evm.faucetEnabled` / `evm.faucetAmount` | test-only native BTY faucet in the EVM panel (`POST /api/evm/faucet`). Default `false`; `faucetAmount` is in native minimum units (default 100 BTY, capped at 1000 BTY) | enable only on test networks; never enable in production |
+| `evm.faucetCooldownSeconds` | per-address faucet cooldown in seconds, default `60`, allowed `[0, 86400]`; `0`/`1` are convenient for local demo. Applies to the User tab BTC and BTY faucets, EVM BTY faucet and wrapped-asset faucet | local demo: `0` or `1`; production/testnet: `60` or higher |
+| `evm.faucetKey` | optional backend-only private key used to send faucet coins; when empty `users[0].privKey` is used. It is never returned by `/api/config`. **For local harness set this to the separate funded `AUTH_KEY2` account (`1JRNjdEqp4LJ5fqycUBm9ayCKSeeskgMKR`), not `users[0]` (`14KEK…`)**: sending from the faucet key to its own address is rejected with HTTP 400 to avoid a cryptic self-transfer ExecErr | harness `AUTH_KEY2` or another funded test key, optional |
+| `evm.assetFaucetEnabled` / `evm.assetFaucetSymbol` / `evm.assetFaucetAmount` | test-only wrapped RGBX faucet in the EVM panel (`POST /api/evm/asset-faucet`). Default `false`; symbol must match a configured `evm.assets[].symbol` (default `XBTC`); amount is in that asset's minimum units (default 1 XBTC = `100000000`, capped at 10 XBTC) | enable only on test networks; never enable in production |
+| `evm.assetFaucetKey` | optional backend-only private key of the test sender that holds the asset (used for chain33 rgbx `Transfer`); when empty falls back to `evm.faucetKey` then `users[0].privKey`. Never returned by `/api/config` | test sender key with XBTC balance (e.g. demo user / harness test key), optional |
 
 No harness change is required: the demo uses ports the stack already publishes. The sign-psbt
 endpoint stays on the container loopback and is reached with `docker exec`; it is not exposed.
@@ -129,6 +139,11 @@ URLs at a reachable reverse proxy) before relying on them.
 | USDT/RGB deposit (API mode) | signed `POST /deposit/requests`, `GET /deposit/requests/{id}/status`; sidecar gRPC `ParseInvoice`; test-only: sidecar `/sim/user_pay`, `docker exec … sign-psbt`, BTC broadcast, `/sim/provide_consignment`, gateway `consignment.post` |
 | USDT/RGB withdraw | `Chain33.Query(GetEffectiveBridgeConfig)` for the fixed fee; sidecar `/sim/user_invoice` for a test payout invoice; `Chain33.CreateTransaction(Withdraw)`; `GetWithdrawStatus` |
 | Invoice verification | `Chain33.Query(GetCrossChainInfo)` → `pkScript` / `precision` / `assetKind`; sidecar `ListAssets` + `ParseInvoice` |
+| User RGBX asset transfer | `POST /api/rgbx/transfer` `{user, symbol, to, amount}` → chain33 rgbx `Transfer` action (`CreateTransaction` → `SignRawTx` → `SendTransaction`, then waits briefly for commit and returns `txHash`/`execOk`) |
+| EVM wallet transfer | injected wallet `eth_requestAccounts` / `wallet_switchEthereumChain` / `eth_sendTransaction`; backend `GET /api/evm/wrapper` (`decimals` / `totalSupply` / `balanceOf` via `eth_call`), `POST /api/evm/transfer-calldata` (`transfer(address,uint256)`), `GET /api/evm/receipt` (`eth_getTransactionReceipt`) |
+| EVM BTY faucet | backend `GET /api/evm/native-balance` (chain33 native coin balance of a `0x` address) and `POST /api/evm/faucet` (sends bounded test BTY from `evm.faucetKey` / `users[0]`, waits briefly for commit, returns `txHash` and updated balance) |
+| User BTY faucet | backend `POST /api/bty/faucet` (sends bounded test native BTY from `evm.faucetKey` / `users[0]` to a chain33 BTC-format or `0x` address; default 100 BTY, max 1000 BTY, per-address cooldown from `evm.faucetCooldownSeconds` (default 60s); returns `txHash` and balance) |
+| EVM wrapped asset faucet | backend `POST /api/evm/asset-faucet` (sends bounded test `XBTC` via chain33 rgbx `Transfer` from `evm.assetFaucetKey` / `evm.faucetKey` / `users[0]`, waits briefly for commit, returns `txHash`, amount, wrapper balance) |
 
 The backend exposes the following JSON endpoints to the browser (all proxied; no CORS):
 
@@ -139,11 +154,14 @@ GET  /api/balance?user=&symbol=
 GET  /api/effective-config?symbol=
 POST /api/btc/register
 GET  /api/btc/deposit-address?user=
+POST /api/btc/faucet
+POST /api/bty/faucet
 POST /api/btc/send-test-deposit
 GET  /api/btc/received?address=
 POST /api/withdraw
 GET  /api/withdraw/status?txHash=
 GET  /api/tx?hash=
+POST /api/rgbx/transfer
 POST /api/deposit/request
 GET  /api/deposit/request?id=
 GET  /api/deposit/status?id=
@@ -153,29 +171,183 @@ GET  /api/sidecar/assets
 POST /api/rgb/pay-test
 POST /api/rgb/user-invoice
 GET  /api/user/history?user=
+GET  /api/evm/wrapper?asset=&address=
+POST /api/evm/transfer-calldata
+GET  /api/evm/receipt?hash=
+GET  /api/evm/native-balance?address=
+POST /api/evm/faucet
+POST /api/evm/asset-faucet
 ```
 
-## Test faucet panel
+## Test faucet panel (User tab)
 
-The User tab has a full-width **领取测试币** (test faucet) card at the top:
+The User tab has a full-width **领取测试币** card at the top with two pure test faucets (no
+bridge, invoice or mint flow):
 
-- **BTC**: sends test BTC from the configured `btc.fundingWif` wallet to the user's registered
-  P2WSH deposit address through `POST /api/btc/send-test-deposit` and polls for the XBTC balance
-  to increase. On public testnets it also shows the `btc.faucetUrl` link in a new tab while
-  keeping the built-in sender; on `regtest` the external link is hidden and the built-in
-  mining-funded sender is used directly. Register the deposit script first; the button asks for
-  a registered deposit address when none is loaded.
-- **USDT**: enabled only when `simulatedPayment.enabled` is true. It requests a gateway deposit
-  invoice, verifies it, then runs the same test-only simulated payment flow as the USDT deposit
-  card (`/api/rgb/pay-test`: `/sim/user_pay` → `sign-psbt` → broadcast → `provide_consignment`
-  → `consignment.post`) and polls for the mint. There is no public USDT faucet; when simulated
-  payment is disabled the button is disabled and the hint points to the real-wallet invoice flow.
+- **BTC (纯 BTC 链水龙头)**: address input (default: the selected demo user's registered BTC
+  deposit address if available; any valid test-network BTC address can be entered) + sats,
+  button **领取测试币**. `POST /api/btc/faucet` validates the address with
+  `btcutil.DecodeAddress` against `btc.network` and bounds sats to `[1, 10,000,000]`.
+  - **Local regtest**: sends directly from `btc.fundingWif` via `sendFromFaucet` (per-address
+    cooldown from `evm.faucetCooldownSeconds`, default 60s), including auto-mining, and returns the `txid`.
+  - **Signet / testnet (any non-regtest network)**: does **not** silently send from the local
+    WIF; it returns `{external:true, faucetUrl:<btc.faucetUrl>, address, sats, network, txid:""}`
+    and the UI shows/opens the external faucet link (`btc.faucetUrl`). If `btc.faucetUrl` is
+    empty the response/UI reports that an external faucet link is required. On regtest a
+    configured `btc.faucetUrl` is also shown as an alternative link while direct send stays
+    active.
+  - It never registers a deposit script, requests an invoice, or waits for XBTC minting.
+- **BTY (chain33 原生币，gas/fuel)**: chain33 address input (default: the selected demo user's
+  chain33 address; accepts BTC-format chain33 or `0x` eth-format addresses) + amount in BTY
+  (default 100, max 1000), button **领取 BTY**. `POST /api/bty/faucet` takes `{address, amount}`
+  (`amount` in native minimum units; omitted/zero defaults to 100 BTY), validates the chain33
+  address, bounds `[1, 1000 BTY]`, applies the configurable `evm.faucetCooldownSeconds`
+  (default 60s), and sends native coins from `evm.faucetKey` (or `users[0].privKey`) via chain33
+  `CreateRawTransaction` / `SignRawTx` / `SendTransaction`. It returns `txHash` and updated coin
+  balance, and is a pure gas/fuel shortcut (no bridge/mint). If the faucet sender address equals
+  the recipient (e.g. `evm.faucetKey` omitted so `users[0]` sends to the default
+  `14KEK…` address), the endpoint returns HTTP 400 with guidance to configure a separate funded
+  `evm.faucetKey` such as local harness `AUTH_KEY2` (`1JRNjdEqp4LJ5fqycUBm9ayCKSeeskgMKR`).
+- **Full cross-chain BTC deposit** stays in the **BTC 充值 / 提现** card below
+  (`POST /api/btc/send-test-deposit`): register the deposit address, send BTC to the P2WSH
+  address, and poll for XBTC minting.
+- **USDT**: there is no USDT faucet button in this card. Use the real **USDT 充值 / 提现** card
+  below: generate the invoice there and use its **模拟支付** button (`POST /api/rgb/pay-test`,
+  only when `simulatedPayment.enabled` is true) or pay from a real wallet.
+- EVM `0x` wallet faucets (BTY/XBTC) live only in the separate **EVM 钱包** tab.
+
+**Regtest auto-mining**: when `btc.network` is `regtest` (there is no external miner), the
+backend calls BTC RPC `generate` automatically:
+- `POST /api/btc/faucet` (direct mode) and `POST /api/btc/send-test-deposit`: broadcast through
+  the same `sendFromFaucet` helper, treat `-26` / already-in-mempool / already-known as success
+  with the existing txid (retries are idempotent), then mine 2 blocks so the payment confirms
+  and the mempool clears.
+- `POST /api/rgb/pay-test`: after broadcasting the PSBT, mines 2 blocks immediately, then mines
+  one block every ~3s while waiting for `provide_consignment` (bounded by the existing 20-minute
+  context), and one extra block after settlement so header sync to chain33 can progress and the
+  wallet/mint confirmation sees the anchor confirmed.
+On `signet` / `mainnet` these mining calls are no-ops and BTC faucet/external behavior is as
+described above.
+
+## RGBX asset transfer card (User tab)
+
+The User tab has a full-width **RGBX 资产转账** card below the BTC/USDT cards:
+
+- Sent from the selected demo user's chain33 address (`user` = demo user id on the backend, signed
+  with that user's configured test key).
+- Asset select lists the configured mapped symbols (`XBTC`, `XRGB20_USDT`); the backend accepts
+  either mapped or source symbol and sends the mapped symbol (e.g. `XBTC`) as required by rgbx
+  `Exec_Transfer`.
+- Recipient input accepts a chain33 BTC-format address (`1…`/`14…`) or a `0x` eth-format
+  address (lowercased and stored in the corresponding rgbx account key space).
+- Amount is in minimum units (`[1, rtypes.MaxAssetAmount]`); submit calls
+  `POST /api/rgbx/transfer` and shows the `txHash` / execution status, then refreshes balances
+  and user history. This is a chain33 account transfer only; wallet ERC20 transfers are in the
+  **EVM 钱包** tab, and BTC/USDT bridging remains in the deposit/withdraw cards.
+
+## EVM wallet / wrapped RGBX ERC20 tab
+
+The **EVM 钱包** top-level tab hosts the **EVM 钱包 / 包装 ERC20（Wrapped RGBX）** card, separate
+from the chain33 demo-user deposit/withdraw flows in the User tab. When `evm.rpcUrl`, a non-zero
+`evm.chainId` and at least one `evm.assets[]` entry with a non-empty wrapper `address` are
+configured, the tab enables the wallet flow; otherwise it shows an EVM-not-configured notice.
+Wallet discovery starts on page load and the tab refreshes discovery/balances whenever it is
+shown. It uses injected EIP-1193 wallets (MetaMask, OKX, etc.):
+
+- **Wallet picker**: discovers installed injected wallets via EIP-6963 (`eip6963:requestProvider`
+  / `eip6963:announceProvider`), falling back to legacy `window.ethereum` / `window.ethereum.providers`
+  when discovery is absent. The card shows one button per wallet (MetaMask, OKX Wallet, etc.); the
+  user explicitly selects which provider to connect, and the selected provider is kept for
+  subsequent requests (`eth_chainId`, `eth_requestAccounts`, `wallet_switchEthereumChain`,
+  `eth_sendTransaction`). `accountsChanged` / `chainChanged` are listened to on the active provider.
+- **Connect wallet**: requests accounts from the selected provider, shows the `0x` account and
+  current `chainId`.
+- **Switch / add network**: calls `wallet_switchEthereumChain`, falling back to
+  `wallet_addEthereumChain` with `evm.rpcUrl`, `evm.chainName` and `evm.nativeSymbol`.
+- **Asset table**: lists the configured wrappers with `decimals`, `totalSupply` and the connected
+  wallet's `balanceOf`, read by the backend through `eth_call` against `evm.rpcUrl`. Each row
+  prominently shows the wrapper contract address and has a **复制地址** button; both `XBTC` and
+  `XRGB20_USDT` rows appear when both are configured.
+- **EVM test faucets (EVM tab only, test-only shortcuts)**: both faucet buttons live in the
+  **EVM 测试水龙头** section of the EVM tab and send only to the connected `0x` wallet address
+  (shown explicitly as the faucet target). They are direct test shortcuts, not the real
+  cross-chain deposit flow. The User-tab faucet card takes an explicit address (defaulting to
+  the selected demo user's) and is separate from the EVM `0x` wallet faucets.
+- **Wrapped asset faucet**: when `evm.assetFaucetEnabled` is true, a **领取测试 XBTC** button
+  appears in that faucet section. It calls `POST /api/evm/asset-faucet` for the connected
+  `0x` address (bounded fixed amount, same configurable per-address cooldown) using a backend-only test sender
+  key via chain33 rgbx `Transfer`; it shows the `txHash` and refreshes the asset table. The sender
+  must hold the test asset (default `XBTC`); deposit XBTC to the demo user first if its balance is
+  zero. This creates real XBTC balance on the 0x account, so ERC20 `transfer` can then be tested.
+- **BTY balance / test faucet**: shows the connected wallet's native chain33 coin balance
+  (`evm.nativeSymbol`, default BTY) via `GET /api/evm/native-balance`. When
+  `evm.faucetEnabled` is true, a **领取测试 BTY** button appears and calls `POST /api/evm/faucet`
+  for the connected `0x` address, showing the `txHash` and refreshing the balance. The native
+  balance is the chain33 coin account for the eth-format address (`eth_getBalance` on ethrpc
+  converts it to 18-decimal wei, which is what MetaMask displays); a fresh 0x account shows
+  0 BTY until funded. Faucet is disabled by default (test-only), capped per request, uses the
+  configurable `evm.faucetCooldownSeconds` (default 60s), and uses the backend-only
+  `evm.faucetKey` or `users[0]`.
+- **Transfer**: builds `transfer(address,uint256)` calldata in the backend and asks the wallet to
+  sign and send `eth_sendTransaction` from the connected account. The result shows the `txHash`
+  and polls the receipt until mined, then refreshes balances.
+- Deposit and withdrawal are unchanged: this panel only moves existing wrapped balances between
+  EVM `0x` accounts. P3 (EVM burn initiating BTC withdrawal) is not enabled. Without a wallet, or
+  when the wallet is rejected / on the wrong chain, the panel reports a clear message instead of
+  failing silently.
+
+The backend exposes chain metadata and test-faucet settings (`chainId`, `chainName`, `rpcUrl`,
+`nativeSymbol`, `nativePrecision`, `explorerUrl`, `faucetEnabled` / `faucetAmount` /
+`faucetCooldownSeconds`, `assetFaucetEnabled` / `assetFaucetSymbol` / `assetFaucetAmount`), the
+wrapper addresses and the minimal wrapper ABI in `/api/config`; no private keys are added to the
+browser. The wrapper ABIs and bytecode are documented in `docs/rgbx-bridge/04-EVM资产映射.md`.
+If the signet stack does not run an EVM RPC or deployed wrappers yet, keep the placeholder
+addresses empty and deploy/register the wrappers (and publish the EVM JSON-RPC port) before
+filling in the `evm` section. The **regtest CI one-click environment** (`./docker-compose.sh env`
+in `plugin/dapp/rgbx/cmd/ci/`) already enables and publishes ethrpc on
+`http://127.0.0.1:8545` (chainId `2998`), deploys/reuses the configured wrappers (default both
+`XBTC` and `XRGB20_USDT`, after RGB20 env backfills XRGB20_USDT precision) without any BTC
+deposit or user transfer, and prints both wrapper addresses in its hint. Local demo config
+example (copy the two addresses from the `EVM wrapper: ...` hint lines):
+```json
+"evm": {
+  "chainId": 2998,
+  "rpcUrl": "http://127.0.0.1:8545",
+  "nativeSymbol": "BTY",
+  "nativePrecision": 8,
+  "assets": [
+    {"symbol": "XBTC", "name": "WrappedBTC", "sourceSymbol": "BTC", "address": "0x<XBTC wrapper from env hint>"},
+    {"symbol": "XRGB20_USDT", "name": "WrappedRGB20USDT", "sourceSymbol": "RGB20_USDT", "address": "0x<XRGB20_USDT wrapper from env hint>"}
+  ]
+}
+```
+
+The EVM tab also has a **MetaMask/外部钱包配置** card showing the network metadata with copy
+buttons: network name, chainId (`2998` for local regtest; production bityuan convention `2999`),
+RPC URL (`http://127.0.0.1:8545`), native symbol `BTY`, chain33 native precision
+(`evm.nativePrecision`, default `8`) and wallet `nativeCurrency.decimals` `18` (ethrpc
+`eth_getBalance` returns 18-decimal wei). Wrapper contract addresses are shown canonically in
+the EVM asset table below (one row per `XBTC` / `XRGB20_USDT`, with address, copy button,
+`decimals()`, totalSupply and balance), not duplicated in the network card. Local
+MetaMask/network and token values:
+
+| Field | Local regtest value |
+| --- | --- |
+| Network name | `config.json` `evm.chainName` |
+| chainId | `2998` |
+| RPC URL | `http://127.0.0.1:8545` |
+| Native currency symbol | `BTY` |
+| Chain33 native precision | `8` |
+| Wallet nativeCurrency decimals | `18` |
+| XBTC wrapper (asset table) | `EVM wrapper: XBTC=0x...` (decimals `8`, copy button in asset table) |
+| XRGB20_USDT wrapper (asset table) | `EVM wrapper: XRGB20_USDT=0x...` (decimals from `CrossChainInfo.precision`, copy button in asset table) |
 
 ## Role tabs
 
 | Tab | Scope | Read-only vs submits |
 | --- | --- | --- |
-| **User** | The original flows: bind/register the BTC deposit address (shows both the BTC deposit script and the per-user RGB seal script from the same registration), BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory per-user RGB seal verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. | Submits chain33 txs and the test-only payment helper. |
+| **User** | The original chain33 demo-user flows: bind/register the BTC deposit address (shows both the BTC deposit script and the per-user RGB seal script from the same registration), BTC deposit + withdraw, USDT/RGB invoice deposit with mandatory per-user RGB seal verification, USDT/RGB withdraw, balances, on-chain mint/burn history, pending withdrawals and user-related ledger events. The **领取测试币** card offers pure BTC and BTY faucets; the **RGBX 资产转账** card transfers mapped XBTC/XRGB20_USDT between chain33 accounts. | Submits chain33 txs and the test-only payment helper. |
+| **EVM 钱包** | Connect an injected wallet (EIP-6963 picker with MetaMask/OKX etc., legacy `window.ethereum` fallback), switch/add the EVM network, view wrapped RGBX ERC20 balances and totalSupply, use test-only BTY/XBTC faucets that target the connected `0x` wallet, and send wrapper `transfer`. Faucets are test shortcuts, not the real deposit flow. | Reads via backend EVM RPC; wallet transfers are signed by the injected wallet; test faucets submit test txs. |
 | **Governance** | `BridgeConfigApply` form, `BridgeConfigApprove` form, and tx receipt check. The read-only effective-config view is in Grafana. | **Submits real transactions** (apply/approve). If autonomy is absent or the item is not approved, the tx executes as `ExecErr`; the console shows that, never a fake success. |
 | **Developer / Integration** | Invoice parse/verify playground (sidecar parser + expected on-chain values; both modes), allowlisted API explorer for chain33/sidecar/gateway/BTC, gateway deposit-request SSE viewer, raw event ledger with type/contains/limit filters, TSS pubkey / pkScript and per-user P2WSH seal derivation. | Read-only except the playground's parsing (no transactions). |
 
@@ -222,7 +394,9 @@ otherwise they show `ok:false` with the command error.
 
 ## Invoice verification (mandatory)
 
-The UI refuses to display an invoice until all of these hold in `app.js`:
+The **发票校验（强制）** panel lives inside the **USDT 充值 / 提现** card in the User tab (it is
+no longer a standalone card below). The UI refuses to display an invoice until all of these hold
+in `app.js`:
 
 1. **Recipient seal / beneficiary script** equals the user's **per-user RGB seal script**.
    `GetDepositAddress` returns `rgbPkScript` (34-byte P2WSH hex) and `rgbAddress` from the

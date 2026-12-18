@@ -9,6 +9,7 @@ import (
 
 	"github.com/33cn/chain33/common/address"
 	_ "github.com/33cn/chain33/system/address/btc"
+	_ "github.com/33cn/chain33/system/address/eth"
 	"github.com/btcsuite/btcd/btcec/v2"
 )
 
@@ -84,6 +85,34 @@ type Config struct {
 		// browser WASM parser is loaded. The UI labels the fallback explicitly.
 		AllowSidecarFallback bool `json:"allowSidecarFallback"`
 	} `json:"localCompute"`
+
+	// EVM is optional. It exposes the chain33 EVM RPC and deployed RgbxToken wrapper
+	// contracts so the browser can connect an injected wallet and transfer wrapped assets.
+	// No private keys belong here: the browser signs with the user's own wallet.
+	EVM struct {
+		ChainID         uint64           `json:"chainId"`
+		ChainName       string           `json:"chainName"`
+		RPCURL          string           `json:"rpcUrl"`
+		NativeSymbol    string           `json:"nativeSymbol"`
+		NativePrecision uint32           `json:"nativePrecision"`
+		ExplorerURL     string           `json:"explorerUrl"`
+		Assets          []EVMAssetConfig `json:"assets"`
+		// FaucetEnabled is strictly test-only and defaults to false. FaucetAmount is in
+		// chain33 native coin minimum units (8 decimals by default, e.g. 100 BTY =
+		// 10000000000). FaucetKey is backend-only; empty falls back to users[0].PrivKey.
+		FaucetEnabled         bool   `json:"faucetEnabled"`
+		FaucetAmount          int64  `json:"faucetAmount"`
+		FaucetKey             string `json:"faucetKey"`
+		FaucetCooldownSeconds *int64 `json:"faucetCooldownSeconds"`
+		// AssetFaucetEnabled enables the test-only wrapped RGBX faucet (default false).
+		// AssetFaucetSymbol must match a configured evm.assets[].symbol; AssetFaucetAmount is
+		// in that asset's minimum units (default 1 XBTC at 8 decimals = 100000000).
+		// AssetFaucetKey is backend-only; empty falls back to FaucetKey then users[0].PrivKey.
+		AssetFaucetEnabled bool   `json:"assetFaucetEnabled"`
+		AssetFaucetSymbol  string `json:"assetFaucetSymbol"`
+		AssetFaucetAmount  int64  `json:"assetFaucetAmount"`
+		AssetFaucetKey     string `json:"assetFaucetKey"`
+	} `json:"evm"`
 
 	// Monitoring is optional. With every URL empty the demo runs unchanged and the Ops/Finance
 	// panels report that monitoring is not configured.
@@ -223,6 +252,9 @@ func loadConfig(path string) (*Config, error) {
 			u.Label = u.ID
 		}
 	}
+	if err := normalizeEVMConfig(&cfg); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
 }
 
@@ -235,6 +267,17 @@ func deriveUserKey(privHex string) (priv, addr string, err error) {
 	privKey, _ := btcec.PrivKeyFromBytes(keyBytes)
 	pub := privKey.PubKey().SerializeCompressed()
 	return raw, address.PubKeyToAddr(-1, pub), nil
+}
+
+func deriveFaucetKeyAddresses(privHex string) (btcAddr, ethAddr string, err error) {
+	raw := strings.TrimPrefix(strings.TrimSpace(privHex), "0x")
+	keyBytes, err := hex.DecodeString(raw)
+	if err != nil || len(keyBytes) != 32 {
+		return "", "", fmt.Errorf("privKey must be a 32-byte hex string")
+	}
+	privKey, _ := btcec.PrivKeyFromBytes(keyBytes)
+	pub := privKey.PubKey().SerializeCompressed()
+	return address.PubKeyToAddr(-1, pub), address.PubKeyToAddr(2, pub), nil
 }
 
 func (c *Config) user(id string) (*UserConfig, error) {
@@ -273,6 +316,34 @@ type safeConfig struct {
 	BTC              safeBTC          `json:"btc"`
 	Capabilities     safeCapabilities `json:"capabilities"`
 	Monitoring       safeMonitoring   `json:"monitoring"`
+	EVM              safeEVM          `json:"evm"`
+}
+
+// safeEVM is the public EVM demo configuration. It contains only chain metadata, the RPC URL,
+// wrapper addresses and the minimal wrapper ABI; keys never reach the browser.
+type safeEVM struct {
+	Configured            bool            `json:"configured"`
+	ChainID               uint64          `json:"chainId,omitempty"`
+	ChainName             string          `json:"chainName,omitempty"`
+	RPCURL                string          `json:"rpcUrl,omitempty"`
+	NativeSymbol          string          `json:"nativeSymbol,omitempty"`
+	NativePrecision       uint32          `json:"nativePrecision,omitempty"`
+	ExplorerURL           string          `json:"explorerUrl,omitempty"`
+	FaucetEnabled         bool            `json:"faucetEnabled"`
+	FaucetAmount          int64           `json:"faucetAmount,omitempty"`
+	FaucetCooldownSeconds int64           `json:"faucetCooldownSeconds"`
+	AssetFaucetEnabled    bool            `json:"assetFaucetEnabled"`
+	AssetFaucetSymbol     string          `json:"assetFaucetSymbol,omitempty"`
+	AssetFaucetAmount     int64           `json:"assetFaucetAmount,omitempty"`
+	ABI                   json.RawMessage `json:"abi"`
+	Assets                []safeEVMAsset  `json:"assets"`
+}
+
+type safeEVMAsset struct {
+	Symbol       string `json:"symbol"`
+	Name         string `json:"name"`
+	Address      string `json:"address"`
+	SourceSymbol string `json:"sourceSymbol"`
 }
 
 // safeMonitoring tells the browser which optional panels are configured. The Alertmanager and
@@ -360,6 +431,30 @@ func (c *Config) safe() safeConfig {
 		Reconcile:  prometheus,
 		Targets:    prometheus,
 		GrafanaURL: strings.TrimSpace(c.Monitoring.GrafanaURL),
+	}
+	out.EVM = safeEVM{
+		Configured:            c.evmConfigured(),
+		ChainID:               c.EVM.ChainID,
+		ChainName:             c.EVM.ChainName,
+		RPCURL:                c.EVM.RPCURL,
+		NativeSymbol:          c.EVM.NativeSymbol,
+		NativePrecision:       c.EVM.NativePrecision,
+		ExplorerURL:           c.EVM.ExplorerURL,
+		FaucetEnabled:         c.EVM.FaucetEnabled,
+		FaucetAmount:          c.EVM.FaucetAmount,
+		FaucetCooldownSeconds: c.faucetCooldownSeconds(),
+		AssetFaucetEnabled:    c.EVM.AssetFaucetEnabled,
+		AssetFaucetSymbol:     c.EVM.AssetFaucetSymbol,
+		AssetFaucetAmount:     c.EVM.AssetFaucetAmount,
+		ABI:                   json.RawMessage(evmWrapperABI),
+	}
+	for _, asset := range c.EVM.Assets {
+		out.EVM.Assets = append(out.EVM.Assets, safeEVMAsset{
+			Symbol:       asset.Symbol,
+			Name:         asset.Name,
+			Address:      asset.Address,
+			SourceSymbol: asset.SourceSymbol,
+		})
 	}
 	return out
 }

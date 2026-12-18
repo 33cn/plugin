@@ -12,13 +12,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/rgbx/depositrequest"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 )
 
 type app struct {
@@ -30,6 +34,12 @@ type app struct {
 	ledger     ledgerStore
 	fees       feeCache
 	monitoring *monitoringClient
+	evm        *evmClient
+
+	faucetMu         sync.Mutex
+	faucetLast       map[string]time.Time
+	faucetNow        func() time.Time
+	faucetCommitWait time.Duration
 }
 
 func (a *app) routes(mux *http.ServeMux) {
@@ -41,6 +51,8 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/btc/register", a.handleBTCRegister)
 	mux.HandleFunc("GET /api/btc/deposit-address", a.handleBTCDepositAddress)
 	mux.HandleFunc("POST /api/btc/send-test-deposit", a.handleBTCSendTestDeposit)
+	mux.HandleFunc("POST /api/btc/faucet", a.handleBTCFaucet)
+	mux.HandleFunc("POST /api/bty/faucet", a.handleBTYFaucet)
 	mux.HandleFunc("GET /api/btc/received", a.handleBTCReceived)
 
 	mux.HandleFunc("POST /api/withdraw", a.handleWithdraw)
@@ -57,6 +69,7 @@ func (a *app) routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /api/rgb/pay-test", a.handleRGBPayTest)
 	mux.HandleFunc("POST /api/rgb/user-invoice", a.handleRGBUserInvoice)
+	mux.HandleFunc("POST /api/rgbx/transfer", a.handleRGBXTransfer)
 
 	// User history / status.
 	mux.HandleFunc("GET /api/user/history", a.handleUserHistory)
@@ -82,6 +95,15 @@ func (a *app) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/monitoring/alerts", a.handleMonitoringAlerts)
 	mux.HandleFunc("GET /api/monitoring/reconcile", a.handleMonitoringReconcile)
 	mux.HandleFunc("GET /api/monitoring/targets", a.handleMonitoringTargets)
+
+	// EVM wallet / wrapped RGBX ERC20 (reads are proxied; transfers are signed by the
+	// browser's injected wallet).
+	mux.HandleFunc("GET /api/evm/wrapper", a.handleEVMWrapper)
+	mux.HandleFunc("POST /api/evm/transfer-calldata", a.handleEVMTransferCalldata)
+	mux.HandleFunc("GET /api/evm/receipt", a.handleEVMReceipt)
+	mux.HandleFunc("GET /api/evm/native-balance", a.handleEVMNativeBalance)
+	mux.HandleFunc("POST /api/evm/faucet", a.handleEVMFaucet)
+	mux.HandleFunc("POST /api/evm/asset-faucet", a.handleEVMAssetFaucet)
 
 	// Developer / integration.
 	mux.HandleFunc("POST /api/dev/query", a.handleDevQuery)
@@ -233,6 +255,201 @@ func (a *app) handleBTCDepositAddress(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const btcFaucetMaxSats int64 = 10_000_000
+
+func (a *app) btcFaucetExternalMode() bool {
+	network := strings.ToLower(strings.TrimSpace(a.cfg.BTC.Network))
+	if network == "" {
+		network = "signet"
+	}
+	return network != "regtest"
+}
+
+// handleBTCFaucet is a pure BTC-chain test faucet. On regtest it sends test BTC directly from
+// the configured faucet WIF to the user-supplied BTC address (including auto-mining); on
+// signet/testnet (or any non-regtest network) it returns the external btc.faucetUrl link
+// instead of silently sending from the local WIF. It never registers a deposit script or mints
+// XBTC.
+func (a *app) handleBTCFaucet(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Address string `json:"address"`
+		Sats    int64  `json:"sats"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var netParams = a.btcNet()
+	addrStr := strings.TrimSpace(in.Address)
+	if addrStr == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少 BTC 地址（address）"))
+		return
+	}
+	addr, err := btcutil.DecodeAddress(addrStr, netParams)
+	if err != nil || !addr.IsForNet(netParams) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的 BTC 地址 %q（网络 %s）", addrStr, a.cfg.BTC.Network))
+		return
+	}
+	if in.Sats <= 0 || in.Sats > btcFaucetMaxSats {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("数量必须在 [1, %d] 聪（sats）之间", btcFaucetMaxSats))
+		return
+	}
+	canonical := addr.EncodeAddress()
+	externalURL := strings.TrimSpace(a.cfg.BTC.FaucetURL)
+	if a.btcFaucetExternalMode() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"external":  true,
+			"faucetUrl": externalURL,
+			"address":   canonical,
+			"sats":      in.Sats,
+			"network":   a.cfg.BTC.Network,
+			"txid":      "",
+			"note":      "当前网络使用外部 BTC 水龙头：请打开 faucetUrl 领取测试 BTC 并发送到 address；不会从本地 WIF 直接发送",
+		})
+		return
+	}
+	if a.btc == nil || !a.btc.ready() {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("BTC RPC 未配置"))
+		return
+	}
+	if strings.TrimSpace(a.cfg.BTC.FundingWIF) == "" {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("BTC 水龙头未配置（btc.fundingWif）"))
+		return
+	}
+	slot := "btc:" + canonical
+	if err := a.reserveFaucetSlot(slot, a.evmFaucetNow()); err != nil {
+		writeErr(w, http.StatusTooManyRequests, err)
+		return
+	}
+	txid, err := a.btc.sendFromFaucet(canonical, in.Sats, 1000)
+	if err != nil {
+		a.releaseFaucetSlot(slot)
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"external":  false,
+		"faucetUrl": externalURL,
+		"txid":      txid,
+		"address":   canonical,
+		"sats":      in.Sats,
+		"network":   a.cfg.BTC.Network,
+		"note":      "纯 BTC 链测试水龙头：直接发送 BTC，不注册充值脚本、不申请发票、不自动铸币 XBTC",
+	})
+}
+
+func (a *app) btcNet() *chaincfg.Params {
+	if a.btc != nil && a.btc.net != nil {
+		return a.btc.net
+	}
+	net, err := btcNetParams(a.cfg.BTC.Network)
+	if err != nil {
+		return &chaincfg.SigNetParams
+	}
+	return net
+}
+
+const (
+	btyFaucetDefaultAmount int64 = 100 * 100000000 // 100 BTY at 8 decimals
+	btyFaucetMaxAmount     int64 = 1000 * 100000000
+)
+
+func (a *app) nativeCoinPrecision() uint32 {
+	if a.cfg.EVM.NativePrecision > 0 {
+		return a.cfg.EVM.NativePrecision
+	}
+	return 8
+}
+
+func (a *app) nativeCoinSymbol() string {
+	if s := strings.TrimSpace(a.cfg.EVM.NativeSymbol); s != "" {
+		return s
+	}
+	return "BTY"
+}
+
+// handleBTYFaucet sends bounded test native chain33 coins (BTY) from the configured test
+// faucet key/users[0] to a chain33 address (btc-format or 0x eth-format). It is a pure
+// gas/fuel faucet, not a bridge/mint flow.
+func (a *app) handleBTYFaucet(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Address string `json:"address"`
+		Amount  int64  `json:"amount"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	addr := strings.TrimSpace(in.Address)
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少 chain33 地址（address）"))
+		return
+	}
+	if evmAddressPattern.MatchString(addr) {
+		addr = strings.ToLower(addr)
+	} else if err := address.CheckAddress(addr, -1); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的 chain33 地址 %q", in.Address))
+		return
+	}
+	amount := in.Amount
+	if amount == 0 {
+		amount = btyFaucetDefaultAmount
+	}
+	if amount < 1 || amount > btyFaucetMaxAmount {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("数量必须在 [1, %d] 最小单位之间", btyFaucetMaxAmount))
+		return
+	}
+	key := a.cfg.evmFaucetKey()
+	if key == "" {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("BTY 水龙头未配置测试私钥（evm.faucetKey 或 users[0]）"))
+		return
+	}
+	if btcSender, ethSender, err := deriveFaucetKeyAddresses(key); err == nil &&
+		(strings.EqualFold(addr, btcSender) || strings.EqualFold(addr, ethSender)) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf(
+			"BTY 水龙头发送账户（%s）与收款地址相同，拒绝自转；请填写其他地址，或在 config.json 的 evm.faucetKey 配置独立且有余额的测试水龙头账户（本地 harness 可用 AUTH_KEY2 / 1JRNjdEqp4LJ5fqycUBm9ayCKSeeskgMKR），不要使用 users[0]", btcSender))
+		return
+	}
+	slot := "bty:" + addr
+	if err := a.reserveFaucetSlot(slot, a.evmFaucetNow()); err != nil {
+		writeErr(w, http.StatusTooManyRequests, err)
+		return
+	}
+	txHash, err := a.chain.transferCoins(addr, amount, key)
+	if err != nil {
+		a.releaseFaucetSlot(slot)
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	committed, execOk, waitErr := a.waitChain33Tx(r.Context(), txHash)
+	if committed && !execOk {
+		a.releaseFaucetSlot(slot)
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("BTY 水龙头交易已上链但执行失败：%s", txHash))
+		return
+	}
+	precision := a.nativeCoinPrecision()
+	resp := map[string]any{
+		"address":   addr,
+		"txHash":    txHash,
+		"amount":    amount,
+		"symbol":    a.nativeCoinSymbol(),
+		"precision": precision,
+		"committed": committed,
+		"execOk":    committed && execOk,
+		"note":      "纯 chain33 原生币（BTY）测试水龙头：用于 gas/fuel，不经过跨链桥",
+	}
+	if waitErr != nil {
+		resp["waitError"] = waitErr.Error()
+	}
+	if bal, balErr := a.chain.coinBalance(addr); balErr == nil {
+		resp["balance"] = bal
+		resp["display"] = formatUnits(bal, precision)
+	} else {
+		resp["balanceError"] = balErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (a *app) handleBTCSendTestDeposit(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		User string `json:"user"`
@@ -288,6 +505,73 @@ func (a *app) handleBTCReceived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"address": addr, "receivedSats": total})
+}
+
+// handleRGBXTransfer transfers a mapped cross-chain RGBX asset (XBTC / XRGB20_USDT) between
+// chain33 accounts using the selected demo user's key. The recipient may be a BTC-format or 0x
+// eth-format chain33 address.
+func (a *app) handleRGBXTransfer(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		User   string `json:"user"`
+		Symbol string `json:"symbol"`
+		To     string `json:"to"`
+		Amount int64  `json:"amount"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	user, err := a.cfg.user(in.User)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	asset := a.assetConfig(in.Symbol)
+	if asset == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("未知资产 %q（可用：%s / %s）", in.Symbol, a.cfg.Assets.BTC.MappedSymbol, a.cfg.Assets.RGB20.MappedSymbol))
+		return
+	}
+	symbol := strings.TrimSpace(asset.MappedSymbol)
+	if symbol == "" {
+		symbol = "X" + asset.SourceSymbol
+	}
+	to := strings.TrimSpace(in.To)
+	if to == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少收款地址（to）"))
+		return
+	}
+	if evmAddressPattern.MatchString(to) {
+		to = strings.ToLower(to)
+	} else if err := address.CheckAddress(to, -1); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的 chain33 地址 %q（支持 BTC 格式或 0x 地址）", in.To))
+		return
+	}
+	if in.Amount <= 0 || in.Amount > int64(rtypes.MaxAssetAmount) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("数量必须在 [1, %d] 最小单位之间", int64(rtypes.MaxAssetAmount)))
+		return
+	}
+	txHash, err := a.chain.transferAsset(symbol, to, in.Amount, user.PrivKey)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	committed, execOk, waitErr := a.waitChain33Tx(r.Context(), txHash)
+	resp := map[string]any{
+		"txHash":    txHash,
+		"user":      user.ID,
+		"symbol":    symbol,
+		"to":        to,
+		"amount":    in.Amount,
+		"committed": committed,
+		"execOk":    committed && execOk,
+	}
+	if waitErr != nil {
+		resp["waitError"] = waitErr.Error()
+	}
+	if committed && !execOk {
+		resp["error"] = "转账交易已上链但执行失败（ExecErr）"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *app) handleWithdraw(w http.ResponseWriter, r *http.Request) {
@@ -604,7 +888,7 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 		if !transient || attempt == 3 {
 			break
 		}
-		steps = append(steps, fmt.Sprintf("user_pay 第 %d 次尝试失败，正在重试：%v", attempt, err))
+		steps = append(steps, fmt.Sprintf("user_pay 暂时失败，正在重试：%v", err))
 		select {
 		case <-ctx.Done():
 			writeErr(w, http.StatusGatewayTimeout, ctx.Err())
@@ -631,6 +915,13 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 	steps = append(steps, "已广播 BTC 交易（tx）："+txid+"；等待至少 1 个 BTC 确认后交割")
 	provideCtx, cancelProvide := context.WithTimeout(r.Context(), rgbPayProvideTimeout)
 	defer cancelProvide()
+	// regtest has no external miner: mine immediately and periodically while waiting for the
+	// anchor confirmation, bounded by provideCtx. No-op on signet/mainnet.
+	stopAutoMine := a.startRegtestMiner(provideCtx, regtestAutoMineInterval, 2)
+	defer stopAutoMine()
+	if a.btc != nil && a.btc.isRegtest() {
+		steps = append(steps, "regtest 自动挖矿已开启（generate）")
+	}
 	settle, err := retryProvideConsignment(provideCtx, rgbPayProvideRetryInterval,
 		func(c context.Context) (string, error) {
 			return a.sidecar.provideConsignment(c, consignmentHex, in.ReceiveID)
@@ -638,6 +929,13 @@ func (a *app) handleRGBPayTest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("provide_consignment 失败（等待 BTC 确认超时或出错）：%w（步骤：%s）", err, strings.Join(steps, ", ")))
 		return
+	}
+	stopAutoMine()
+	if a.btc != nil && a.btc.isRegtest() {
+		// One more block after settlement so header sync to chain33 can progress and the
+		// wallet/mint confirmation sees the anchor confirmed.
+		a.btc.mineRegtestBlocks(1)
+		steps = append(steps, "regtest 自动挖矿补出 1 块")
 	}
 	steps = append(steps, "侧车已完成接收（settled receive）："+settle)
 	postCtx, cancelPost := context.WithTimeout(r.Context(), 60*time.Second)

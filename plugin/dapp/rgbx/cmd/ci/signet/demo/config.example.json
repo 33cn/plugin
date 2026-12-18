@@ -87,6 +87,37 @@
   "localCompute": {
     "allowSidecarFallback": true
   },
+  "evm": {
+    "_comment": "Optional EVM wallet / wrapped RGBX ERC20 section plus optional test-only faucets. Wallets are discovered via EIP-6963 (and legacy window.ethereum / window.ethereum.providers) and the user explicitly picks one in the UI. Fill rpcUrl (chain33 EVM JSON-RPC), chainId, nativePrecision and the deployed RgbxToken wrapper address for each asset. The regtest CI `./docker-compose.sh env` exposes ethrpc at http://127.0.0.1:8545 with chainId 2998, deploys/prints both the XBTC and XRGB20_USDT wrapper addresses and enables test faucet funding via its config; production bityuan uses chainId 2999 (confirm with deployer). Empty wrapper addresses are placeholders and keep the panel hidden. faucetEnabled/assetFaucetEnabled default to false and must stay false in production. faucetAmount is native minimum units (100 BTY = 10000000000 at precision 8, capped at 1000 BTY); assetFaucetAmount is the wrapped asset minimum units (1 XBTC = 100000000 at 8 decimals, capped at 10 XBTC); faucetCooldownSeconds defaults to 60 and may be 0/1 for local demo (per-address cooldown for BTC/BTY/EVM BTY/asset faucets). faucetKey is backend-only: for local harness set it to the separate funded AUTH_KEY2 account (address 1JRNjdEqp4LJ5fqycUBm9ayCKSeeskgMKR, key below) rather than users[0] (14KEKbYtKKQm4wMthSK9J4La4nAiidGozt), otherwise the default BTY recipient address is the sender and the faucet rejects self-transfer; empty falls back to users[0]. assetFaucetKey is backend-only and optional (falls back to faucetKey then users[0].privKey; the sender must hold the test asset); keys are never exposed to the browser.",
+    "chainId": 2999,
+    "chainName": "Bityuan EVM (test)",
+    "rpcUrl": "http://127.0.0.1:8545",
+    "nativeSymbol": "BTY",
+    "nativePrecision": 8,
+    "explorerUrl": "",
+    "assets": [
+      {
+        "symbol": "XBTC",
+        "name": "WrappedBTC",
+        "sourceSymbol": "BTC",
+        "address": ""
+      },
+      {
+        "symbol": "XRGB20_USDT",
+        "name": "WrappedRGB20USDT",
+        "sourceSymbol": "RGB20_USDT",
+        "address": ""
+      }
+    ],
+    "faucetCooldownSeconds": 1,
+    "faucetEnabled": true,
+    "faucetAmount": 10000000000,
+    "faucetKey": "19c069234f9d3e61135fefbeb7791b149cdf6af536f26bebb310d4cd22c3fee4",
+    "assetFaucetEnabled": true,
+    "assetFaucetSymbol": "XBTC",
+    "assetFaucetAmount": 100000000,
+    "assetFaucetKey": ""
+  },
   "monitoring": {
     "alertmanagerUrl": "",
     "prometheusUrl": "",

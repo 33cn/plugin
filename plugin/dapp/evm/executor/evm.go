@@ -64,6 +64,7 @@ func initEvmSubConfig(sub []byte, evmEnableHeight int64) {
 	common.InitEvmAddressDriver(driver)
 
 	runtime.CustomizePrecompiledContracts[common.HexToAddress(runtime.TokenPrecompileAddr)] = runtime.NewTokenPrecompile(&runtime.TokenContract{SuperManager: subCfg.PreCompile.SuperManager})
+	runtime.CustomizePrecompiledContracts[common.HexToAddress(runtime.RgbxPrecompileAddr)] = runtime.NewRgbxPrecompile(&runtime.RgbxPrecompileConfig{SuperManager: subCfg.PreCompile.SuperManager})
 
 }
 

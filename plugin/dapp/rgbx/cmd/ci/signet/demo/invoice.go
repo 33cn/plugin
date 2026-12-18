@@ -32,7 +32,32 @@ type sealExpectation struct {
 	RgbSealScriptVersion  uint32 `json:"rgbSealScriptVersion,omitempty"`
 }
 
+// resolveUserAddress accepts either a configured demo user ID (e.g. "demo" from the UI
+// dropdown) or a raw chain33 address, returning the chain33 address used by on-chain queries.
+func (a *app) resolveUserAddress(idOrAddr string) (string, error) {
+	v := strings.TrimSpace(idOrAddr)
+	if v == "" {
+		return "", fmt.Errorf("缺少用户参数（user）")
+	}
+	if u, err := a.cfg.user(v); err == nil {
+		return u.Address, nil
+	}
+	for i := range a.cfg.Users {
+		if strings.EqualFold(a.cfg.Users[i].Address, v) {
+			return a.cfg.Users[i].Address, nil
+		}
+	}
+	// Raw chain33 address (or fallback for older callers) is passed through as-is; the chain
+	// query decides whether it is valid/registered.
+	return v, nil
+}
+
 func (a *app) expectedRGBSeal(ctx context.Context, user string, rgbInfo *rtypes.CrossChainInfo) (*sealExpectation, error) {
+	addr, err := a.resolveUserAddress(user)
+	if err != nil {
+		return nil, err
+	}
+	user = addr
 	item, err := a.chain.depositAddress(user)
 	if err != nil {
 		return nil, fmt.Errorf("读取 %s 的充值注册信息失败：%w", user, err)
@@ -151,6 +176,11 @@ type expectedInvoice struct {
 }
 
 func (a *app) expectedInvoice(ctx context.Context, symbol, user string, amount int64) (*expectedInvoice, error) {
+	resolvedUser, err := a.resolveUserAddress(user)
+	if err != nil {
+		return nil, err
+	}
+	user = resolvedUser
 	info, err := a.chain.crossChainInfo(symbol)
 	if err != nil {
 		return nil, err

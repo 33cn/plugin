@@ -199,6 +199,29 @@ BTC_FUNDING_WIF="${BTC_FUNDING_WIF:-}"
 USER_MAIN_ADDR="${USER_MAIN_ADDR:-14KEKbYtKKQm4wMthSK9J4La4nAiidGozt}"
 # 用户（USER_MAIN_ADDR）的 chain33 私钥：E2E 用它签充值请求（地址由该钥派生，必须匹配）。
 USER_MAIN_KEY="${USER_MAIN_KEY:-CC38546E9E659D15E6B4893F0AB32A06D103931A8230B0BDE71459D2B27D6944}"
+
+# ===== EVM asset mapping (P2) =====
+# Fixed Ethereum-style test accounts (public test keys, not secrets). Signing with
+# wallet sign -p 2 makes tx.From the eth-address form (0x...) so the chain33
+# rgbx account key matches the EVM address the precompile reads/writes.
+# EVM_ACCOUNT also funds wrapper deployment / calls and is in preCompile.superManager;
+# EVM_TO receives the EVM transfer. Both are funded with coins for tx fees.
+EVM_ACCOUNT_KEY="${EVM_ACCOUNT_KEY:-c8729f05b10cc74d40feeb00376e11aa5b50e92b369d778b31b6e902c528f141}"
+EVM_ACCOUNT_ADDR="${EVM_ACCOUNT_ADDR:-0xd83b69c56834e85e023b1738e69bfa2f0dd52905}"
+EVM_TO_KEY="${EVM_TO_KEY:-0000000000000000000000000000000000000000000000000000000000000002}"
+EVM_TO_ADDR="${EVM_TO_ADDR:-0x2b5ad5c4795c026514f8317c7a215e218dccd6cf}"
+EVM_WRAPPER_SYMBOL="${EVM_WRAPPER_SYMBOL:-XBTC}"
+# Space-separated list of wrapped symbols the one-click `env` action should deploy/reuse.
+# Defaults to both bridged assets (XBTC and XRGB20_USDT); the E2E scenario still uses
+# EVM_WRAPPER_SYMBOL (XBTC) for its transfer/withdraw path.
+EVM_WRAPPER_SYMBOLS="${EVM_WRAPPER_SYMBOLS:-XBTC XRGB20_USDT}"
+EVM_ETHRPC_PORT="${EVM_ETHRPC_PORT:-8545}"
+EVM_ETHRPC_URL="${EVM_ETHRPC_URL:-http://127.0.0.1:${EVM_ETHRPC_PORT}}"
+EVM_WRAPPER_DEPLOYED=""
+EVM_SETUP_AMOUNT="${EVM_SETUP_AMOUNT:-300000}"          # min units moved to the EVM account
+EVM_TRANSFER_AMOUNT="${EVM_TRANSFER_AMOUNT:-100000}"    # EVM transfer EVM_ACCOUNT -> EVM_TO
+EVM_RETURN_AMOUNT="${EVM_RETURN_AMOUNT:-40000}"         # moved back via existing rgbx transfer
+EVM_WITHDRAW_AMOUNT_SATS="${EVM_WITHDRAW_AMOUNT_SATS:-50000}" # withdrawn from the EVM account
 # 桥 ↔ 网关：/bridge/* 的 bearer token（E2E 固定值；生产由部署方生成）。
 RGB20_GATEWAY_TOKEN="${RGB20_GATEWAY_TOKEN:-e2e-bridge-token-0123456789abcd}"
 # 网关在宿主机发布的端口（E2E 的"用户钱包"是宿主机脚本）。
@@ -337,6 +360,90 @@ guardianParachainTitle="${PARA_TITLE}"
 minBtcConfirmations=1
 EOF
     fi
+
+    # Local demo EVM chain ID: avoid 3999 (YuanChain/YCC on chainlist) so wallets do not mislabel it.
+    perl -i -pe 's/^evmChainID=.*/evmChainID=2998/' "${main_cfg}"
+
+    # ===== EVM cross-chain asset mapping (P1/P2) =====
+    # [exec.sub.evm] already exists in chain33.test.toml (ethMapFromExecutor/ethMapFromSymbol).
+    # EVM users are eth-format chain33 addresses (0x lowercase); the precompile reads/writes
+    # the rgbx account DB using Address.String() as-is, so addressDriver="eth" is required.
+    if grep -q '^addressDriver=' "${main_cfg}"; then
+        perl -i -pe 's/^addressDriver=.*/addressDriver="eth"/' "${main_cfg}"
+    else
+        perl -i -pe 's/^(ethMapFromSymbol=.*)$/$1\naddressDriver="eth"/' "${main_cfg}"
+    fi
+    grep -q '^addressDriver="eth"' "${main_cfg}" ||
+        fail "chain33.test.toml: could not set [exec.sub.evm] addressDriver=eth"
+
+    # Expose the chain33 EVM JSON-RPC (ethrpc) on 0.0.0.0:8545 so local MetaMask/demo can
+    # access the EVM directly; compose publishes 8545:8545 on main. The base chain33 test
+    # template has [rpc.sub.eth] with httpAddr=localhost:8545; rewrite that section in place.
+    if ! grep -q '^\[rpc\.sub\.eth\]' "${main_cfg}" 2>/dev/null; then
+        cat >>"${main_cfg}" <<'EOF'
+
+[rpc.sub.eth]
+enable=true
+httpAddr="0.0.0.0:8545"
+httpApi=["eth","web3","personal","admin","net"]
+EOF
+    else
+        local ethrpc_tmp="${main_cfg}.ethrpc.tmp"
+        awk '
+            /^\[rpc\.sub\.eth\]/ { insec=1; print; print "enable=true"; next }
+            /^\[/ { insec=0 }
+            insec && /^enable=/ { next }
+            insec && /^httpAddr=/ { print "httpAddr=\"0.0.0.0:8545\""; next }
+            { print }
+        ' "${main_cfg}" >"${ethrpc_tmp}" || fail "chain33.test.toml: failed to rewrite [rpc.sub.eth]"
+        mv "${ethrpc_tmp}" "${main_cfg}"
+    fi
+    awk '/^\[rpc\.sub\.eth\]/{f=1;next} /^\[/{f=0} f && /^enable=true/{ok=1} END{exit !ok}' "${main_cfg}" ||
+        fail "chain33.test.toml: [rpc.sub.eth] enable=true missing"
+    awk '/^\[rpc\.sub\.eth\]/{f=1;next} /^\[/{f=0} f && /^httpAddr="0\.0\.0\.0:8545"/{ok=1} END{exit !ok}' "${main_cfg}" ||
+        fail "chain33.test.toml: [rpc.sub.eth] httpAddr=0.0.0.0:8545 missing"
+
+    # Wrapper contracts must be deployed by a superManager address (same trust anchor as the
+    # token precompile). EVM_ACCOUNT_ADDR is the eth-format chain33 address of a fixed test key.
+    if ! grep -q '^\[exec\.sub\.evm\.preCompile\]' "${main_cfg}" 2>/dev/null; then
+        cat >>"${main_cfg}" <<EOF
+
+[exec.sub.evm.preCompile]
+superManager=["${EVM_ACCOUNT_ADDR}"]
+EOF
+    fi
+    grep -q "^superManager=\[\"${EVM_ACCOUNT_ADDR}\"\]" "${main_cfg}" ||
+        fail "chain33.test.toml: [exec.sub.evm.preCompile] superManager missing ${EVM_ACCOUNT_ADDR}"
+
+    # Explicit test-height forks. Title="local" already forces every registered fork to 0
+    # (and skips the [fork.sub.*] allow-list reset), so these keys are documentation of the
+    # required opt-in set and make the intent explicit rather than relying on production
+    # MaxHeight defaults if the title ever changes.
+    if ! grep -q '^\[fork\.sub\.evm\]' "${main_cfg}" 2>/dev/null; then
+        cat >>"${main_cfg}" <<'EOF'
+
+[fork.sub.evm]
+Enable=0
+ForkEVMState=0
+ForkEVMKVHash=0
+ForkEVMABI=0
+ForkEVMFrozen=0
+ForkEVMYoloV1=0
+ForkEVMTxGroup=0
+ForkEVMMixAddress=0
+ForkIntrinsicGas=0
+ForkEVMAddressInit=0
+ForkEvmExecNonce=0
+ForkEvmExecNonceV2=0
+ForkEVMFixOverflow=0
+ForkEVMSuicidePayer=0
+ForkEVMTransferRevert=0
+ForkEVMCompat=0
+ForkEVMRgbxMapping=0
+EOF
+    fi
+    grep -q '^ForkEVMRgbxMapping=0' "${main_cfg}" ||
+        fail "chain33.test.toml: [fork.sub.evm] ForkEVMRgbxMapping not explicitly enabled"
 }
 
 function config_para_file() {
@@ -1470,20 +1577,95 @@ function do_run_all() {
     print_logs_hint
 }
 
+function run_evm_env() {
+    # One-click EVM prerequisite setup for `./docker-compose.sh env`. It requires no P2WSH/BTC
+    # deposit or user asset transfer; do_env_only calls it after run_rgb20_env so both BTC and
+    # RGB20 CrossChainInfo precision (including XRGB20_USDT, backfilled by the RGB20 bridge)
+    # are ready before deploying/reusing the wrappers. Safe to re-run (reuses registered
+    # wrappers and keeps existing gas balance).
+    log_step "EVM env: ensure ethrpc, gas coin, wrapper registry and read-only views"
+    EVM_WRAPPER_DEPLOYED=""
+    local url="${EVM_ETHRPC_URL}"
+    local i ready=false
+    for ((i = 0; i < 60; i++)); do
+        if curl -s -m 2 -X POST "${url}" -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' 2>/dev/null |
+            jq -e '.result' >/dev/null 2>&1; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    [ "${ready}" = "true" ] || fail "EVM ethrpc not ready at ${url}"
+    log_step "  ethrpc ready: ${url}"
+
+    evm_fund_account "${EVM_ACCOUNT_ADDR}" "EVM_ACCOUNT"
+
+    local symbol source_symbol precision info wrapper dec supply bal
+    for symbol in ${EVM_WRAPPER_SYMBOLS}; do
+        source_symbol="${symbol#X}"
+        precision=""
+        for ((i = 0; i < 60; i++)); do
+            info=$(${MAIN_CLI} rgbx getCrossChainInfo -s "${source_symbol}" 2>/dev/null) || true
+            precision=$(echo "${info}" | jq -r '.precision // empty' 2>/dev/null) || precision=""
+            if [ -n "${precision}" ] && [ "${precision}" != "4294967295" ] && [ "${precision}" -gt 0 ] 2>/dev/null; then
+                break
+            fi
+            precision=""
+            sleep 1
+        done
+        [ -n "${precision}" ] || fail "EVM env: CrossChainInfo precision not ready for ${source_symbol} (wrapped ${symbol})"
+
+        wrapper=$(evm_query_wrapper "${symbol}")
+        if [ -n "${wrapper}" ]; then
+            wrapper=$(evm_addr_clean "${wrapper}")
+            log_step "  reusing registered wrapper ${symbol}=${wrapper}"
+        else
+            wrapper=$(evm_deploy_wrapper "${EVM_ACCOUNT_KEY}" "${symbol}")
+            log_step "  deployed wrapper ${symbol}=${wrapper}"
+        fi
+        assert_eq "$(evm_addr_clean "$(evm_query_wrapper "${symbol}")")" "${wrapper}" \
+            "EVM env: registry lookup for ${symbol}"
+        dec=$(evm_wrapper_decimals "${wrapper}")
+        assert_eq "${dec}" "${precision}" "EVM env: wrapper decimals for ${symbol}"
+        supply=$(evm_wrapper_total_supply_units "${wrapper}")
+        [[ "${supply}" =~ ^[0-9]+$ ]] || fail "EVM env: invalid totalSupply '${supply}' for ${symbol}"
+        bal=$(evm_wrapper_balance_units "${wrapper}" "${EVM_ACCOUNT_ADDR}")
+        [[ "${bal}" =~ ^[0-9]+$ ]] || fail "EVM env: invalid balanceOf '${bal}' for ${symbol}"
+        EVM_WRAPPER_DEPLOYED="${EVM_WRAPPER_DEPLOYED}${symbol}=${wrapper}"$'\n'
+        log_step "  wrapper ${symbol}=${wrapper} decimals=${dec} totalSupply=${supply} balanceOf(${EVM_ACCOUNT_ADDR})=${bal}"
+    done
+    log_step "EVM env ready: ethrpc=${url}, wrappers=$(echo "${EVM_WRAPPER_DEPLOYED}" | tr '\n' ' ')"
+}
+
 function print_env_access_hint() {
+    local evm_chain_id
+    evm_chain_id=$(grep -m1 '^evmChainID=' "${ROOT_DIR}/chain33.test.toml" 2>/dev/null | cut -d= -f2 | tr -d ' \r"') || true
+    [ -n "${evm_chain_id}" ] || evm_chain_id=2998
     log_step "chain33 main JSON-RPC: http://127.0.0.1:8801 (chain title ${PARA_TITLE})"
     log_step "RGB20 gateway: http://127.0.0.1:${RGB20_GATEWAY_PORT}, bearer token=${RGB20_GATEWAY_TOKEN}"
     log_step "rgb-sidecar gRPC: 127.0.0.1:50061, test HTTP: http://127.0.0.1:50064"
     log_step "btcd regtest RPC: ${HOST_BTC_RPC_ADDR} (user ${BTCD_RPC_USER} / pass ${BTCD_RPC_PASS}), rpc.cert: ${ROOT_DIR}/btcd-data/rpc.cert"
     log_step "RGB20 asset id: ${RGB20_ASSET_ID:-}"
-    log_step "no testcases were executed; for a demo config see plugin/dapp/rgbx/cmd/ci/signet/demo/README.md (replace ports/container names with the ones above)"
+    log_step "EVM ethrpc (MetaMask/demo): ${EVM_ETHRPC_URL} (chainId ${evm_chain_id})"
+    if [ -n "${EVM_WRAPPER_DEPLOYED:-}" ]; then
+        local wrapper_line
+        while IFS= read -r wrapper_line; do
+            [ -n "${wrapper_line}" ] && log_step "EVM wrapper: ${wrapper_line}"
+        done <<< "${EVM_WRAPPER_DEPLOYED}"
+    fi
+    log_step "no testcases were executed; for a demo config see plugin/dapp/rgbx/cmd/ci/signet/demo/README.md (use EVM rpcUrl http://127.0.0.1:8545, chainId ${evm_chain_id}, and the wrapper addresses above)"
 }
 
 function do_env_only() {
     do_up_only
     bootstrap_dkg_env
     source "${ROOT_DIR}/testcase.sh"
+    # RGB20 env backfills XRGB20_USDT CrossChainInfo precision (no BTC deposit or user
+    # transfer); run_evm_env then deploys/reuses both XBTC and XRGB20_USDT wrappers from the
+    # superManager key. Full transfer/withdraw scenario remains E2E-only.
     run_rgb20_env
+    run_evm_env
     print_env_access_hint
 }
 

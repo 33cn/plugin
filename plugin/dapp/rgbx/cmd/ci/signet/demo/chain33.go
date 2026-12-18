@@ -146,6 +146,58 @@ func (c *Chain33) submitAction(action string, payload types.Message, privHex str
 	return c.sendTransaction(signed)
 }
 
+// transferCoins builds a native coin transfer (CreateRawTransaction keeps tx.To as the
+// eth-format recipient), signs it with the test faucet key and broadcasts it. It returns the
+// chain33 transaction hash.
+func (c *Chain33) transferCoins(to string, amount int64, privHex string) (string, error) {
+	raw, err := c.call("Chain33.CreateRawTransaction", map[string]any{
+		"to":     to,
+		"amount": amount,
+		"note":   "demo BTY faucet",
+		"execer": "coins",
+	})
+	if err != nil {
+		return "", err
+	}
+	var txHex string
+	if err := json.Unmarshal(raw, &txHex); err != nil {
+		return "", fmt.Errorf("decode created coin transaction: %w", err)
+	}
+	signed, err := c.signRawTx(txHex, privHex)
+	if err != nil {
+		return "", err
+	}
+	return c.sendTransaction(signed)
+}
+
+// transferAsset submits a chain33 rgbx cross-chain asset transfer from the configured test
+// sender key to an eth-format 0x address.
+func (c *Chain33) transferAsset(symbol, to string, amount int64, privHex string) (string, error) {
+	return c.submitAction(rtypes.NameTransferAction, &rtypes.TransferAsset{
+		Symbol: symbol,
+		Amount: amount,
+		To:     to,
+	}, privHex)
+}
+
+// coinBalance returns the native chain33 coin balance (minimum units) of an address.
+func (c *Chain33) coinBalance(addr string) (int64, error) {
+	raw, err := c.call("Chain33.GetBalance", map[string]any{"addresses": []string{addr}})
+	if err != nil {
+		return 0, err
+	}
+	var accounts []struct {
+		Balance int64 `json:"balance"`
+	}
+	if err := json.Unmarshal(raw, &accounts); err != nil {
+		return 0, fmt.Errorf("decode coin balance: %w", err)
+	}
+	if len(accounts) == 0 {
+		return 0, nil
+	}
+	return accounts[0].Balance, nil
+}
+
 // query calls Chain33.Query for an rgbx query function and decodes the PB-JSON reply.
 func (c *Chain33) query(funcName string, payload types.Message, out types.Message) error {
 	payloadJSON, err := types.PBToJSON(payload)

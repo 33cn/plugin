@@ -17,6 +17,7 @@ services:
     ports:
       - "8801:8801"
       - "8802:8802"
+      - "8545:8545"
     volumes:
       - ./btcd-data:/btcd:ro
       - main-data:/root/datadir

@@ -10,6 +10,9 @@ const TokenPrecompileAddr = "0x0000000000000000000000000000000000200001"
 // 其他复杂合约下的预编译地址
 const ComflixPrecompileAddr = "0x0000000000000000000000000000000000200002"
 
+// 跨链资产（rgbx）EVM 映射预编译地址
+const RgbxPrecompileAddr = "0x0000000000000000000000000000000000200003"
+
 //TODO 添加新的 GO 合约地址
 
 // CustomizePrecompiledContracts 存储自定义的预编译地址

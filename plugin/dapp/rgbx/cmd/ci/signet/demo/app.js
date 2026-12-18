@@ -11,7 +11,9 @@ const state = {
   withdraw: { verified: false, payout: 0, fee: 0 },
   polls: {},
   lastVerify: null,
-  faucetAutoPay: false,
+  faucetBtcDefault: '',
+  faucetBtcExternalMode: false,
+  evm: { account: null, chainId: null, assets: {}, wallets: [], walletId: null, provider: null, providerListeners: null, discoveryStarted: false, discoverySawEip6963: false, sending: false, claiming: false, assetClaiming: false, nativeBalance: null, nativePrecision: 8, nativeSymbol: 'BTY' },
 };
 
 // ---------- small helpers ----------
@@ -75,6 +77,21 @@ function formatUnits(value, precision) {
   s = s.padStart(precision + 1, '0');
   const cut = s.length - precision;
   return (neg ? '-' : '') + s.slice(0, cut) + '.' + s.slice(cut);
+}
+
+// parseUnitsString converts a decimal amount string (e.g. "100.5") to base-10 minimum units
+// without floating point. Returns null for invalid/zero/negative values.
+function parseUnitsString(value, precision) {
+  const s = String(value == null ? '' : value).trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) return null;
+  const p = Number(precision) || 0;
+  const parts = s.split('.');
+  const frac = parts[1] || '';
+  if (frac.length > p) return null;
+  const padded = (frac + '0'.repeat(p)).slice(0, p);
+  const units = BigInt(parts[0] || '0') * (10n ** BigInt(p)) + BigInt(padded || '0');
+  if (units <= 0n) return null;
+  return units.toString();
 }
 
 function renderQR(el, data) {
@@ -311,8 +328,17 @@ async function loadBalances() {
 
 // ---------- BTC ----------
 
+function setFaucetBtcDefault(addr) {
+  const el = $('faucet-btc-address');
+  if (!el) return;
+  const prev = state.faucetBtcDefault || '';
+  if (!el.value.trim() || el.value.trim() === prev) el.value = addr || '';
+  state.faucetBtcDefault = addr || '';
+}
+
 function showBitcoinAddress(item) {
   state.btcAddress = item;
+  setFaucetBtcDefault(item.address);
   $('btc-address-box').hidden = false;
   $('btc-address').textContent = item.address;
   const meta = $('btc-address-meta');
@@ -340,6 +366,8 @@ async function refreshDepositAddress(showErrors) {
     return true;
   }
   $('btc-address-box').hidden = true;
+  state.btcAddress = null;
+  setFaucetBtcDefault('');
   if (showErrors) setResult('btc-register-result', '该用户尚未注册：' + u.address, 'warn');
   return false;
 }
@@ -348,7 +376,7 @@ async function registerBTCDeposit() {
   const u = currentUser();
   if (!u) return;
   stopPoll('btcRegister');
-  setResult('btc-register-result', '正在提交 RegisterDepositScript…');
+  setResult('btc-register-result', '正在注册 BTC 充值地址…');
   try {
     const r = await api('/api/btc/register', { method: 'POST', body: { user: u.id } });
     setResult('btc-register-result', '交易（tx）' + r.txHash + ' 已发送，等待上链与注册完成…');
@@ -368,7 +396,7 @@ async function registerBTCDeposit() {
         setResult('btc-register-result', '2 分钟后仍看不到注册结果，请检查节点和注册交易。', 'bad');
         return true;
       }
-      setResult('btc-register-result', '等待注册完成…（第 ' + tries + ' 次）');
+      setResult('btc-register-result', '等待注册完成…');
       return false;
     }, 2000);
   } catch (e) {
@@ -381,7 +409,7 @@ async function sendBTCDeposit(sats, statusEl) {
   const u = currentUser();
   if (!u || !(sats > 0)) return;
   stopPoll('btcDeposit');
-  setResult(statusEl, '正在广播水龙头（faucet）支付…');
+  setResult(statusEl, '正在发送测试 BTC…');
   let before;
   try {
     before = (await loadBalance(state.cfg.assets.btc.mappedSymbol)).balance;
@@ -410,7 +438,7 @@ async function sendBTCDeposit(sats, statusEl) {
         const rec = await api('/api/btc/received?address=' + encodeURIComponent(r.address));
         setResult(statusEl,
           'BTC 交易（tx）' + r.txid + ' 已广播；该地址累计收到 ' + rec.receivedSats + ' 聪（sats）。' +
-          '\nXBTC 余额 ' + formatUnits(b.balance, b.precision) + '，等待铸币…（第 ' + tries + ' 次）');
+          '\nXBTC 余额 ' + formatUnits(b.balance, b.precision) + '，等待铸币…');
       } catch (e) {
         setError(statusEl, '查询充值状态失败，请展开“详情”查看原始错误。', e);
       }
@@ -422,6 +450,64 @@ async function sendBTCDeposit(sats, statusEl) {
     }, 15000);
   } catch (e) {
     setError(statusEl, '充值失败，请展开“详情”查看原始错误。', e);
+  }
+}
+
+function updateRGBXTransferHint() {
+  const sel = $('rgbx-transfer-symbol');
+  if (!sel) return;
+  const symbol = sel.value;
+  const u = currentUser();
+  let precision = null;
+  if (state.cfg) {
+    for (const a of [state.cfg.assets.btc, state.cfg.assets.rgb20]) {
+      if (a && a.mappedSymbol === symbol) precision = a.precision;
+    }
+  }
+  const precText = precision != null ? '（precision=' + precision + ' 时，1 个资产 = 10^' + precision + ' 最小单位）' : '';
+  $('rgbx-transfer-hint').textContent = '从当前演示用户 ' + (u ? u.address : '—') +
+    ' 转出 ' + symbol + '；数量按最小单位填写' + precText + '。';
+}
+
+async function submitRGBXTransfer() {
+  const u = currentUser();
+  if (!u) return;
+  const symbol = $('rgbx-transfer-symbol').value;
+  const to = $('rgbx-transfer-to').value.trim();
+  const amountText = $('rgbx-transfer-amount').value.trim();
+  if (!to) {
+    setResult('rgbx-transfer-status', '请填写收款地址（BTC 格式或 0x 格式）。', 'bad');
+    return;
+  }
+  if (!/^[1-9][0-9]*$/.test(amountText) || !Number.isSafeInteger(Number(amountText))) {
+    setResult('rgbx-transfer-status', '数量必须是大于 0 的整数（最小单位）。', 'bad');
+    return;
+  }
+  const btn = $('rgbx-transfer-submit');
+  btn.disabled = true;
+  setResult('rgbx-transfer-status', '正在提交 RGBX 转账…');
+  try {
+    const r = await api('/api/rgbx/transfer', {
+      method: 'POST',
+      body: { user: u.id, symbol: symbol, to: to, amount: Number(amountText) },
+    });
+    let msg = 'RGBX 转账 ' + r.amount + ' ' + r.symbol + ' 到 ' + r.to + '\n交易哈希（txHash）：' + r.txHash;
+    if (r.committed && r.execOk) {
+      msg += '\n状态：已上链并执行成功。';
+      setResult('rgbx-transfer-status', msg, 'ok');
+      await loadBalances().catch(() => {});
+      await loadUserHistory().catch(() => {});
+    } else if (r.committed) {
+      msg += '\n状态：交易已上链但执行失败（ExecErr）。';
+      setResult('rgbx-transfer-status', msg, 'bad');
+    } else {
+      msg += '\n状态：交易已提交，等待出块确认后刷新余额与历史。';
+      setResult('rgbx-transfer-status', msg, 'warn');
+    }
+  } catch (e) {
+    setError('rgbx-transfer-status', 'RGBX 转账失败，请展开“详情”查看原始错误。', e);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -444,7 +530,7 @@ async function submitBTCWithdraw() {
     return;
   }
   stopPoll('btcWithdraw');
-  setResult('btc-withdraw-status', '正在提交提现（withdraw）…');
+  setResult('btc-withdraw-status', '正在提交提现…');
   try {
     const r = await api('/api/withdraw', {
       method: 'POST',
@@ -503,7 +589,6 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
     result = await verifyInvoice(invoice, amount, mode, true);
   } catch (e) {
     hideInvoiceBox();
-    resetFaucetAutoPay();
     setError(statusEl, '已拒绝（REFUSED）：无法校验发票，请展开“详情”查看原始错误。', e);
     return false;
   }
@@ -525,7 +610,6 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
     $('rgb-invoice-box').hidden = false; // show only the refusal, no QR/invoice
     $('rgb-invoice').value = '';
     $('rgb-pay-test').disabled = true;
-    resetFaucetAutoPay();
     setResult(statusEl, '已拒绝（REFUSED）：发票与期望的封存 / 合约 / 金额不匹配，请勿支付。', 'bad');
     return false;
   }
@@ -537,10 +621,6 @@ async function useInvoice(invoice, receiveId, recipientId, amount, mode, statusE
   $('rgb-pay-test').title = state.cfg.simulatedPayment ? '' : '配置中已禁用模拟支付（simulated payment）';
   setResult(statusEl, '发票校验通过，可以支付。', 'ok');
   startMintPoll();
-  if (state.faucetAutoPay) {
-    state.faucetAutoPay = false;
-    await simulateRGBPayment('faucet-usdt-status');
-  }
   return true;
 }
 
@@ -566,7 +646,7 @@ function startMintPoll() {
       }
       setResult('rgb-deposit-status', '请求 ' + id + '：状态 ' + s.status +
         ' — 等待支付 / 交割凭证 / 待铸（pending mint' +
-        (networkLabelLower() === 'signet' ? '；signet 确认数门槛' : '') + '）。（第 ' + tries + ' 次）');
+        (networkLabelLower() === 'signet' ? '；signet 确认数门槛' : '') + '）');
     } catch (e) {
       setError('rgb-deposit-status', '查询铸币状态失败，请展开“详情”查看原始错误。', e);
     }
@@ -583,8 +663,6 @@ function setDepositMode() {
   $('rgb-api-controls').hidden = mode !== 'api';
   $('rgb-local-controls').hidden = mode !== 'local';
   state.deposit = { requestId: null, invoice: null, receiveId: null, recipientId: null, amount: 0 };
-  state.faucetAutoPay = false;
-  if (state.cfg && state.cfg.simulatedPayment) $('faucet-usdt-claim').disabled = false;
   stopPoll('rgbRequest');
   stopPoll('rgbMint');
   hideInvoiceBox();
@@ -598,7 +676,6 @@ async function requestRGBInvoice(statusEl) {
   const u = currentUser();
   const amount = Number($('rgb-deposit-amount').value);
   if (!u || !(amount > 0)) {
-    resetFaucetAutoPay();
     setResult(statusEl, '数量必须大于 0。', 'bad');
     return;
   }
@@ -617,7 +694,6 @@ async function requestRGBInvoice(statusEl) {
       try {
         const s = await api('/api/deposit/status?id=' + encodeURIComponent(r.request_id));
         if (s.status === 'rejected') {
-          resetFaucetAutoPay();
           setResult(statusEl, '桥已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
           return true;
         }
@@ -626,24 +702,21 @@ async function requestRGBInvoice(statusEl) {
           return ok || true;
         }
         if (s.status === 'minted') {
-          resetFaucetAutoPay();
           setResult(statusEl, '异常：发票尚未出现却已铸币', 'warn');
           await loadBalances();
           return true;
         }
-        setResult(statusEl, '状态 ' + s.status + '，等待发票…（第 ' + tries + ' 次）');
+        setResult(statusEl, '状态 ' + s.status + '，等待发票…');
       } catch (e) {
         setError(statusEl, '查询发票状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 150) {
-        resetFaucetAutoPay();
         setResult(statusEl, '约 5 分钟后仍无发票。请检查桥 / 网关日志。', 'bad');
         return true;
       }
       return false;
     }, 2000);
   } catch (e) {
-    resetFaucetAutoPay();
     setError(statusEl, '申请发票失败，请展开“详情”查看原始错误。', e);
   }
 }
@@ -662,7 +735,6 @@ async function simulateRGBPayment(statusEl) {
   statusEl = statusEl || 'rgb-pay-status';
   const d = state.deposit;
   if (!d.invoice || !d.receiveId || !d.recipientId) {
-    resetFaucetAutoPay();
     setResult(statusEl, '模拟支付需要 API 模式生成的发票（含 receiveId / recipientId）。', 'bad');
     return;
   }
@@ -685,7 +757,6 @@ async function simulateRGBPayment(statusEl) {
         const b = await loadBalance(state.cfg.assets.rgb20.mappedSymbol);
         const target = Number(before) + Number(d.amount);
         if (Number(b.balance) >= target) {
-          resetFaucetAutoPay();
           setResult(statusEl, '已铸币（minted）✓ 余额 ' + formatUnits(before, b.precision) + ' → ' +
             formatUnits(b.balance, b.precision), 'ok');
           setResult('rgb-deposit-status', '已铸币（minted）✓', 'ok');
@@ -695,43 +766,33 @@ async function simulateRGBPayment(statusEl) {
         if (state.deposit.requestId) {
           const s = await api('/api/deposit/status?id=' + encodeURIComponent(state.deposit.requestId));
           if (s.status === 'minted') {
-            resetFaucetAutoPay();
             setResult(statusEl, '已铸币（minted）✓（网关状态）', 'ok');
             await loadBalances();
             return true;
           }
           if (s.status === 'rejected') {
-            resetFaucetAutoPay();
             setResult(statusEl, '已拒绝（REJECTED）：' + (s.reason || '未给出原因'), 'bad');
             return true;
           }
           setResult(statusEl, 'BTC 交易（tx）' + r.txid + ' 已广播；网关状态 ' + s.status +
-            '，等待铸币…（第 ' + tries + ' 次）');
+            '，等待铸币…');
         }
       } catch (e) {
         setError(statusEl, '查询支付 / 铸币状态失败，请展开“详情”查看原始错误。', e);
       }
       if (tries > 240) {
-        resetFaucetAutoPay();
         setResult(statusEl, '约 60 分钟后仍未铸币。请检查 BTC 确认数与桥日志。', 'bad');
         return true;
       }
       return false;
     }, 15000);
   } catch (e) {
-    resetFaucetAutoPay();
     setError(statusEl, '模拟支付失败，请展开“详情”查看原始错误。', e);
     $('rgb-pay-test').disabled = false;
   }
 }
 
-// ---------- test faucet (BTC / USDT) ----------
-
-function resetFaucetAutoPay() {
-  state.faucetAutoPay = false;
-  const btn = $('faucet-usdt-claim');
-  if (btn && state.cfg && state.cfg.simulatedPayment) btn.disabled = false;
-}
+// ---------- test faucet (pure BTC) ----------
 
 function networkLabelLower() {
   const cfg = state.cfg || {};
@@ -750,58 +811,106 @@ function configureFaucet(cfg) {
   const external = $('faucet-btc-external');
   const link = $('faucet-btc-link');
   const btcHint = $('faucet-btc-hint');
-  if (network === 'regtest') {
+  const btcBtn = $('faucet-btc-send');
+  const url = cfg.btc && cfg.btc.faucetUrl ? String(cfg.btc.faucetUrl).trim() : '';
+  const externalMode = network !== 'regtest';
+  state.faucetBtcExternalMode = externalMode;
+  if (url) {
+    external.hidden = false;
+    link.href = url;
+    link.textContent = url;
+  } else {
     external.hidden = true;
-    btcHint.textContent = '当前为本地 regtest：直接点“领取测试 BTC”，从配置的测试水龙头钱包发送挖矿币，即时到账。';
-  } else {
-    const url = cfg.btc && cfg.btc.faucetUrl ? String(cfg.btc.faucetUrl).trim() : '';
-    if (url) {
-      external.hidden = false;
-      link.href = url;
-      link.textContent = url;
-      btcHint.textContent = '可打开外部水龙头（faucet）领币，领到的 BTC 请发到下方 BTC 充值卡片注册得到的 P2WSH 充值地址；内置按钮仍可用（前提是配置的水龙头钱包有余额）。';
-    } else {
-      external.hidden = true;
-      btcHint.textContent = '未配置外部水龙头链接；可使用内置按钮从配置的水龙头钱包领取测试 BTC（前提是该钱包有余额）。';
-    }
   }
-  const usdtHint = $('faucet-usdt-hint');
-  if (cfg.simulatedPayment) {
-    $('faucet-usdt-claim').disabled = false;
-    usdtHint.textContent = '没有公开的 USDT 水龙头：点击后会自动申请网关充值发票 → 侧车模拟支付 → TSS 签名 → 广播 → 充值铸币（regtest 即时，signet 约 10 分钟一个块）。';
+  if (externalMode) {
+    btcBtn.textContent = '获取外部水龙头链接';
+    btcHint.textContent = url
+      ? '当前网络（' + network + '）不直接从本地钱包发送测试 BTC：请点击按钮/打开上方外部水龙头链接领取，并发送到上面填写的 BTC 地址。'
+      : '当前网络（' + network + '）不直接从本地钱包发送测试 BTC；未配置 btc.faucetUrl，请联系部署方配置外部水龙头链接。';
   } else {
-    $('faucet-usdt-claim').disabled = true;
-    usdtHint.textContent = '当前配置禁用了模拟支付（simulated payment）；请在下方 USDT 充值区申请发票，由真实钱包支付。';
+    btcBtn.textContent = '领取测试币';
+    btcHint.textContent = url
+      ? '本地 regtest：点击按钮会从配置的测试水龙头钱包直接向上面填写的 BTC 地址发送测试 BTC 并自动挖矿确认；也可使用上方外部水龙头链接。'
+      : '本地 regtest：点击按钮会从配置的测试水龙头钱包直接向上面填写的 BTC 地址发送测试 BTC 并自动挖矿确认；不会自动铸币 XBTC。';
+  }
+  const btyHint = $('faucet-bty-hint');
+  if (btyHint) {
+    const symbol = (cfg.evm && cfg.evm.nativeSymbol) || 'BTY';
+    const cooldown = Number(cfg.evm && cfg.evm.faucetCooldownSeconds);
+    const cooldownNote = Number.isFinite(cooldown) && cooldown > 0 ? '，按地址冷却 ' + cooldown + ' 秒' : '';
+    btyHint.textContent = '测试环境：从测试水龙头账户发送 ' + symbol + ' 到填写的 chain33 地址（可用 BTC 格式或 0x 地址），单次最多 1000 ' + symbol + cooldownNote + '；仅用于 gas / fuel。';
   }
 }
 
 async function claimFaucetBTC() {
-  if (!state.btcAddress || !state.btcAddress.address) {
-    setResult('faucet-btc-status', '请先在 BTC 充值卡片点击注册充值脚本获取充值地址。', 'warn');
+  const address = $('faucet-btc-address').value.trim();
+  const sats = Number($('faucet-btc-sats').value);
+  if (!address) {
+    setResult('faucet-btc-status', '请填写 BTC 地址（默认是当前演示用户已注册的 BTC 充值地址；如尚未注册可手动填写任意测试 BTC 地址）。', 'warn');
     return;
   }
-  const sats = Number($('faucet-btc-sats').value);
   if (!(sats > 0)) {
     setResult('faucet-btc-status', '数量必须大于 0。', 'bad');
     return;
   }
-  await sendBTCDeposit(sats, 'faucet-btc-status');
+  const btn = $('faucet-btc-send');
+  btn.disabled = true;
+  setResult('faucet-btc-status', state.faucetBtcExternalMode ? '正在获取外部水龙头链接…' : '正在从纯 BTC 链水龙头发送测试 BTC 到 ' + address + '…');
+  try {
+    const r = await api('/api/btc/faucet', { method: 'POST', body: { address: address, sats: sats } });
+    if (r.external) {
+      let msg = '当前网络（' + r.network + '）使用外部 BTC 水龙头，不直接从本地钱包发送测试 BTC。';
+      if (r.faucetUrl) {
+        msg += '\n外部水龙头链接：' + r.faucetUrl +
+          '\n请在该页面领取测试 BTC 并发送到 ' + r.address + '（' + r.sats + ' 聪）。';
+        setResult('faucet-btc-status', msg, 'warn');
+        try { window.open(r.faucetUrl, '_blank', 'noopener,noreferrer'); } catch (e) { /* link is shown above */ }
+      } else {
+        msg += '\n未配置 btc.faucetUrl，请联系部署方配置外部水龙头链接。';
+        setResult('faucet-btc-status', msg, 'bad');
+      }
+      return;
+    }
+    setResult('faucet-btc-status',
+      'BTC 交易（tx）' + r.txid + ' 已发送到 ' + r.address + '（' + r.sats + ' 聪）。' +
+      '\n这是纯 BTC 链测试水龙头：不会注册充值脚本、不会自动铸币 XBTC；如需充值请在下方 BTC 充值卡片操作。', 'ok');
+  } catch (e) {
+    setError('faucet-btc-status', '领取测试币失败，请展开“详情”查看原始错误。', e);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
-async function claimFaucetUSDT() {
-  if (!state.cfg || !state.cfg.simulatedPayment) return;
-  const amount = Number($('faucet-usdt-amount').value);
-  if (!(amount > 0)) {
-    setResult('faucet-usdt-status', '数量必须大于 0。', 'bad');
+async function claimFaucetBTY() {
+  const address = $('faucet-bty-address').value.trim();
+  const amountInput = $('faucet-bty-amount').value;
+  const precision = (state.cfg && state.cfg.evm && state.cfg.evm.nativePrecision) || 8;
+  const symbol = (state.cfg && state.cfg.evm && state.cfg.evm.nativeSymbol) || 'BTY';
+  const units = parseUnitsString(amountInput, precision);
+  if (!address) {
+    setResult('faucet-bty-status', '请填写 chain33 地址（默认是当前演示用户地址，也可填写任意 BTC 格式或 0x 地址）。', 'warn');
     return;
   }
-  $('rgb-deposit-mode').value = 'api';
-  setDepositMode();
-  $('rgb-deposit-amount').value = amount;
-  state.faucetAutoPay = true;
-  $('faucet-usdt-claim').disabled = true;
-  setResult('faucet-usdt-status', '');
-  await requestRGBInvoice('faucet-usdt-status');
+  if (!units) {
+    setResult('faucet-bty-status', '数量必须是大于 0 的 ' + symbol + ' 数值（最多 ' + precision + ' 位小数）。', 'bad');
+    return;
+  }
+  const btn = $('faucet-bty-send');
+  btn.disabled = true;
+  setResult('faucet-bty-status', '正在发送测试 ' + symbol + ' 到 ' + address + '…');
+  try {
+    const r = await api('/api/bty/faucet', { method: 'POST', body: { address: address, amount: Number(units) } });
+    const amountText = formatUnits(r.amount, r.precision || precision);
+    let msg = '已发送 ' + amountText + ' ' + (r.symbol || symbol) + ' 到 ' + r.address + '。\n交易哈希（txHash）：' + r.txHash;
+    if (r.display != null) msg += '\n当前余额：' + r.display + ' ' + (r.symbol || symbol);
+    if (!r.committed) msg += '\n交易已提交，等待出块确认后刷新余额。';
+    msg += '\n这是 chain33 原生币测试水龙头（gas / fuel），不经过跨链桥。';
+    setResult('faucet-bty-status', msg, 'ok');
+  } catch (e) {
+    setError('faucet-bty-status', '领取 BTY 失败，请展开“详情”查看原始错误。', e);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ---------- RGB / USDT withdraw ----------
@@ -1355,7 +1464,733 @@ function switchTab(name) {
       if (!state.cfg.capabilities.depositSse) $('dev-sse-start').disabled = true;
     }
     if (name === 'user') loadUserHistory();
+    if (name === 'evm') evmOnTabShow();
+  } else if (name === 'evm') {
+    evmOnTabShow();
   }
+}
+
+// EVM wallet discovery/refresh is initialized on page load and refreshed whenever the EVM
+// tab is shown (switching back should not require reloading the page).
+function evmOnTabShow() {
+  if (!evmConfigured()) return;
+  evmRenderWalletPicker();
+  evmDiscoverWallets();
+  if (state.evm.provider) {
+    evmAttachWalletEvents();
+    if (!state.evm.account) {
+      const eth = evmActiveProvider();
+      if (eth && typeof eth.request === 'function') {
+        eth.request({ method: 'eth_accounts' }).then(async (accounts) => {
+          if (state.evm.provider !== eth) return;
+          if (accounts && accounts[0]) {
+            state.evm.account = String(accounts[0]).toLowerCase();
+            evmRenderWallet();
+            await evmRefreshChain().catch(() => {});
+            await evmLoadAssets().catch(() => {});
+            await evmLoadNativeBalance().catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    } else {
+      evmRefreshChain().catch(() => {});
+      evmLoadAssets().catch(() => {});
+      evmLoadNativeBalance().catch(() => {});
+    }
+  }
+}
+
+
+// ---------- EVM wallet / wrapped RGBX ERC20 ----------
+
+function evmChainHex(id) {
+  return '0x' + Number(id).toString(16);
+}
+
+function evmActiveProvider() {
+  return state.evm.provider || null;
+}
+
+function evmProviderName(provider) {
+  if (!provider) return '注入钱包';
+  // OKX (and some other wallets) also set isMetaMask for compatibility; check specific flags first.
+  if (provider.isOkxWallet || provider.isOkexWallet || provider.isOKExWallet) return 'OKX Wallet';
+  if (provider.isMetaMask) return 'MetaMask';
+  if (provider.isRabby) return 'Rabby';
+  if (provider.isPhantom) return 'Phantom';
+  if (provider.isCoinbaseWallet) return 'Coinbase Wallet';
+  return '浏览器注入钱包（window.ethereum）';
+}
+
+function evmLegacyWalletEntries() {
+  if (typeof window === 'undefined' || !window.ethereum) return [];
+  const eth = window.ethereum;
+  const providers = (Array.isArray(eth.providers) && eth.providers.length > 0) ? eth.providers : [eth];
+  const entries = [];
+  providers.forEach((provider, idx) => {
+    if (!provider || typeof provider.request !== 'function') return;
+    const name = evmProviderName(provider);
+    entries.push({
+      id: 'legacy:' + idx + ':' + name,
+      uuid: '',
+      rdns: 'legacy',
+      name: name,
+      icon: '',
+      provider: provider,
+      source: 'legacy',
+    });
+  });
+  return entries;
+}
+
+function evmAutoSelectSingleWallet() {
+  if (!state.evm.provider && state.evm.wallets.length === 1) {
+    evmSelectWallet(state.evm.wallets[0], true);
+  }
+}
+
+function evmRenderWalletPicker() {
+  const wrap = $('evm-wallet-picker');
+  const box = $('evm-wallet-buttons');
+  if (!wrap || !box) return;
+  box.innerHTML = '';
+  if (!state.evm.wallets.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  for (const entry of state.evm.wallets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const selected = entry.id === state.evm.walletId;
+    btn.className = selected ? '' : 'secondary';
+    if (entry.icon) {
+      const img = document.createElement('img');
+      img.src = entry.icon;
+      img.alt = '';
+      img.width = 16;
+      img.height = 16;
+      img.style.cssText = 'vertical-align:middle;margin-right:6px';
+      btn.appendChild(img);
+    }
+    btn.appendChild(document.createTextNode(entry.name + (selected ? '（已选择）' : '')));
+    btn.title = entry.rdns || entry.name;
+    btn.dataset.walletId = entry.id;
+    btn.addEventListener('click', () => {
+      const same = state.evm.provider === entry.provider;
+      if (!same) {
+        evmSelectWallet(entry);
+      } else {
+        state.evm.walletId = entry.id;
+        evmRenderWalletPicker();
+      }
+      if (!state.evm.account || !same) {
+        evmConnect();
+      }
+    });
+    box.appendChild(btn);
+  }
+}
+
+function evmDetachWalletEvents() {
+  const eth = state.evm.provider;
+  const h = state.evm.providerListeners;
+  if (eth && h && typeof eth.removeListener === 'function') {
+    try {
+      eth.removeListener('accountsChanged', h.accountsChanged);
+      eth.removeListener('chainChanged', h.chainChanged);
+    } catch (e) { /* provider may not support removeListener */ }
+  }
+  state.evm.providerListeners = null;
+}
+
+function evmSelectWallet(entry, silent) {
+  if (!entry || !entry.provider) return;
+  if (state.evm.provider === entry.provider) {
+    state.evm.walletId = entry.id;
+    evmRenderWalletPicker();
+    return;
+  }
+  evmDetachWalletEvents();
+  state.evm.provider = entry.provider;
+  state.evm.walletId = entry.id;
+  state.evm.account = null;
+  state.evm.chainId = null;
+  state.evm.assets = {};
+  state.evm.nativeBalance = null;
+  evmAttachWalletEvents();
+  evmRenderWalletPicker();
+  evmRenderWallet();
+  evmRenderAssets();
+  evmRenderNativeBalance();
+  if (!silent) {
+    setResult('evm-wallet-status', '已选择钱包：' + entry.name + '；正在连接…');
+  }
+  evmRefreshChain().catch(() => {});
+}
+
+function evmDiscoverWallets() {
+  if (state.evm.discoveryStarted) return;
+  state.evm.discoveryStarted = true;
+  const onAnnounce = (event) => {
+    const detail = event && event.detail;
+    if (!detail || !detail.provider || !detail.info) return;
+    const info = detail.info;
+    const rdns = info.rdns || '';
+    const uuid = info.uuid || '';
+    const id = 'eip6963:' + (uuid || rdns || ('wallet' + state.evm.wallets.length));
+    if (!state.evm.discoverySawEip6963) {
+      if (state.evm.wallets.some((w) => w.source === 'legacy') && (!state.evm.walletId || state.evm.walletId.indexOf('legacy:') === 0)) {
+        evmDetachWalletEvents();
+        state.evm.provider = null;
+        state.evm.walletId = null;
+        state.evm.account = null;
+        state.evm.chainId = null;
+      }
+      state.evm.wallets = state.evm.wallets.filter((w) => w.source !== 'legacy');
+      state.evm.discoverySawEip6963 = true;
+    }
+    if (state.evm.discoveryTimer) {
+      clearTimeout(state.evm.discoveryTimer);
+      state.evm.discoveryTimer = null;
+    }
+    const entry = {
+      id: id,
+      uuid: uuid,
+      rdns: rdns || 'eip6963',
+      name: info.name || rdns || '注入钱包',
+      icon: info.icon || '',
+      provider: detail.provider,
+      source: 'eip6963',
+    };
+    const existing = state.evm.wallets.findIndex((w) =>
+      w.source === 'eip6963' && ((uuid && w.uuid === uuid) || (rdns && w.rdns === rdns)));
+    if (existing >= 0) {
+      if (state.evm.provider === state.evm.wallets[existing].provider) {
+        evmDetachWalletEvents();
+        state.evm.provider = detail.provider;
+        evmAttachWalletEvents();
+      }
+      state.evm.wallets[existing] = entry;
+    } else {
+      state.evm.wallets.push(entry);
+    }
+    evmAutoSelectSingleWallet();
+    evmRenderWalletPicker();
+  };
+  window.addEventListener('eip6963:announceProvider', onAnnounce);
+  try {
+    window.dispatchEvent(new Event('eip6963:requestProvider'));
+  } catch (e) { /* older browser */ }
+  state.evm.discoveryTimer = setTimeout(() => {
+    state.evm.discoveryTimer = null;
+    if (state.evm.wallets.length > 0) return;
+    state.evm.wallets = evmLegacyWalletEntries();
+    evmAutoSelectSingleWallet();
+    evmRenderWalletPicker();
+    if (!state.evm.wallets.length) {
+      setResult('evm-wallet-status', '未检测到注入钱包（EIP-6963 或 window.ethereum）。请安装 MetaMask / OKX 等 EIP-1193 钱包后刷新页面。', 'warn');
+    } else if (state.evm.wallets.length > 1) {
+      setResult('evm-wallet-status', '检测到多个旧式注入钱包（window.ethereum.providers），请在上方选择一个钱包后连接。', 'warn');
+    }
+  }, 350);
+}
+
+function evmConfigured() {
+  return !!(state.cfg && state.cfg.evm && state.cfg.evm.configured);
+}
+
+function evmShort(addr) {
+  return addr ? addr.slice(0, 6) + '…' + addr.slice(-4) : '—';
+}
+
+function evmWalletError(err, fallback) {
+  if (!err) return fallback;
+  if (err.code === 4001) return '用户拒绝了钱包请求（code 4001）';
+  if (err.code === 4902) return '钱包中尚未添加该网络（code 4902），请点击“切换 / 添加网络”';
+  if (err.code === -32603 || err.message) return err.message || fallback;
+  return String(err);
+}
+
+function evmRenderWallet() {
+  const cfg = state.cfg.evm;
+  $('evm-account').textContent = state.evm.account || '未连接';
+  const faucetTarget = $('evm-faucet-target');
+  if (faucetTarget) faucetTarget.textContent = state.evm.account || '连接钱包后显示';
+  const chain = state.evm.chainId ? parseInt(state.evm.chainId, 16) : null;
+  $('evm-chain').textContent = chain ? String(chain) : '—';
+  $('evm-expected').textContent = cfg.chainId + '（' + cfg.chainName + '）';
+  if (state.evm.account && chain !== Number(cfg.chainId)) {
+    setResult('evm-wallet-status', '钱包当前网络（chainId ' + chain + '）与演示网络（' + cfg.chainId + '）不一致，请先切换 / 添加网络再转账。', 'warn');
+  }
+}
+
+function evmCopyButton(value, label) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'secondary';
+  btn.textContent = label || '复制';
+  btn.disabled = !value;
+  btn.addEventListener('click', async () => {
+    if (!value) return;
+    try {
+      await copyText(value);
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = label || '复制'; }, 1200);
+    } catch (e) { /* clipboard may be unavailable */ }
+  });
+  return btn;
+}
+
+function evmAppendConfigRow(tbody, label, value) {
+  const tr = document.createElement('tr');
+  const tdLabel = document.createElement('td');
+  tdLabel.textContent = label;
+  const tdVal = document.createElement('td');
+  const code = document.createElement('code');
+  code.textContent = value || '—';
+  tdVal.appendChild(code);
+  const tdCopy = document.createElement('td');
+  tdCopy.appendChild(evmCopyButton(value || '', '复制'));
+  tr.append(tdLabel, tdVal, tdCopy);
+  tbody.appendChild(tr);
+}
+
+function evmRenderNetworkInfo() {
+  const netBody = $('evm-network-rows');
+  if (!netBody) return;
+  netBody.innerHTML = '';
+  const cfg = (state.cfg && state.cfg.evm) || {};
+  const nativePrecision = cfg.nativePrecision || 8;
+  const rows = [
+    ['网络名称（chainName）', cfg.chainName || ''],
+    ['chainId', cfg.chainId ? String(cfg.chainId) : ''],
+    ['RPC URL', cfg.rpcUrl || ''],
+    ['原生币符号（nativeSymbol）', cfg.nativeSymbol || 'BTY'],
+    ['原生币精度（chain33 / precision）', String(nativePrecision)],
+    ['钱包 nativeCurrency decimals（MetaMask 添加网络）', '18'],
+  ];
+  for (const [label, value] of rows) evmAppendConfigRow(netBody, label, value);
+}
+
+function evmRenderAssets() {
+  const tbody = $('evm-asset-rows');
+  tbody.innerHTML = '';
+  const cfg = state.cfg.evm;
+  for (const asset of cfg.assets) {
+    const info = state.evm.assets[asset.symbol] || {};
+    const tr = document.createElement('tr');
+    const decimals = info.decimals != null ? info.decimals : null;
+    const fmt = (v) => {
+      if (v == null) return '—';
+      try { return decimals != null ? formatUnits(v, decimals) : String(v); } catch (e) { return String(v); }
+    };
+    tr.innerHTML =
+      '<td><strong>' + esc(asset.symbol) + '</strong><br><span class="hint">' + esc(asset.name || '') + '</span></td>' +
+      '<td><div class="copy-row"><code class="evm-wrapper-address">' + esc(asset.address) + '</code>' +
+      '<button type="button" class="secondary evm-copy-address" title="复制包装合约地址">复制地址</button></div></td>' +
+      '<td>' + (decimals != null ? esc(String(decimals)) : (info.error ? '读取失败' : '—')) + '</td>' +
+      '<td>' + esc(fmt(info.totalSupply)) + '</td>' +
+      '<td>' + (state.evm.account
+        ? esc(info.error ? '读取失败' : fmt(info.balanceOf))
+        : '<span class="hint">连接钱包后显示</span>') + '</td>';
+    if (info.error) tr.title = info.error;
+    const copyBtn = tr.querySelector('.evm-copy-address');
+    if (copyBtn) copyBtn.addEventListener('click', () => copyText(asset.address));
+    tbody.appendChild(tr);
+  }
+}
+
+async function evmLoadAssets() {
+  if (!evmConfigured()) return;
+  const cfg = state.cfg.evm;
+  $('evm-refresh').disabled = true;
+  try {
+    for (const asset of cfg.assets) {
+      const qs = 'asset=' + encodeURIComponent(asset.symbol) +
+        (state.evm.account ? '&address=' + encodeURIComponent(state.evm.account) : '');
+      try {
+        const data = await api('/api/evm/wrapper?' + qs);
+        if (!data.configured) {
+          state.evm.assets[asset.symbol] = { error: 'EVM 未配置' };
+        } else {
+          state.evm.assets[asset.symbol] = {
+            decimals: data.decimals,
+            totalSupply: data.totalSupply,
+            balanceOf: data.balanceOf,
+          };
+        }
+      } catch (e) {
+        state.evm.assets[asset.symbol] = { error: e.message };
+      }
+    }
+    evmRenderAssets();
+    evmRenderNetworkInfo();
+    evmUpdateTransferHint();
+  } finally {
+    $('evm-refresh').disabled = false;
+  }
+}
+
+function evmUpdateTransferHint() {
+  if (!evmConfigured()) return;
+  const sym = $('evm-transfer-asset').value;
+  const asset = state.cfg.evm.assets.find((a) => a.symbol === sym);
+  const info = state.evm.assets[sym] || {};
+  const d = info.decimals != null ? info.decimals : null;
+  $('evm-transfer-hint').textContent =
+    (asset ? '包装合约：' + asset.address + '。' : '') +
+    (d != null ? '1 ' + sym + ' = 10^' + d + ' 最小单位（decimals=' + d + '）。' : '') +
+    '数量按最小单位填写；钱包会从当前连接账户发起 wrapper.transfer。';
+}
+
+async function evmRefreshChain() {
+  const eth = evmActiveProvider();
+  if (!eth) return;
+  try {
+    state.evm.chainId = await eth.request({ method: 'eth_chainId' });
+  } catch (e) { /* chainId unavailable until connected */ }
+  evmRenderWallet();
+}
+
+function evmAttachWalletEvents() {
+  const eth = evmActiveProvider();
+  if (!eth || typeof eth.on !== 'function' || state.evm.providerListeners) return;
+  const onAccounts = async (accounts) => {
+    if (state.evm.provider !== eth) return;
+    state.evm.account = (accounts && accounts[0]) ? String(accounts[0]).toLowerCase() : null;
+    evmRenderWallet();
+    setResult('evm-wallet-status', state.evm.account ? '钱包账户已切换。' : '钱包已断开连接。');
+    await evmLoadAssets().catch(() => {});
+    await evmLoadNativeBalance().catch(() => {});
+  };
+  const onChain = async (chainId) => {
+    if (state.evm.provider !== eth) return;
+    state.evm.chainId = chainId;
+    evmRenderWallet();
+    await evmLoadAssets().catch(() => {});
+    await evmLoadNativeBalance().catch(() => {});
+  };
+  eth.on('accountsChanged', onAccounts);
+  eth.on('chainChanged', onChain);
+  state.evm.providerListeners = { accountsChanged: onAccounts, chainChanged: onChain };
+}
+
+async function evmConnect() {
+  const eth = evmActiveProvider();
+  if (!eth) {
+    if (!state.evm.wallets.length) {
+      setError('evm-wallet-status', '未检测到浏览器注入的钱包（EIP-6963 或 window.ethereum）。请安装 MetaMask / OKX 等 EIP-1193 钱包后刷新页面。');
+    } else {
+      setError('evm-wallet-status', '请先在上方“选择钱包（wallet provider）”中选择要连接的钱包（例如 MetaMask 或 OKX Wallet）。');
+    }
+    return;
+  }
+  $('evm-connect').disabled = true;
+  try {
+    const accounts = await eth.request({ method: 'eth_requestAccounts' });
+    state.evm.account = (accounts && accounts[0]) ? String(accounts[0]).toLowerCase() : null;
+    if (!state.evm.account) throw new Error('钱包未返回任何账户');
+    evmAttachWalletEvents();
+    await evmRefreshChain();
+    setResult('evm-wallet-status', '已连接钱包：' + evmShort(state.evm.account), 'ok');
+    await evmLoadAssets();
+    await evmLoadNativeBalance();
+    $('evm-transfer-submit').disabled = false;
+  } catch (e) {
+    setError('evm-wallet-status', evmWalletError(e, '连接钱包失败'), e);
+  } finally {
+    $('evm-connect').disabled = false;
+  }
+}
+
+async function evmSwitchOrAddChain() {
+  const eth = evmActiveProvider();
+  if (!eth) {
+    setError('evm-wallet-status', '请先在“选择钱包（wallet provider）”中选择并连接一个 EIP-1193 钱包。');
+    return;
+  }
+  const cfg = state.cfg.evm;
+  const chainId = evmChainHex(cfg.chainId);
+  try {
+    try {
+      await eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId }] });
+    } catch (e) {
+      if (e && e.code === 4902) {
+        const chainParams = {
+          chainId,
+          chainName: cfg.chainName,
+          nativeCurrency: { name: cfg.nativeSymbol, symbol: cfg.nativeSymbol, decimals: 18 },
+          rpcUrls: [cfg.rpcUrl],
+        };
+        if (cfg.explorerUrl) chainParams.blockExplorerUrls = [cfg.explorerUrl];
+        await eth.request({ method: 'wallet_addEthereumChain', params: [chainParams] });
+      } else {
+        throw e;
+      }
+    }
+    await evmRefreshChain();
+    setResult('evm-wallet-status', '已切换到网络 ' + cfg.chainName + '（chainId ' + cfg.chainId + '）。', 'ok');
+    await evmLoadAssets();
+  } catch (e) {
+    setError('evm-wallet-status', evmWalletError(e, '切换 / 添加网络失败'), e);
+  }
+}
+
+async function evmWaitReceipt(txHash) {
+  for (let i = 0; i < 60; i++) {
+    const data = await api('/api/evm/receipt?hash=' + encodeURIComponent(txHash));
+    if (data.receipt) return data.receipt;
+    await sleep(2000);
+  }
+  return null;
+}
+
+async function evmSubmitTransfer() {
+  if (!evmConfigured()) return;
+  const eth = evmActiveProvider();
+  if (!eth) {
+    setError('evm-transfer-status', '请先选择并连接一个 EIP-1193 钱包（MetaMask / OKX 等）。');
+    return;
+  }
+  if (!state.evm.account) {
+    setError('evm-transfer-status', '请先点击“连接钱包”。');
+    return;
+  }
+  if (state.evm.sending) return;
+  const asset = $('evm-transfer-asset').value;
+  const to = $('evm-transfer-to').value.trim();
+  const amount = $('evm-transfer-amount').value.trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(to)) {
+    setError('evm-transfer-status', '接收地址必须是 0x 开头的 20 字节十六进制地址。');
+    return;
+  }
+  if (!/^[1-9][0-9]*$/.test(amount)) {
+    setError('evm-transfer-status', '数量必须是大于 0 的整数（最小单位）。');
+    return;
+  }
+  const cfg = state.cfg.evm;
+  let chainHex;
+  try {
+    chainHex = await eth.request({ method: 'eth_chainId' });
+  } catch (e) {
+    setError('evm-transfer-status', evmWalletError(e, '读取钱包网络失败'), e);
+    return;
+  }
+  if (parseInt(chainHex, 16) !== Number(cfg.chainId)) {
+    setError('evm-transfer-status', '钱包网络不正确（当前 chainId ' + parseInt(chainHex, 16) +
+      '，需要 ' + cfg.chainId + '）。请先点击“切换 / 添加网络”。');
+    return;
+  }
+  state.evm.sending = true;
+  $('evm-transfer-submit').disabled = true;
+  setResult('evm-transfer-status', '正在构造交易并请求钱包签名…');
+  try {
+    const call = await api('/api/evm/transfer-calldata', {
+      method: 'POST',
+      body: { asset, to, amount },
+    });
+    const txHash = await eth.request({
+      method: 'eth_sendTransaction',
+      params: [{ from: state.evm.account, to: call.to, data: call.data }],
+    });
+    setResult('evm-transfer-status', '已提交交易，等待回执…\n交易哈希（txHash）：' + txHash);
+    let receipt = null;
+    try {
+      receipt = await evmWaitReceipt(txHash);
+    } catch (e) {
+      setResult('evm-transfer-status', '交易已提交，但查询回执失败：' + e.message + '\n交易哈希：' + txHash, 'warn');
+      return;
+    }
+    if (!receipt) {
+      setResult('evm-transfer-status', '已提交但暂未拿到回执，请稍后在钱包或浏览器中确认。\n交易哈希：' + txHash, 'warn');
+      return;
+    }
+    if (receipt.status === '0x1' || receipt.status === 1) {
+      setResult('evm-transfer-status', '转账成功。\n交易哈希（txHash）：' + txHash + '\n区块：' + (receipt.blockNumber || '—'), 'ok');
+      await evmLoadAssets();
+    } else {
+      setResult('evm-transfer-status', '交易已上链但执行失败（reverted）。\n交易哈希：' + txHash, 'bad');
+    }
+  } catch (e) {
+    setError('evm-transfer-status', evmWalletError(e, 'EVM 转账失败'), e);
+  } finally {
+    state.evm.sending = false;
+    $('evm-transfer-submit').disabled = false;
+  }
+}
+
+function evmRenderNativeBalance() {
+  const sym = (state.cfg && state.cfg.evm && state.cfg.evm.nativeSymbol) || 'BTY';
+  state.evm.nativeSymbol = sym;
+  const symEl = $('evm-native-symbol');
+  if (symEl) symEl.textContent = sym;
+  const el = $('evm-bty-balance');
+  if (!el) return;
+  if (!state.evm.account) {
+    el.textContent = '—';
+    return;
+  }
+  if (state.evm.nativeBalance == null) {
+    el.textContent = '—';
+    return;
+  }
+  try {
+    el.textContent = formatUnits(state.evm.nativeBalance, state.evm.nativePrecision) + ' ' + sym;
+  } catch (e) {
+    el.textContent = String(state.evm.nativeBalance) + ' ' + sym;
+  }
+}
+
+async function evmLoadNativeBalance() {
+  if (!evmConfigured()) return;
+  if (!state.evm.account) {
+    state.evm.nativeBalance = null;
+    evmRenderNativeBalance();
+    return;
+  }
+  try {
+    const data = await api('/api/evm/native-balance?address=' + encodeURIComponent(state.evm.account));
+    state.evm.nativeBalance = data.balance;
+    state.evm.nativePrecision = data.precision || 8;
+    state.evm.nativeSymbol = data.symbol || 'BTY';
+    evmRenderNativeBalance();
+  } catch (e) {
+    $('evm-bty-balance').textContent = '读取失败';
+  }
+}
+
+async function evmClaimFaucet() {
+  if (!evmConfigured()) return;
+  const cfg = state.cfg.evm;
+  if (!cfg.faucetEnabled) return;
+  if (!state.evm.account) {
+    setError('evm-faucet-status', '请先连接钱包，再领取测试 ' + (cfg.nativeSymbol || 'BTY') + '。');
+    return;
+  }
+  if (state.evm.claiming) return;
+  state.evm.claiming = true;
+  const btn = $('evm-faucet');
+  btn.disabled = true;
+  setResult('evm-faucet-status', '正在从测试水龙头领取 ' + (cfg.nativeSymbol || 'BTY') + '…');
+  try {
+    const data = await api('/api/evm/faucet', {
+      method: 'POST',
+      body: { address: state.evm.account },
+    });
+    if (typeof data.balance === 'number') {
+      state.evm.nativeBalance = data.balance;
+      state.evm.nativePrecision = data.nativePrecision || state.evm.nativePrecision || 8;
+      evmRenderNativeBalance();
+    }
+    const amountText = formatUnits(data.amount, data.nativePrecision || 8);
+    const sym = data.nativeSymbol || cfg.nativeSymbol || 'BTY';
+    let msg = '已领取 ' + amountText + ' ' + sym + '。\n交易哈希（txHash）：' + data.txHash;
+    if (data.display != null) msg += '\n当前 ' + sym + ' 余额：' + data.display + ' ' + sym;
+    if (!data.committed) {
+      msg += '\n交易已提交，等待出块确认后刷新余额。';
+      setTimeout(() => evmLoadNativeBalance().catch(() => {}), 3000);
+    }
+    setResult('evm-faucet-status', msg, 'ok');
+    await evmLoadNativeBalance().catch(() => {});
+  } catch (e) {
+    setError('evm-faucet-status', '领取测试 ' + (cfg.nativeSymbol || 'BTY') + ' 失败：' + (e.message || e), e);
+  } finally {
+    state.evm.claiming = false;
+    btn.disabled = false;
+  }
+}
+
+async function evmClaimAssetFaucet() {
+  if (!evmConfigured()) return;
+  const cfg = state.cfg.evm;
+  if (!cfg.assetFaucetEnabled) return;
+  const sym = cfg.assetFaucetSymbol || 'XBTC';
+  if (!state.evm.account) {
+    setError('evm-asset-faucet-status', '请先连接钱包，再领取测试 ' + sym + '。');
+    return;
+  }
+  if (state.evm.assetClaiming) return;
+  state.evm.assetClaiming = true;
+  const btn = $('evm-asset-faucet');
+  btn.disabled = true;
+  setResult('evm-asset-faucet-status', '正在从测试水龙头领取 ' + sym + '…');
+  try {
+    const data = await api('/api/evm/asset-faucet', {
+      method: 'POST',
+      body: { address: state.evm.account, asset: sym },
+    });
+    const decimals = data.decimals != null ? data.decimals : 8;
+    const amountText = formatUnits(data.amount, decimals);
+    let msg = '已领取 ' + amountText + ' ' + sym + '。\n交易哈希（txHash）：' + data.txHash;
+    if (data.display != null) msg += '\n当前 ' + sym + ' 余额：' + data.display + ' ' + sym;
+    if (!data.committed) {
+      msg += '\n交易已提交，等待出块确认后刷新余额。';
+      setTimeout(() => evmLoadAssets().catch(() => {}), 3000);
+    }
+    setResult('evm-asset-faucet-status', msg, 'ok');
+    await evmLoadAssets().catch(() => {});
+  } catch (e) {
+    setError('evm-asset-faucet-status', '领取测试 ' + sym + ' 失败：' + (e.message || e), e);
+  } finally {
+    state.evm.assetClaiming = false;
+    btn.disabled = false;
+  }
+}
+
+function evmInit() {
+  evmRenderNetworkInfo();
+  if (!evmConfigured()) {
+    $('evm-panel').hidden = false;
+    $('evm-connect').disabled = true;
+    $('evm-switch-chain').disabled = true;
+    $('evm-refresh').disabled = true;
+    $('evm-transfer-submit').disabled = true;
+    setResult('evm-wallet-status', 'EVM 未配置：请先在 config.json 的 evm 区块填写 rpcUrl、chainId 与至少一个已部署的包装合约地址。', 'warn');
+    return;
+  }
+  const cfg = state.cfg.evm;
+  const sel = $('evm-transfer-asset');
+  sel.innerHTML = '';
+  for (const asset of cfg.assets) {
+    const opt = document.createElement('option');
+    opt.value = asset.symbol;
+    opt.textContent = asset.symbol + (asset.name && asset.name !== asset.symbol ? ' — ' + asset.name : '');
+    sel.appendChild(opt);
+  }
+  evmRenderWallet();
+  evmRenderAssets();
+  evmUpdateTransferHint();
+  evmRenderWalletPicker();
+  evmDiscoverWallets();
+  if ($('tab-evm').classList.contains('active')) evmOnTabShow();
+  state.evm.nativePrecision = cfg.nativePrecision || 8;
+  state.evm.nativeSymbol = cfg.nativeSymbol || 'BTY';
+  const faucetBtn = $('evm-faucet');
+  faucetBtn.hidden = !cfg.faucetEnabled;
+  faucetBtn.textContent = '领取测试 ' + state.evm.nativeSymbol;
+  if (cfg.faucetEnabled) {
+    faucetBtn.title = '向当前连接的钱包地址发送测试 ' + state.evm.nativeSymbol + '（仅测试环境，受频率限制）';
+  }
+  const assetFaucetBtn = $('evm-asset-faucet');
+  const assetFaucetSymbol = cfg.assetFaucetSymbol || 'XBTC';
+  assetFaucetBtn.hidden = !cfg.assetFaucetEnabled;
+  assetFaucetBtn.textContent = '领取测试 ' + assetFaucetSymbol;
+  if (cfg.assetFaucetEnabled) {
+    assetFaucetBtn.title = '用测试发送账户向当前钱包地址转入测试 ' + assetFaucetSymbol + '（仅测试环境，受频率限制）';
+  }
+  evmRenderNativeBalance();
+  $('evm-connect').addEventListener('click', evmConnect);
+  $('evm-switch-chain').addEventListener('click', evmSwitchOrAddChain);
+  $('evm-refresh').addEventListener('click', () => {
+    evmLoadAssets().catch((e) => setError('evm-wallet-status', '刷新 EVM 余额失败', e));
+    evmLoadNativeBalance().catch(() => {});
+  });
+  $('evm-faucet').addEventListener('click', evmClaimFaucet);
+  $('evm-asset-faucet').addEventListener('click', evmClaimAssetFaucet);
+  $('evm-transfer-asset').addEventListener('change', evmUpdateTransferHint);
+  $('evm-transfer-submit').addEventListener('click', evmSubmitTransfer);
+  evmLoadAssets().catch((e) => setResult('evm-wallet-status', '读取 EVM 资产失败：' + e.message, 'bad'));
 }
 
 // ---------- init ----------
@@ -1375,6 +2210,12 @@ async function onUserChange() {
   if (!u) return;
   state.user = u;
   $('account-address').textContent = u.address;
+  const faucetTargetUser = $('faucet-target-user');
+  if (faucetTargetUser) faucetTargetUser.textContent = u.address;
+  const rgbxFrom = $('rgbx-transfer-from');
+  if (rgbxFrom) rgbxFrom.textContent = u.address;
+  setResult('rgbx-transfer-status', '');
+  updateRGBXTransferHint();
   state.deposit = { requestId: null, invoice: null, receiveId: null, recipientId: null, amount: 0 };
   hideInvoiceBox();
   setResult('btc-deposit-status', '');
@@ -1385,8 +2226,8 @@ async function onUserChange() {
   setResult('rgb-pay-status', '');
   setResult('rgb-withdraw-status', '');
   setResult('faucet-btc-status', '');
-  setResult('faucet-usdt-status', '');
-  resetFaucetAutoPay();
+  $('faucet-bty-address').value = u.address;
+  setResult('faucet-bty-status', '');
   try { await refreshDepositAddress(false); } catch (e) { /* ignore until register */ }
   await loadBalances().catch(() => {});
   await loadWithdrawalFee();
@@ -1413,6 +2254,7 @@ async function init() {
   $('btc-withdraw-dest').value = cfg.btc.fundingAddress || '';
   renderGrafanaLink();
   configureFaucet(cfg);
+  evmInit();
   const label = networkLabel();
   document.title = 'RGB / BTC 跨链桥 — ' + label + ' 测试控制台';
   $('page-title').textContent = 'RGB / BTC 跨链桥 — ' + label + ' 测试控制台';
@@ -1442,6 +2284,11 @@ async function init() {
     if (selected) el.value = selected;
   };
   fillSelect('dev-seal-symbol', symbols, cfg.assets.btc.sourceSymbol);
+  const rgbxAssetChoices = [
+    { value: cfg.assets.btc.mappedSymbol, label: cfg.assets.btc.mappedSymbol + '（BTC 映射）' },
+    { value: cfg.assets.rgb20.mappedSymbol, label: cfg.assets.rgb20.mappedSymbol + '（USDT 映射）' },
+  ];
+  fillSelect('rgbx-transfer-symbol', rgbxAssetChoices, cfg.assets.btc.mappedSymbol);
   const userChoices = cfg.users.map((u) => ({ value: u.id, label: userLabel(u) }));
   fillSelect('gov-apply-user', userChoices, cfg.users[0].id);
   fillSelect('gov-approve-user', userChoices, cfg.users[0].id);
@@ -1487,7 +2334,9 @@ async function init() {
   $('btc-register').addEventListener('click', registerBTCDeposit);
   $('btc-send-deposit').addEventListener('click', () => sendBTCDeposit(Number($('btc-deposit-sats').value), 'btc-deposit-status'));
   $('faucet-btc-send').addEventListener('click', claimFaucetBTC);
-  $('faucet-usdt-claim').addEventListener('click', claimFaucetUSDT);
+  $('faucet-bty-send').addEventListener('click', claimFaucetBTY);
+  $('rgbx-transfer-submit').addEventListener('click', submitRGBXTransfer);
+  $('rgbx-transfer-symbol').addEventListener('change', updateRGBXTransferHint);
   $('btc-withdraw-submit').addEventListener('click', submitBTCWithdraw);
   $('btc-copy').addEventListener('click', () => state.btcAddress && copyText(state.btcAddress.address));
 

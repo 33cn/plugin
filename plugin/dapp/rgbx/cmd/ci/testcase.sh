@@ -12,6 +12,7 @@
 source "${ROOT_DIR}/scripts/btc_test.sh"
 source "${ROOT_DIR}/scripts/rgb20_test.sh"
 source "${ROOT_DIR}/scripts/governance_test.sh"
+source "${ROOT_DIR}/scripts/evm_mapping_test.sh"
 source "${ROOT_DIR}/scripts/backup_test.sh"
 
 function testcase_entry() {
@@ -41,6 +42,11 @@ function testcase_entry() {
     # 没有扫集，P2WSH 充值地址就是"钱进得去、出不来"：钱停在用户各自的 P2WSH 上，
     # 而提现只能花主池的 BTC。
     scenario_user_deposit_sweep
+
+    # ---- EVM 资产映射（P1/P2）：包装合约 + balanceOf/decimals/totalSupply + EVM 转账 + 转回/提现 ----
+    # 放在 P2WSH 充值之后：此时 USER_MAIN_ADDR 已有 XBTC 可转入 eth 格式账户。
+    # 放在备份演练之前：演练会销毁并还原全部链数据。
+    run_evm_mapping_scenario
 
     # ---- 上游 native asset 场景（合并 upstream 时保留）：纯 chain33 原生资产 mint
     # + btcMintSpend 的 OP_RETURN 承诺确认。放最后：它覆盖的是**链上原生资产**这条
