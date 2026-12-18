@@ -3,6 +3,7 @@ package rgb20
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,6 +30,11 @@ var (
 	// txid），只有 Finalize 成功或 AbandonWithdrawal(psbt) 才释放；本记录让解锁/放弃路径
 	// 在跨进程重启后仍能按 PSBT 调 AbandonWithdrawal 释放侧车占用与归档。
 	withdrawPsbtBucket = []byte("rgb20-withdraw-psbt")
+	// withdrawAbandonPendingBucket 保存"已构建但尚未落成 sticky 记录"的未签名 PSBT，键是
+	// PSBT 的 sha256（值即 PSBT 字节）。BuildWithdrawal 成功时侧车已占住 seal 并写了构建归档；
+	// 若后续校验/租约/落盘失败或进程崩溃，这份记录让 releaseWorker 周期重试 AbandonWithdrawal
+	// 释放占用（不依赖链上终态：这些构建从未落 sticky、未签名、不会广播）。
+	withdrawAbandonPendingBucket = []byte("rgb20-withdraw-abandon-pending")
 )
 
 // knownRgbWithdrawTxid 是已知 RGB txid 集合里"提现交易"的标记值（充值交易存的是 receiveID）。
@@ -378,11 +384,12 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if err != nil {
 		return nil, fmt.Errorf("reserve rgb20 withdrawal fee inputs: %w", err)
 	}
-	// 构建成功后：未被侧车使用的候选立即释放；被使用的保留锁定，任意后续失败路径由这里的 defer
-	// 释放（成功广播则维持锁定，与 BTC 提现的 lease 生命周期一致）。
+	// 构建成功后：未被侧车使用的候选立即释放；被使用的保留锁定，任意后续失败/panic 路径由这里的
+	// defer 释放（成功广播则维持锁定，与 BTC 提现的 lease 生命周期一致）。
 	var keptCandidates []*FeeInputCandidate
+	leaseCommitted := false
 	defer func() {
-		if err != nil && len(keptCandidates) > 0 {
+		if !leaseCommitted && len(keptCandidates) > 0 {
 			a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
 		}
 	}()
@@ -415,6 +422,29 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		a.bridge.ReleaseWithdrawFeeInputs(candidates)
 		return nil, fmt.Errorf("sidecar BuildWithdrawal: %w", classifyWithdrawSidecarError(err))
 	}
+	// BuildWithdrawal 成功时侧车已经为这份未签名 PSBT 占住 seal 并写了构建归档。先落一条
+	// "待放弃"持久记录：后续任何未成功落成 sticky/PSBT 的失败（或进程崩溃）都无法仅靠内存
+	// defer 保证释放，releaseWorker 会按这份记录周期重试 AbandonWithdrawal。
+	if perr := a.persistPendingAbandon(rsp.Psbt); perr != nil {
+		if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
+			log.Error("withdraw persist pending abandon failed and immediate abandon failed",
+				"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", perr, "abandonErr", aerr)
+		}
+		return nil, fmt.Errorf("persist pending withdrawal abandon: %w", perr)
+	}
+	buildOwned := true
+	defer func() {
+		if !buildOwned {
+			return
+		}
+		// Any failure or panic before the build is recorded as sticky/PSBT must release the
+		// sidecar reservation. RPC failure leaves the persisted pending record for the worker.
+		if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
+			log.Error("withdraw abandon unrecorded build failed; release worker will retry",
+				"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", aerr)
+		}
+	}()
+
 	// 释放未被使用的候选；被使用的继续锁定到 broadcast/放弃。
 	// B5：sticky 重放会返回**上一次构建**的 used_fee_inputs，那些 outpoint 可能不在本次新预留的
 	// 候选集合里（例如上次签名失败后 lease 已释放、本次预留换了一批 UTXO）。旧费输入同样必须
@@ -447,14 +477,23 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	}
 	a.bridge.ReleaseWithdrawFeeInputs(unusedCandidates)
 	if len(replayFeeOutpoints) > 0 {
-		extra, leaseErr := a.bridge.LeaseWithdrawFeeInputs(replayFeeOutpoints)
-		if leaseErr != nil {
-			// 旧费输入已不可用（已花 / 不在主池 / 被其它路径租用）：在签名之前失败，绝不签死交易。
-			a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
-			keptCandidates = nil
-			return nil, fmt.Errorf("re-lease replayed withdrawal fee inputs: %w", leaseErr)
+		// E9 重放：若这笔提现的已签名交易已经广播/上链（本地状态、已保存 signed tx 记录或
+		// 节点已知该 txid），旧费输入被那笔交易花掉是预期结果，不能再要求在 unspent 里重新
+		// 租用——放行到幂等 SignPsbt/Finalize/BroadcastTx，让 burn 能正常结算。
+		txid := unsignedWithdrawTxid(rsp.Psbt)
+		if a.bridge.WithdrawPaymentKnown(req.Chain33TxHash, txid) {
+			log.Info("withdraw replay: signed payout already broadcast/known, skip re-leasing replayed fee inputs",
+				"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "btcTxid", txid)
+		} else {
+			extra, leaseErr := a.bridge.LeaseWithdrawFeeInputs(replayFeeOutpoints)
+			if leaseErr != nil {
+				// 旧费输入已不可用（已花 / 不在主池 / 被其它路径租用）：在签名之前失败，绝不签死交易。
+				a.bridge.ReleaseWithdrawFeeInputs(keptCandidates)
+				keptCandidates = nil
+				return nil, fmt.Errorf("re-lease replayed withdrawal fee inputs: %w", leaseErr)
+			}
+			keptCandidates = append(keptCandidates, extra...)
 		}
-		keptCandidates = append(keptCandidates, extra...)
 	}
 
 	// 构造签名节点交叉核对所需参数，先由主节点做一遍相同校验。
@@ -504,6 +543,14 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// AbandonWithdrawal 释放其占住的 seal（见 ReleaseWithdrawBuild）。
 	if err := a.RecordWithdrawBuild(req.Chain33TxHash, rsp.Psbt, stickySeals); err != nil {
 		return nil, err
+	}
+	// Ownership of the build moved to the sticky/PSBT records: failures after this point must
+	// NOT Abandon (sticky replay relies on the sidecar archive; release happens only when the
+	// burn becomes terminal released). Clear the temporary orphan marker.
+	buildOwned = false
+	if cerr := a.clearPendingAbandon(rsp.Psbt); cerr != nil {
+		log.Warn("withdraw clear pending abandon marker after build recorded failed",
+			"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", cerr)
 	}
 
 	// TSS 签名（主节点下发 PSBT+consignment+提现上下文，签名节点独立核对后 signPsbt）。
@@ -583,6 +630,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		"change_seal":     fin.ChangeSealOutpoint,
 	})
 
+	leaseCommitted = true
 	return &WithdrawResult{
 		Psbt:          rsp.Psbt,
 		Consignment:   rsp.Consignment,
@@ -590,6 +638,16 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		RecipientSeal: fin.RecipientSealOutpoint,
 		ChangeSeal:    fin.ChangeSealOutpoint,
 	}, nil
+}
+
+// unsignedWithdrawTxid derives the txid of an unsigned withdrawal PSBT (segwit witness data
+// does not change the txid, so it matches the signed/finalized transaction).
+func unsignedWithdrawTxid(psbtBytes []byte) string {
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	if err != nil || p.UnsignedTx == nil {
+		return ""
+	}
+	return p.UnsignedTx.TxHash().String()
 }
 
 // WithdrawPayoutMismatchError 本笔提现实际发给用户的资产金额与「链上 pending 金额 − 配置的提现
@@ -1207,6 +1265,108 @@ func (a *Adapter) WithdrawPsbtHashes() [][]byte {
 	return out
 }
 
+func withdrawAbandonPendingKey(psbtBytes []byte) []byte {
+	sum := sha256.Sum256(psbtBytes)
+	return sum[:]
+}
+
+// persistPendingAbandon records an unsigned build whose sidecar reservation must be released
+// if the build is never recorded as sticky/PSBT.
+func (a *Adapter) persistPendingAbandon(psbtBytes []byte) error {
+	if len(psbtBytes) == 0 {
+		return fmt.Errorf("empty unsigned withdraw psbt")
+	}
+	return a.store.Put(withdrawAbandonPendingBucket, withdrawAbandonPendingKey(psbtBytes), psbtBytes)
+}
+
+// clearPendingAbandon removes the temporary orphan marker for psbtBytes (idempotent).
+func (a *Adapter) clearPendingAbandon(psbtBytes []byte) error {
+	if len(psbtBytes) == 0 {
+		return nil
+	}
+	return a.store.Delete(withdrawAbandonPendingBucket, withdrawAbandonPendingKey(psbtBytes))
+}
+
+// PendingAbandonPsbts returns every persisted orphan-build PSBT awaiting sidecar release.
+func (a *Adapter) PendingAbandonPsbts() [][]byte {
+	var out [][]byte
+	_ = a.store.ForEach(withdrawAbandonPendingBucket, func(_, v []byte) error {
+		out = append(out, append([]byte(nil), v...))
+		return nil
+	})
+	return out
+}
+
+// psbtIsRecordedWithdrawBuild reports whether psbtBytes is owned by a persisted sticky/PSBT
+// build. A crash between RecordWithdrawBuild and clearing the orphan marker can leave both
+// records; the worker must drop the marker without abandoning the recorded build.
+func (a *Adapter) psbtIsRecordedWithdrawBuild(psbtBytes []byte) bool {
+	for _, hash := range a.WithdrawPsbtHashes() {
+		if bytes.Equal(a.GetWithdrawPsbt(hash), psbtBytes) {
+			return true
+		}
+	}
+	return false
+}
+
+// abandonWithdrawBuildLocked calls sidecar AbandonWithdrawal for psbtBytes. Caller holds
+// withdrawReleaseMu. released=false is success (idempotent: the sidecar had nothing to release).
+func (a *Adapter) abandonWithdrawBuildLocked(ctx context.Context, psbtBytes []byte) error {
+	if len(psbtBytes) == 0 {
+		return fmt.Errorf("empty unsigned withdraw psbt")
+	}
+	sc := a.sidecar.Load()
+	if sc == nil {
+		return fmt.Errorf("sidecar not available to abandon withdrawal build")
+	}
+	if _, err := sc.AbandonWithdrawal(ctx, psbtBytes); err != nil {
+		return fmt.Errorf("sidecar AbandonWithdrawal: %w", err)
+	}
+	if err := a.clearPendingAbandon(psbtBytes); err != nil {
+		return fmt.Errorf("clear pending abandon record: %w", err)
+	}
+	return nil
+}
+
+// abandonPendingWithdrawBuild attempts an immediate AbandonWithdrawal for a build whose
+// orphan marker was persisted. Failure leaves the marker for RetryPendingWithdrawAbandons.
+func (a *Adapter) abandonPendingWithdrawBuild(ctx context.Context, psbtBytes []byte) error {
+	a.withdrawReleaseMu.Lock()
+	defer a.withdrawReleaseMu.Unlock()
+	return a.abandonWithdrawBuildLocked(ctx, psbtBytes)
+}
+
+// RetryPendingWithdrawAbandons retries every persisted orphan-build PSBT: it abandons the
+// build on the sidecar and clears its marker (released=false counts as success). Entries that
+// became a recorded sticky/PSBT build are simply dropped without Abandon. Failures are logged
+// and left for the next cycle. Serialized with Withdraw via withdrawMu so an in-flight build
+// that just persisted its marker cannot be abandoned before it is recorded.
+func (a *Adapter) RetryPendingWithdrawAbandons(ctx context.Context) {
+	if a == nil {
+		return
+	}
+	for _, psbtBytes := range a.PendingAbandonPsbts() {
+		a.withdrawMu.Lock()
+		a.withdrawReleaseMu.Lock()
+		if a.psbtIsRecordedWithdrawBuild(psbtBytes) {
+			err := a.clearPendingAbandon(psbtBytes)
+			a.withdrawReleaseMu.Unlock()
+			a.withdrawMu.Unlock()
+			if err != nil {
+				log.Warn("RetryPendingWithdrawAbandons clear recorded build marker failed", "err", err)
+			}
+			continue
+		}
+		err := a.abandonWithdrawBuildLocked(ctx, psbtBytes)
+		a.withdrawReleaseMu.Unlock()
+		a.withdrawMu.Unlock()
+		if err != nil {
+			log.Error("RetryPendingWithdrawAbandons abandon failed, will retry",
+				"psbtBytes", len(psbtBytes), "err", err)
+		}
+	}
+}
+
 // ReleaseWithdrawBuild releases the sidecar seal reservation/archive for an unsigned withdrawal
 // build of a burn whose on-chain terminal state is released: calls AbandonWithdrawal(psbt),
 // then removes the persisted PSBT and sticky seal. Idempotent: released=false is success (the
@@ -1230,14 +1390,8 @@ func (a *Adapter) ReleaseWithdrawBuild(ctx context.Context, chain33Hash []byte) 
 		a.stickySealMu.Unlock()
 		return false, nil
 	}
-	a.stickySealMu.Lock()
-	sc := a.sidecar.Load()
-	a.stickySealMu.Unlock()
-	if sc == nil {
-		return false, fmt.Errorf("sidecar not available to abandon withdrawal build")
-	}
-	if _, err := sc.AbandonWithdrawal(ctx, psbtBytes); err != nil {
-		return false, fmt.Errorf("sidecar AbandonWithdrawal: %w", err)
+	if err := a.abandonWithdrawBuildLocked(ctx, psbtBytes); err != nil {
+		return false, err
 	}
 	a.stickySealMu.Lock()
 	defer a.stickySealMu.Unlock()

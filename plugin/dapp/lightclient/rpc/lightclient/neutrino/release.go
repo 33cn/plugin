@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -98,12 +99,28 @@ func (n *neutrinoClient) releaseWorker() {
 	}
 }
 
-// reconcileWithdrawBuildsOnce 对全部仍在库的未签名提现构建做一轮终态对账。
+// reconcileWithdrawBuildsOnce 对全部仍在库的未签名提现构建做一轮终态对账，并重试
+// "构建后失败/崩溃留下、从未落成 sticky/PSBT"的待放弃构建（无需链上终态查询：它们从未签名、
+// 不会广播，只需把侧车占用释放掉）。
 func (n *neutrinoClient) reconcileWithdrawBuildsOnce() {
 	if n == nil || n.rgb20 == nil {
 		return
 	}
+	n.retryPendingWithdrawAbandonsOnce()
 	for _, hash := range n.rgb20.WithdrawPsbtHashes() {
 		n.reconcileWithdrawBuild(hash)
 	}
+}
+
+// retryPendingWithdrawAbandonsOnce 跑一轮待放弃构建的 Abandon 重试；失败由 Adapter 记录并保留，
+// 下个周期继续。使用节点生命周期 ctx（无则 context.Background）。
+func (n *neutrinoClient) retryPendingWithdrawAbandonsOnce() {
+	if n == nil || n.rgb20 == nil {
+		return
+	}
+	ctx := n.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	n.rgb20.RetryPendingWithdrawAbandons(ctx)
 }

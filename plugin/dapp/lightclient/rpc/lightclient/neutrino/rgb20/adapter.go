@@ -265,6 +265,11 @@ type Chain33Bridge interface {
 	// withdrawStateBucket）。RGB20 提现用它做与 BTC 侧同构的状态门：状态非空说明本笔已经走到过
 	// 广播，此时若 sticky seal 记录为空，重新选 seal 构建就是 E9 的双付形态，必须停下。
 	WithdrawState(chain33Hash []byte) []byte
+	// WithdrawPaymentKnown 判断该笔提现的已签名付款是否已经广播/上链/对节点可知：本地终态
+	// 状态（broadcasted/confirmed）、广播后落盘的 signed tx 重播记录，或该 txid 对全节点 RPC
+	// 可见（txKnownToNode）。sticky 重放时若为 true，旧费输入被那笔交易花掉是预期结果，不得
+	// 再要求在未花列表里重新租用，应继续走幂等 Sign/Finalize/BroadcastTx。
+	WithdrawPaymentKnown(chain33Hash []byte, txid string) bool
 	// TSSAddress 返回桥 TSS 的 P2WPKH 地址（regtest bcrt1…/testnet tb1…/mainnet bc1…）。
 	// RGB20 提现的找零地址；config.changeAddress 留空时据此自动填充。
 	TSSAddress() string

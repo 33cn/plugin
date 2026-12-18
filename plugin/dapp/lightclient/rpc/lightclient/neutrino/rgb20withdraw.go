@@ -388,6 +388,40 @@ func (n *neutrinoClient) WithdrawState(chain33TxHash []byte) []byte {
 	return n.getWithdrawState(chain33TxHash)
 }
 
+// WithdrawPaymentKnown 判断该笔提现的已签名付款是否已经广播/上链/对节点可知：
+//   - 本地状态为 broadcasted / confirmed；
+//   - 广播后落盘的 signed tx 重播记录存在（hasUnconfirmedSignedPayout 的同一证据）；
+//   - 给定 txid 对全节点 RPC 可见（txKnownToNode，纯 neutrino 无 RPC 时为 false）。
+//
+// 复用现有判据，供 rgb20 适配器的 sticky 重放跳过"旧费输入已花"的误失败。
+func (n *neutrinoClient) WithdrawPaymentKnown(chain33TxHash []byte, txid string) bool {
+	if n == nil {
+		return false
+	}
+	state := n.getWithdrawState(chain33TxHash)
+	var signedRaw []byte
+	if !bytes.Equal(state, withdrawStatusSent) && !bytes.Equal(state, withdrawStatusConfirmed) {
+		raw, err := n.signedWithdrawTxStorage().Get(chain33TxHash)
+		if err == nil {
+			signedRaw = raw
+		}
+	}
+	var lookup txLookup
+	if n.bw != nil && n.bw.rpcClient != nil {
+		lookup = n.bw.rpcClient
+	}
+	txKnown := txid != "" && txKnownToNode(lookup, txid)
+	return withdrawPaymentKnown(state, signedRaw, txKnown)
+}
+
+// withdrawPaymentKnown 是 WithdrawPaymentKnown 的纯判据（便于单测）。
+func withdrawPaymentKnown(state, signedTxRaw []byte, txKnown bool) bool {
+	return bytes.Equal(state, withdrawStatusSent) ||
+		bytes.Equal(state, withdrawStatusConfirmed) ||
+		len(signedTxRaw) > 0 ||
+		txKnown
+}
+
 // txLookup 是「该 txid 在本节点是否可见」的最小查询面。生产用 btcd 全节点 RPC 的
 // *rpcclient.Client（与 BuildSpvProof 同源，需要节点开 --txindex）；单测注入假实现。
 type txLookup interface {

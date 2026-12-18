@@ -103,6 +103,8 @@ type fakeBridge struct {
 	rawBroadcasts []string
 	// withdrawState 该笔提现落盘的本地状态（E9-A 的状态门；空 = 从未处理到广播）。
 	withdrawState []byte
+	// withdrawPaymentKnown 为 true 时 WithdrawPaymentKnown 返回 true（模拟已签名付款已广播/上链）。
+	withdrawPaymentKnown bool
 	// depositScripts 已登记的用户 P2WSH 脚本（pkScript hex → userID，C3 输入归属核对用）。
 	depositScripts map[string]string
 	// rgbSealScripts 已登记的 RGB seal 脚本（pkScript hex → userID，充值路径反查用）。
@@ -448,6 +450,19 @@ func (f *fakeBridge) WithdrawState(_ []byte) []byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.withdrawState
+}
+
+// WithdrawPaymentKnown 见 Chain33Bridge 注释：测试可显式设置已广播/上链标志。
+func (f *fakeBridge) WithdrawPaymentKnown(_ []byte, _ string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.withdrawPaymentKnown
+}
+
+func (f *fakeBridge) setWithdrawPaymentKnown(known bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.withdrawPaymentKnown = known
 }
 
 // Rgb20WithdrawFeeRate 桥选提现费率（默认 1；测试可显式设置）。

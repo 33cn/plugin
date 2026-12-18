@@ -185,6 +185,7 @@ type btcWallet struct {
 	// 生产默认分别走 listUnspent / wtxmgr.ListLockedOutputs / Wallet.LeaseOutput / Wallet.ReleaseOutput。
 	listUnspentFn     func() ([]*UTXO, error)
 	leasedOutpointsFn func() (map[wire.OutPoint]struct{}, error)
+	leasedOutputIDsFn func() (map[wire.OutPoint]wtxmgr.LockID, error)
 	leaseOutputFn     func(wire.OutPoint) error
 	releaseOutputFn   func(wire.OutPoint) error
 	// sendRawTxFn 可选：注入 sendrawtransaction 实现（默认走 rpcClient / chainClient），仅测试用。
@@ -1627,17 +1628,30 @@ func previousWithdrawInputOutpoints(tx *wire.MsgTx) map[wire.OutPoint]struct{} {
 // 过滤会静默失效、退回到"只看列表面"的错误行为。
 var wtxmgrNamespaceKey = []byte("wtxmgr")
 
-// leasedOutpoints 返回 wtxmgr 中当前仍有效的 lease outpoint 集合（已过期的由 ListLockedOutputs 跳过）。
+// leasedOutputLockIDs 返回 wtxmgr 中当前仍有效的 lease outpoint -> LockID 映射（已过期的
+// 由 ListLockedOutputs 跳过）。注入的 leasedOutpointsFn 没有 LockID 信息，按"其它路径的
+// lease"处理（用非 utxoLockID 的占位值），保持 fail-closed。
 //
 // b.db / b.Wallet / b.TxStore 为空（手写或测试钱包）时降级为不过滤（返回空集合）。
-func (b *btcWallet) leasedOutpoints() (map[wire.OutPoint]struct{}, error) {
+func (b *btcWallet) leasedOutputLockIDs() (map[wire.OutPoint]wtxmgr.LockID, error) {
+	if b.leasedOutputIDsFn != nil {
+		return b.leasedOutputIDsFn()
+	}
 	if b.leasedOutpointsFn != nil {
-		return b.leasedOutpointsFn()
+		leased, err := b.leasedOutpointsFn()
+		if err != nil {
+			return nil, err
+		}
+		ids := make(map[wire.OutPoint]wtxmgr.LockID, len(leased))
+		for op := range leased {
+			ids[op] = wtxmgr.LockID{1} // legacy test injection: treat as another path
+		}
+		return ids, nil
 	}
 	if b.db == nil || b.Wallet == nil || b.TxStore == nil {
 		return nil, nil
 	}
-	leased := make(map[wire.OutPoint]struct{})
+	leased := make(map[wire.OutPoint]wtxmgr.LockID)
 	err := walletdb.View(b.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(wtxmgrNamespaceKey)
 		if ns == nil {
@@ -1648,12 +1662,30 @@ func (b *btcWallet) leasedOutpoints() (map[wire.OutPoint]struct{}, error) {
 			return err
 		}
 		for _, o := range outputs {
-			leased[o.Outpoint] = struct{}{}
+			leased[o.Outpoint] = o.LockID
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	return leased, nil
+}
+
+// leasedOutpoints 返回 wtxmgr 中当前仍有效的 lease outpoint 集合（已过期的由 ListLockedOutputs 跳过）。
+//
+// b.db / b.Wallet / b.TxStore 为空（手写或测试钱包）时降级为不过滤（返回空集合）。
+func (b *btcWallet) leasedOutpoints() (map[wire.OutPoint]struct{}, error) {
+	ids, err := b.leasedOutputLockIDs()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	leased := make(map[wire.OutPoint]struct{}, len(ids))
+	for op := range ids {
+		leased[op] = struct{}{}
 	}
 	return leased, nil
 }
@@ -1855,8 +1887,10 @@ func (b *btcWallet) reserveMainPoolUTXOs(target btcutil.Amount, maxInputs int) (
 // leaseMainPoolOutpoints 按 outpoint 精确锁定主池（TSS 脚本）UTXO，供 sticky 重放的旧费输入使用。
 //
 // 与 reserveMainPoolUTXOs 共用 selectMu，并逐项核验：outpoint 必须仍在主池未花列表里
-// （listUnspent 已排除 RGB seal / 非 TSS 脚本），且当前没有有效 lease（避免另一条路径已经
-// 选中它）。任一 outpoint 不满足或 lease 失败 → 释放本次已锁定的部分并返回错误（fail-closed）。
+// （listUnspent 已排除 RGB seal / 非 TSS 脚本）；当前 lease 若是本钱包同一 utxoLockID 的
+// 残留（例如签名阶段崩溃留下的 24h 租约），接受并续租（wtxmgr.LockOutput 对同 LockID 幂等
+// 且刷新到期时间）；被其它 LockID 租用的仍 fail-closed。任一 outpoint 不满足或 lease 失败
+// → 释放本次已锁定的部分并返回错误。
 func (b *btcWallet) leaseMainPoolOutpoints(outpoints []string) ([]*UTXO, error) {
 	b.selectMu.Lock()
 	defer b.selectMu.Unlock()
@@ -1875,7 +1909,7 @@ func (b *btcWallet) leaseMainPoolOutpoints(outpoints []string) ([]*UTXO, error) 
 	for _, u := range all {
 		byOp[u.OutPoint] = u
 	}
-	leased, err := b.leasedOutpoints()
+	leased, err := b.leasedOutputLockIDs()
 	if err != nil {
 		return nil, fmt.Errorf("read live utxo leases: %w", err)
 	}
@@ -1891,7 +1925,7 @@ func (b *btcWallet) leaseMainPoolOutpoints(outpoints []string) ([]*UTXO, error) 
 			continue
 		}
 		seen[*op] = struct{}{}
-		if _, busy := leased[*op]; busy {
+		if id, busy := leased[*op]; busy && id != utxoLockID {
 			b.releaseUTXOsExcept(selected, nil)
 			return nil, fmt.Errorf("replayed fee input %s is leased by another path", raw)
 		}

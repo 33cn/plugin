@@ -53,3 +53,34 @@ func Test_broadcastOutcomeIsSuccess(t *testing.T) {
 	require.False(t, broadcastOutcomeIsSuccess(lookup, unknownTxid, errors.New("connection reset by peer")))
 	require.False(t, broadcastOutcomeIsSuccess(nil, unknownTxid, errors.New("connection reset by peer")))
 }
+
+// Test_withdrawPaymentKnown pins the replay gate predicate: any of the broadcast state, a
+// persisted signed tx record, or txKnownToNode is enough to treat the payout as already live.
+func Test_withdrawPaymentKnown(t *testing.T) {
+	require.False(t, withdrawPaymentKnown(nil, nil, false))
+	require.True(t, withdrawPaymentKnown(withdrawStatusSent, nil, false))
+	require.True(t, withdrawPaymentKnown(withdrawStatusConfirmed, nil, false))
+	require.True(t, withdrawPaymentKnown(nil, []byte("raw-signed-tx"), false))
+	require.True(t, withdrawPaymentKnown(nil, nil, true))
+	require.False(t, withdrawPaymentKnown(withdrawStatusAbandoning, nil, false))
+}
+
+// Test_WithdrawPaymentKnown_ReadsSignedRecordAndState verifies the method wires the existing
+// signed tx replay record and local withdraw state into the predicate.
+func Test_WithdrawPaymentKnown_ReadsSignedRecordAndState(t *testing.T) {
+	burn := []byte("known-burn")
+	store := &memSignedWithdrawTxStore{}
+	n := &neutrinoClient{signedTxs: store}
+	require.False(t, n.WithdrawPaymentKnown(burn, ""))
+
+	require.NoError(t, store.PutOnce(burn, []byte("raw-tx")))
+	require.True(t, n.WithdrawPaymentKnown(burn, ""), "persisted signed tx record means already broadcast")
+
+	// Fresh client with no signed record: state broadcasted/confirmed also counts.
+	n2 := newReleaseTestClient(t, nil, nil)
+	require.False(t, n2.WithdrawPaymentKnown(burn, ""))
+	require.NoError(t, n2.setWithdrawState(burn, withdrawStatusSent))
+	require.True(t, n2.WithdrawPaymentKnown(burn, ""))
+	require.NoError(t, n2.setWithdrawState(burn, withdrawStatusConfirmed))
+	require.True(t, n2.WithdrawPaymentKnown(burn, ""))
+}

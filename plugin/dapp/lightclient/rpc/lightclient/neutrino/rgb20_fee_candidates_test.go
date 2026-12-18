@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,13 +118,14 @@ func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
 // fakeSelectionWallet 是本包内的"钱包替身"：提供 UTXO 列表、有效 lease 视图，并记录 lease。
 // 通过 btcWallet 的测试注入点接入，生产路径不经过这些函数。
 type fakeSelectionWallet struct {
-	mu     sync.Mutex
-	utxos  []*UTXO
-	leased map[wire.OutPoint]struct{}
+	mu      sync.Mutex
+	utxos   []*UTXO
+	locked  map[wire.OutPoint]wtxmgr.LockID
+	renewed int
 }
 
 func newFakeSelectionWallet(amounts ...int64) *fakeSelectionWallet {
-	f := &fakeSelectionWallet{leased: make(map[wire.OutPoint]struct{})}
+	f := &fakeSelectionWallet{locked: make(map[wire.OutPoint]wtxmgr.LockID)}
 	for i, amount := range amounts {
 		f.utxos = append(f.utxos, testFeeUTXO(byte(i+1), 0, amount))
 	}
@@ -141,22 +143,37 @@ func (f *fakeSelectionWallet) install(b *btcWallet) {
 	b.leasedOutpointsFn = func() (map[wire.OutPoint]struct{}, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		out := make(map[wire.OutPoint]struct{}, len(f.leased))
-		for op := range f.leased {
+		out := make(map[wire.OutPoint]struct{}, len(f.locked))
+		for op := range f.locked {
 			out[op] = struct{}{}
+		}
+		return out, nil
+	}
+	b.leasedOutputIDsFn = func() (map[wire.OutPoint]wtxmgr.LockID, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		out := make(map[wire.OutPoint]wtxmgr.LockID, len(f.locked))
+		for op, id := range f.locked {
+			out[op] = id
 		}
 		return out, nil
 	}
 	b.leaseOutputFn = func(op wire.OutPoint) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.leased[op] = struct{}{}
+		if id, ok := f.locked[op]; ok {
+			if id != utxoLockID {
+				return wtxmgr.ErrOutputAlreadyLocked
+			}
+			f.renewed++
+		}
+		f.locked[op] = utxoLockID
 		return nil
 	}
 	b.releaseOutputFn = func(op wire.OutPoint) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		delete(f.leased, op)
+		delete(f.locked, op)
 		return nil
 	}
 }
@@ -164,7 +181,7 @@ func (f *fakeSelectionWallet) install(b *btcWallet) {
 func (f *fakeSelectionWallet) leaseCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.leased)
+	return len(f.locked)
 }
 
 func outpointsOf(utxos []*UTXO) []wire.OutPoint {
@@ -179,7 +196,7 @@ func outpointsOf(utxos []*UTXO) []wire.OutPoint {
 func TestSelectWithdrawInputs_ExcludesLeasedOutpoints(t *testing.T) {
 	f := newFakeSelectionWallet(1_000, 2_000)
 	alreadyLeased := f.utxos[0].OutPoint
-	f.leased[alreadyLeased] = struct{}{}
+	f.locked[alreadyLeased] = utxoLockID
 
 	w := &btcWallet{}
 	f.install(w)
@@ -293,10 +310,28 @@ func TestLeaseMainPoolOutpoints_LeasesExactOutpointAndBlocksOtherPath(t *testing
 	require.Len(t, sel, 1)
 	require.Equal(t, f.utxos[1].OutPoint, sel[0].OutPoint)
 
-	// 再次精确租用同一已租用 outpoint 必须失败（已被别的路径占用）。
-	_, err = w.leaseMainPoolOutpoints([]string{target.String()})
+	// 同一个 outpoint 的 lease 属于本钱包同一 utxoLockID（例如上次签名阶段崩溃留下的
+	// 残留租约）：精确重租必须接受并续租，而不是误判成"other path"。
+	renewed, err := w.leaseMainPoolOutpoints([]string{target.String()})
+	require.NoError(t, err)
+	require.Len(t, renewed, 1)
+	require.Equal(t, target, renewed[0].OutPoint)
+	require.Equal(t, 2, f.leaseCount(), "own lease renewed; the other selected UTXO remains leased")
+}
+
+// 被其它 LockID 租用的旧费输入仍必须 fail-closed 拒绝。
+func TestLeaseMainPoolOutpoints_RejectsLeaseFromAnotherLockID(t *testing.T) {
+	f := newFakeSelectionWallet(100_000, 100_000)
+	w := &btcWallet{}
+	f.install(w)
+
+	other := f.utxos[0].OutPoint
+	f.locked[other] = wtxmgr.LockID{9}
+
+	_, err := w.leaseMainPoolOutpoints([]string{other.String()})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "leased by another path")
+	require.Equal(t, 0, f.renewed, "must not renew another path's lease")
 }
 
 func TestLeaseMainPoolOutpoints_RejectsSpentOrUnknownOutpoint(t *testing.T) {
@@ -334,7 +369,7 @@ func TestBuildWithdrawReplacementTx_ReusesOnlyPreviousLeasedInputs(t *testing.T)
 	stickyOutpoint := f.utxos[1].OutPoint
 	otherLeased := f.utxos[2].OutPoint
 	for _, op := range []wire.OutPoint{prevInput, stickyOutpoint, otherLeased} {
-		f.leased[op] = struct{}{}
+		f.locked[op] = utxoLockID
 	}
 
 	w := &btcWallet{}

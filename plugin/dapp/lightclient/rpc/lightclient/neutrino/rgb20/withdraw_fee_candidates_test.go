@@ -187,8 +187,10 @@ func Test_Withdraw_ReplayReleasesReplayFeeInputsToFreshCandidates(t *testing.T) 
 	require.Contains(t, released, oldFee.Outpoint, "replayed fee input lease must be released on sign failure")
 }
 
-// B5：重放返回的旧费输入已不可用（已花 / 不在主池 / 被其它路径租用）时，必须在签名前失败，
-// 不能静默继续签一笔永远广播不出去的重放交易。
+// B5：重放返回的旧费输入已不可用（已花 / 不在主池 / 被其它路径租用），且这笔提现的已签名
+// 付款尚未广播/上链时，必须在签名前失败，不能静默继续签一笔永远广播不出去的重放交易。
+// （同一 outpoint 的本钱包 utxoLockID 残留租约由 btcwallet.leaseMainPoolOutpoints 接受并续租；
+// 已广播/已上链的情况见下一条测试，此时旧费输入已花是预期结果，必须放行到幂等广播。）
 func Test_Withdraw_ReplayUnavailableFeeInputFailsBeforeSigning(t *testing.T) {
 	req := withdrawReq("chain33-replay-fee-unavailable")
 	mock := NewMockSidecar()
@@ -218,4 +220,48 @@ func Test_Withdraw_ReplayUnavailableFeeInputFailsBeforeSigning(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "re-lease replayed withdrawal fee inputs")
 	require.Equal(t, signsBefore, bridge.signCallCount(), "must fail before signing a dead replay transaction")
+}
+
+// B5 + E9：重放返回的旧费输入已经不在 unspent（上次已签名/已广播的交易花掉了它），但这笔
+// 提现的已签名付款已经广播/上链（WithdrawPaymentKnown）。此时不得再要求在签名前重新租用旧
+// 费输入——必须放行到幂等的 SignPsbt/Finalize/BroadcastTx，否则 burn 会永久卡住。
+func Test_Withdraw_ReplaySpentFeeInputAllowedWhenPaymentAlreadyKnown(t *testing.T) {
+	req := withdrawReq("chain33-replay-payment-known")
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	oldFee := &FeeInputCandidate{Outpoint: feeCandidateA, PkScript: []byte{0x51}, Amount: 1000}
+	newFee := &FeeInputCandidate{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}
+
+	// First attempt: build recorded, signing fails => sticky binding/PSBT exist.
+	armWithdrawBuild(t, mock, stickySealA, "tx-known")
+	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{oldFee}, nil
+	})
+	bridge.signErr = errors.New("sign timeout")
+	_, err := adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+
+	// Replay: old fee input was spent by the broadcast transaction, so lease fails if called.
+	bridge.signErr = nil
+	bridge.setWithdrawPaymentKnown(true)
+	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
+		return []*FeeInputCandidate{newFee}, nil
+	})
+	bridge.setLeaseFeeFn(func([]string) ([]*FeeInputCandidate, error) {
+		return nil, errors.New("replayed fee input used: already spent")
+	})
+	armWithdrawBuild(t, mock, stickySealA, "tx-known")
+	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
+
+	res, err := adapter.Withdraw(context.Background(), req)
+	require.NoError(t, err, "a replay whose payment is already broadcast must not fail on spent old fee inputs")
+	require.Equal(t, "tx-known", res.Txid)
+	require.Empty(t, bridge.leaseRequests(),
+		"the known-payment replay must skip re-leasing old fee inputs (the first attempt had it as a candidate)")
+	require.Equal(t, 1, bridge.broadcastCallCount(), "replay continues through the idempotent BroadcastTx path")
+	require.NotNil(t, bridge.signRequest(), "the replay is signed after skipping the old fee-input lease")
 }
