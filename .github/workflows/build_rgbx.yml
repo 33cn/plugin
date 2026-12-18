@@ -55,8 +55,8 @@ jobs:
         run: |
           make docker-compose-down dapp=rgbx
 
-  rust-sidecar-tests:
-    name: rust-sidecar-tests
+  ci_rgbx_rust:
+    name: ci_rgbx_rust
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
@@ -70,23 +70,58 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
-      - name: Install protobuf compiler
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.98.0"
-      - name: Cache Cargo registry, git checkouts and target
+          components: rustfmt, clippy
+      - name: Install protobuf compiler, wasm32 C toolchain and wasm32 target
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler clang lld
+          rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo registry, git checkouts and targets
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/target
-          key: ${{ runner.os }}-rust-sidecar-${{ hashFiles('plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/Cargo.lock') }}
+            plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm/target
+          key: ${{ runner.os }}-rust-${{ hashFiles('plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/Cargo.lock', 'plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-sidecar-
-      - name: cargo test (lib + integration tests)
+            ${{ runner.os }}-rust-
+      - name: Sidecar - cargo fmt --check
+        run: cargo fmt --check
+      - name: Sidecar - cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Sidecar - cargo test (lib + integration tests)
         run: cargo test --locked --lib --tests
+      - name: Invoice WASM - cargo fmt --check
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm
+        run: cargo fmt --check
+      - name: Invoice WASM - cargo clippy
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Invoice WASM - cargo test
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm
+        run: cargo test --locked
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=0.2.127
+          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz"
+          base="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/${archive}"
+          dir="$RUNNER_TEMP/wasm-bindgen"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/${archive}" "$base"
+          curl -fsSL -o "$dir/${archive}.sha256sum" "${base}.sha256sum"
+          echo "$(awk '{print $1}' "$dir/${archive}.sha256sum")  $dir/${archive}" | sha256sum -c -
+          tar -xzf "$dir/${archive}" -C "$dir"
+          sudo install -m 0755 "$dir/wasm-bindgen-${version}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/
+          wasm-bindgen --version
+      - name: Invoice WASM - build wasm32 package
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm
+        run: make wasm
+      - name: Invoice WASM - node smoke test
+        working-directory: plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar/rgb-invoice-wasm
+        run: make node-smoke
