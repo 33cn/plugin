@@ -63,8 +63,9 @@ FROM ubuntu:22.04
 WORKDIR /sidecar
 COPY --from=builder /src/target/release/rgb-sidecar /sidecar/rgb-sidecar
 COPY --from=builder /src/target/release/issue_usdt /sidecar/issue_usdt
-ENV RGB_SIDECAR_NETWORK=regtest \
-    RGB_SIDECAR_LISTEN=0.0.0.0:50061 \
-    RGB_SIDECAR_TEST_LISTEN=0.0.0.0:50064
-EXPOSE 50061 50064
+# Production image ships no network/credentials/TSS key/test-sim defaults: the operator must set
+# RGB_SIDECAR_NETWORK, RGB_BITCOIND_*, RGB_SIDECAR_TSS_PUBKEY and RGB_SIDECAR_AUTH_TOKEN, and
+# explicitly set RGB_SIDECAR_LISTEN if a non-loopback bind is intended. Test-sim is opt-in via
+# RGB_SIDECAR_TEST_LISTEN.
+EXPOSE 50061
 CMD ["/sidecar/rgb-sidecar"]

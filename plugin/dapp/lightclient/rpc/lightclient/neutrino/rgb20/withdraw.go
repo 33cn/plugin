@@ -107,7 +107,7 @@ type ValidateWithdrawRequest struct {
 	// ExpectedAssetID 该提现资产的权威合约 id（本节点注册表/链上口径）；consignment 的 asset_id
 	// 必须等于它（A1）。提现路径必须非空。
 	ExpectedAssetID string
-	// ExpectedInvoiceAmount invoice 声明的资产金额（0 = 未指定）。>0 时与 ExpectedPayout（若配置）
+	// ExpectedInvoiceAmount invoice 声明的资产金额（0 = 未指定）。>0 时与 ExpectedPayout
 	// 及 pending 金额核对，防止用另一金额的 invoice 顶替交付。
 	ExpectedInvoiceAmount int64
 	ExpectedClosedSeals   []string
@@ -128,7 +128,8 @@ type ValidateWithdrawRequest struct {
 	// >0 时与「PSBT + consignment 体现的、离开桥控制的资产」**精确比对**，多给少给都拒：多给 =
 	// 桥替用户垫了手续费（本功能要解决的就是它），少给 = 超收用户。之所以用精确相等而不是容忍区间：
 	// 手续费是配置的固定值、两边都是最小单位，`pending − 手续费`精确可算，容忍区间只会给超收/少收
-	// 留口子。0 = 该资产没配手续费 ⇒ 不校验（保持旧的"只判上界"行为，见 ExpectedWithdrawPayout）。
+	// 留口子。手续费为 0 时 ExpectedWithdrawPayout 返回 pending 本身（仍 >0，精确比对照常生效）；
+	// 0 仅表示调用方未指定应发额（旧直接调用方），此时跳过该项比对。
 	ExpectedPayout int64
 	// CheckSpentSeals 选填回调：在**全部交叉核对通过之后**、用同一份已验证事实同步调用，
 	// 参数是本笔实际花掉且被 consignment 关闭的 RGB seal 集合（详见 spentSealsOf）。
@@ -364,7 +365,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 				"withdraw state %q but no sticky seal recorded", string(state)))
 		}
 	}
-	// 提现手续费（桥侧可配置，不上链）：本笔**应当发给用户**的资产 = 链上 pending − 手续费。
+	// 提现手续费（链上治理配置，见 Adapter.WithdrawFeeFor）：本笔**应当发给用户**的资产 = 链上 pending − 手续费。
 	// 先按配置把它算出来（链上 pending 连手续费都不够则直接拒），随后作为精确比对的目标下发给
 	// 校验（本节点自检 + 签名节点各自独立自检，见 ValidateWithdrawRequest.ExpectedPayout）。
 	// 注意侧车**不知道**手续费：invoice 的金额就是它发出去的金额，所以这条判据只能由桥侧执守
@@ -372,6 +373,14 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	expectedPayout, _, err := a.ExpectedWithdrawPayout(req.AssetSymbol, req.Amount)
 	if err != nil {
 		return nil, err
+	}
+	if invoiceBinding.Amount != expectedPayout {
+		return nil, &WithdrawPayoutMismatchError{
+			Payout:   invoiceBinding.Amount,
+			Expected: expectedPayout,
+			Pending:  req.Amount,
+			Fee:      req.Amount - expectedPayout,
+		}
 	}
 	withdrawFee, err := a.WithdrawFeeFor(req.AssetSymbol)
 	if err != nil {
@@ -725,13 +734,13 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if strings.TrimSpace(req.ExpectedAssetID) == "" {
 		return fmt.Errorf("withdraw validation requires the withdrawal asset contract id")
 	}
-	if req.ExpectedInvoiceAmount < 0 {
-		return fmt.Errorf("invalid expected invoice amount %d", req.ExpectedInvoiceAmount)
+	if req.ExpectedInvoiceAmount <= 0 {
+		return fmt.Errorf("withdraw validation requires a positive invoice amount, got %d", req.ExpectedInvoiceAmount)
 	}
-	if req.ExpectedInvoiceAmount > 0 && req.ExpectedInvoiceAmount > req.ExpectedAmount {
+	if req.ExpectedInvoiceAmount > req.ExpectedAmount {
 		return fmt.Errorf("invoice amount %d exceeds pending amount %d", req.ExpectedInvoiceAmount, req.ExpectedAmount)
 	}
-	if req.ExpectedInvoiceAmount > 0 && req.ExpectedPayout > 0 && req.ExpectedInvoiceAmount != req.ExpectedPayout {
+	if req.ExpectedPayout > 0 && req.ExpectedInvoiceAmount != req.ExpectedPayout {
 		return &WithdrawPayoutMismatchError{
 			Payout:   req.ExpectedInvoiceAmount,
 			Expected: req.ExpectedPayout,

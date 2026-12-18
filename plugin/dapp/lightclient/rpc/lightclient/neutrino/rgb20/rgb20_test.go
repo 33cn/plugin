@@ -1163,6 +1163,7 @@ func Test_WithdrawValidate_RefreshSealStatusFromSidecar(t *testing.T) {
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 				ExpectedRecipientSeal: []byte{0x51},
 				ExpectedAssetID:       mockSidecarAssetID,
+				ExpectedInvoiceAmount: 1000,
 				Psbt:                  psbtBytes,
 				Consignment:           []byte("consignment"),
 				ExpectedAmount:        1000,

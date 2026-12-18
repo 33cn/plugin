@@ -484,6 +484,23 @@ fn withdrawal_commits_to_chain33_burn_hash() -> Result<()> {
         value: 100_000,
         script_pubkey: tss_script.clone(),
     };
+    // An invoice without a positive amount must be refused (S5).
+    let zero_inv = invoice(&asset.asset_id, 0)?;
+    let err = engine
+        .build_withdrawal(
+            SYMBOL,
+            40_000_000,
+            &zero_inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+        )
+        .expect_err("a zero-amount invoice must not build");
+    assert!(
+        format!("{err:#}").contains("positive amount"),
+        "unexpected error: {err:#}"
+    );
     let burn = [0x42u8; 32];
     let built = engine.build_withdrawal_with_commitment(
         SYMBOL,

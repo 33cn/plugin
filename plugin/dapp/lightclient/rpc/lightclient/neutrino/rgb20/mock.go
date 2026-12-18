@@ -58,6 +58,7 @@ type MockSidecar struct {
 	FinalizeConsolidationResp *pb.FinalizeConsolidationResponse
 	FinalizeConsolidationErr  error
 	buildConsolidationReqs    []*pb.BuildConsolidationRequest
+	consolidationAbandonReqs  [][]byte
 }
 
 // AbandonRequests 返回 AbandonWithdrawal 收到的 PSBT 列表（副本）。
@@ -297,6 +298,27 @@ func (m *MockSidecar) BuildConsolidation(_ context.Context, req *pb.BuildConsoli
 	return &pb.BuildConsolidationResponse{}, nil
 }
 
+func (m *MockSidecar) AbandonConsolidation(_ context.Context, req *pb.AbandonWithdrawalRequest) (*pb.AbandonWithdrawalResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.consolidationAbandonReqs = append(m.consolidationAbandonReqs,
+		append([]byte(nil), req.GetPsbt()...))
+	if m.AbandonErr != nil {
+		return nil, m.AbandonErr
+	}
+	return &pb.AbandonWithdrawalResponse{Released: true}, nil
+}
+
+func (m *MockSidecar) consolidationAbandonRequests() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]byte, len(m.consolidationAbandonReqs))
+	for i, r := range m.consolidationAbandonReqs {
+		out[i] = append([]byte(nil), r...)
+	}
+	return out
+}
+
 func (m *MockSidecar) FinalizeConsolidation(_ context.Context, req *pb.FinalizeConsolidationRequest) (*pb.FinalizeConsolidationResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -331,7 +353,11 @@ func (m *MockSidecar) ParseInvoice(ctx context.Context, req *pb.ParseInvoiceRequ
 	if resp != nil {
 		return proto.Clone(resp).(*pb.ParsedInvoiceResponse), nil
 	}
-	return &pb.ParsedInvoiceResponse{WitnessScript: []byte{0x51}}, nil
+	return &pb.ParsedInvoiceResponse{
+		WitnessScript: []byte{0x51},
+		ContractId:    "rgb:asset-RGB20_USDT",
+		Amount:        500000,
+	}, nil
 }
 
 func (m *MockSidecar) parseInvoiceRequests() []*pb.ParseInvoiceRequest {

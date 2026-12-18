@@ -71,6 +71,11 @@ func Test_validateRgb20WithdrawSign_FeeCheck(t *testing.T) {
 
 	t.Run("accepts exactly pending minus the fee", func(t *testing.T) {
 		ts, mock := newSigner(t, fee)
+		mock.ParseInvoiceResp = &rgb20pb.ParsedInvoiceResponse{
+			WitnessScript: []byte{0x51},
+			ContractId:    "rgb:asset-RGB20_USDT",
+			Amount:        expected,
+		}
 		mock.ValidateResp = []*rgb20pb.ConsignmentValidation{
 			rgb20ConsignmentWithChange(t, psbtBytes, testRgb20SealOutpoint, expected, fee),
 		}
@@ -79,9 +84,9 @@ func Test_validateRgb20WithdrawSign_FeeCheck(t *testing.T) {
 		require.Equal(t, []string{testRgb20SealOutpoint}, seals)
 	})
 
-	t.Run("node without a configured fee: the amount check is skipped", func(t *testing.T) {
+	t.Run("node without a configured fee requires the full pending amount", func(t *testing.T) {
 		ts, mock := newSigner(t, 0)
-		// 没配手续费 ⇒ 退回"只判上界"的旧行为：发给用户 ≤ pending 即放行（这里正是等于）。
+		// 没配手续费 ⇒ 应发额就是 pending 全额，发票与实发都必须精确等于它。
 		mock.ValidateResp = []*rgb20pb.ConsignmentValidation{
 			rgb20ConsignmentWithChange(t, psbtBytes, testRgb20SealOutpoint, amount, 0),
 		}

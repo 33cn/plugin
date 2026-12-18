@@ -221,10 +221,11 @@ fn lock_log(
     })
 }
 
-fn call_result(amount: u64, block_number: u64) -> Vec<u8> {
+fn call_result(amount: u64, block_number: u64, witness: [u8; 32]) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(&u256_word(amount));
     output.extend_from_slice(&u256_word(block_number));
+    output.extend_from_slice(&witness);
     output
 }
 
@@ -271,7 +272,8 @@ fn call_config(urls: &[String], timeout_ms: u64) -> String {
             "selector": "0x11223344",
             "opidByteOrder": "internal",
             "amount": {{"source": "data", "offset": 0, "type": "uint256"}},
-            "blockNumber": {{"source": "data", "offset": 32, "type": "uint256"}}
+            "blockNumber": {{"source": "data", "offset": 32, "type": "uint256"}},
+            "witnessId": {{"source": "data", "offset": 64, "byteOrder": "internal"}}
           }}
         }}"#,
         rpc_list(urls)
@@ -332,16 +334,23 @@ fn logs_mode_confirms_a_matching_lock() {
 
 #[test]
 fn call_mode_confirms_a_matching_record() {
-    let first = start_node(node_with_call_result(call_result(AMOUNT, RECORD_BLOCK)));
-    let second = start_node(node_with_call_result(call_result(AMOUNT, RECORD_BLOCK)));
+    let first = start_node(node_with_call_result(call_result(
+        AMOUNT,
+        RECORD_BLOCK,
+        claim_witness(),
+    )));
+    let second = start_node(node_with_call_result(call_result(
+        AMOUNT,
+        RECORD_BLOCK,
+        claim_witness(),
+    )));
     let resolver = resolver_from(&call_config(&[first, second], 500));
 
     let evaluation = resolver
         .evaluate_claim(&location(CHAIN_ID), &matching_claim())
         .expect("evaluation succeeds");
     assert!(evaluation.confirmed, "reason: {}", evaluation.reason);
-    // No witnessId field is configured in `call_config`.
-    assert_eq!(evaluation.witness, WitnessVerification::NotConfigured);
+    assert_eq!(evaluation.witness, WitnessVerification::Matched);
 }
 
 // =====================================================================
@@ -453,7 +462,61 @@ fn a_witness_mismatch_is_not_confirmed() {
 }
 
 #[test]
-fn an_unconfigured_witness_field_is_reported_as_unverifiable() {
+fn config_without_witness_id_is_rejected() {
+    let config = EvmClaimConfig::from_json_str(&logs_config(
+        &["http://a".into(), "http://b".into()],
+        false,
+        500,
+    ))
+    .expect("structurally valid");
+    let error = EvmClaimResolver::from_config(config)
+        .err()
+        .expect("a resolver without witnessId must fail closed");
+    assert!(
+        format!("{error:#}").contains("witnessId"),
+        "error: {error:#}"
+    );
+}
+
+#[test]
+fn config_requires_positive_confirmations() {
+    let raw = logs_config(&["http://a".into(), "http://b".into()], true, 500).replace(
+        &format!(r#""confirmations": {CONFIRMATIONS}"#),
+        r#""confirmations": 0"#,
+    );
+    let config = EvmClaimConfig::from_json_str(&raw).expect("structurally valid");
+    let error = EvmClaimResolver::from_config(config)
+        .err()
+        .expect("zero confirmations must fail at startup");
+    assert!(
+        format!("{error:#}").contains("confirmations"),
+        "error: {error:#}"
+    );
+}
+
+#[test]
+fn config_rejects_malformed_rpc_urls() {
+    for bad in [
+        "ftp://example.com",
+        "http://",
+        "http://exa mple.com",
+        "http://user:pass@example.com",
+        "http://example.com:notaport",
+        "http://example.com:99999",
+        "http://example.com/#frag",
+        "http://[::1",
+    ] {
+        let raw = logs_config(&[bad.into(), "http://ok.example".into()], true, 500);
+        let config = EvmClaimConfig::from_json_str(&raw).expect("structurally valid");
+        assert!(
+            EvmClaimResolver::from_config(config).is_err(),
+            "malformed URL {bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn redirects_are_not_followed() {
     let log = lock_log(
         claim_opid(),
         AMOUNT,
@@ -461,24 +524,36 @@ fn an_unconfigured_witness_field_is_reported_as_unverifiable() {
         RECORD_BLOCK,
         BLOCK_HASH,
     );
-    let first = start_node(node_with_logs(vec![log.clone()]));
+    let target = start_node(node_with_logs(vec![log.clone()]));
+    // A tiny endpoint that redirects every request to `target`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+    let address = listener.local_addr().expect("local addr").to_string();
+    let target_url = target.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let redirector = format!("http://{address}");
     let second = start_node(node_with_logs(vec![log]));
-    let resolver = resolver_from(&logs_config(&[first, second], false, 500));
-
-    let evaluation = resolver
+    let resolver = resolver_from(&logs_config(&[redirector, second], true, 500));
+    let error = resolver
         .evaluate_claim(&location(CHAIN_ID), &matching_claim())
-        .expect("evaluation completes");
-    assert!(
-        evaluation.confirmed,
-        "the claim should still confirm on the other fields: {}",
-        evaluation.reason
-    );
-    assert_eq!(evaluation.witness, WitnessVerification::NotConfigured);
-    assert!(
-        evaluation.reason.contains("unverifiable"),
-        "the unverifiable witness must be named, not silently treated as verified: {}",
-        evaluation.reason
-    );
+        .expect_err("a redirected endpoint must fail instead of following");
+    assert!(!format!("{error}").is_empty());
 }
 
 // =====================================================================
@@ -493,7 +568,7 @@ fn a_chain_id_mismatch_is_refused() {
     second_node.chain_id = 1;
     let first = start_node(first_node);
     let second = start_node(second_node);
-    let resolver = resolver_from(&logs_config(&[first, second], false, 500));
+    let resolver = resolver_from(&logs_config(&[first, second], true, 500));
 
     match resolver.evm_chain_id() {
         Err(ClaimResolverError::WrongChainId { expected, actual }) => {
@@ -535,8 +610,12 @@ fn endpoints_that_disagree_on_the_record_are_refused() {
 
 #[test]
 fn endpoints_that_disagree_on_the_pinned_block_are_refused_in_call_mode() {
-    let first = start_node(node_with_call_result(call_result(AMOUNT, RECORD_BLOCK)));
-    let mut second_node = node_with_call_result(call_result(AMOUNT, RECORD_BLOCK));
+    let first = start_node(node_with_call_result(call_result(
+        AMOUNT,
+        RECORD_BLOCK,
+        claim_witness(),
+    )));
+    let mut second_node = node_with_call_result(call_result(AMOUNT, RECORD_BLOCK, claim_witness()));
     second_node.blocks = standard_blocks([0xcd; 32]);
     let second = start_node(second_node);
     let resolver = resolver_from(&call_config(&[first, second], 500));

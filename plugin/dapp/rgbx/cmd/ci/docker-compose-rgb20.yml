@@ -49,6 +49,8 @@ services:
       context: ${RGB_SIDECAR_SRC:-../../../plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb-sidecar}
     environment:
       RGB_SIDECAR_DATA_DIR: /data
+      # Regression test stack: explicitly allow dev/test defaults (regtest, root/1314, test key).
+      RGB_SIDECAR_ALLOW_DEV_DEFAULTS: "true"
       RGB_SIDECAR_NETWORK: regtest
       RGB_SIDECAR_TSS_PUBKEY: ${RGB20_TSS_PUBKEY:-}
       RGB_SIDECAR_LISTEN: 0.0.0.0:50061

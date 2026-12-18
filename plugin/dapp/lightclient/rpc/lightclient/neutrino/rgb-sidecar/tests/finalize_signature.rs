@@ -125,3 +125,67 @@ fn finalize_withdrawal_rejects_unsigned_and_bad_signature_psbts() -> Result<()> 
     assert!(change.is_some());
     Ok(())
 }
+
+#[test]
+fn finalize_withdrawal_rejects_prevout_substitution() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (seal_funding, seal_outpoint) = funding_tx(&tss_script, SEAL_BTC, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 200_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(seal_funding);
+        c.add_tx(fee_funding);
+    }
+    let mut engine: RgbEngine = open_engine(&data_dir("finalize-prevout"), &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, seal_outpoint)?;
+    let user_invoice = build_address_invoice(
+        Network::Regtest,
+        &p2wpkh(&OTHER_SECRET).1,
+        asset.asset_id.parse()?,
+        InflatableFungibleAsset::schema().schema_id(),
+        WITHDRAW as u64,
+        None,
+    )?;
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr.to_string(),
+        FEE_RATE,
+        &[],
+        &[FeeInputCandidate {
+            outpoint: fee_outpoint,
+            value: 200_000,
+            script_pubkey: tss_script.clone(),
+        }],
+    )?;
+
+    // Substitute the seal input's prevout value, then sign over the substituted prevout so the
+    // signature itself is valid. Finalize must still reject: the prevout does not match the build.
+    let mut tampered = built.psbt.clone();
+    let prev = tampered.inputs[0]
+        .witness_utxo
+        .as_mut()
+        .expect("witness utxo");
+    prev.value = bitcoin::Amount::from_sat(SEAL_BTC + 1_000);
+    let signed = sign_psbt(&tampered, &TSS_SECRET)?;
+    let err = engine
+        .finalize_withdrawal(&signed)
+        .expect_err("a substituted prevout must not finalize");
+    assert!(
+        format!("{err:#}").contains("prevout") && format!("{err:#}").contains("does not match"),
+        "unexpected error: {err:#}"
+    );
+    assert!(engine.ledger.finalized_withdrawals.is_empty());
+    assert_eq!(
+        engine
+            .ledger
+            .seal(&seal_outpoint.to_string())
+            .map(|s| s.status),
+        Some(SealStatus::Minted),
+        "a rejected finalize must not consume the seal"
+    );
+    Ok(())
+}

@@ -450,8 +450,15 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   - 协调者与签名节点用同一套判据：输入是声明的 seal 集合（PSBT 里的 RGB seal 输入必须与声明
     完全一致，且只能是已登记的用户 RGB seal 脚本 / 共享 seal 脚本 / 主池费输入）；输出只有一枚
     共享 seal 脚本（dust）+ 主池找零；手续费在 `[1 sat/vB, 治理上限]`。
+  - 定稿时逐输入核对签名 PSBT 的 outpoint 与 prevout（value + scriptPubKey）与构建时记录一致，
+    不采信调用方提交的 PSBT prevout。
 - 串行
   - 合并与提现共用同一个串行锁（构建→签名→定稿不会交错），避免同一批 seal 被两边同时花。
+- 预留与恢复
+  - 合并构建会持久化 pending 构建与 seal 预留（`ledger.json` 的 `pending_consolidations` +
+    `pending_seal_reservations`），重启时恢复并核对预留，重启后可继续定稿。
+  - 构建后若签名/校验/定稿失败，协调者调用 `AbandonConsolidation` 释放该笔预留并移除 pending
+    构建（幂等；未知或已定稿的 txid 返回 `released=false`）。
 - 观测
   - 成功：日志 `consolidateOnce consolidated seals`（asset / btcTxid / seals / totalAmount / fee /
     sealOutpoint），并投递审计事件 `seal.consolidated`。
@@ -459,6 +466,18 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   - 失败：ERROR 日志 `consolidateOnce failed, retry next round`，下一轮自动重试。
   - 广播失败：定稿交易先落盘（`rgb20-consolidation-pending`），下一轮开始前先重播它（广播幂等）。
     侧车定稿时已把输入 seal 标成 consumed，重播保证"账本说花掉的 seal 最终真的上链"。
+
+#### 4.1.6 侧车崩溃一致性与提现前置校验（无配置项）
+
+- **prevout 绑定**：提现与合并构建时记录每个输入 outpoint 的 prevout（value + scriptPubKey）；
+  定稿时逐输入核对签名 PSBT 的实际 prevout 与构建记录，缺失或不一致直接拒绝。签名节点不信任
+  调用方随 PSBT 提交的 prevout。
+- **提现/合并构建恢复**：seal 预留与 pending 构建随 `ledger.json` 原子落盘。侧车重启时恢复
+  pending 合并并确认 seal 预留仍在；未定稿的构建通过 `AbandonWithdrawal` / `AbandonConsolidation`
+  释放预留。
+- **consignment 结算恢复**：`Stock::accept_transfer` 之前先把 pending settlement 与 spent-opout
+  标记落盘（`pending_settlements`）；启动时按 Stock 中 `recipient_outpoint` 的分配情况对账：
+  已接受则补记 spent-opout、结算状态与 seal，未接受则丢弃该记录。
 
 ### 4.2 `[rpc.sub.light.neutrino.btcRPC]`
 
@@ -721,6 +740,8 @@ chain33-cli rgbx get-effective-bridge-config --asset-symbol RGB20_USDT
 只会给超收/少收留口子。
 
 拒绝点在**签名与广播之前**（`rgb20.Adapter.Withdraw`）：不下发签名请求、不广播、不落 sticky 绑定。
+invoice 必须携带合约 id 与正金额（缺任一在构建前拒绝），且金额必须精确等于应发额；侧车
+`BuildWithdrawal` 同样要求 invoice 带合约 id 与正金额（缺了直接拒绝，不会按"全额付出/跳过合约比对"继续）。
 一处需要说清的口径：判据比对的是「构建出来的转移实际发给谁多少」。桥在构建前后用侧车
 `ParseInvoice` 解析链上 pending 的 `TargetAddress`（用户 invoice），把收款脚本（WitnessVout）、
 合约 id 与 invoice 金额绑定到本次交付：PSBT 唯一非 TSS 收款输出脚本、consignment 的 recipient
@@ -741,13 +762,13 @@ seal 脚本"的宽松模式）。协调者自检与每个签名节点各自独�
 （`tssService.validateRgb20WithdrawSign` —— 协调者声称什么都不算数），所以不存在"配置不一致"这一
 类拒签。读取带 30s 缓存：
 
-- 链上值为 0（治理未设置）→ 0 = 不收取，也**跳过**该项金额比对（该资产"发出额 ≤ pending"的上界
-  判据仍然生效）；
-- 查询失败且**从未成功过** → 同样按 0 处理（WARN），签名节点不因治理查询不可用而拒签合法提现；
+- 链上值为 0（治理未设置）→ 不收取手续费，应发额 = `pending`；桥仍执行**精确比对**，invoice 金额
+  必须等于 `pending`（不再跳过金额比对）；
+- 查询失败且**从未成功过** → 拒绝（返回错误，不折叠成 0 或跳过比对）；
 - 曾成功过、之后查询失败 → 用最后一次成功值（WARN）。
 
-`0` = 跳过比对而**不是**把提现全拒，与 §4.1 的 `userDepositSweep.feeRate` 是同一取向：节点/治理
-配置缺失不该升级成桥停摆。
+精确比对在所有手续费取值下都生效：手续费为 0 时 invoice 必须开 `pending`，配了正数时必须开
+`pending − 手续费`；两个方向（多给/少给）都拒绝。
 
 **锁定体积**：链上还有 `rgb20WithdrawFeeLockVbytes`（RGB20 的 BTC 付费通道估算 xBTC 锁定上限时
 采用的保守交易体积，vB）。桥侧已提供同源的读取入口（`rgb20WithdrawFeeLockVbytes`），当前还没有
@@ -929,9 +950,10 @@ BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发
 - **查询必须打到至少 2 个互不相同的 `rpcUrls`**：每个端点都会查，结果按区块哈希对齐后必须一致；
   任一端点不可达、超时或结果不一致都算失败，不会"取多数"或静默采信单个端点。生产环境不要用
   同一 provider 的两个入口充当"两个端点"。
-- **`witnessId` 未配置 = 该字段不可验证**：resolver 会继续按 `opid` / `amount` / `beforeBlock` /
-  `confirmations` 判定，并在 stderr 明确报告 witness 不可验证，不会当成已验证。配置了 `witnessId`
-  但不匹配则 claim 不通过。
+- **`witnessId` 必填**：未配置 `witnessId` 的 resolver 在启动时被拒绝（fail-closed）；配置了
+  `witnessId` 但不匹配则 claim 不通过。`confirmations` 必须大于 0。
+- **不跟随 HTTP 重定向**：端点返回 3xx 视为 RPC 失败；`rpcUrls` 还会校验 scheme、host、端口与
+  禁止 userinfo / 空白控制字符。
 - **未配置 resolver 时 BFA mint 是硬拒绝**：错误为
   `no claim resolver is configured ... refusing to accept it unverified`，不是告警放行。
 
@@ -941,8 +963,8 @@ BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发
 | --- | --- |
 | `chainId` | bridge 合约所在 EVM 链的 EIP-155 chain id（Utexo 文档口径为 Arbitrum One `42161`） |
 | `contractAddress` | 记录锁仓的 bridge 合约地址 |
-| `rpcUrls` | JSON-RPC 端点数组，至少 2 个且互不相同；必须是 `http://` 或 `https://` |
-| `confirmations` | 记录达到多少确认后才算 confirmed |
+| `rpcUrls` | JSON-RPC 端点数组，至少 2 个且互不相同；必须是 `http://` 或 `https://`，禁止 userinfo，不跟随重定向 |
+| `confirmations` | 记录达到多少确认后才算 confirmed（必须 > 0） |
 | `timeoutMs` | 每个 JSON-RPC 请求的超时（毫秒，必须 > 0） |
 | `query.mode` | `logs`（`eth_getLogs`）或 `call`（只读 `eth_call`） |
 
@@ -973,7 +995,22 @@ BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发
 ```
 
 启动成功会打印 `EVM claim resolver enabled from <path>`；配置错误（端点不足、重复、非 HTTP(S)、
-超时非正、地址不可解析等）会让侧车启动失败。
+非法 host/端口、超时非正、`confirmations` 为 0、缺少 `witnessId`、地址不可解析等）会让侧车启动失败。
+
+#### 4.4.10.1 侧车启动默认值（生产安全）
+
+侧车进程的生产默认值是 fail-closed 的：
+
+- **监听地址**：`RGB_SIDECAR_LISTEN` 未设置时默认 `127.0.0.1:50061`（仅 loopback）。容器/跨机部署
+  必须显式设置（如 `0.0.0.0:50061`）并配合网络隔离/鉴权。
+- **必须显式提供**：`RGB_SIDECAR_NETWORK`（未知/空值拒绝启动，不再静默回退 regtest）、
+  `RGB_BITCOIND_RPC` / `RGB_BITCOIND_USER` / `RGB_BITCOIND_PASS`、`RGB_SIDECAR_TSS_PUBKEY`。
+  拒绝默认凭证（`root` / `1314`）与内置测试 TSS 公钥；公钥必须是合法的 33 字节压缩公钥。
+- **测试/开发逃生阀**：显式设置 `RGB_SIDECAR_ALLOW_DEV_DEFAULTS=true`（或 `1`）才允许回退到
+  regtest、`root`/`1314` 与测试 TSS 公钥（CI/本地 regtest harness 显式开启此变量）。
+- **test-sim 默认关闭**：`RGB_SIDECAR_TEST_LISTEN` 未设置即不启动；镜像与配置文件都不再默认开启，
+  测试环境需显式设置 `RGB_SIDECAR_TEST_LISTEN`。
+- `RGB_SIDECAR_EVM_CLAIM_RESOLVER` 的配置错误（见 §4.4.10）同样导致启动失败。
 
 #### 4.4.11 侧车运行模式：`full` / `validator`
 

@@ -268,6 +268,18 @@ func (s *Sidecar) FinalizeConsolidation(ctx context.Context, req *pb.FinalizeCon
 	return s.client.FinalizeConsolidation(cctx, req)
 }
 
+// AbandonConsolidation 放弃一笔未定稿的合并构建：释放其持久化 seal 预留并移除 pending 记录。
+// 重复调用幂等（released=false 不报错）。
+func (s *Sidecar) AbandonConsolidation(ctx context.Context, psbt []byte) (bool, error) {
+	cctx, cancel := s.ctxHeavy(ctx)
+	defer cancel()
+	rsp, err := s.client.AbandonConsolidation(cctx, &pb.AbandonWithdrawalRequest{Psbt: psbt})
+	if err != nil {
+		return false, err
+	}
+	return rsp.GetReleased(), nil
+}
+
 // RegisterDepositScripts 把桥的用户 P2WSH 充值脚本登记下发给侧车（C4），返回侧车登记的**并集**
 // （含别的节点推来的条目）。侧车不采信下发内容：逐条按自己的 tssPub 重新派生核对。
 func (s *Sidecar) RegisterDepositScripts(ctx context.Context, req *pb.RegisterDepositScriptsRequest) (*pb.RegisterDepositScriptsResponse, error) {

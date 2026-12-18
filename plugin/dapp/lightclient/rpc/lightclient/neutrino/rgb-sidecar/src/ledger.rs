@@ -144,6 +144,47 @@ pub struct RecordedWithdrawal {
     pub fascia_hex: String,
 }
 
+/// A pending consignment settlement written BEFORE `Stock::accept_transfer`, so a crash between
+/// the Stock write and the final ledger save cannot lose the spent-opout mark or the receive
+/// settlement. On startup, recovery checks whether the Stock actually accepted the transfer at
+/// `recipient_outpoint`; if so it applies the ledger updates, otherwise it discards the record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingSettlementRec {
+    pub receive_id: String,
+    pub recipient_outpoint: String,
+    pub recipient_amount: i64,
+    pub asset_id: String,
+    pub asset_symbol: String,
+    pub txid: String,
+    pub vout: u32,
+    pub btc_value: i64,
+    pub min_confirmations: u32,
+    pub additional_seals: Vec<SealTxOut>,
+    pub closed_seals: Vec<String>,
+    pub terminal_opouts: Vec<String>,
+}
+
+/// A prevout recorded at consolidation build time (value + scriptPubKey hex).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrevoutRec {
+    pub value_sat: u64,
+    pub script_hex: String,
+}
+
+/// A consolidation build awaiting signature, persisted so its seal reservations and finalize
+/// state survive a sidecar restart.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingConsolidationRec {
+    pub txid: String,
+    pub asset_id: String,
+    pub asset_symbol: String,
+    pub input_outpoints: Vec<String>,
+    pub all_input_outpoints: Vec<String>,
+    pub all_input_prevouts: Vec<PrevoutRec>,
+    pub total_amount: i64,
+    pub fascia_hex: String,
+}
+
 /// The whole persistent bookkeeping state (**hot layer only** — withdrawal builds live in
 /// [`crate::build_store`], see the module docs).
 ///
@@ -170,13 +211,21 @@ pub struct Ledger {
     /// twice. Per-allocation ancestor inputs are not recorded: they are history, not spends this
     /// delivery asks for.
     pub spent_opouts: BTreeSet<String>,
-    /// In-flight withdrawal seal reservations: seal outpoint -> pending withdrawal txid.
+    /// In-flight seal reservations: seal outpoint -> pending build txid (withdrawal or
+    /// consolidation).
     ///
-    /// A built-but-not-yet-finalized withdrawal reserves every RGB seal it spends so a second
-    /// withdrawal/consolidation cannot select the same seal and build a conflicting transaction.
+    /// A built-but-not-yet-finalized withdrawal or consolidation reserves every RGB seal it
+    /// spends so a second build cannot select the same seal and build a conflicting transaction.
     /// Persisted so a sidecar restart does not forget the reservation; released (and the seal
-    /// consumed) by `finalize_withdrawal`, or by `abandon_withdrawal`.
+    /// consumed) by `finalize_withdrawal`/`finalize_consolidation`, or by the abandon paths.
     pub pending_seal_reservations: BTreeMap<String, String>,
+    /// Consolidation builds awaiting signature (txid -> record). Persisted together with the
+    /// seal reservations above so a restart neither forgets a reserved seal nor loses the pending
+    /// build needed to finalize or abandon it.
+    pub pending_consolidations: BTreeMap<String, PendingConsolidationRec>,
+    /// Pending consignment settlements (receive_id -> record): pre-spend record persisted
+    /// before `accept_transfer` and reconciled with the Stock on startup.
+    pub pending_settlements: BTreeMap<String, PendingSettlementRec>,
     /// Pre-O3 `withdrawal_builds` read back from an old `ledger.json`.
     ///
     /// [`Ledger::load`] parks them here so [`crate::engine::RgbEngine::open`] can move them into the
@@ -206,6 +255,10 @@ struct LedgerFile {
     spent_opouts: BTreeSet<String>,
     #[serde(default)]
     pending_seal_reservations: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_consolidations: BTreeMap<String, PendingConsolidationRec>,
+    #[serde(default)]
+    pending_settlements: BTreeMap<String, PendingSettlementRec>,
     /// Legacy: pre-O3 the build archive lived here. Read for migration, never written back.
     #[serde(default)]
     withdrawal_builds: BTreeMap<String, RecordedWithdrawal>,
@@ -222,6 +275,8 @@ struct LedgerFileRef<'a> {
     finalized_withdrawals: &'a BTreeMap<String, FinalizedWithdrawalRec>,
     spent_opouts: &'a BTreeSet<String>,
     pending_seal_reservations: &'a BTreeMap<String, String>,
+    pending_consolidations: &'a BTreeMap<String, PendingConsolidationRec>,
+    pending_settlements: &'a BTreeMap<String, PendingSettlementRec>,
 }
 
 impl Ledger {
@@ -240,6 +295,8 @@ impl Ledger {
             finalized_withdrawals: file.finalized_withdrawals,
             spent_opouts: file.spent_opouts,
             pending_seal_reservations: file.pending_seal_reservations,
+            pending_consolidations: file.pending_consolidations,
+            pending_settlements: file.pending_settlements,
             legacy_builds: file.withdrawal_builds,
         })
     }
@@ -266,6 +323,8 @@ impl Ledger {
             finalized_withdrawals: &self.finalized_withdrawals,
             spent_opouts: &self.spent_opouts,
             pending_seal_reservations: &self.pending_seal_reservations,
+            pending_consolidations: &self.pending_consolidations,
+            pending_settlements: &self.pending_settlements,
         };
         let json = serde_json::to_vec_pretty(&file)?;
         write_atomic(path, &json)

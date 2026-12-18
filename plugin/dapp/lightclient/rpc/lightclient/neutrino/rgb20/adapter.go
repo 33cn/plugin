@@ -371,10 +371,10 @@ type Adapter struct {
 	reg      *Registry
 	cfg      Config
 	bridge   Chain33Bridge
-	// withdrawFeeSource 返回某链上资产符号的提现手续费（该资产最小单位，0 = 未配置）。
+	// withdrawFeeSource 返回某链上资产符号的提现手续费（该资产最小单位，0 = 不收费）。
 	// 由 neutrino 主包注入（读链上 rgbx 治理配置的 rgb20WithdrawFee，按 symbol）；
-	// nil 时一律返回 0 = 不收取、也不做金额精确比对（旧的宽松口径）。
-	// 查询失败且无缓存时返回 error：调用方拒签/拒绝构建，不折叠成未配置。
+	// nil 时一律返回 0 = 不收费（应发额 = pending，仍做金额精确比对）。
+	// 查询失败且无缓存时返回 error：调用方拒签/拒绝构建，不折叠成 0。
 	withdrawFeeSource func(symbol string) (int64, error)
 	// depositSigs 已签充值的落盘产物（签名轮次的产出：提交失败/深度不够时只重发，见 deposit.go 与
 	// depositsig.go）。
@@ -517,15 +517,19 @@ func (a *Adapter) ResolveWithdrawInvoice(invoice, expectedAssetID string) (*With
 	if len(parsed.GetWitnessScript()) == 0 {
 		return nil, fmt.Errorf("withdraw invoice has no witness script (blinded invoices unsupported)")
 	}
-	if cid := strings.TrimSpace(parsed.GetContractId()); cid != "" && cid != expectedAssetID {
+	cid := strings.TrimSpace(parsed.GetContractId())
+	if cid == "" {
+		return nil, fmt.Errorf("withdraw invoice must specify a contract id")
+	}
+	if cid != expectedAssetID {
 		return nil, fmt.Errorf("withdraw invoice contract %s does not match asset contract %s", cid, expectedAssetID)
 	}
-	if parsed.GetAmount() < 0 {
-		return nil, fmt.Errorf("withdraw invoice amount invalid: %d", parsed.GetAmount())
+	if parsed.GetAmount() <= 0 {
+		return nil, fmt.Errorf("withdraw invoice must specify a positive amount, got %d", parsed.GetAmount())
 	}
 	return &WithdrawInvoiceBinding{
 		RecipientSealScript: append([]byte(nil), parsed.GetWitnessScript()...),
-		ContractID:          parsed.GetContractId(),
+		ContractID:          cid,
 		Amount:              parsed.GetAmount(),
 	}, nil
 }
@@ -662,7 +666,7 @@ func (a *Adapter) Seals() *SealIndex           { return a.seals }
 func (a *Adapter) Registry() *Registry         { return a.reg }
 
 // SetWithdrawFeeSource 注入提现手续费的取值来源（由 neutrino 主包接上链上 BridgeConfig）。
-// fn 返回该资产最小单位的手续费；0 表示未配置（不收取，也不做金额精确比对）。
+// fn 返回该资产最小单位的手续费；0 表示不收费（应发额 = pending，仍做金额精确比对）。
 func (a *Adapter) SetWithdrawFeeSource(fn func(symbol string) (int64, error)) {
 	a.withdrawFeeSource = fn
 }
@@ -670,7 +674,7 @@ func (a *Adapter) SetWithdrawFeeSource(fn func(symbol string) (int64, error)) {
 // WithdrawFeeFor 返回某个链上资产符号的提现手续费（该资产的最小单位）。
 //
 // 值来自注入的链上配置读取器（rgbx 治理的 rgb20WithdrawFee，按 symbol）。未注入、该符号
-// 没有配置、治理未设置（0）都返回 0 = 不收取、也不做金额比对（保持旧的宽松口径）。
+// 没有配置、治理未设置（0）都返回 0 = 不收费（应发额 = pending，仍做金额精确比对）。
 // 配置查询失败且无上次成功缓存时返回 error。
 func (a *Adapter) WithdrawFeeFor(symbol string) (int64, error) {
 	if a.withdrawFeeSource == nil {
@@ -682,11 +686,9 @@ func (a *Adapter) WithdrawFeeFor(symbol string) (int64, error) {
 // ExpectedWithdrawPayout 算出本笔提现**应当发到用户手里**的精确资产金额，即
 // `链上 pending 金额 − 该资产的手续费`（见 WithdrawFeeFor）。
 //
-//	configured=false：该资产没有配置手续费（0 / 未注册 / 非正数）⇒ **不做**金额精确比对，
-//	  调用方保持"只判上界（发给用户的资产 ≤ pending）"的原有行为。0 = 跳过检查这一口径与
-//	  userDepositSweep.feeRate 一致：节点配置缺失（或链上治理查询暂时失败）不该把合法提现全拒。
-//	err != nil：链上 pending 金额连手续费都不够（应发金额 ≤ 0）⇒ 这笔提现必须被拒绝，
-//	  调用方原样上抛。
+//	configured 仅表示是否配置了非零手续费；payout 始终是精确应发额（无手续费时即 pending）。
+//	err != nil：手续费查询失败（无缓存）、配置为负，或链上 pending 金额连手续费都不够
+//	  （应发金额 ≤ 0）⇒ 这笔提现必须被拒绝，调用方原样上抛。
 //
 // 协调者与签名节点用**同一个**函数取值（各自读链上同一份治理配置），口径天然一致。
 func (a *Adapter) ExpectedWithdrawPayout(symbol string, pendingAmount int64) (int64, bool, error) {
@@ -694,15 +696,15 @@ func (a *Adapter) ExpectedWithdrawPayout(symbol string, pendingAmount int64) (in
 	if err != nil {
 		return 0, false, err
 	}
-	if fee <= 0 {
-		return 0, false, nil
+	if fee < 0 {
+		return 0, false, fmt.Errorf("withdraw fee for %s is negative: %d", symbol, fee)
 	}
 	if pendingAmount <= fee {
 		return 0, false, fmt.Errorf(
 			"withdraw amount %d does not cover the configured withdrawal fee %d for %s",
 			pendingAmount, fee, symbol)
 	}
-	return pendingAmount - fee, true, nil
+	return pendingAmount - fee, fee > 0, nil
 }
 
 func (a *Adapter) Bridge() Chain33Bridge     { return a.bridge }

@@ -1,10 +1,11 @@
 //! Sidecar configuration.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bitcoin::hex::FromHex;
-use bitcoin::Network;
+use bitcoin::{Network, PublicKey};
 use serde::Deserialize;
 
 /// Which profile this sidecar process runs.
@@ -173,6 +174,134 @@ pub fn load_contract_declarations(path: &Path) -> Result<Vec<ContractDecl>> {
         }
     }
     Ok(parsed.contracts)
+}
+
+/// Environment variable explicitly allowing development/test defaults (loopback-safe only:
+/// regtest network, root/1314 btcd credentials, the fixed dev TSS pubkey). Production must not
+/// set this; without it the sidecar refuses to start on any of those defaults.
+pub const DEV_DEFAULTS_ENV: &str = "RGB_SIDECAR_ALLOW_DEV_DEFAULTS";
+
+/// The fixed test TSS pubkey (compressed secp256k1 key of secret 0x11...). Only accepted when
+/// [`DEV_DEFAULTS_ENV`] is explicitly enabled.
+pub const DEV_TEST_TSS_PUBKEY_HEX: &str =
+    "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+
+/// Parse [`DEV_DEFAULTS_ENV`] (`true` / `1`, case-insensitive).
+pub fn parse_allow_dev_defaults(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("true") || v == "1"
+    })
+}
+
+/// Strict network parser: unknown/empty values are errors (the old parser silently fell back
+/// to regtest, which is dangerous for production defaults).
+pub fn parse_network(value: &str) -> Result<Network> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "bitcoin" => Ok(Network::Bitcoin),
+        "testnet" => Ok(Network::Testnet),
+        "testnet4" => Ok(Network::Testnet4),
+        "signet" => Ok(Network::Signet),
+        "regtest" => Ok(Network::Regtest),
+        "" => bail!("RGB_SIDECAR_NETWORK is empty; set it explicitly"),
+        other => bail!("RGB_SIDECAR_NETWORK={other:?} is not a supported network"),
+    }
+}
+
+/// Startup settings resolved from the environment with production-safe defaults.
+#[derive(Clone, Debug)]
+pub struct StartupSettings {
+    pub network: Network,
+    pub btc_rpc_host: String,
+    pub btc_rpc_user: String,
+    pub btc_rpc_pass: String,
+    pub btc_rpc_cert: Option<PathBuf>,
+    pub tss_pubkey_hex: String,
+    pub grpc_listen: String,
+}
+
+/// Resolve and validate startup settings. Production defaults are fail-closed: an explicit
+/// network, non-default btcd credentials, and a non-test TSS pubkey are required unless
+/// [`DEV_DEFAULTS_ENV`] is set to `true`/`1`. The default gRPC listen address is loopback.
+pub fn resolve_startup_settings(
+    getenv: impl Fn(&str) -> Option<String>,
+) -> Result<StartupSettings> {
+    let get = |key: &str| {
+        getenv(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let allow_dev = parse_allow_dev_defaults(getenv(DEV_DEFAULTS_ENV).as_deref());
+
+    let network = match get("RGB_SIDECAR_NETWORK") {
+        Some(raw) => parse_network(&raw)?,
+        None if allow_dev => Network::Regtest,
+        None => bail!(
+            "RGB_SIDECAR_NETWORK must be set explicitly (mainnet/bitcoin/testnet/testnet4/\
+             signet/regtest); set {DEV_DEFAULTS_ENV}=true only for local dev/test"
+        ),
+    };
+
+    let btc_rpc_host = match get("RGB_BITCOIND_RPC") {
+        Some(host) => host,
+        None if allow_dev => "btcd:18443".to_string(),
+        None => bail!("RGB_BITCOIND_RPC must be set explicitly"),
+    };
+    let btc_rpc_user = match get("RGB_BITCOIND_USER") {
+        Some(user) => user,
+        None if allow_dev => "root".to_string(),
+        None => bail!("RGB_BITCOIND_USER must be set explicitly"),
+    };
+    if !allow_dev && btc_rpc_user == "root" {
+        bail!(
+            "refusing default btcd RPC user \"root\"; set a non-default credential or set \
+             {DEV_DEFAULTS_ENV}=true for dev/test"
+        );
+    }
+    let btc_rpc_pass = match get("RGB_BITCOIND_PASS") {
+        Some(pass) => pass,
+        None if allow_dev => "1314".to_string(),
+        None => bail!("RGB_BITCOIND_PASS must be set explicitly"),
+    };
+    if !allow_dev && btc_rpc_pass == "1314" {
+        bail!(
+            "refusing default btcd RPC password; set a strong credential or set \
+             {DEV_DEFAULTS_ENV}=true for dev/test"
+        );
+    }
+    let btc_rpc_cert = get("RGB_BITCOIND_CERT").map(PathBuf::from);
+
+    let tss_pubkey_hex = match get("RGB_SIDECAR_TSS_PUBKEY") {
+        Some(pubkey) => pubkey,
+        None if allow_dev => DEV_TEST_TSS_PUBKEY_HEX.to_string(),
+        None => bail!(
+            "RGB_SIDECAR_TSS_PUBKEY must be set explicitly; set {DEV_DEFAULTS_ENV}=true only \
+             for local dev/test"
+        ),
+    };
+    if !allow_dev && tss_pubkey_hex.eq_ignore_ascii_case(DEV_TEST_TSS_PUBKEY_HEX) {
+        bail!(
+            "refusing the built-in test TSS pubkey in production; set the real group key or \
+             set {DEV_DEFAULTS_ENV}=true for dev/test"
+        );
+    }
+    let parsed = PublicKey::from_str(&tss_pubkey_hex)
+        .map_err(|e| anyhow!("RGB_SIDECAR_TSS_PUBKEY is not a valid secp256k1 pubkey: {e}"))?;
+    if !parsed.compressed {
+        bail!("RGB_SIDECAR_TSS_PUBKEY must be a 33-byte compressed pubkey");
+    }
+
+    let grpc_listen = get("RGB_SIDECAR_LISTEN").unwrap_or_else(|| "127.0.0.1:50061".to_string());
+
+    Ok(StartupSettings {
+        network,
+        btc_rpc_host,
+        btc_rpc_user,
+        btc_rpc_pass,
+        btc_rpc_cert,
+        tss_pubkey_hex,
+        grpc_listen,
+    })
 }
 
 impl Config {
@@ -350,5 +479,92 @@ mod test {
                 .unwrap_err()
         )
         .contains("not valid hex"));
+    }
+}
+
+#[cfg(test)]
+mod startup_settings_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn production_settings_require_explicit_non_default_values() {
+        // Everything unset: refuses before defaults can be used.
+        assert!(resolve_startup_settings(env(&[])).is_err());
+        // Default credentials / test key are refused without the dev flag.
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_NETWORK", "mainnet"),
+            ("RGB_BITCOIND_RPC", "node:8332"),
+            ("RGB_BITCOIND_USER", "root"),
+            ("RGB_BITCOIND_PASS", "1314"),
+            ("RGB_SIDECAR_TSS_PUBKEY", DEV_TEST_TSS_PUBKEY_HEX),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("root") || format!("{err:#}").contains("default"));
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_NETWORK", "mainnet"),
+            ("RGB_BITCOIND_RPC", "node:8332"),
+            ("RGB_BITCOIND_USER", "bridge"),
+            ("RGB_BITCOIND_PASS", "1314"),
+            ("RGB_SIDECAR_TSS_PUBKEY", DEV_TEST_TSS_PUBKEY_HEX),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("default"));
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_NETWORK", "mainnet"),
+            ("RGB_BITCOIND_RPC", "node:8332"),
+            ("RGB_BITCOIND_USER", "bridge"),
+            ("RGB_BITCOIND_PASS", "strong-secret"),
+            ("RGB_SIDECAR_TSS_PUBKEY", DEV_TEST_TSS_PUBKEY_HEX),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("test TSS pubkey"));
+
+        // Explicit production values succeed; default listen stays loopback.
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_NETWORK", "mainnet"),
+            ("RGB_BITCOIND_RPC", "node:8332"),
+            ("RGB_BITCOIND_USER", "bridge"),
+            ("RGB_BITCOIND_PASS", "strong-secret"),
+            (
+                "RGB_SIDECAR_TSS_PUBKEY",
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            ),
+        ]))
+        .expect("production settings");
+        assert_eq!(ok.network, Network::Bitcoin);
+        assert_eq!(ok.grpc_listen, "127.0.0.1:50061");
+    }
+
+    #[test]
+    fn dev_flag_allows_test_defaults_explicitly() {
+        let ok = resolve_startup_settings(env(&[("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true")]))
+            .expect("dev defaults");
+        assert_eq!(ok.network, Network::Regtest);
+        assert_eq!(ok.btc_rpc_user, "root");
+        assert_eq!(ok.btc_rpc_pass, "1314");
+        assert_eq!(ok.tss_pubkey_hex, DEV_TEST_TSS_PUBKEY_HEX);
+        assert_eq!(ok.grpc_listen, "127.0.0.1:50061");
+    }
+
+    #[test]
+    fn unknown_network_and_bad_pubkey_are_rejected() {
+        assert!(parse_network("").is_err());
+        assert!(parse_network("moonnet").is_err());
+        assert_eq!(parse_network(" SIGNET ").unwrap(), Network::Signet);
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_NETWORK", "moonnet"),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("network") || format!("{err:#}").contains("NETWORK"));
     }
 }

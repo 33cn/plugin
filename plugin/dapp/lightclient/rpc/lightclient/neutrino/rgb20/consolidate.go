@@ -196,6 +196,20 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 		return nil, nil
 	}
 
+	// Any failure after BuildConsolidation leaves a persisted sidecar reservation + pending
+	// consolidation; release it explicitly unless finalize succeeded.
+	finalized := false
+	builtPsbt := built.GetPsbt()
+	defer func() {
+		if err == nil || finalized || len(builtPsbt) == 0 {
+			return
+		}
+		if _, aerr := sc.AbandonConsolidation(context.Background(), builtPsbt); aerr != nil {
+			log.Error("consolidation failed and AbandonConsolidation also failed; sidecar seal reservation may persist",
+				"txid", built.GetTxid(), "err", aerr)
+		}
+	}()
+
 	usedCandidate := make(map[string]struct{}, len(built.GetUsedFeeInputs()))
 	for _, op := range built.GetUsedFeeInputs() {
 		usedCandidate[op] = struct{}{}
@@ -240,6 +254,7 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if len(fin.GetRawTx()) == 0 {
 		return nil, fmt.Errorf("sidecar returned an empty consolidation tx")
 	}
+	finalized = true
 	// Persist before broadcasting: after FinalizeConsolidation the sidecar has consumed the input
 	// seals, so a broadcast that never happens must still be retried on a later tick.
 	if err := a.store.Put(consolidationPendingBucket, []byte(fin.GetTxid()), fin.GetRawTx()); err != nil {

@@ -38,6 +38,9 @@ service RgbSidecar {
   // ---- seal 合并（consolidation）----
   rpc BuildConsolidation(BuildConsolidationRequest) returns (BuildConsolidationResponse);
   rpc FinalizeConsolidation(FinalizeConsolidationRequest) returns (FinalizeConsolidationResponse);
+  // AbandonConsolidation 放弃一笔**未签名/未定稿**的合并构建：释放其持久化 seal 预留并移除
+  // pending 记录（幂等；未知或已定稿的 txid 返回 released=false）。
+  rpc AbandonConsolidation(AbandonWithdrawalRequest) returns (AbandonWithdrawalResponse);
   // ---- 用户充值脚本 watch 集（C4）----
   rpc RegisterDepositScripts(RegisterDepositScriptsRequest) returns (RegisterDepositScriptsResponse);
   // ---- 扫集（C4）----

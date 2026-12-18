@@ -320,3 +320,42 @@ func TestConsolidate_broadcast_failure_is_retried_from_the_outbox(t *testing.T) 
 	_, err = adapter.store.Get(consolidationPendingBucket, []byte("aa"))
 	require.Error(t, err, "a successful retry clears the outbox entry")
 }
+
+// TestConsolidate_ValidationFailureAbandonsBuiltPsbt covers S4: when a built consolidation
+// fails validation before signing, the coordinator releases the sidecar's persisted seal
+// reservation via AbandonConsolidation.
+func TestConsolidate_ValidationFailureAbandonsBuiltPsbt(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(f.psbt), false)
+	require.NoError(t, err)
+	// Break an output so ValidateConsolidatePsbt rejects the build.
+	p.UnsignedTx.TxOut[1].PkScript = []byte{0x51}
+	var buf bytes.Buffer
+	require.NoError(t, p.Serialize(&buf))
+	badPsbt := buf.Bytes()
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{
+		Psbt:        badPsbt,
+		InputSeals:  f.sealOuts,
+		TotalAmount: f.totalAsset,
+		Txid:        "bad-txid",
+	}
+	mock.FinalizeConsolidationResp = &pb.FinalizeConsolidationResponse{
+		Txid: "bad-txid", SealOutpoint: "bad-txid:1", RawTx: []byte{1},
+	}
+
+	_, err = adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 2,
+	})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "validate consolidation")
+	require.Equal(t, [][]byte{badPsbt}, mock.consolidationAbandonRequests(),
+		"validation failure must abandon the built consolidation")
+	require.Zero(t, bridge.signConsolidateCalls)
+}

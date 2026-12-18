@@ -29,12 +29,9 @@
 //!
 //! Both modes produce the same [`LockRecord`], and [`EvmClaimResolver::evaluate_claim`] checks it
 //! against the claim: `opid` equal, `amount` exactly equal, the record's block strictly below
-//! `beforeBlock`, the configured confirmation depth reached, and — if a `witnessId` field is
-//! configured — the witness transaction equal. A configured `witnessId` that does not match makes
-//! the claim unconfirmed. An **unconfigured** `witnessId` does not: the other fields still decide,
-//! but the fact that the witness could not be verified is written to stderr and carried in
-//! [`ClaimEvaluation::witness`] as [`WitnessVerification::NotConfigured`] — it is never silently
-//! reported as verified.
+//! `beforeBlock`, the configured confirmation depth reached, and the witness transaction equal.
+//! `witnessId` is required: [`EvmClaimResolver::from_config`] refuses to start without it
+//! (fail-closed). A `witnessId` that does not match makes the claim unconfirmed.
 //!
 //! # Trust model
 //!
@@ -77,10 +74,9 @@
 //!   order RGB uses or the reversed order explorers display. The resolver refuses to guess.
 //! * `confirmations` is the depth required before a record counts as confirmed.
 //!
-//! Whatever the real ABI turns out to be, the configuration expresses it; if a field the claim
-//! needs cannot be obtained at all (for example the witness transaction is not stored on-chain),
-//! leave `witnessId` unconfigured and the claim is confirmed without it, clearly reported as
-//! unverifiable rather than silently treated as matching.
+//! Whatever the real ABI turns out to be, the configuration expresses it. A `witnessId` field is
+//! mandatory: if the witness transaction cannot be obtained from the bridge contract, the resolver
+//! refuses to start (fail closed) rather than confirming claims without binding the witness.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -282,6 +278,88 @@ pub struct ClaimEvaluation {
     pub reason: String,
 }
 
+/// Validate an RPC endpoint URL strictly enough that the HTTP client and the JSON-RPC payload
+/// target the same host the operator configured: http/https only, no whitespace/control chars,
+/// no userinfo, a well-formed host (DNS/name or bracketed IPv6) and an optional numeric port.
+fn validate_rpc_url(raw: &str) -> AnyResult<String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        bail!("EVM claim resolver rpcUrls contains an empty entry");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("EVM claim resolver rpcUrls entry {raw:?} must not contain whitespace or control characters");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("EVM claim resolver rpcUrls entry {url:?} must be an http:// or https:// URL");
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        bail!("EVM claim resolver rpcUrls entry {url:?} must use http:// or https://");
+    }
+    if rest.is_empty() {
+        bail!("EVM claim resolver rpcUrls entry {url:?} is missing a host");
+    }
+    if rest.contains('\\') || rest.contains('#') {
+        bail!("EVM claim resolver rpcUrls entry {url:?} contains an unsupported character");
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("EVM claim resolver rpcUrls entry {url:?} is missing a host");
+    }
+    if authority.contains('@') {
+        bail!("EVM claim resolver rpcUrls entry {url:?} must not carry credentials/userinfo");
+    }
+    let validate_port = |port: &str| -> AnyResult<()> {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            bail!("EVM claim resolver rpcUrls entry {url:?} has an invalid port {port:?}");
+        }
+        let parsed: u32 = port.parse().map_err(|_| {
+            anyhow!("EVM claim resolver rpcUrls entry {url:?} has an invalid port {port:?}")
+        })?;
+        if parsed == 0 || parsed > 65_535 {
+            bail!("EVM claim resolver rpcUrls entry {url:?} has an out-of-range port {port}");
+        }
+        Ok(())
+    };
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, after) = stripped.split_once(']').ok_or_else(|| {
+            anyhow!("EVM claim resolver rpcUrls entry {url:?} has an unterminated IPv6 host")
+        })?;
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            bail!("EVM claim resolver rpcUrls entry {url:?} has an invalid IPv6 host");
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':').ok_or_else(|| {
+                anyhow!(
+                    "EVM claim resolver rpcUrls entry {url:?} has trailing characters after host"
+                )
+            })?;
+            validate_port(port)?;
+        }
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if host.is_empty() {
+            bail!("EVM claim resolver rpcUrls entry {url:?} is missing a host");
+        }
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            bail!("EVM claim resolver rpcUrls entry {url:?} has an invalid host {host:?}");
+        }
+        if let Some(port) = port {
+            validate_port(port)?;
+        }
+    }
+    Ok(url.to_string())
+}
+
 impl EvmClaimResolver {
     /// Validate the configuration and build a resolver. Every semantic requirement (at least two
     /// distinct HTTP(S) endpoints, a parseable address, field layouts that make sense for the
@@ -297,6 +375,11 @@ impl EvmClaimResolver {
         if config.timeout_ms == 0 {
             bail!("EVM claim resolver timeoutMs must be greater than zero");
         }
+        if config.confirmations == 0 {
+            bail!(
+                "EVM claim resolver confirmations must be greater than zero (0 would accept an                  unconfirmed lock)"
+            );
+        }
 
         let contract_address = parse_evm_address(&config.contract_address)?;
         let contract_address_hex = contract_address.to_string();
@@ -305,25 +388,28 @@ impl EvmClaimResolver {
         let mut seen = HashSet::new();
         let mut clients = Vec::with_capacity(config.rpc_urls.len());
         for raw_url in &config.rpc_urls {
-            let url = raw_url.trim().to_string();
-            if url.is_empty() {
-                bail!("EVM claim resolver rpcUrls contains an empty entry");
-            }
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!(
-                    "EVM claim resolver rpcUrls entry {url:?} must start with http:// or https://"
-                );
-            }
+            let url = validate_rpc_url(raw_url)?;
             if !seen.insert(url.clone()) {
                 bail!(
                     "EVM claim resolver rpcUrls contains duplicate endpoint {url:?}; endpoints must be distinct"
                 );
             }
-            let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+            // Redirects are never followed: a redirect could point one endpoint at an attacker's
+            // server (or loop); an endpoint answering 3xx is treated as an RPC failure.
+            let agent = ureq::AgentBuilder::new()
+                .timeout(timeout)
+                .redirects(0)
+                .build();
             clients.push(RpcClient { url, agent });
         }
 
         let query = QueryPlan::from_config(config.query)?;
+        if query.witness().is_none() {
+            bail!(
+                "EVM claim resolver requires a witnessId field in query config (fail closed: \
+                 a claim must bind the witness transaction, not only opid/amount/confirmations)"
+            );
+        }
         Ok(Self {
             chain_id: config.chain_id,
             contract_address,

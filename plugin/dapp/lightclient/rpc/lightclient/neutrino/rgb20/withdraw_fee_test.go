@@ -45,17 +45,18 @@ func Test_ExpectedWithdrawPayout(t *testing.T) {
 		require.Equal(t, testWithdrawPending-testWithdrawFee, payout)
 	})
 
-	t.Run("no fee configured: no check (legacy behaviour)", func(t *testing.T) {
+	t.Run("no fee configured: full pending amount is the exact payout", func(t *testing.T) {
 		payout, configured, err := adapter.ExpectedWithdrawPayout("RGB20_NOFEE", testWithdrawPending)
 		require.NoError(t, err)
-		require.False(t, configured, "未配置手续费 ⇒ 不做金额比对，保持旧的只判上界行为")
-		require.Zero(t, payout)
+		require.False(t, configured)
+		require.Equal(t, testWithdrawPending, payout)
 	})
 
-	t.Run("symbol not registered: no check", func(t *testing.T) {
-		_, configured, err := adapter.ExpectedWithdrawPayout("RGB20_UNKNOWN", testWithdrawPending)
+	t.Run("symbol not registered: full pending amount", func(t *testing.T) {
+		payout, configured, err := adapter.ExpectedWithdrawPayout("RGB20_UNKNOWN", testWithdrawPending)
 		require.NoError(t, err)
 		require.False(t, configured)
+		require.Equal(t, testWithdrawPending, payout)
 	})
 
 	t.Run("fee query failure without cache rejects instead of assuming zero", func(t *testing.T) {
@@ -114,6 +115,7 @@ func Test_WithdrawValidate_PayoutMustEqualPendingMinusFee(t *testing.T) {
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 				ExpectedRecipientSeal: []byte{0x51},
 				ExpectedAssetID:       mockSidecarAssetID,
+				ExpectedInvoiceAmount: expected,
 				Psbt:                  psbtBytes,
 				Consignment:           []byte("consignment"),
 				ExpectedAmount:        testWithdrawPending,
@@ -186,7 +188,7 @@ func Test_Withdraw_RejectsInvoiceWithoutTheFeeDeducted(t *testing.T) {
 		mock.FinalizeResp = &pb.FinalizeWithdrawalResponse{Txid: "tx-a", ChangeSealOutpoint: stickySealChange}
 	}
 
-	// 负例：发票 = 完整提现额（手续费没扣）。
+	// 负例：发票 = 完整提现额（手续费没扣）；mock 的默认发票金额就是完整 pending。
 	arm(testWithdrawPending)
 	_, err := adapter.Withdraw(context.Background(), req)
 	require.Error(t, err)
@@ -195,13 +197,18 @@ func Test_Withdraw_RejectsInvoiceWithoutTheFeeDeducted(t *testing.T) {
 	require.Equal(t, testWithdrawPending, mismatch.Payout)
 	require.Equal(t, testWithdrawPending-testWithdrawFee, mismatch.Expected)
 
-	// 拒绝点必须早于签名与广播：没有签名请求、没有广播、也没有落下 sticky 绑定。
+	// 发票金额检查现在就拒绝（构造之前），没有签名请求、没有广播、没有 sticky 绑定、也没构建。
 	require.Nil(t, bridge.signRequest(), "被拒的提现不得下发签名请求")
 	require.Equal(t, 0, bridge.broadcastCallCount(), "被拒的提现不得广播")
 	require.Empty(t, adapter.GetStickySeal(req.Chain33TxHash), "被拒的提现不得落下 sticky 绑定")
-	require.NotEmpty(t, mock.buildRequests(), "构建本身可以发生过：判据在构建之后（侧车不解析发票金额）")
+	require.Empty(t, mock.buildRequests(), "金额不符必须在构建前拒绝")
 
 	// 正例：同一笔 pending，发票改成 pending − 手续费 ⇒ 放行，并恢复正常签名/广播。
+	mock.ParseInvoiceResp = &pb.ParsedInvoiceResponse{
+		WitnessScript: []byte{0x51},
+		ContractId:    mockSidecarAssetID,
+		Amount:        testWithdrawPending - testWithdrawFee,
+	}
 	arm(testWithdrawPending - testWithdrawFee)
 	res, err := adapter.Withdraw(context.Background(), req)
 	require.NoError(t, err)

@@ -2203,22 +2203,19 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 	if err := checkWithdrawClaims(payload, pendingTx, maxFeeRate); err != nil {
 		return nil, err
 	}
-	// 提现手续费的应发金额：与协调者同一口径，但用**本节点自己**的配置算
-	// （`rgb20.contracts[].withdrawFee`），不采信协调者下发的任何"应发多少"声称 —— 否则等于让
-	// 签名节点替桥垫那笔手续费背书（签名节点要独立判定"这笔放款有没有少收用户的手续费"）。
-	// 未配置（0）/本节点没注册该符号 ⇒ 字段留 0，ValidateWithdrawPsbt 跳过该项比对：与
-	// sweepSignFeeRate 的"0 = 跳过检查"同一取向（节点配置缺失不该把合法提现全拒，该资产本身的
-	// 上界判据仍然生效）。
+	// 提现手续费的应发金额：与协调者同一口径，但用**本节点自己**的链上治理配置算
+	// （rgbx 治理的 rgb20WithdrawFee，按 symbol；见 Adapter.ExpectedWithdrawPayout），不采信
+	// 协调者下发的任何"应发多少"声称 —— 否则等于让签名节点替桥垫那笔手续费背书（签名节点要
+	// 独立判定"这笔放款有没有少收用户的手续费"）。手续费为 0 时返回 pending 本身，精确比对照常
+	// 生效；只有本节点没有 rgb20 适配器时字段才留 0（ValidateWithdrawPsbt 跳过该项比对）。
 	var expectedPayout int64
 	if t.client.rgb20 != nil {
-		payout, configured, err := t.client.rgb20.ExpectedWithdrawPayout(pendingTx.GetAssetSymbol(), pendingTx.GetAmount())
+		payout, _, err := t.client.rgb20.ExpectedWithdrawPayout(pendingTx.GetAssetSymbol(), pendingTx.GetAmount())
 		if err != nil {
-			// 链上 pending 连配置的手续费都不够：这笔提现按配置就不该放款，拒签。
+			// 链上 pending 连配置的手续费都不够（或手续费查询失败）：这笔提现按配置就不该放款，拒签。
 			return nil, fmt.Errorf("withdraw fee check: %w", err)
 		}
-		if configured {
-			expectedPayout = payout
-		}
+		expectedPayout = payout
 	}
 	// A1：把链上 pending 的 TargetAddress（用户 invoice）解析成收款脚本 / 合约 id / 金额；
 	// 签名节点独立解析（不采信协调者下发的脚本），作为本次交付必须匹配的目标。

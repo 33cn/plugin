@@ -47,6 +47,7 @@ func Test_WithdrawValidate_RejectsAttackerRecipientScript(t *testing.T) {
 		ExpectedAmount:        withdraw,
 		ExpectedRecipientSeal: userScript,
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
 		MinSyncedHeight:       100,
 		FeeRate:               1,
 	})
@@ -63,6 +64,7 @@ func Test_WithdrawValidate_RejectsAttackerRecipientScript(t *testing.T) {
 		ExpectedAmount:        withdraw,
 		ExpectedRecipientSeal: userScript,
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
 		MinSyncedHeight:       100,
 		FeeRate:               1,
 	})
@@ -87,6 +89,7 @@ func Test_WithdrawValidate_RejectsAssetContractMismatch(t *testing.T) {
 		ExpectedAmount:        withdraw,
 		ExpectedRecipientSeal: []byte{0x51},
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
 		MinSyncedHeight:       100,
 		FeeRate:               1,
 	})
@@ -104,6 +107,7 @@ func Test_WithdrawValidate_RejectsAssetContractMismatch(t *testing.T) {
 		ExpectedAmount:        withdraw,
 		ExpectedRecipientSeal: []byte{0x51},
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
 		MinSyncedHeight:       100,
 		FeeRate:               1,
 	})
@@ -122,12 +126,13 @@ func Test_WithdrawValidate_EmptyExpectedRecipientSealIsFailClosed(t *testing.T) 
 	defer cleanup()
 
 	err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
-		Psbt:            psbtBytes,
-		Consignment:     []byte("consignment"),
-		ExpectedAmount:  500000,
-		ExpectedAssetID: mockSidecarAssetID,
-		MinSyncedHeight: 100,
-		FeeRate:         1,
+		Psbt:                  psbtBytes,
+		Consignment:           []byte("consignment"),
+		ExpectedAmount:        500000,
+		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: 500000,
+		MinSyncedHeight:       100,
+		FeeRate:               1,
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "recipient seal script")
@@ -137,6 +142,7 @@ func Test_WithdrawValidate_EmptyExpectedRecipientSealIsFailClosed(t *testing.T) 
 		Psbt:                  psbtBytes,
 		Consignment:           []byte("consignment"),
 		ExpectedAmount:        500000,
+		ExpectedInvoiceAmount: 500000,
 		ExpectedRecipientSeal: []byte{0x51},
 		MinSyncedHeight:       100,
 		FeeRate:               1,
@@ -192,6 +198,22 @@ func Test_ResolveWithdrawInvoice(t *testing.T) {
 	_, err = adapter.ResolveWithdrawInvoice("rgb:invoice", mockSidecarAssetID)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "contract")
+
+	// Missing contract id is rejected.
+	mock.ParseInvoiceResp = &pb.ParsedInvoiceResponse{WitnessScript: []byte{0x51}, Amount: 123}
+	_, err = adapter.ResolveWithdrawInvoice("rgb:invoice", mockSidecarAssetID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "contract id")
+
+	// Missing / zero / negative amount is rejected.
+	for _, amount := range []int64{0, -1} {
+		mock.ParseInvoiceResp = &pb.ParsedInvoiceResponse{
+			ContractId: mockSidecarAssetID, WitnessScript: []byte{0x51}, Amount: amount,
+		}
+		_, err = adapter.ResolveWithdrawInvoice("rgb:invoice", mockSidecarAssetID)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "positive amount")
+	}
 
 	mock.ParseInvoiceResp = &pb.ParsedInvoiceResponse{ContractId: mockSidecarAssetID} // no witness script
 	_, err = adapter.ResolveWithdrawInvoice("rgb:invoice", mockSidecarAssetID)

@@ -82,6 +82,7 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 		return adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: leaving,
 			Psbt:                  psbtBytes,
 			Consignment:           []byte("consignment"),
 			ExpectedAmount:        leaving,
@@ -151,6 +152,7 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 		return adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: 1000,
 			Psbt:                  psbtBytes,
 			Consignment:           []byte("consignment"),
 			ExpectedAmount:        1000,

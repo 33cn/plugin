@@ -121,6 +121,7 @@ func p2wshWithdrawRequest(psbtBytes []byte) *ValidateWithdrawRequest {
 	return &ValidateWithdrawRequest{
 		ExpectedRecipientSeal: []byte{0x51},
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: 1000,
 		Psbt:                  psbtBytes,
 		Consignment:           []byte("consignment"),
 		ExpectedAmount:        1000,

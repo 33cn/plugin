@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use bitcoin::script::Instruction;
@@ -51,7 +51,10 @@ use crate::invoice::{
     consignment_from_bytes_with_resolver, consignment_to_bytes, contract_from_bytes_with_resolver,
     network_to_chainnet, parse_invoice, recipient_id,
 };
-use crate::ledger::{AssetRec, FinalizedWithdrawalRec, Ledger, ReceiveRec, RecordedWithdrawal};
+use crate::ledger::{
+    AssetRec, FinalizedWithdrawalRec, Ledger, PendingConsolidationRec, PendingSettlementRec,
+    PrevoutRec, ReceiveRec, RecordedWithdrawal,
+};
 use crate::rpc::{BtcdRpc, TransactionConfirmation};
 use crate::store::open_stock;
 use crate::types::{recv_status, SealStatus, SealTxOut};
@@ -466,6 +469,8 @@ struct PendingConsolidation {
     /// Every input of the built transaction (seals + bridge fee inputs), in order. The signed
     /// PSBT must spend exactly these — a different/extra input is not this consolidation.
     pub all_input_outpoints: Vec<OutPoint>,
+    /// Prevouts corresponding to `all_input_outpoints` at build time (verified on finalize).
+    pub all_input_prevouts: Vec<TxOut>,
     pub total_amount: i64,
     pub fascia: Fascia,
 }
@@ -529,6 +534,11 @@ struct PendingWithdrawal {
     pub asset_id: String,
     pub asset_symbol: String,
     pub input_outpoints: Vec<OutPoint>,
+    /// Every input of the built transaction (seals + bridge fee inputs), in order, and their
+    /// built prevouts. Finalize verifies the signed PSBT spends the same outpoints with the same
+    /// prevouts instead of trusting caller-supplied PSBT prevouts.
+    pub all_input_outpoints: Vec<OutPoint>,
+    pub all_input_prevouts: Vec<TxOut>,
     pub change_vout: Option<u32>,
     pub change_amount: i64,
     /// Kept until `finalize_withdrawal` so the transition can be merged into the Stock once the
@@ -709,7 +719,150 @@ impl RgbEngine {
         // gets repaired, so a deployment that declares its contracts can heal itself.
         engine.apply_declared_contracts()?;
         engine.verify_stock_matches_ledger()?;
+        engine.load_pending_consolidations()?;
+        engine.recover_pending_settlements()?;
         Ok(engine)
+    }
+
+    /// Restore persisted pending consolidation builds into memory and confirm their seal
+    /// reservations are present (the ledger snapshot writes both atomically). A conflict means the
+    /// ledger is inconsistent; fail startup rather than silently share or drop seals.
+    fn load_pending_consolidations(&mut self) -> Result<()> {
+        let records: Vec<(String, PendingConsolidationRec)> = self
+            .ledger
+            .pending_consolidations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (txid, rec) in records {
+            let input_outpoints = rec
+                .input_outpoints
+                .iter()
+                .map(|s| {
+                    OutPoint::from_str(s).map_err(|e| {
+                        anyhow!("pending consolidation {txid}: bad input outpoint {s:?}: {e}")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let all_input_outpoints = rec
+                .all_input_outpoints
+                .iter()
+                .map(|s| {
+                    OutPoint::from_str(s).map_err(|e| {
+                        anyhow!("pending consolidation {txid}: bad input outpoint {s:?}: {e}")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let all_input_prevouts = rec
+                .all_input_prevouts
+                .iter()
+                .map(|p| {
+                    Ok(TxOut {
+                        value: bitcoin::Amount::from_sat(p.value_sat),
+                        script_pubkey: ScriptBuf::from_bytes(hex_decode(&p.script_hex)?),
+                    })
+                })
+                .collect::<Result<Vec<TxOut>>>()?;
+            let fascia = fascia_from_bytes(&hex_decode(&rec.fascia_hex)?)
+                .map_err(|e| anyhow!("pending consolidation {txid}: bad fascia: {e:#}"))?;
+            self.ledger.reserve_seals(&txid, &rec.input_outpoints)?;
+            self.pending_consolidations.insert(
+                txid,
+                PendingConsolidation {
+                    asset_id: rec.asset_id,
+                    asset_symbol: rec.asset_symbol,
+                    input_outpoints,
+                    all_input_outpoints,
+                    all_input_prevouts,
+                    total_amount: rec.total_amount,
+                    fascia,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Reconcile pending settlements persisted before `accept_transfer`. If the Stock indexes an
+    /// allocation at the recorded recipient outpoint, the transfer was accepted and the ledger
+    /// updates are applied; otherwise the pending record is discarded (nothing was committed).
+    fn recover_pending_settlements(&mut self) -> Result<()> {
+        if self.ledger.pending_settlements.is_empty() {
+            return Ok(());
+        }
+        let pending: Vec<PendingSettlementRec> =
+            self.ledger.pending_settlements.values().cloned().collect();
+        for p in pending {
+            let accepted = self
+                .stock_has_assignment(&p.asset_id, &p.recipient_outpoint)
+                .with_context(|| {
+                    format!(
+                        "recover pending settlement {}: check Stock assignment at {}",
+                        p.receive_id, p.recipient_outpoint
+                    )
+                })?;
+            self.ledger.pending_settlements.remove(&p.receive_id);
+            if accepted {
+                for opout in &p.terminal_opouts {
+                    self.ledger.mark_opout_spent(opout.clone());
+                }
+                let already_settled = self
+                    .ledger
+                    .receive(&p.receive_id)
+                    .map(|r| r.status == recv_status::SETTLED)
+                    .unwrap_or(false);
+                if self.ledger.receive(&p.receive_id).is_some() && !already_settled {
+                    self.ledger.mark_settled(
+                        &p.receive_id,
+                        p.recipient_amount,
+                        &p.asset_id,
+                        &p.txid,
+                        p.vout,
+                    )?;
+                }
+                self.ledger.upsert_seal(SealTxOut {
+                    outpoint: p.recipient_outpoint.clone(),
+                    asset_id: p.asset_id.clone(),
+                    asset_symbol: p.asset_symbol.clone(),
+                    amount: p.recipient_amount,
+                    btc_value: p.btc_value,
+                    maturity_height: 0,
+                    status: SealStatus::PendingMint,
+                    secret_seal_hex: None,
+                    min_confirmations: p.min_confirmations,
+                });
+                for seal in p.additional_seals {
+                    if !self.ledger.seals.contains_key(&seal.outpoint) {
+                        self.ledger.upsert_seal(seal);
+                    }
+                }
+                for closed in &p.closed_seals {
+                    if let Some(s) = self.ledger.seals.get_mut(closed) {
+                        s.status = SealStatus::Consumed;
+                    }
+                }
+            } else {
+                eprintln!(
+                    "recovery: discarding pending settlement {} (Stock has no assignment at {})",
+                    p.receive_id, p.recipient_outpoint
+                );
+            }
+        }
+        self.save()?;
+        Ok(())
+    }
+
+    fn stock_has_assignment(&self, asset_id: &str, outpoint: &str) -> Result<bool> {
+        let contract_id = ContractId::from_str(asset_id)
+            .map_err(|e| anyhow!("bad contract id {asset_id:?}: {e}"))?;
+        let (txid_str, vout) = split_outpoint(outpoint)?;
+        let txid = bitcoin::Txid::from_str(&txid_str)
+            .map_err(|e| anyhow!("bad outpoint txid {txid_str:?}: {e}"))?;
+        let op = OutPoint { txid, vout };
+        let assignments = self
+            .stock
+            .contract_assignments_for(contract_id, [op])
+            .map_err(|e| anyhow!("query Stock assignments: {e:?}"))?;
+        Ok(assignments.values().any(|assigns| !assigns.is_empty()))
     }
 
     /// Persist the sidecar's own bookkeeping.
@@ -1942,6 +2095,37 @@ impl RgbEngine {
         bytes: &[u8],
         receive_id_hint: Option<&str>,
     ) -> Result<ReceiveRec> {
+        self.provide_consignment_impl(bytes, receive_id_hint, 0)
+    }
+
+    /// Test hook: fail after persisting the pending settlement but BEFORE `accept_transfer`
+    /// (simulates a crash before the Stock write).
+    #[doc(hidden)]
+    pub fn provide_consignment_fail_before_accept_for_test(
+        &mut self,
+        bytes: &[u8],
+        receive_id_hint: Option<&str>,
+    ) -> Result<ReceiveRec> {
+        self.provide_consignment_impl(bytes, receive_id_hint, 1)
+    }
+
+    /// Test hook: fail AFTER `accept_transfer` succeeds but BEFORE the final ledger save
+    /// (simulates a crash in the Stock-to-ledger window).
+    #[doc(hidden)]
+    pub fn provide_consignment_fail_after_accept_for_test(
+        &mut self,
+        bytes: &[u8],
+        receive_id_hint: Option<&str>,
+    ) -> Result<ReceiveRec> {
+        self.provide_consignment_impl(bytes, receive_id_hint, 2)
+    }
+
+    fn provide_consignment_impl(
+        &mut self,
+        bytes: &[u8],
+        receive_id_hint: Option<&str>,
+        test_fail_mode: u8,
+    ) -> Result<ReceiveRec> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))
             .map_err(|e| ConsignmentRejected(format!("consignment bytes: {e}")))?;
 
@@ -2026,12 +2210,14 @@ impl RgbEngine {
             }
         }
 
-        let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let valid = self.validate_consignment_checked(
-            consignment.clone(),
-            &resolver,
-            self.claim_resolver.as_deref(),
-        )?;
+        let valid = {
+            let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
+            self.validate_consignment_checked(
+                consignment.clone(),
+                &resolver,
+                self.claim_resolver.as_deref(),
+            )?
+        };
 
         // Idempotent re-settle: the Go bridge uploads the consignment AFTER the test-sim already
         // settled the receive. Return the existing settled record instead of erroring so the bridge
@@ -2081,21 +2267,11 @@ impl RgbEngine {
         // spenders by design, and a delivery is validated before its anchor is mined.
         self.ensure_terminal_opouts_unspent(&consignment)
             .map_err(|e| ConsignmentRejected(format!("{e}")))?;
+        let terminal_opouts: Vec<String> = Self::terminal_opouts(&consignment)
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
 
-        // Accept into the RGB consensus state BEFORE updating the ledger, so the new seal's
-        // assignment (opout) is queryable by later transfers/withdrawals.
-        self.stock
-            .accept_transfer(valid, &resolver)
-            .map_err(|e| anyhow!("accept_transfer: {e:?}"))?;
-        self.record_terminal_opouts_spent(&consignment);
-
-        self.ledger.mark_settled(
-            &rec.receive_id,
-            inspection.recipient_amount,
-            &inspection.asset_id,
-            &txid,
-            vout,
-        )?;
         // BTC value of the receive output, from the witness tx (when available).
         let btc_value = Txid::from_str(&txid)
             .ok()
@@ -2103,17 +2279,6 @@ impl RgbEngine {
             .and_then(|tx| tx.output.get(vout as usize).cloned())
             .map(|o| o.value.to_sat() as i64)
             .unwrap_or(0);
-        self.ledger.upsert_seal(SealTxOut {
-            outpoint: recipient_outpoint.clone(),
-            asset_id: inspection.asset_id.clone(),
-            asset_symbol: rec.asset_symbol.clone(),
-            amount: inspection.recipient_amount,
-            btc_value,
-            maturity_height: 0,
-            status: SealStatus::PendingMint,
-            secret_seal_hex: None,
-            min_confirmations: rec.min_confirmations,
-        });
         // Other opened outputs that pay a **bridge-controlled** script are ours too. The common
         // case is the payer's change (e.g. back to the TSS script): the transition closes the old
         // seal that carried it, so unless the new outpoint is recorded here its value vanishes from
@@ -2162,6 +2327,66 @@ impl RgbEngine {
                 min_confirmations: rec.min_confirmations,
             });
         }
+
+        // Persist the full pending settlement (and the spent-opout marks) BEFORE touching the
+        // Stock: a crash after accept_transfer can then be recovered on startup by checking
+        // whether the Stock actually accepted the transfer at recipient_outpoint.
+        let settlement = PendingSettlementRec {
+            receive_id: rec.receive_id.clone(),
+            recipient_outpoint: recipient_outpoint.clone(),
+            recipient_amount: inspection.recipient_amount,
+            asset_id: inspection.asset_id.clone(),
+            asset_symbol: rec.asset_symbol.clone(),
+            txid: txid.clone(),
+            vout,
+            btc_value,
+            min_confirmations: rec.min_confirmations,
+            additional_seals: additional_seals.clone(),
+            closed_seals: inspection.closed_seals.clone(),
+            terminal_opouts,
+        };
+        self.ledger
+            .pending_settlements
+            .insert(rec.receive_id.clone(), settlement);
+        self.save()?;
+        if test_fail_mode == 1 {
+            return Err(anyhow!("injected failure before accept_transfer"));
+        }
+
+        // Accept into the RGB consensus state BEFORE updating the ledger, so the new seal's
+        // assignment (opout) is queryable by later transfers/withdrawals.
+        let accepted = {
+            let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
+            self.stock.accept_transfer(valid, &resolver)
+        };
+        if let Err(e) = accepted {
+            self.ledger.pending_settlements.remove(&rec.receive_id);
+            let _ = self.save();
+            return Err(anyhow!("accept_transfer: {e:?}"));
+        }
+        if test_fail_mode == 2 {
+            return Err(anyhow!("injected failure after accept_transfer"));
+        }
+
+        self.record_terminal_opouts_spent(&consignment);
+        self.ledger.mark_settled(
+            &rec.receive_id,
+            inspection.recipient_amount,
+            &inspection.asset_id,
+            &txid,
+            vout,
+        )?;
+        self.ledger.upsert_seal(SealTxOut {
+            outpoint: recipient_outpoint.clone(),
+            asset_id: inspection.asset_id.clone(),
+            asset_symbol: rec.asset_symbol.clone(),
+            amount: inspection.recipient_amount,
+            btc_value,
+            maturity_height: 0,
+            status: SealStatus::PendingMint,
+            secret_seal_hex: None,
+            min_confirmations: rec.min_confirmations,
+        });
         for seal in additional_seals {
             self.ledger.upsert_seal(seal);
         }
@@ -2170,6 +2395,7 @@ impl RgbEngine {
                 s.status = SealStatus::Consumed;
             }
         }
+        self.ledger.pending_settlements.remove(&rec.receive_id);
         self.save()?;
         Ok(self
             .ledger
@@ -2407,29 +2633,37 @@ impl RgbEngine {
             .ok_or_else(|| PermanentError(format!("asset {symbol} not issued")))?;
         let contract_id = ContractId::from_str(&asset.asset_id)?;
         let invoice = parse_invoice(recipient_invoice)?;
-        if let Some(cid) = invoice.contract_id {
-            if cid != contract_id {
-                // The invoice names the contract the payer must be holding. A mismatch means this
-                // sidecar's asset was re-issued (its ledger was rebuilt), so the invoice can never
-                // be honoured by this sidecar — no amount of retrying changes that.
-                return Err(PermanentError(format!(
-                    "invoice contract {cid} != asset contract {contract_id}"
-                ))
-                .into());
-            }
+        let cid = invoice.contract_id.ok_or_else(|| {
+            anyhow!("invoice must specify a contract id; refusing an invoice without one")
+        })?;
+        if cid != contract_id {
+            // The invoice names the contract the payer must be holding. A mismatch means this
+            // sidecar's asset was re-issued (its ledger was rebuilt), so the invoice can never
+            // be honoured by this sidecar — no amount of retrying changes that.
+            return Err(PermanentError(format!(
+                "invoice contract {cid} != asset contract {contract_id}"
+            ))
+            .into());
         }
         let recipient_script = invoice
             .witness_script
             .clone()
             .ok_or_else(|| anyhow!("blinded-receive invoices not supported for transfers (v1)"))?;
-        let invoice_amount = invoice.amount.map(|a| a.value() as i64).unwrap_or(0);
+        let invoice_amount = invoice
+            .amount
+            .map(|a| a.value() as i64)
+            .filter(|amount| *amount > 0)
+            .ok_or_else(|| {
+                anyhow!("invoice must specify a positive amount; refusing an invoice without one")
+            })?;
 
-        // `None` = send the whole input total (consolidation); `Some(x)` = the invoice amount.
+        // `Some(x)` = the invoice amount. `None` (send-all) is only reachable internally via
+        // `build_transfer_to_script` (consolidation); user-facing transfers always name an amount.
         self.build_transfer_to_script(
             symbol,
             input_outpoints,
             &recipient_script,
-            (invoice_amount > 0).then_some(invoice_amount),
+            Some(invoice_amount),
             change_script,
             fee_rate,
             recipient_btc,
@@ -2946,6 +3180,14 @@ impl RgbEngine {
         // withdrawal/consolidation must not select the same seals while this build is in flight.
         self.ledger.reserve_seals(&txid_str, &input_seal_strings)?;
         self.save()?;
+        let all_input_outpoints = outcome
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        let all_input_prevouts = psbt_input_prevouts(&outcome.psbt)?;
         self.pending_withdrawals.insert(
             outcome.txid.to_string(),
             PendingWithdrawal {
@@ -2953,6 +3195,8 @@ impl RgbEngine {
                 asset_id,
                 asset_symbol: symbol.to_string(),
                 input_outpoints,
+                all_input_outpoints,
+                all_input_prevouts,
                 change_vout: outcome.change_vout,
                 change_amount: outcome.change_amount,
                 fascia: outcome.fascia.clone(),
@@ -3065,6 +3309,13 @@ impl RgbEngine {
         // Re-arm the in-memory pending entry: after a sidecar restart it is empty, and
         // `finalize_withdrawal` needs it to merge the transition. (When the first attempt already
         // finalized, the persisted `finalized_withdrawals` record short-circuits that instead.)
+        let all_input_outpoints = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        let all_input_prevouts = psbt_input_prevouts(&psbt)?;
         self.pending_withdrawals.insert(
             rec.txid.clone(),
             PendingWithdrawal {
@@ -3072,6 +3323,8 @@ impl RgbEngine {
                 asset_id: rec.asset_id,
                 asset_symbol: rec.asset_symbol,
                 input_outpoints,
+                all_input_outpoints,
+                all_input_prevouts,
                 change_vout: rec.change_vout,
                 change_amount: rec.change_amount,
                 fascia: fascia.clone(),
@@ -3222,6 +3475,12 @@ impl RgbEngine {
             .cloned()
             .ok_or_else(|| anyhow!("no pending withdrawal for txid {txid}"))?;
         assert_eq!(pending.txid, txid, "pending withdrawal txid mismatch");
+        verify_psbt_prevouts(
+            signed_psbt,
+            &pending.all_input_outpoints,
+            &pending.all_input_prevouts,
+            "finalize_withdrawal",
+        )?;
 
         // Merge our own transfer into the Stock. The bridge builds the withdrawal transition
         // itself, so - unlike the deposit path, where `provide_consignment` -> `accept_transfer`
@@ -3460,17 +3719,48 @@ impl RgbEngine {
         let input_amounts = outcome.input_amounts.clone();
         let consignment = outcome.consignment.clone();
         let txid = outcome.txid;
+        let all_input_prevouts = psbt_input_prevouts(&outcome.psbt)?;
+        let txid_str = txid.to_string();
+        self.ledger
+            .check_seal_reservation_conflicts(&txid_str, &input_seals)?;
+        self.ledger.reserve_seals(&txid_str, &input_seals)?;
+        let rec = PendingConsolidationRec {
+            txid: txid_str.clone(),
+            asset_id: asset_id.clone(),
+            asset_symbol: symbol.to_string(),
+            input_outpoints: input_outpoints.iter().map(|o| o.to_string()).collect(),
+            all_input_outpoints: all_input_outpoints.iter().map(|o| o.to_string()).collect(),
+            all_input_prevouts: all_input_prevouts
+                .iter()
+                .map(|p| PrevoutRec {
+                    value_sat: p.value.to_sat(),
+                    script_hex: hex_encode(p.script_pubkey.as_bytes()),
+                })
+                .collect(),
+            total_amount,
+            fascia_hex: hex_encode(&fascia_to_bytes(&outcome.fascia)?),
+        };
+        self.ledger
+            .pending_consolidations
+            .insert(txid_str.clone(), rec);
         self.pending_consolidations.insert(
-            txid.to_string(),
+            txid_str.clone(),
             PendingConsolidation {
                 asset_id,
                 asset_symbol: symbol.to_string(),
                 input_outpoints,
                 all_input_outpoints,
+                all_input_prevouts,
                 total_amount,
                 fascia: outcome.fascia.clone(),
             },
         );
+        if let Err(e) = self.save() {
+            self.pending_consolidations.remove(&txid_str);
+            self.ledger.pending_consolidations.remove(&txid_str);
+            self.ledger.release_seal_reservations(&txid_str);
+            return Err(e);
+        }
         Ok(ConsolidationBuild {
             psbt: outcome.psbt,
             txid,
@@ -3482,6 +3772,35 @@ impl RgbEngine {
             shared_seal_script: shared_seal_script.to_bytes(),
             fee,
         })
+    }
+
+    /// Abandon a pending (never finalized) consolidation: release its persisted seal
+    /// reservations and drop the pending build. Idempotent; returns whether anything was released.
+    pub fn abandon_consolidation(&mut self, txid: &str) -> Result<bool> {
+        let had_mem = self.pending_consolidations.contains_key(txid);
+        let had_ledger_pending = self.ledger.pending_consolidations.contains_key(txid);
+        let had_reservation = self
+            .ledger
+            .pending_seal_reservations
+            .values()
+            .any(|holder| holder == txid);
+        if !had_mem && !had_ledger_pending && !had_reservation {
+            return Ok(false);
+        }
+        let prev_reservations = self.ledger.pending_seal_reservations.clone();
+        let prev_pending = self.ledger.pending_consolidations.remove(txid);
+        self.ledger.release_seal_reservations(txid);
+        if let Err(e) = self.save() {
+            self.ledger.pending_seal_reservations = prev_reservations;
+            if let Some(p) = prev_pending {
+                self.ledger
+                    .pending_consolidations
+                    .insert(txid.to_string(), p);
+            }
+            return Err(e);
+        }
+        self.pending_consolidations.remove(txid);
+        Ok(true)
     }
 
     /// Complete a consolidation: verify the signed PSBT spends exactly the built seal set and pays
@@ -3502,6 +3821,12 @@ impl RgbEngine {
             .get(&txid.to_string())
             .cloned()
             .ok_or_else(|| anyhow!("no pending consolidation for txid {txid}"))?;
+        verify_psbt_prevouts(
+            signed_psbt,
+            &pending.all_input_outpoints,
+            &pending.all_input_prevouts,
+            "finalize_consolidation",
+        )?;
 
         // The signed PSBT must spend exactly the seal set the build spent (plus the fee inputs it
         // selected). A PSBT with different/extra inputs is a different transaction, never a
@@ -3575,8 +3900,20 @@ impl RgbEngine {
             secret_seal_hex: None,
             min_confirmations: 0,
         });
-        self.save()?;
-        self.pending_consolidations.remove(&txid.to_string());
+        let txid_str = txid.to_string();
+        let prev_reservations = self.ledger.pending_seal_reservations.clone();
+        let prev_pending = self.ledger.pending_consolidations.remove(&txid_str);
+        self.ledger.release_seal_reservations(&txid_str);
+        if let Err(e) = self.save() {
+            self.ledger.pending_seal_reservations = prev_reservations;
+            if let Some(p) = prev_pending {
+                self.ledger
+                    .pending_consolidations
+                    .insert(txid_str.clone(), p);
+            }
+            return Err(e);
+        }
+        self.pending_consolidations.remove(&txid_str);
         Ok((txid, outpoint, tx))
     }
 
@@ -4850,6 +5187,81 @@ fn split_outpoint(s: &str) -> Result<(String, u32)> {
 /// Only the two script types this bridge owns are supported: P2WPKH (TSS main pool) and our
 /// single-key P2WSH template (`<label> OP_DROP <pubkey> OP_CHECKSIG` — per-user deposit/RGB seal
 /// scripts and the shared seal script).
+/// Extract the prevout (witness_utxo, or non_witness_utxo at the spent vout) for input `i`.
+fn psbt_input_prevout(input: &bitcoin::psbt::Input, tx: &Transaction, i: usize) -> Option<TxOut> {
+    match input.witness_utxo.as_ref() {
+        Some(u) => Some(u.clone()),
+        None => {
+            let outpoint = tx.input.get(i)?.previous_output;
+            input
+                .non_witness_utxo
+                .as_ref()
+                .and_then(|t| t.output.get(outpoint.vout as usize))
+                .cloned()
+        }
+    }
+}
+
+fn psbt_input_prevouts(psbt: &Psbt) -> Result<Vec<TxOut>> {
+    let tx = &psbt.unsigned_tx;
+    if psbt.inputs.len() != tx.input.len() {
+        return Err(anyhow!(
+            "PSBT has {} inputs but the transaction has {}",
+            psbt.inputs.len(),
+            tx.input.len()
+        ));
+    }
+    (0..psbt.inputs.len())
+        .map(|i| {
+            psbt_input_prevout(&psbt.inputs[i], tx, i)
+                .ok_or_else(|| anyhow!("input {i} carries no witness utxo / prevout tx"))
+        })
+        .collect()
+}
+
+/// Verify that the signed PSBT spends exactly `expected_outpoints` and that each input's
+/// caller-supplied prevout (value + script) equals the prevout recorded at build time.
+fn verify_psbt_prevouts(
+    psbt: &Psbt,
+    expected_outpoints: &[OutPoint],
+    expected_prevouts: &[TxOut],
+    context: &str,
+) -> Result<()> {
+    let tx = &psbt.unsigned_tx;
+    if psbt.inputs.len() != tx.input.len()
+        || tx.input.len() != expected_outpoints.len()
+        || expected_prevouts.len() != expected_outpoints.len()
+    {
+        return Err(anyhow!(
+            "{context}: PSBT input count {} does not match the built transaction ({} sealed inputs)",
+            psbt.inputs.len(),
+            expected_outpoints.len()
+        ));
+    }
+    for i in 0..tx.input.len() {
+        let opout = tx.input[i].previous_output;
+        if opout != expected_outpoints[i] {
+            return Err(anyhow!(
+                "{context}: input {i} spends {opout}, but the build spent {}",
+                expected_outpoints[i]
+            ));
+        }
+        let got = psbt_input_prevout(&psbt.inputs[i], tx, i)
+            .ok_or_else(|| anyhow!("{context}: input {i} carries no witness utxo / prevout tx"))?;
+        let want = &expected_prevouts[i];
+        if got.value != want.value || got.script_pubkey != want.script_pubkey {
+            return Err(anyhow!(
+                "{context}: input {i} prevout (value={}, script={}) does not match the build                  (value={}, script={})",
+                got.value.to_sat(),
+                hex_encode(got.script_pubkey.as_bytes()),
+                want.value.to_sat(),
+                hex_encode(want.script_pubkey.as_bytes())
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_signed_psbt(psbt: &Psbt, tx: &Transaction, context: &str) -> Result<()> {
     if psbt.inputs.len() != tx.input.len() {
         return Err(anyhow!(
@@ -4877,20 +5289,8 @@ pub(crate) fn verify_signed_psbt(psbt: &Psbt, tx: &Transaction, context: &str) -
                  inputs must not have"
             ));
         }
-        let prevout = match input.witness_utxo.as_ref() {
-            Some(u) => u.clone(),
-            None => {
-                let outpoint = tx.input[i].previous_output;
-                input
-                    .non_witness_utxo
-                    .as_ref()
-                    .and_then(|t| t.output.get(outpoint.vout as usize))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!("{context}: input {i} carries no witness utxo / prevout tx")
-                    })?
-            }
-        };
+        let prevout = psbt_input_prevout(input, tx, i)
+            .ok_or_else(|| anyhow!("{context}: input {i} carries no witness utxo / prevout tx"))?;
         let script = &prevout.script_pubkey;
         let value = prevout.value;
         let stack: Vec<&[u8]> = witness.iter().collect();

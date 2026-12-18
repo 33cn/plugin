@@ -33,6 +33,9 @@ struct Harness {
     chain: Arc<Mutex<MockChain>>,
     tss_script: ScriptBuf,
     genesis: OutPoint,
+    rpc: String,
+    dir: std::path::PathBuf,
+    tss_pubkey: String,
 }
 
 fn harness(name: &str) -> Result<Harness> {
@@ -42,13 +45,17 @@ fn harness(name: &str) -> Result<Harness> {
     let (genesis_funding, genesis) = funding_tx(&tss_script, GENESIS_BTC, 1);
     chain.lock().unwrap().add_tx(genesis_funding);
 
-    let mut engine = open_engine(&data_dir(name), &rpc, &tss_pubkey)?;
+    let dir = data_dir(name);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
     engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
     Ok(Harness {
         engine,
         chain,
         tss_script,
         genesis,
+        rpc,
+        dir,
+        tss_pubkey,
     })
 }
 
@@ -386,5 +393,163 @@ fn shared_seal_script_is_distinct_from_user_scripts() -> Result<()> {
         [0x00, 0x20],
         "P2WSH program shape"
     );
+    Ok(())
+}
+
+/// S4: a consolidation build persists its seal reservations; a direct concurrent build cannot
+/// reuse the seals, the reservation survives a sidecar restart, and finalize consumes/releases it.
+#[test]
+fn consolidation_reservation_survives_restart_and_finalize_releases_it() -> Result<()> {
+    let (mut h, seals) = three_seals("consolidate-reservation")?;
+    let (fee_tx, fee_out) = funding_tx(&h.tss_script, 100_000, 81);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let fee = fee_candidate(fee_out, 100_000, &h.tss_script);
+    let built = h
+        .engine
+        .build_consolidation(SYMBOL, 3, 3, 0, 10, std::slice::from_ref(&fee))?
+        .expect("threshold reached");
+    let input_seals = built.input_seals.clone();
+    for s in &input_seals {
+        assert!(
+            h.engine.ledger.is_seal_reserved(s),
+            "consolidation must persist a reservation for {s}"
+        );
+    }
+    let err = h
+        .engine
+        .build_consolidation_from_seals(SYMBOL, &input_seals, 10, std::slice::from_ref(&fee))
+        .expect_err("a second build must not reuse reserved consolidation seals");
+    assert!(
+        format!("{err:#}").contains("reserved"),
+        "unexpected error: {err:#}"
+    );
+
+    // Restart: reservation and pending consolidation survive and finalize still works.
+    let Harness {
+        engine,
+        chain,
+        tss_script,
+        rpc,
+        dir,
+        tss_pubkey,
+        ..
+    } = h;
+    drop(engine);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    for s in &input_seals {
+        assert!(
+            engine.ledger.is_seal_reserved(s),
+            "reservation for {s} must survive restart"
+        );
+    }
+    let err = engine
+        .build_consolidation_from_seals(SYMBOL, &input_seals, 10, std::slice::from_ref(&fee))
+        .expect_err("a build after restart must not reuse reserved seals");
+    assert!(
+        format!("{err:#}").contains("reserved"),
+        "unexpected error: {err:#}"
+    );
+
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    let (_txid, seal_outpoint, tx) = engine.finalize_consolidation(&signed)?;
+    for s in &input_seals {
+        assert!(
+            !engine.ledger.is_seal_reserved(s),
+            "finalize must release reservation for {s}"
+        );
+        assert_eq!(
+            engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Consumed)
+        );
+    }
+    assert!(!engine
+        .ledger
+        .pending_consolidations
+        .contains_key(&built.txid.to_string()));
+    assert_eq!(tx.output[1].script_pubkey, *engine.shared_seal_script());
+    assert_eq!(
+        engine.ledger.seal(&seal_outpoint).map(|x| x.amount),
+        Some(6_000)
+    );
+    // The fee candidate still needs to be spendable for the test's own bookkeeping only.
+    let _ = (chain, tss_script, seals);
+    Ok(())
+}
+
+/// S4: abandoning a pending consolidation releases its reservations so the same seals can be
+/// built again immediately.
+#[test]
+fn abandon_consolidation_releases_reservations() -> Result<()> {
+    let (mut h, seals) = three_seals("consolidate-abandon")?;
+    let (fee_tx, fee_out) = funding_tx(&h.tss_script, 100_000, 82);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let fee = fee_candidate(fee_out, 100_000, &h.tss_script);
+    let built = h
+        .engine
+        .build_consolidation(SYMBOL, 3, 3, 0, 10, std::slice::from_ref(&fee))?
+        .expect("threshold reached");
+    let input_seals = built.input_seals.clone();
+    assert!(h.engine.abandon_consolidation(&built.txid.to_string())?);
+    assert!(!h.engine.abandon_consolidation(&built.txid.to_string())?);
+    for s in &input_seals {
+        assert!(!h.engine.ledger.is_seal_reserved(s));
+        assert_eq!(
+            h.engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Minted)
+        );
+    }
+    let rebuilt = h.engine.build_consolidation_from_seals(
+        SYMBOL,
+        &input_seals,
+        10,
+        std::slice::from_ref(&fee),
+    )?;
+    assert_ne!(rebuilt.txid, built.txid);
+    let _ = seals;
+    Ok(())
+}
+
+/// S3: finalize_consolidation must also reject a signed PSBT whose caller-supplied prevouts
+/// differ from the ones recorded at build time.
+#[test]
+fn finalize_consolidation_rejects_prevout_substitution() -> Result<()> {
+    let (mut h, _seals) = three_seals("consolidate-prevout-substitution")?;
+    let (fee_tx, fee_out) = funding_tx(&h.tss_script, 100_000, 83);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let built = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[fee_candidate(fee_out, 100_000, &h.tss_script)],
+        )?
+        .expect("threshold reached");
+    let mut tampered = built.psbt.clone();
+    // Tamper the fee input's prevout value, sign over it, and expect finalize to reject.
+    let last = tampered.inputs.len() - 1;
+    tampered.inputs[last]
+        .witness_utxo
+        .as_mut()
+        .expect("fee witness utxo")
+        .value = bitcoin::Amount::from_sat(99_999);
+    let signed = sign_psbt(&tampered, &TSS_SECRET)?;
+    let err = h
+        .engine
+        .finalize_consolidation(&signed)
+        .expect_err("a substituted prevout must not finalize");
+    assert!(
+        format!("{err:#}").contains("prevout") && format!("{err:#}").contains("does not match"),
+        "unexpected error: {err:#}"
+    );
+    for s in &built.input_seals {
+        assert_eq!(
+            h.engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Minted)
+        );
+        assert!(h.engine.ledger.is_seal_reserved(s));
+    }
     Ok(())
 }

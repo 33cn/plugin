@@ -2,11 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use bitcoin::Network;
 use rgb_sidecar::auth::{
     parse_allow_insecure, resolve_auth_token, BearerAuth, ALLOW_INSECURE_ENV, AUTH_TOKEN_ENV,
 };
-use rgb_sidecar::config::{Config, SidecarMode};
+use rgb_sidecar::config::{resolve_startup_settings, Config, SidecarMode};
 use rgb_sidecar::engine::RgbEngine;
 use rgb_sidecar::evm_claim::{EvmClaimConfig, EvmClaimResolver, CONFIG_ENV};
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecarServer;
@@ -15,16 +14,6 @@ use rgb_sidecar::validator::ValidatorEngine;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-fn parse_network(s: &str) -> Network {
-    match s.to_lowercase().as_str() {
-        "mainnet" | "bitcoin" => Network::Bitcoin,
-        "testnet" => Network::Testnet,
-        "testnet4" => Network::Testnet4,
-        "signet" => Network::Signet,
-        _ => Network::Regtest,
-    }
 }
 
 type ClaimResolver = Box<dyn rgbstd::containers::ResolveClaim + Send + Sync>;
@@ -52,24 +41,17 @@ fn evm_claim_resolver() -> Result<Option<ClaimResolver>, Box<dyn std::error::Err
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = SidecarMode::from_env()?;
     let data_dir = PathBuf::from(env_or("RGB_SIDECAR_DATA_DIR", "./sidecar-data"));
-    // btcd JSON-RPC endpoint (host:port). TLS is used when RGB_BITCOIND_CERT is set
-    // (btcd self-signed cert path), mirroring the chain33 CLI disableTLS=false+rpcCertFile shape.
-    let btc_rpc_host = env_or("RGB_BITCOIND_RPC", "btcd:18443");
-    let btc_rpc_user = env_or("RGB_BITCOIND_USER", "root");
-    let btc_rpc_pass = env_or("RGB_BITCOIND_PASS", "1314");
-    let btc_rpc_cert = std::env::var("RGB_BITCOIND_CERT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let network = parse_network(&env_or("RGB_SIDECAR_NETWORK", "regtest"));
-    let tss_pubkey_hex = std::env::var("RGB_SIDECAR_TSS_PUBKEY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        // Dev default = test key 0x11... (E2E key); production MUST set the real TSS pubkey.
-        .unwrap_or_else(|| {
-            "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string()
-        });
-    let grpc_listen = env_or("RGB_SIDECAR_LISTEN", "0.0.0.0:50061");
+    // Production-safe defaults: explicit network / btcd credentials / TSS pubkey required unless
+    // RGB_SIDECAR_ALLOW_DEV_DEFAULTS=true is set for dev/test. Default gRPC listen is loopback.
+    let settings = resolve_startup_settings(|key| std::env::var(key).ok())
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let btc_rpc_host = settings.btc_rpc_host;
+    let btc_rpc_user = settings.btc_rpc_user;
+    let btc_rpc_pass = settings.btc_rpc_pass;
+    let btc_rpc_cert = settings.btc_rpc_cert;
+    let network = settings.network;
+    let tss_pubkey_hex = settings.tss_pubkey_hex;
+    let grpc_listen = settings.grpc_listen;
     let allow_insecure = parse_allow_insecure(std::env::var(ALLOW_INSECURE_ENV).ok().as_deref());
     let auth_token = resolve_auth_token(std::env::var(AUTH_TOKEN_ENV).ok(), allow_insecure)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;

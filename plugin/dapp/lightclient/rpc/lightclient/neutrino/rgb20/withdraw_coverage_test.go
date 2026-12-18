@@ -147,6 +147,7 @@ func Test_WithdrawValidate_Coverage(t *testing.T) {
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 				ExpectedRecipientSeal: []byte{0x51},
 				ExpectedAssetID:       mockSidecarAssetID,
+				ExpectedInvoiceAmount: tc.expected,
 				Psbt:                  psbtBytes,
 				Consignment:           []byte("consignment"),
 				ExpectedAmount:        tc.expected,
@@ -195,6 +196,7 @@ func Test_WithdrawValidate_GenesisOnlySealCoverage(t *testing.T) {
 	require.NoError(t, adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 		ExpectedRecipientSeal: []byte{0x51},
 		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
 		Psbt:                  psbtBytes,
 		Consignment:           []byte("consignment"),
 		ExpectedAmount:        withdraw,
@@ -255,6 +257,7 @@ func Test_WithdrawValidate_CoverageFailClosed(t *testing.T) {
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 				ExpectedRecipientSeal: []byte{0x51},
 				ExpectedAssetID:       mockSidecarAssetID,
+				ExpectedInvoiceAmount: withdraw,
 				Psbt:                  psbtBytes,
 				Consignment:           []byte("consignment"),
 				ExpectedAmount:        withdraw,
@@ -315,6 +318,7 @@ func Test_WithdrawValidate_LedgerFaceCrossCheck(t *testing.T) {
 			err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 				ExpectedRecipientSeal: []byte{0x51},
 				ExpectedAssetID:       mockSidecarAssetID,
+				ExpectedInvoiceAmount: 500000,
 				Psbt:                  psbtBytes,
 				Consignment:           []byte("consignment"),
 				ExpectedAmount:        500000,
@@ -352,6 +356,7 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: 500000,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not a TSS-controlled utxo")
@@ -376,6 +381,7 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: 500000,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "more than one non-TSS output")
@@ -399,6 +405,7 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 			Psbt: psbtBytes, Consignment: []byte("consignment"), ExpectedAmount: 500000,
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: 500000,
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "exceeds dust cap")
@@ -510,6 +517,7 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 		require.NoError(t, adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: withdraw,
 			Psbt:                  psbtBytes,
 			Consignment:           []byte("consignment"),
 			ExpectedAmount:        withdraw,
@@ -536,6 +544,7 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: withdraw,
 			Psbt:                  psbtBytes,
 			Consignment:           []byte("consignment"),
 			ExpectedAmount:        withdraw,
@@ -565,6 +574,7 @@ func Test_WithdrawValidate_SpentSealsCallback(t *testing.T) {
 		err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
 			ExpectedRecipientSeal: []byte{0x51},
 			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: withdraw - 100000,
 			Psbt:                  psbtBytes,
 			Consignment:           []byte("consignment"),
 			ExpectedAmount:        withdraw - 100000, // 链上 pending 低于发出去的资产额 ⇒ 超付拒绝

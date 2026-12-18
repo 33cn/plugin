@@ -496,6 +496,23 @@ impl RgbSidecar for RgbSidecarService {
         Ok(Response::new(AbandonWithdrawalResponse { released }))
     }
 
+    async fn abandon_consolidation(
+        &self,
+        request: Request<AbandonWithdrawalRequest>,
+    ) -> Result<Response<AbandonWithdrawalResponse>, Status> {
+        let req = request.into_inner();
+        let psbt = psbt_from_bytes(&req.psbt)?;
+        let tx = psbt
+            .extract_tx()
+            .map_err(|e| Status::invalid_argument(format!("bad PSBT: {e}")))?;
+        let txid = tx.compute_txid();
+        let mut engine = self.engine.lock().await;
+        let released = engine
+            .abandon_consolidation(&txid.to_string())
+            .map_err(err)?;
+        Ok(Response::new(AbandonWithdrawalResponse { released }))
+    }
+
     async fn build_consolidation(
         &self,
         request: Request<BuildConsolidationRequest>,
@@ -826,6 +843,13 @@ impl RgbSidecar for ValidatorSidecarService {
         _request: Request<AbandonWithdrawalRequest>,
     ) -> Result<Response<AbandonWithdrawalResponse>, Status> {
         Err(unimplemented_rpc("AbandonWithdrawal", NO_PSBT))
+    }
+
+    async fn abandon_consolidation(
+        &self,
+        _request: Request<AbandonWithdrawalRequest>,
+    ) -> Result<Response<AbandonWithdrawalResponse>, Status> {
+        Err(unimplemented_rpc("AbandonConsolidation", NO_PSBT))
     }
 
     async fn build_consolidation(
