@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/33cn/chain33/types"
 	typesmocks "github.com/33cn/chain33/types/mocks"
@@ -187,4 +188,52 @@ func Test_SettledWithdrawalDoesNotAbandon(t *testing.T) {
 	require.Equal(t, "seal-outpoint:0", adapter.GetStickySeal(manualBurn), "sticky seal 绑定保留")
 	require.Equal(t, withdrawStatusAbandoning, n.getWithdrawState(manualBurn))
 	require.Equal(t, withdrawStatusUnlockSubmitted, n.getWithdrawState(autoBurn))
+}
+
+// Test_WithdrawFinalStateTimeoutDoesNotBlockNextBuild 单条 GetWithdrawFinalState 查询挂起时，
+// 超时后本周期继续处理下一条（不阻塞 releaseWorker 永久），挂起那条保留记录等待下轮重试。
+func Test_WithdrawFinalStateTimeoutDoesNotBlockNextBuild(t *testing.T) {
+	sc := rgb20.NewMockSidecar()
+	adapter := newReleaseTestAdapter(t, sc)
+	hangBurn := []byte("hang-burn")
+	okBurn := []byte("ok-burn")
+	hangPsbt := []byte("hang-psbt")
+	okPsbt := []byte("ok-psbt")
+	seedReleaseBuild(t, adapter, hangBurn, hangPsbt)
+	seedReleaseBuild(t, adapter, okBurn, okPsbt)
+
+	chain := &typesmocks.Chain33Client{}
+	chain.On("QueryChain", mock.Anything, mock.Anything).Return(
+		func(ctx context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+			if in.GetFuncName() != "GetWithdrawFinalState" {
+				return &types.Reply{IsOk: false, Msg: []byte("unexpected func " + in.GetFuncName())}, nil
+			}
+			req := &types.ReqString{}
+			if err := types.Decode(in.GetParam(), req); err != nil {
+				return &types.Reply{IsOk: false, Msg: []byte(err.Error())}, nil
+			}
+			if req.GetData() == hex.EncodeToString(hangBurn) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &types.Reply{
+				IsOk: true,
+				Msg:  types.Encode(&types.ReplyString{Data: withdrawFinalReleased}),
+			}, nil
+		}, nil)
+	n := newReleaseTestClient(t, adapter, chain)
+
+	oldTimeout := withdrawFinalStateQueryTimeout
+	withdrawFinalStateQueryTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { withdrawFinalStateQueryTimeout = oldTimeout })
+
+	start := time.Now()
+	n.reconcileWithdrawBuildsOnce()
+	require.Less(t, time.Since(start), 2*time.Second, "a hung query must time out and not block the cycle")
+
+	require.Equal(t, [][]byte{okPsbt}, sc.AbandonRequests(),
+		"the healthy build is processed after the hung one times out")
+	require.Nil(t, adapter.GetWithdrawPsbt(okBurn))
+	require.Equal(t, hangPsbt, adapter.GetWithdrawPsbt(hangBurn),
+		"the timed-out build stays for the next cycle")
 }

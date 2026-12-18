@@ -2,6 +2,7 @@ package neutrino
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -356,10 +357,22 @@ func (n *neutrinoClient) listAbandonRequests(startHeight, startIndex, endHeight 
 	return list, nil
 }
 
+// withdrawFinalStateQueryTimeout 单次 GetWithdrawFinalState 主链查询的超时（与
+// bumpWithdrawFeeQueryTimeout 同口径）。主链 QueryChain 在并发下可能永久 hang；releaseWorker
+// 与手工 abandon 路径按条查询，单条挂起不能让整个对账循环永久停摆——超时后本周期的下一条继续，
+// worker 下一轮会重试这一条。
+var withdrawFinalStateQueryTimeout = 8 * time.Second
+
 // getWithdrawFinalState 读链上终态键（"" = 仍未结算/未退回）。它是 settled 与 released 的
 // 唯一权威来源，本地状态只用于停止重复提交。
 func (n *neutrinoClient) getWithdrawFinalState(burnTxHash []byte) (string, error) {
-	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
+	parent := n.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, withdrawFinalStateQueryTimeout)
+	defer cancel()
+	reply, err := n.mainChainGrpc.QueryChain(ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "GetWithdrawFinalState",
 		Param:    types.Encode(&types.ReqString{Data: hex.EncodeToString(burnTxHash)}),
