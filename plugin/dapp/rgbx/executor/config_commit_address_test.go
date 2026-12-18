@@ -3,6 +3,7 @@ package executor
 import (
 	"testing"
 
+	_ "github.com/33cn/chain33/system/address"
 	"github.com/33cn/chain33/util"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/require"
@@ -15,8 +16,13 @@ func TestValidateCommitAddress(t *testing.T) {
 	require.Contains(t, validateCommitAddress("").Error(), "commitAddress")
 	require.Error(t, validateCommitAddress("not-a-chain33-address"))
 	require.Error(t, validateCommitAddress("74503993e7c8d4280f6fbb99ae5aaa92231a1981a358e40f97e2b4f4dfbea13c:0"))
+	// Non-default address drivers must be rejected even though address.CheckAddress accepts them.
+	require.Error(t, validateCommitAddress("0x1111111111111111111111111111111111111111"), "ETH address")
+	require.Error(t, validateCommitAddress("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"), "BTC P2SH base58")
+	require.Error(t, validateCommitAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"), "BTC bech32")
 	require.NoError(t, validateCommitAddress(testCommitAddr))
 	require.NoError(t, validateCommitAddress("1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4"))
+	require.NoError(t, validateCommitAddress("14KEKbYtKKQm4wMthSK9J4La4nAiidGozt"))
 }
 
 // TestInitCfgRequiresCommitAddress checks the startup validation path used by Init: a

@@ -72,7 +72,15 @@ func validateCommitAddress(commitAddress string) error {
 		return fmt.Errorf("rgbx: [exec.sub.rgbx].commitAddress %q is a UTXO outpoint, not a chain33 address",
 			commitAddress)
 	}
-	if err := address.CheckAddress(commitAddress, -1); err != nil {
+	// 只接受该链默认 chain33 地址驱动（普通 base58 地址格式）。address.CheckAddress 会在
+	// 所有已启用驱动里逐个尝试，ETH（0x...）/ 多签 / UTXO 等非默认格式也会通过，不能用作
+	// "合法 chain33 地址"的判据。
+	driver, err := address.LoadDriver(address.GetDefaultAddressID(), -1)
+	if err != nil {
+		return fmt.Errorf("rgbx: [exec.sub.rgbx].commitAddress %q: default chain33 address driver unavailable: %w",
+			commitAddress, err)
+	}
+	if err := driver.ValidateAddr(commitAddress); err != nil {
 		return fmt.Errorf("rgbx: [exec.sub.rgbx].commitAddress %q is not a valid chain33 address: %w",
 			commitAddress, err)
 	}
