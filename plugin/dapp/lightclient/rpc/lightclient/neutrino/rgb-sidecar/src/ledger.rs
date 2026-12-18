@@ -351,20 +351,32 @@ impl Ledger {
     /// Select spendable (minted, not consumed, not reserved by an in-flight withdrawal) seals for
     /// `symbol` covering at least `need`.
     /// Returns (chosen seals, total amount).
+    ///
+    /// Selection is largest-first (ties broken by outpoint), so it is deterministic independent of
+    /// map/insertion order, minimizes the number of RGB inputs, and spends the change seal opened
+    /// by the previous withdrawal first (keeping at most one large "rolling" seal instead of
+    /// picking arbitrary outpoints whose txids are random).
     pub fn select_seals<'a>(
         &'a self,
         symbol: &'a str,
         need: i64,
     ) -> Result<(Vec<&'a SealTxOut>, i64)> {
+        let mut candidates: Vec<&SealTxOut> = self
+            .seals_for(symbol)
+            .filter(|s| s.status == SealStatus::Minted && !self.is_seal_reserved(&s.outpoint))
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.amount
+                .cmp(&a.amount)
+                .then_with(|| a.outpoint.cmp(&b.outpoint))
+        });
         let mut chosen = Vec::new();
         let mut total = 0i64;
-        for s in self.seals_for(symbol) {
-            if s.status == SealStatus::Minted && !self.is_seal_reserved(&s.outpoint) {
-                chosen.push(s);
-                total = total.saturating_add(s.amount);
-                if total >= need {
-                    break;
-                }
+        for s in candidates {
+            chosen.push(s);
+            total = total.saturating_add(s.amount);
+            if total >= need {
+                break;
             }
         }
         if total < need {
@@ -681,5 +693,103 @@ mod tests {
         let l = Ledger::load(&path).unwrap();
         assert_eq!(l.assets.get("USDT").map(|a| a.precision), Some(Some(0)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seal_with_amount(i: usize, amount: i64) -> SealTxOut {
+        SealTxOut { amount, ..seal(i) }
+    }
+
+    #[test]
+    fn select_seals_is_largest_first_with_outpoint_tiebreak() {
+        let mut l = Ledger::default();
+        l.upsert_seal(seal_with_amount(1, 300_000));
+        l.upsert_seal(seal_with_amount(2, 2_000_000));
+        l.upsert_seal(seal_with_amount(3, 2_000_000));
+        l.upsert_seal(seal_with_amount(4, 150_000));
+
+        // Equal amounts tie-break on outpoint: 2 < 3 regardless of insertion order.
+        let (picked, total) = l.select_seals("USDT", 100_000).unwrap();
+        assert_eq!(
+            picked
+                .iter()
+                .map(|s| s.outpoint.clone())
+                .collect::<Vec<_>>(),
+            vec![seal(2).outpoint],
+            "the largest seal is picked first, and equal amounts pick the smaller outpoint"
+        );
+        assert_eq!(total, 2_000_000);
+
+        let (picked, total) = l.select_seals("USDT", 4_200_000).unwrap();
+        assert_eq!(
+            picked
+                .iter()
+                .map(|s| s.outpoint.clone())
+                .collect::<Vec<_>>(),
+            vec![seal(2).outpoint, seal(3).outpoint, seal(1).outpoint],
+            "only as many seals as needed, in descending amount order"
+        );
+        assert_eq!(total, 4_300_000);
+
+        // Insertion order must not change the result: build the same set backwards.
+        let mut rev = Ledger::default();
+        for (i, amount) in [(4, 150_000), (3, 2_000_000), (2, 2_000_000), (1, 300_000)] {
+            rev.upsert_seal(seal_with_amount(i, amount));
+        }
+        let (picked_rev, total_rev) = rev.select_seals("USDT", 4_200_000).unwrap();
+        assert_eq!(
+            picked_rev
+                .iter()
+                .map(|s| s.outpoint.clone())
+                .collect::<Vec<_>>(),
+            vec![seal(2).outpoint, seal(3).outpoint, seal(1).outpoint]
+        );
+        assert_eq!(total_rev, total);
+    }
+
+    #[test]
+    fn select_seals_reuses_a_large_change_seal_over_smaller_seals() {
+        // Two consecutive withdrawals: the first opens a large change seal while a small seal
+        // from an earlier withdrawal is still minted. The next withdrawal must spend the large
+        // change seal (a small outpoint-sorted choice would leave the change seal unspent).
+        let mut l = Ledger::default();
+        l.upsert_seal(seal_with_amount(1, 501_000));
+        l.upsert_seal(seal_with_amount(2, 9_998_801_000));
+        let (picked, total) = l.select_seals("USDT", 200_000).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].outpoint, seal(2).outpoint);
+        assert_eq!(total, 9_998_801_000);
+    }
+
+    #[test]
+    fn select_seals_skips_non_minted_and_reserved_and_reports_insufficient() {
+        let mut l = Ledger::default();
+        l.upsert_seal(seal_with_amount(1, 900_000)); // largest, but pending mint
+        l.upsert_seal(seal_with_amount(2, 800_000)); // second largest, reserved
+        l.upsert_seal(seal_with_amount(3, 300_000));
+        l.upsert_seal(seal_with_amount(4, 150_000));
+        l.seals.get_mut(&seal(1).outpoint).unwrap().status = SealStatus::PendingMint;
+        l.reserve_seals("tx-pending", &[seal(2).outpoint]).unwrap();
+
+        let (picked, total) = l.select_seals("USDT", 300_000).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].outpoint, seal(3).outpoint);
+        assert_eq!(total, 300_000);
+
+        let (picked, total) = l.select_seals("USDT", 400_000).unwrap();
+        assert_eq!(
+            picked
+                .iter()
+                .map(|s| s.outpoint.clone())
+                .collect::<Vec<_>>(),
+            vec![seal(3).outpoint, seal(4).outpoint],
+            "reserved and non-minted seals must not be selected"
+        );
+        assert_eq!(total, 450_000);
+
+        let err = l.select_seals("USDT", 500_000).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("insufficient USDT: need 500000, have 450000"),
+            "unexpected error: {err:#}"
+        );
     }
 }
