@@ -233,3 +233,54 @@ fn mempool_anchored_consignment_does_not_settle_and_is_retryable() -> Result<()>
     assert_eq!(rec.settled_amount, 1_000);
     Ok(())
 }
+
+#[test]
+fn reorg_to_zero_conf_demotes_minted_and_reconfirmation_restores_it() -> Result<()> {
+    let mut h = harness("lifecycle-reorg")?;
+    h.chain.lock().unwrap().confirmations = 1;
+    let genesis = h.genesis;
+    let (recipient, _change) = deposit_pending(&mut h, genesis, 1_000, 0)?;
+    h.engine.sync()?;
+    assert_eq!(status_of(&h, recipient), Some(SealStatus::Minted));
+
+    // Reorg: the carrier tx falls back to 0 confirmations (mempool). The seal must not stay
+    // spendable; select_seals must skip it.
+    h.chain.lock().unwrap().confirmations = 0;
+    h.engine.sync()?;
+    assert_eq!(
+        status_of(&h, recipient),
+        Some(SealStatus::PendingMint),
+        "a reorged-out seal must drop back to PendingMint"
+    );
+    assert_eq!(
+        h.engine
+            .ledger
+            .seal(&recipient.to_string())
+            .map(|s| s.maturity_height),
+        Some(0)
+    );
+    let selectable = h.engine.ledger.select_seals(SYMBOL, 1_000);
+    match selectable {
+        Ok((selected, _)) => assert!(
+            !selected.iter().any(|s| s.outpoint == recipient.to_string()),
+            "a 0-conf seal must not be selected: {:?}",
+            selected.iter().map(|s| &s.outpoint).collect::<Vec<_>>()
+        ),
+        Err(e) => assert!(
+            format!("{e:#}").contains("insufficient"),
+            "unexpected error: {e:#}"
+        ),
+    }
+
+    // One confirmation again promotes it back.
+    h.chain.lock().unwrap().confirmations = 1;
+    h.engine.sync()?;
+    assert_eq!(status_of(&h, recipient), Some(SealStatus::Minted));
+    // Ask for the full issued amount so selection must include both live seals (recipient+change).
+    let (selected, _) = h.engine.ledger.select_seals(SYMBOL, ISSUED)?;
+    assert!(
+        selected.iter().any(|s| s.outpoint == recipient.to_string()),
+        "re-confirmed seal must be selectable again"
+    );
+    Ok(())
+}

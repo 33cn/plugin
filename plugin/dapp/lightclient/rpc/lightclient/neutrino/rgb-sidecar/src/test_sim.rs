@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use crate::auth::BearerAuth;
-use crate::engine::RgbEngine;
+use crate::engine::{AnchorPending, RgbEngine};
 use crate::invoice::parse_invoice;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -215,6 +215,17 @@ fn http_response(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Map an engine error to the test-sim HTTP status. `AnchorPending` (consignment anchor not
+/// confirmed yet) is retryable, so it mirrors the gRPC `UNAVAILABLE` with HTTP 503; everything
+/// else stays a generic 500.
+fn sim_error_response(e: anyhow::Error) -> Vec<u8> {
+    if e.downcast_ref::<AnchorPending>().is_some() {
+        http_error(503, &format!("{e:#}"))
+    } else {
+        http_error(500, &format!("{e:#}"))
+    }
+}
+
 fn http_error(code: u16, msg: &str) -> Vec<u8> {
     let body = serde_json::to_vec(&serde_json::json!({"error": msg})).unwrap_or_default();
     let mut out = Vec::new();
@@ -373,7 +384,7 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
                     }))
                     .unwrap_or_default(),
                 ),
-                Err(e) => http_error(500, &format!("{e:#}")),
+                Err(e) => sim_error_response(e),
             }
         }
         ("POST", "/sim/provide_consignment") => {
@@ -391,7 +402,7 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
                     }))
                     .unwrap_or_default(),
                 ),
-                Err(e) => http_error(500, &format!("{e:#}")),
+                Err(e) => sim_error_response(e),
             }
         }
         ("POST", "/sim/user_pay_submit") => {
@@ -410,7 +421,7 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
                     }))
                     .unwrap_or_default(),
                 ),
-                Err(e) => http_error(500, &format!("{e:#}")),
+                Err(e) => sim_error_response(e),
             }
         }
         ("POST", "/sim/user_invoice") => {
@@ -423,7 +434,7 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
                     &serde_json::to_vec(&serde_json::json!({"invoice": invoice}))
                         .unwrap_or_default(),
                 ),
-                Err(e) => http_error(500, &format!("{e:#}")),
+                Err(e) => sim_error_response(e),
             }
         }
         ("GET", "/sim/status") => {
@@ -451,3 +462,20 @@ async fn handle(buf: &[u8], engine: Arc<Mutex<RgbEngine>>, auth: &BearerAuth) ->
 // Ensure the extension trait is considered used even if the HTTP server is disabled at runtime.
 #[allow(dead_code)]
 fn _assert_trait<E: SimulateExt>(_e: &E) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_pending_maps_to_retryable_503() {
+        let pending: anyhow::Error = AnchorPending("anchor not mined yet".into()).into();
+        let resp = String::from_utf8_lossy(&sim_error_response(pending)).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 503"), "unexpected: {resp}");
+        assert!(resp.contains("anchor not mined yet"), "unexpected: {resp}");
+
+        let other: anyhow::Error = anyhow::anyhow!("boom");
+        let resp = String::from_utf8_lossy(&sim_error_response(other)).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 500"), "unexpected: {resp}");
+    }
+}

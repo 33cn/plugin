@@ -702,9 +702,11 @@ impl BtcWallet {
         let searches = self.rpc.search_txs_for_scripts(scripts);
         // A single tip read for the whole sweep: `gettxout` confirmations are relative to the tip
         // at query time, and the pre-O4 code re-read the same value once per script.
+        // `None` = the tip could not be read, so a confirmed UTXO's absolute height is unknown
+        // (it must not be fabricated as 0: `sync` would persist it as "unconfirmed").
         let (best, mut complete) = match self.rpc.get_block_count() {
-            Ok(best) => (best, true),
-            Err(_) => (0, false),
+            Ok(best) => (Some(best), true),
+            Err(_) => (None, false),
         };
 
         let mut candidates: Vec<(OutPoint, ScriptBuf)> = Vec::new();
@@ -735,11 +737,12 @@ impl BtcWallet {
             // A genuine `null` (spent/never existed) or a failed query both land here; the failed
             // case already flipped `complete` to false, so `sync` will not demote on it.
             let Some(live) = live else { continue };
-            let height = if live.confirmations > 0 {
-                // gettxout confirmations is relative to the chain tip at query time.
-                Some(best.saturating_sub(live.confirmations - 1) as u32)
+            let height = if live.confirmations == 0 {
+                // Observed unconfirmed (mempool): height 0 is the ledger's "0-conf" marker.
+                Some(0)
             } else {
-                None
+                // gettxout confirmations is relative to the chain tip at query time.
+                best.map(|best| best.saturating_sub(live.confirmations - 1) as u32)
             };
             out.push(WalletUtxo {
                 outpoint,

@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use rgb_sidecar::auth::{resolve_auth_token, BearerAuth, ALLOW_INSECURE_ENV, AUTH_TOKEN_ENV};
+use rgb_sidecar::auth::{
+    parse_allow_insecure, resolve_auth_token, BearerAuth, ALLOW_INSECURE_ENV, AUTH_TOKEN_ENV,
+};
 use rgb_sidecar::config::{Config, SidecarMode};
 use rgb_sidecar::engine::RgbEngine;
 use rgb_sidecar::evm_claim::{EvmClaimConfig, EvmClaimResolver, CONFIG_ENV};
@@ -68,9 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string()
         });
     let grpc_listen = env_or("RGB_SIDECAR_LISTEN", "0.0.0.0:50061");
-    let allow_insecure = std::env::var(ALLOW_INSECURE_ENV)
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let allow_insecure = parse_allow_insecure(std::env::var(ALLOW_INSECURE_ENV).ok().as_deref());
     let auth_token = resolve_auth_token(std::env::var(AUTH_TOKEN_ENV).ok(), allow_insecure)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if auth_token.is_none() {

@@ -314,9 +314,11 @@ impl Ledger {
         self.pending_seal_reservations.contains_key(outpoint)
     }
 
-    /// Reserve `outpoints` for pending withdrawal `txid`. A seal already reserved by a *different*
-    /// txid is a conflict; reserving for the same txid (sticky replay) is idempotent.
-    pub fn reserve_seals(&mut self, txid: &str, outpoints: &[String]) -> Result<()> {
+    /// Check that `outpoints` can be reserved for pending withdrawal `txid` without mutating the
+    /// ledger: a seal already held by a *different* txid is a conflict; the same txid (sticky
+    /// replay) is idempotent. Lets callers validate before writing one-shot side effects (the
+    /// build archive) that cannot be rolled back cheaply.
+    pub fn check_seal_reservation_conflicts(&self, txid: &str, outpoints: &[String]) -> Result<()> {
         for outpoint in outpoints {
             if let Some(holder) = self.pending_seal_reservations.get(outpoint) {
                 if holder != txid {
@@ -326,6 +328,13 @@ impl Ledger {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Reserve `outpoints` for pending withdrawal `txid`. A seal already reserved by a *different*
+    /// txid is a conflict; reserving for the same txid (sticky replay) is idempotent.
+    pub fn reserve_seals(&mut self, txid: &str, outpoints: &[String]) -> Result<()> {
+        self.check_seal_reservation_conflicts(txid, outpoints)?;
         for outpoint in outpoints {
             self.pending_seal_reservations
                 .insert(outpoint.clone(), txid.to_string());

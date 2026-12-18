@@ -13,6 +13,16 @@ use tonic::{Request, Status};
 pub const AUTH_TOKEN_ENV: &str = "RGB_SIDECAR_AUTH_TOKEN";
 pub const ALLOW_INSECURE_ENV: &str = "RGB_SIDECAR_ALLOW_INSECURE";
 
+/// Parse the `RGB_SIDECAR_ALLOW_INSECURE` value: `true` (case-insensitive) or `1`, whitespace
+/// trimmed. Matches the Go client's `SidecarAllowInsecureFromEnv` so both ends agree on the
+/// escape hatch.
+pub fn parse_allow_insecure(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("true") || v == "1"
+    })
+}
+
 /// Resolve the auth token from the environment values of [`AUTH_TOKEN_ENV`] and
 /// [`ALLOW_INSECURE_ENV`].
 ///
@@ -158,6 +168,18 @@ mod tests {
             resolve_auth_token(Some("tok".into()), false).unwrap(),
             Some("tok".to_string())
         );
+    }
+
+    #[test]
+    fn allow_insecure_accepts_true_and_one_like_the_go_client() {
+        assert!(parse_allow_insecure(Some("true")));
+        assert!(parse_allow_insecure(Some("TRUE")));
+        assert!(parse_allow_insecure(Some("1")));
+        assert!(parse_allow_insecure(Some(" 1 ")));
+        assert!(!parse_allow_insecure(Some("")));
+        assert!(!parse_allow_insecure(Some("0")));
+        assert!(!parse_allow_insecure(Some("yes")));
+        assert!(!parse_allow_insecure(None));
     }
 
     #[test]

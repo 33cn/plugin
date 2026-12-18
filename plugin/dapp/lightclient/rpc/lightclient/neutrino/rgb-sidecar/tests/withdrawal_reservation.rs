@@ -10,7 +10,7 @@ mod common;
 use anyhow::Result;
 use bitcoin::OutPoint;
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
-use rgb_sidecar::engine::{FeeInputCandidate, RgbEngine};
+use rgb_sidecar::engine::{seal_set_key, FeeInputCandidate, RgbEngine};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
 use rgb_sidecar::pb::AbandonWithdrawalRequest;
@@ -290,5 +290,173 @@ async fn abandon_withdrawal_rpc_releases_seal_and_is_idempotent() -> Result<()> 
         std::slice::from_ref(&fee),
     )?;
     assert_ne!(rebuilt.txid, first_txid);
+    Ok(())
+}
+
+#[test]
+fn reservation_survives_restart_and_abandon_releases_it() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("reserve-restart");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr.to_string(),
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let txid = built.txid.to_string();
+    drop(engine);
+
+    // A fresh process has no in-memory pending entry but loads the persisted reservation; the
+    // abandon call keyed only by txid must release it and drop the archive.
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(engine.ledger.select_seals(SYMBOL, 40_000_000).is_err());
+    assert!(engine.abandon_withdrawal(&txid)?);
+    assert!(!engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(engine
+        .ledger
+        .select_seals(SYMBOL, 40_000_000)?
+        .0
+        .iter()
+        .any(|s| s.outpoint == genesis.to_string()));
+    // Idempotent second call.
+    assert!(!engine.abandon_withdrawal(&txid)?);
+    Ok(())
+}
+
+#[test]
+fn abandon_is_atomic_when_archive_removal_fails_and_retries_cleanly() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let mut engine = open_engine(&data_dir("reserve-abandon-atomic"), &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr.to_string(),
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let txid = built.txid.to_string();
+
+    // Make removing the archive fail deterministically: replace the archive file with a
+    // directory (remove_file fails with EISDIR even for root).
+    let archive_path = engine.builds.path_for(&seal_set_key(&[genesis]));
+    assert!(archive_path.exists());
+    std::fs::remove_file(&archive_path)?;
+    std::fs::create_dir(&archive_path)?;
+    let err = engine
+        .abandon_withdrawal(&txid)
+        .expect_err("archive removal failure must surface");
+    assert!(
+        format!("{err:#}").contains("remove build archive"),
+        "unexpected error: {err:#}"
+    );
+    // Nothing was mutated: reservation and pending entry are intact for the retry.
+    assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(engine.ledger.select_seals(SYMBOL, 40_000_000).is_err());
+
+    std::fs::remove_dir(&archive_path)?;
+    assert!(engine.abandon_withdrawal(&txid)?);
+    assert!(!engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(!engine.abandon_withdrawal(&txid)?);
+    Ok(())
+}
+
+#[test]
+fn abandon_rolls_back_memory_when_ledger_save_fails() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("reserve-abandon-savefail");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr.to_string(),
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let txid = built.txid.to_string();
+
+    // Block ledger.json with a directory so `write_atomic`'s rename fails.
+    let ledger_path = dir.join("ledger.json");
+    let saved = std::fs::read(&ledger_path)?;
+    std::fs::remove_file(&ledger_path)?;
+    std::fs::create_dir(&ledger_path)?;
+    let err = engine
+        .abandon_withdrawal(&txid)
+        .expect_err("ledger save failure must surface");
+    assert!(
+        format!("{err:#}").contains("ledger.json"),
+        "unexpected error: {err:#}"
+    );
+    // In-memory bookkeeping was rolled back (reservation still blocks selection), even though
+    // the archive removal already happened.
+    assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(engine.ledger.select_seals(SYMBOL, 40_000_000).is_err());
+
+    std::fs::remove_dir(&ledger_path)?;
+    std::fs::write(&ledger_path, &saved)?;
+    // Retry succeeds: the already-removed archive is an idempotent no-op and the release persists.
+    assert!(engine.abandon_withdrawal(&txid)?);
+    assert!(!engine.ledger.is_seal_reserved(&genesis.to_string()));
+    let reopened = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(
+        !reopened.ledger.is_seal_reserved(&genesis.to_string()),
+        "release must be persisted"
+    );
     Ok(())
 }

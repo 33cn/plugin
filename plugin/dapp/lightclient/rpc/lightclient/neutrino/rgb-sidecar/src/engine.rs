@@ -465,10 +465,10 @@ const SWEEP_MAX_INPUTS: u32 = 100;
 /// 这笔扫集没有意义。
 const SWEEP_DUST_LIMIT: u64 = 294;
 
-/// 某 UTXO 相对链尖的确认数（`None` 高度 = 未确认 = 0）。
+/// 某 UTXO 相对链尖的确认数（`None` 高度 = 未知，`Some(0)` = 未确认，均按 0 确认计）。
 fn confirmations_of(u: &WalletUtxo, best: u32) -> u32 {
     match u.height {
-        Some(h) if best >= h => best - h + 1,
+        Some(h) if h > 0 && best >= h => best - h + 1,
         _ => 0,
     }
 }
@@ -2175,11 +2175,13 @@ impl RgbEngine {
         // Some scripts / `gettxout` slots can fail to answer while others succeed. Treating that
         // as "these seals are gone" would mark them `Consumed` irreversibly, so demotion is gated
         // on `complete`. Promotion is always safe.
-        let tip = match self.rpc.get_block_count() {
-            Ok(tip) => tip as u32,
+        // Without a reliable tip we neither promote nor demote on confirmation depth, and we do
+        // not overwrite the last known height with a fabricated 0.
+        let (tip, tip_known) = match self.rpc.get_block_count() {
+            Ok(tip) => (tip as u32, true),
             Err(_) => {
                 complete = false;
-                0
+                (0, false)
             }
         };
         // An entirely empty view while the ledger still holds live seals is treated as "no
@@ -2204,15 +2206,22 @@ impl RgbEngine {
 
         let mut changed = false;
         for seal in self.ledger.seals.values_mut() {
-            // Refresh btc_value / maturity from the wallet's view first: the promotion decision
-            // below needs the freshly observed confirmation height, not last round's.
-            if let Some(utxo) = by_outpoint.get(&seal.outpoint) {
+            // Refresh btc_value / maturity from the wallet's view first: the promotion/demotion
+            // decisions below need the freshly observed confirmation height, not last round's.
+            // `height == None` means the node could not relate `gettxout` confirmations to a tip;
+            // keep the previously persisted height instead of flattening it to 0.
+            let observed = by_outpoint.get(&seal.outpoint);
+            if let Some(utxo) = observed {
                 let btc = utxo.value as i64;
-                let height = utxo.height.unwrap_or(0);
-                if btc != seal.btc_value || height != seal.maturity_height {
+                if btc != seal.btc_value {
                     seal.btc_value = btc;
-                    seal.maturity_height = height;
                     changed = true;
+                }
+                if let Some(height) = utxo.height {
+                    if height != seal.maturity_height {
+                        seal.maturity_height = height;
+                        changed = true;
+                    }
                 }
             }
             let is_unspent = unspent_outpoints.contains(&seal.outpoint);
@@ -2226,6 +2235,15 @@ impl RgbEngine {
                 // Irreversible demotion only from a complete, error-free UTXO view.
                 SealStatus::Minted if complete && !is_unspent => {
                     seal.status = SealStatus::Consumed;
+                    changed = true;
+                }
+                // Reorg rollback: the UTXO is still live but no longer confirmed to the required
+                // depth (e.g. its carrier tx fell back to the mempool). A Minted seal must never
+                // stay spendable at 0 confirmations.
+                SealStatus::Minted
+                    if tip_known && observed.is_some() && !seal_confirmed(seal, tip) =>
+                {
+                    seal.status = SealStatus::PendingMint;
                     changed = true;
                 }
                 _ => {}
@@ -2799,13 +2817,21 @@ impl RgbEngine {
         // O3：写进**冷层归档**（一次写、永不重写），**先于** `save()` 并且对 IO 错误硬失败 ——
         // 归档的契约是"返回给调用方之前已在盘上"，否则桥拿着这份 PSBT 重试时会取不回来。
         let seal_key = seal_set_key(&input_outpoints);
+        // Check the seal reservation BEFORE writing the one-shot archive: a conflict must not
+        // leave an orphan archive behind (the archive is never overwritten and would block a
+        // later legitimate build over the same seals).
+        let input_seal_strings: Vec<String> =
+            input_outpoints.iter().map(|o| o.to_string()).collect();
+        let txid_str = outcome.txid.to_string();
+        self.ledger
+            .check_seal_reservation_conflicts(&txid_str, &input_seal_strings)?;
         self.builds.put(
             &seal_key,
             &RecordedWithdrawal {
-                txid: outcome.txid.to_string(),
+                txid: txid_str.clone(),
                 asset_id: asset_id.clone(),
                 asset_symbol: symbol.to_string(),
-                input_outpoints: input_outpoints.iter().map(|o| o.to_string()).collect(),
+                input_outpoints: input_seal_strings.clone(),
                 change_vout: outcome.change_vout,
                 change_amount: outcome.change_amount,
                 psbt_hex: hex_encode(&outcome.psbt.serialize()),
@@ -2816,10 +2842,7 @@ impl RgbEngine {
         )?;
         // Reserve the spent seals for this pending build before persisting the ledger: a second
         // withdrawal/consolidation must not select the same seals while this build is in flight.
-        let input_seal_strings: Vec<String> =
-            input_outpoints.iter().map(|o| o.to_string()).collect();
-        self.ledger
-            .reserve_seals(&outcome.txid.to_string(), &input_seal_strings)?;
+        self.ledger.reserve_seals(&txid_str, &input_seal_strings)?;
         self.save()?;
         self.pending_withdrawals.insert(
             outcome.txid.to_string(),
@@ -2962,14 +2985,16 @@ impl RgbEngine {
     }
 
     /// Abandon a pending withdrawal build: drop its in-memory entry and release the seal
-    /// reservations it held so the seals become selectable again. The recorded build archive is
-    /// kept (its seal set was never consumed, so a later build of different seals is unaffected).
+    /// reservations it held so the seals become selectable again, and remove its replay archive
+    /// (the build was never signed/broadcast, so it must never be replayed). Idempotent: an
+    /// unknown or already-abandoned txid returns `false` without touching anything. The gRPC
+    /// `AbandonWithdrawal` RPC and the Go bridge's release path drive this.
     ///
-    /// Returns `true` if anything was abandoned. There is no gRPC RPC for this yet (the Go bridge
-    /// has no cancel path); it exists so an embedding caller/test can release a build that will
-    /// never be signed instead of leaving its seals reserved forever.
+    /// Ordering: the archive is removed BEFORE any bookkeeping mutation, and an in-memory change
+    /// is rolled back if `save()` fails, so a retry after an I/O error sees the same state and
+    /// completes the cleanup instead of leaving a persistent reservation with no client handle.
     pub fn abandon_withdrawal(&mut self, txid: &str) -> Result<bool> {
-        let pending = self.pending_withdrawals.remove(txid);
+        let has_pending = self.pending_withdrawals.contains_key(txid);
         let reserved: Vec<String> = self
             .ledger
             .pending_seal_reservations
@@ -2978,20 +3003,34 @@ impl RgbEngine {
             .map(|(outpoint, _)| outpoint.clone())
             .collect();
         let had_reservation = !reserved.is_empty();
-        self.ledger.release_seal_reservations(txid);
+        if !has_pending && !had_reservation {
+            return Ok(false);
+        }
         // The abandoned build will never be replayed (it was never signed/broadcast); drop its
         // archive so the released seals can be built into a fresh withdrawal later.
-        let archive_key = pending
-            .as_ref()
+        let archive_key = self
+            .pending_withdrawals
+            .get(txid)
             .map(|p| seal_set_key(&p.input_outpoints))
             .or_else(|| (!reserved.is_empty()).then(|| seal_set_key_of_strs(&reserved)));
         if let Some(key) = archive_key {
+            // If this fails, nothing below runs: the pending entry / reservation stays intact
+            // (memory and disk), so the caller's retry sees the exact same state.
             self.builds.remove(&key)?;
         }
-        if pending.is_some() || had_reservation {
-            self.save()?;
+        let previous_reservations = self.ledger.pending_seal_reservations.clone();
+        let removed_pending = self.pending_withdrawals.remove(txid);
+        self.ledger.release_seal_reservations(txid);
+        if let Err(e) = self.save() {
+            // Roll back the in-memory bookkeeping; the archive is already gone, and the retry
+            // will treat the missing archive as an idempotent remove and persist the release.
+            if let Some(p) = removed_pending {
+                self.pending_withdrawals.insert(txid.to_string(), p);
+            }
+            self.ledger.pending_seal_reservations = previous_reservations;
+            return Err(e);
         }
-        Ok(pending.is_some() || had_reservation)
+        Ok(true)
     }
 
     /// Resolve caller-given replay input seals (see `build_withdrawal`).
@@ -5058,5 +5097,158 @@ mod witness_order_tests {
             WitnessOrd::Mined(pos) => assert_eq!(pos.height().get(), 98),
             other => panic!("confirmed witness must be Mined, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod signed_psbt_tests {
+    use super::*;
+    use crate::wallet::{rgb_seal_witness_script, shared_seal_witness_script};
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    use bitcoin::transaction::Version;
+    use bitcoin::{CompressedPublicKey, TxIn, TxOut, Witness};
+
+    const SCRIPT_SECRET: [u8; 32] = [0x11; 32];
+    const OTHER_SECRET: [u8; 32] = [0x22; 32];
+    const PREV_VALUE: u64 = 10_000;
+
+    fn key(secret: &[u8; 32]) -> (Secp256k1<bitcoin::secp256k1::All>, SecretKey) {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(secret).unwrap();
+        (secp, sk)
+    }
+
+    fn unsigned_psbt(prev_script: &ScriptBuf) -> Psbt {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([7u8; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: bitcoin::Amount::from_sat(PREV_VALUE - 300),
+                script_pubkey: ScriptBuf::new_op_return([]),
+            }],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: bitcoin::Amount::from_sat(PREV_VALUE),
+            script_pubkey: prev_script.clone(),
+        });
+        psbt
+    }
+
+    fn p2wsh_fixture(script_secret: &[u8; 32], sign_secret: &[u8; 32]) -> (Psbt, ScriptBuf) {
+        let (_, script_sk) = key(script_secret);
+        let script_pk =
+            bitcoin::secp256k1::PublicKey::from_secret_key(&Secp256k1::new(), &script_sk);
+        let cpub = CompressedPublicKey(script_pk);
+        let ws = rgb_seal_witness_script("user-reorg-test", &cpub).unwrap();
+        let prev_script = ScriptBuf::new_p2wsh(&ws.wscript_hash());
+        let mut psbt = unsigned_psbt(&prev_script);
+        let (secp, sign_sk) = key(sign_secret);
+        let mut cache = SighashCache::new(&psbt.unsigned_tx);
+        let sighash = cache
+            .p2wsh_signature_hash(
+                0,
+                &ws,
+                bitcoin::Amount::from_sat(PREV_VALUE),
+                EcdsaSighashType::All,
+            )
+            .unwrap();
+        let msg = Message::from(sighash);
+        let sig = secp.sign_ecdsa(&msg, &sign_sk);
+        let btc_sig = bitcoin::ecdsa::Signature::sighash_all(sig);
+        let mut w = Witness::new();
+        w.push(btc_sig.to_vec());
+        w.push(ws.as_bytes());
+        psbt.inputs[0].final_script_witness = Some(w);
+        (psbt, ws)
+    }
+
+    fn verify(psbt: &Psbt) -> Result<()> {
+        let tx = psbt.clone().extract_tx()?;
+        verify_signed_psbt(psbt, &tx, "test")
+    }
+
+    #[test]
+    fn p2wsh_single_key_template_verifies() {
+        let (psbt, _ws) = p2wsh_fixture(&SCRIPT_SECRET, &SCRIPT_SECRET);
+        verify(&psbt).expect("a valid P2WSH single-key CHECKSIG witness must verify");
+    }
+
+    #[test]
+    fn p2wsh_wrong_key_and_wrong_script_are_rejected() {
+        let (wrong_key, _) = p2wsh_fixture(&SCRIPT_SECRET, &OTHER_SECRET);
+        let err = verify(&wrong_key).expect_err("signature by another key must fail");
+        assert!(
+            format!("{err:#}").contains("signature invalid"),
+            "unexpected: {err:#}"
+        );
+
+        let (mut wrong_script, _) = p2wsh_fixture(&SCRIPT_SECRET, &SCRIPT_SECRET);
+        let (secp, sk) = key(&SCRIPT_SECRET);
+        let cpub = CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk));
+        let other_ws = shared_seal_witness_script(&cpub).unwrap();
+        let mut w = Witness::new();
+        let existing = wrong_script.inputs[0].final_script_witness.clone().unwrap();
+        w.push(existing.iter().next().unwrap());
+        w.push(other_ws.as_bytes());
+        wrong_script.inputs[0].final_script_witness = Some(w);
+        let err = verify(&wrong_script).expect_err("mismatched witness script must fail");
+        assert!(
+            format!("{err:#}").contains("does not match the prevout program"),
+            "unexpected: {err:#}"
+        );
+    }
+
+    #[test]
+    fn p2wsh_unsigned_extra_stack_and_unsupported_script_are_rejected() {
+        let (unsigned, ws) = p2wsh_fixture(&SCRIPT_SECRET, &SCRIPT_SECRET);
+        let mut u = unsigned.clone();
+        u.inputs[0].final_script_witness = None;
+        let err = verify(&u).expect_err("unsigned P2WSH must fail");
+        assert!(
+            format!("{err:#}").contains("unsigned"),
+            "unexpected: {err:#}"
+        );
+
+        let mut extra = unsigned.clone();
+        let original = extra.inputs[0].final_script_witness.clone().unwrap();
+        let mut w = Witness::new();
+        w.push(Vec::<u8>::new());
+        for item in original.iter() {
+            w.push(item);
+        }
+        extra.inputs[0].final_script_witness = Some(w);
+        let err = verify(&extra).expect_err("3-item P2WSH stack must fail");
+        assert!(
+            format!("{err:#}").contains("must be [signature, witness_script]"),
+            "unexpected: {err:#}"
+        );
+
+        // A P2WSH whose witness script is not our single-key CHECKSIG template.
+        let arbitrary = ScriptBuf::from_bytes(vec![0x51]); // OP_TRUE
+        let prev = ScriptBuf::new_p2wsh(&arbitrary.wscript_hash());
+        let mut unsupported = unsigned_psbt(&prev);
+        let mut w = Witness::new();
+        w.push(vec![0u8; 71]);
+        w.push(arbitrary.as_bytes());
+        unsupported.inputs[0].final_script_witness = Some(w);
+        let err = verify(&unsupported).expect_err("non-template P2WSH must fail");
+        assert!(
+            format!("{err:#}").contains("not a supported single-key"),
+            "unexpected: {err:#}"
+        );
+        let _ = ws;
     }
 }
