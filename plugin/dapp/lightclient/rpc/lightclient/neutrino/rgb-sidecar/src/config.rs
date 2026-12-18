@@ -279,6 +279,13 @@ pub fn resolve_startup_settings(
              for local dev/test"
         ),
     };
+    // `rgbx getCrossChainInfo` (and operators copying it) may carry a `0x` prefix; the rest of
+    // the sidecar and the descriptor parser expect bare compressed hex.
+    let tss_pubkey_hex = tss_pubkey_hex
+        .strip_prefix("0x")
+        .or_else(|| tss_pubkey_hex.strip_prefix("0X"))
+        .unwrap_or(&tss_pubkey_hex)
+        .to_string();
     if !allow_dev && tss_pubkey_hex.eq_ignore_ascii_case(DEV_TEST_TSS_PUBKEY_HEX) {
         bail!(
             "refusing the built-in test TSS pubkey in production; set the real group key or \
@@ -553,6 +560,19 @@ mod startup_settings_tests {
         assert_eq!(ok.btc_rpc_pass, "1314");
         assert_eq!(ok.tss_pubkey_hex, DEV_TEST_TSS_PUBKEY_HEX);
         assert_eq!(ok.grpc_listen, "127.0.0.1:50061");
+    }
+
+    #[test]
+    fn hex_prefixed_pubkey_is_normalized() {
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            (
+                "RGB_SIDECAR_TSS_PUBKEY",
+                "0x034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+            ),
+        ]))
+        .expect("hex-prefixed pubkey");
+        assert_eq!(ok.tss_pubkey_hex, DEV_TEST_TSS_PUBKEY_HEX);
     }
 
     #[test]
