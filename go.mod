@@ -6,6 +6,8 @@ toolchain go1.22.12
 
 replace github.com/ava-labs/avalanchego => github.com/33cn/avalanchego v1.10.10-0.20240529041529-ada691598153
 
+replace github.com/33cn/chain33 => github.com/bysomeone/chain33 v1.72.1-0.20261218081449-724fb50621e4
+
 require (
 	github.com/33cn/chain33 v1.73.0
 	github.com/BurntSushi/toml v1.3.2
