@@ -9,7 +9,7 @@ replace github.com/ava-labs/avalanchego => github.com/33cn/avalanchego v1.10.10-
 replace github.com/33cn/chain33 => github.com/bysomeone/chain33 v1.72.1-0.20261007094638-eb4f3b8c7053
 
 require (
-	github.com/33cn/chain33 v1.72.0
+	github.com/33cn/chain33 v1.73.0
 	github.com/BurntSushi/toml v1.3.2
 	github.com/NebulousLabs/Sia v1.3.7
 	github.com/bitly/go-simplejson v0.5.0

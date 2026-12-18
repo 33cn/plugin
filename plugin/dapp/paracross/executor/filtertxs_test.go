@@ -29,8 +29,8 @@ func mainCfgWithDiscardTxs(withKey bool, discard ...string) *types.Chain33Config
 	return types.NewChain33Config(cfgStr)
 }
 
-// captureLogs 替换 log15 root handler, 收集 fn 执行期间的全部日志
-func captureLogs(fn func()) []*chainlog.Record {
+// captureLogsDuring 替换 log15 root handler, 收集 fn 执行期间的全部日志
+func captureLogsDuring(fn func()) []*chainlog.Record {
 	var records []*chainlog.Record
 	prev := chainlog.Root().GetHandler()
 	chainlog.Root().SetHandler(chainlog.FuncHandler(int(chainlog.LvlDebug), func(r *chainlog.Record) error {
@@ -64,7 +64,7 @@ func TestFilterTxsForParaMissingDiscardTxsNoErrorLog(t *testing.T) {
 	detail := discardTestDetail(t, cfg)
 
 	var txs []*types.Transaction
-	records := captureLogs(func() {
+	records := captureLogsDuring(func() {
 		txs = filterTxsForTest(t, cfg, detail)
 	})
 	require.NotEmpty(t, txs, "filter must still keep the para txs")

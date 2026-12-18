@@ -107,7 +107,8 @@ func buildTitleParaTxIndex(cfg *types.Chain33Config, detail *types.BlockDetail, 
 		Hash:          detail.Block.Hash(cfg),
 		BaseHashCount: uint32(len(paraTxs)),
 	}
-	for _, tx := range FilterParaCrossTxs(paraTxs) {
+	//分叉后仅保留execer精确对应title的跨链交易, 与区块体路径保持完全一致
+	for _, tx := range filterCrossTxsByExactTitle(cfg, detail.Block.Height, title, FilterParaCrossTxs(paraTxs)) {
 		baseIndex, exist := baseIndexes[string(tx.Hash())]
 		if !exist {
 			return nil, false

@@ -248,10 +248,15 @@ func (action *tradeAction) tradeSell(sell *pty.TradeForSell) (*types.Receipt, er
 	if !checkAsset(cfg, action.height, sell.AssetExec, sell.TokenSymbol) {
 		return nil, types.ErrInvalidParam
 	}
-	if !checkPrice(cfg, action.height, sell.PriceExec, sell.PriceExec) {
+	fixOverflow := cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeFixOverflowX)
+	priceSymbol := sell.PriceExec
+	if fixOverflow {
+		priceSymbol = sell.PriceSymbol
+	}
+	if !checkPrice(cfg, action.height, sell.PriceExec, priceSymbol) {
 		return nil, types.ErrInvalidParam
 	}
-	if !notSameAsset(cfg, action.height, sell.AssetExec, sell.TokenSymbol, sell.PriceExec, sell.PriceExec) {
+	if !notSameAsset(cfg, action.height, sell.AssetExec, sell.TokenSymbol, sell.PriceExec, priceSymbol) {
 		return nil, pty.ErrAssetAndPriceSame
 	}
 
@@ -260,6 +265,11 @@ func (action *tradeAction) tradeSell(sell *pty.TradeForSell) (*types.Receipt, er
 		return nil, err
 	}
 	//确认发起此次出售或者众筹的余额是否足够
+	if fixOverflow && isMulOverflow(sell.GetTotalBoardlot(), sell.GetAmountPerBoardlot()) {
+		tradelog.Error("trade sell overflow", "addr", action.fromaddr,
+			"totalBoardlot", sell.GetTotalBoardlot(), "amountPerBoardlot", sell.GetAmountPerBoardlot())
+		return nil, types.ErrInvalidParam
+	}
 	totalAmount := sell.GetTotalBoardlot() * sell.GetAmountPerBoardlot()
 	receipt, err := accDB.ExecFrozen(action.fromaddr, action.execaddr, totalAmount)
 	if err != nil {
@@ -314,7 +324,35 @@ func (action *tradeAction) tradeBuy(buyOrder *pty.TradeForBuy) (*types.Receipt, 
 		return nil, pty.ErrTSellOrderNotExist
 	}
 
-	if sellOrder.Status == pty.TradeOrderStatusNotStart && sellOrder.Starttime > action.blocktime {
+	forkStatusGate := cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeStatusGateX)
+	if forkStatusGate {
+		// A scheduled sell order created before the fork cannot be told apart from
+		// one revoked before it: the old save wrapper reset the status to NotStart
+		// after the revoke refunded the collateral, so both rows look live. Refuse
+		// to fill any of them; the seller can still revoke, which closes the row
+		// and refunds whatever the shared pool still holds for it.
+		if sellOrder.Starttime != pty.InvalidStartTime &&
+			sellOrder.Height < cfg.GetDappFork(pty.TradeX, pty.ForkTradeStatusGateX) {
+			return nil, pty.ErrTSellOrderScheduledBeforeFork
+		}
+		if sellOrder.Status == pty.TradeOrderStatusSoldOut {
+			return nil, pty.ErrTSellOrderSoldout
+		} else if sellOrder.Status == pty.TradeOrderStatusRevoked {
+			return nil, pty.ErrTSellOrderRevoked
+		} else if sellOrder.Status == pty.TradeOrderStatusExpired {
+			return nil, pty.ErrTSellOrderExpired
+		} else if sellOrder.Status == pty.TradeOrderStatusNotStart && sellOrder.Starttime > action.blocktime {
+			return nil, pty.ErrTSellOrderNotStart
+		} else if sellOrder.Status != pty.TradeOrderStatusOnSale && sellOrder.Status != pty.TradeOrderStatusNotStart {
+			return nil, pty.ErrTSellOrderNotExist
+		}
+		if sellOrder.TotalBoardlot-sellOrder.SoldBoardlot < buyOrder.BoardlotCnt {
+			return nil, pty.ErrTSellOrderNotEnough
+		}
+		if buyOrder.BoardlotCnt < sellOrder.MinBoardlot {
+			return nil, pty.ErrTCntLessThanMinBoardlot
+		}
+	} else if sellOrder.Status == pty.TradeOrderStatusNotStart && sellOrder.Starttime > action.blocktime {
 		return nil, pty.ErrTSellOrderNotStart
 	} else if sellOrder.Status == pty.TradeOrderStatusSoldOut {
 		return nil, pty.ErrTSellOrderSoldout
@@ -334,11 +372,19 @@ func (action *tradeAction) tradeBuy(buyOrder *pty.TradeForBuy) (*types.Receipt, 
 			"price", sellOrder.PriceExec+"-"+sellOrder.PriceSymbol, "err", err)
 		return nil, err
 	}
+	if cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeFixOverflowX) &&
+		(isMulOverflow(buyOrder.BoardlotCnt, sellOrder.PricePerBoardlot) ||
+			isMulOverflow(buyOrder.BoardlotCnt, sellOrder.AmountPerBoardlot)) {
+		tradelog.Error("trade buy overflow", "addr", action.fromaddr, "boardlotCnt", buyOrder.BoardlotCnt,
+			"price", sellOrder.PricePerBoardlot, "amountPerBoardlot", sellOrder.AmountPerBoardlot)
+		return nil, types.ErrInvalidParam
+	}
+	payAmount := buyOrder.BoardlotCnt * sellOrder.PricePerBoardlot
 	//首先购买费用的划转
-	receiptFromAcc, err := priceAcc.ExecTransfer(action.fromaddr, sellOrder.Address, action.execaddr, buyOrder.BoardlotCnt*sellOrder.PricePerBoardlot)
+	receiptFromAcc, err := priceAcc.ExecTransfer(action.fromaddr, sellOrder.Address, action.execaddr, payAmount)
 	if err != nil {
 		tradelog.Error("account.Transfer ", "addrFrom", action.fromaddr, "addrTo", sellOrder.Address,
-			"amount", buyOrder.BoardlotCnt*sellOrder.PricePerBoardlot)
+			"amount", payAmount)
 		return nil, err
 	}
 	//然后实现购买token的转移,因为这部分token在之前的卖单生成时已经进行冻结
@@ -354,7 +400,7 @@ func (action *tradeAction) tradeBuy(buyOrder *pty.TradeForBuy) (*types.Receipt, 
 			"addrTo", action.fromaddr, "execaddr", action.execaddr,
 			"amount", buyOrder.BoardlotCnt*sellOrder.AmountPerBoardlot)
 		//因为未能成功将对应的token进行转账，所以需要将购买方的账户资金进行回退
-		priceAcc.ExecTransfer(sellOrder.Address, action.fromaddr, action.execaddr, buyOrder.BoardlotCnt*sellOrder.PricePerBoardlot)
+		priceAcc.ExecTransfer(sellOrder.Address, action.fromaddr, action.execaddr, payAmount)
 		return nil, err
 	}
 
@@ -364,10 +410,19 @@ func (action *tradeAction) tradeBuy(buyOrder *pty.TradeForBuy) (*types.Receipt, 
 	tradelog.Debug("tradeBuy", "Soldboardlot before this buy", sellOrder.SoldBoardlot)
 	sellOrder.SoldBoardlot += buyOrder.BoardlotCnt
 	tradelog.Debug("tradeBuy", "Soldboardlot after this buy", sellOrder.SoldBoardlot)
-	if sellOrder.SoldBoardlot == sellOrder.TotalBoardlot {
+	if forkStatusGate {
+		if sellOrder.SoldBoardlot >= sellOrder.TotalBoardlot {
+			sellOrder.Status = pty.TradeOrderStatusSoldOut
+		}
+	} else if sellOrder.SoldBoardlot == sellOrder.TotalBoardlot {
 		sellOrder.Status = pty.TradeOrderStatusSoldOut
 	}
 	sellTokendb := newSellDB(*sellOrder)
+	if forkStatusGate {
+		// newSellDB resets a scheduled order to NotStart; restore the status
+		// this fill produced.
+		sellTokendb.Status = sellOrder.Status
+	}
 	sellOrderKV := sellTokendb.save(action.db)
 
 	logs = append(logs, receiptFromAcc.Logs...)
@@ -382,6 +437,7 @@ func (action *tradeAction) tradeBuy(buyOrder *pty.TradeForBuy) (*types.Receipt, 
 
 func (action *tradeAction) tradeRevokeSell(revoke *pty.TradeForRevokeSell) (*types.Receipt, error) {
 	cfg := action.api.GetConfig()
+	forkStatusGate := cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeStatusGateX)
 	if cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeIDX) {
 		revoke.SellID = calcTokenSellID(revoke.SellID)
 	}
@@ -421,6 +477,10 @@ func (action *tradeAction) tradeRevokeSell(revoke *pty.TradeForRevokeSell) (*typ
 	var kv []*types.KeyValue
 	sellOrder.Status = pty.TradeOrderStatusRevoked
 	tokendb := newSellDB(*sellOrder)
+	if forkStatusGate {
+		// newSellDB resets a scheduled order to NotStart; keep it revoked.
+		tokendb.Status = pty.TradeOrderStatusRevoked
+	}
 	sellOrderKV := tokendb.save(action.db)
 
 	logs = append(logs, receiptFromExecAcc.Logs...)
@@ -464,10 +524,15 @@ func (action *tradeAction) tradeBuyLimit(buy *pty.TradeForBuyLimit) (*types.Rece
 	if !checkAsset(cfg, action.height, buy.AssetExec, buy.TokenSymbol) {
 		return nil, types.ErrInvalidParam
 	}
-	if !checkPrice(cfg, action.height, buy.PriceExec, buy.PriceExec) {
+	fixOverflow := cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeFixOverflowX)
+	priceSymbol := buy.PriceExec
+	if fixOverflow {
+		priceSymbol = buy.PriceSymbol
+	}
+	if !checkPrice(cfg, action.height, buy.PriceExec, priceSymbol) {
 		return nil, types.ErrInvalidParam
 	}
-	if !notSameAsset(cfg, action.height, buy.AssetExec, buy.TokenSymbol, buy.PriceExec, buy.PriceExec) {
+	if !notSameAsset(cfg, action.height, buy.AssetExec, buy.TokenSymbol, buy.PriceExec, priceSymbol) {
 		return nil, pty.ErrAssetAndPriceSame
 	}
 
@@ -476,6 +541,11 @@ func (action *tradeAction) tradeBuyLimit(buy *pty.TradeForBuyLimit) (*types.Rece
 		return nil, err
 	}
 	// check enough bty
+	if fixOverflow && isMulOverflow(buy.PricePerBoardlot, buy.TotalBoardlot) {
+		tradelog.Error("trade buyLimit overflow", "addr", action.fromaddr,
+			"pricePerBoardlot", buy.PricePerBoardlot, "totalBoardlot", buy.TotalBoardlot)
+		return nil, types.ErrInvalidParam
+	}
 	amount := buy.PricePerBoardlot * buy.TotalBoardlot
 	receipt, err := priceAcc.ExecFrozen(action.fromaddr, action.execaddr, amount)
 	if err != nil {
@@ -528,6 +598,15 @@ func (action *tradeAction) tradeSellMarket(sellOrder *pty.TradeForSellMarket) (*
 		return nil, pty.ErrTBuyOrderNotExist
 	}
 
+	forkStatusGate := cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeStatusGateX)
+	if forkStatusGate {
+		if buyOrder.Status == pty.TradeOrderStatusBoughtOut {
+			return nil, pty.ErrTBuyOrderSoldout
+		} else if buyOrder.Status != pty.TradeOrderStatusOnBuy {
+			return nil, pty.ErrTBuyOrderRevoked
+		}
+	}
+
 	if buyOrder.Status == pty.TradeOrderStatusBoughtOut {
 		return nil, pty.ErrTBuyOrderSoldout
 	} else if buyOrder.Status == pty.TradeOrderStatusRevoked {
@@ -543,6 +622,13 @@ func (action *tradeAction) tradeSellMarket(sellOrder *pty.TradeForSellMarket) (*
 	if err != nil {
 		tradelog.Error("createAccountDB failed", "err", err, "order", buyOrder)
 		return nil, err
+	}
+	if cfg.IsDappFork(action.height, pty.TradeX, pty.ForkTradeFixOverflowX) &&
+		(isMulOverflow(sellOrder.BoardlotCnt, buyOrder.AmountPerBoardlot) ||
+			isMulOverflow(sellOrder.BoardlotCnt, buyOrder.PricePerBoardlot)) {
+		tradelog.Error("trade sellMarket overflow", "addr", action.fromaddr, "boardlotCnt", sellOrder.BoardlotCnt,
+			"amountPerBoardlot", buyOrder.AmountPerBoardlot, "price", buyOrder.PricePerBoardlot)
+		return nil, types.ErrInvalidParam
 	}
 	amountToken := sellOrder.BoardlotCnt * buyOrder.AmountPerBoardlot
 	tradelog.Debug("tradeSellMarket", "step1 cnt", sellOrder.BoardlotCnt, "amountToken", amountToken)
