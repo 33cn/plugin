@@ -30,7 +30,7 @@ func Test_Withdraw_ReservesCandidatesBeforeBuildAndReleasesUnused(t *testing.T) 
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	armWithdrawBuild(t, mock, stickySealA, "tx-fee")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-fee", req.Chain33TxHash)
 	candA := &FeeInputCandidate{Outpoint: feeCandidateA, PkScript: []byte{0x51}, Amount: 1000}
 	candB := &FeeInputCandidate{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
@@ -120,7 +120,7 @@ func Test_Withdraw_RefreshRegistersFreshSealBeforeSelecting(t *testing.T) {
 		// 侧车已知的 seal 被排除后，本例不需要额外的费输入候选。
 		return nil, nil
 	})
-	armWithdrawBuild(t, mock, stickySealA, "tx-fresh-seal")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-fresh-seal", req.Chain33TxHash)
 
 	_, err := adapter.Withdraw(context.Background(), req)
 	require.NoError(t, err)
@@ -148,7 +148,7 @@ func Test_Withdraw_ReplayReleasesReplayFeeInputsToFreshCandidates(t *testing.T) 
 	})
 
 	// 第一次尝试：预留候选 A 并被使用；签名失败 ⇒ A 的 lease 被释放，sticky 已落盘。
-	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
 		return []*FeeInputCandidate{oldFee}, nil
@@ -165,7 +165,7 @@ func Test_Withdraw_ReplayReleasesReplayFeeInputsToFreshCandidates(t *testing.T) 
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
 		return []*FeeInputCandidate{newFee}, nil
 	})
-	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 	res, err := adapter.Withdraw(context.Background(), req)
 	require.NoError(t, err)
@@ -198,7 +198,7 @@ func Test_Withdraw_ReplayUnavailableFeeInputFailsBeforeSigning(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	armWithdrawBuild(t, mock, stickySealA, "tx-old")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-old", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{feeCandidateA}
 	bridge.signErr = errors.New("sign timeout")
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
@@ -236,7 +236,7 @@ func Test_Withdraw_ReplaySpentFeeInputAllowedWhenPaymentAlreadyKnown(t *testing.
 	newFee := &FeeInputCandidate{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}
 
 	// First attempt: build recorded, signing fails => sticky binding/PSBT exist.
-	armWithdrawBuild(t, mock, stickySealA, "tx-known")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-known", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
 		return []*FeeInputCandidate{oldFee}, nil
@@ -254,7 +254,7 @@ func Test_Withdraw_ReplaySpentFeeInputAllowedWhenPaymentAlreadyKnown(t *testing.
 	bridge.setLeaseFeeFn(func([]string) ([]*FeeInputCandidate, error) {
 		return nil, errors.New("replayed fee input used: already spent")
 	})
-	armWithdrawBuild(t, mock, stickySealA, "tx-known")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-known", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 
 	res, err := adapter.Withdraw(context.Background(), req)

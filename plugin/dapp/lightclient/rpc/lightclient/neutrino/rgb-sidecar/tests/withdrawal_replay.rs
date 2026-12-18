@@ -690,6 +690,7 @@ fn proto_carries_input_seals() -> Result<()> {
         fee_rate: FEE_RATE as u32,
         input_seals: vec!["aa:0".into(), "bb:1".into()],
         fee_input_candidates: vec![],
+        chain33_tx_hash: vec![0x33; 32],
     };
     let bytes = prost::Message::encode_to_vec(&req);
     let back = <BuildWithdrawalRequest as prost::Message>::decode(&bytes[..])?;
@@ -724,6 +725,7 @@ fn proto_carries_fee_input_candidates() -> Result<()> {
             script_pub_key: vec![0x00, 0x14, 1, 2, 3],
             amount: 12_345,
         }],
+        chain33_tx_hash: vec![],
     };
     let bytes = prost::Message::encode_to_vec(&req);
     let back = <BuildWithdrawalRequest as prost::Message>::decode(&bytes[..])?;

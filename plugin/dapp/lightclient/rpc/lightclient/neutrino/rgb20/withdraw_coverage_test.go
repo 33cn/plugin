@@ -88,11 +88,19 @@ func buildWithdrawPSBT(t *testing.T, sealOutpoint string, inputScript []byte, in
 // vout1 = 收款 dust（非 TSS 脚本，离开桥控制）、vout2 = 找零回 TSS。
 func buildAnchoredWithdrawPSBT(t *testing.T, sealOutpoint string) []byte {
 	t.Helper()
+	return buildAnchoredWithdrawPSBTFor(t, sealOutpoint, []byte("chain33-withdraw-hash"))
+}
+
+func buildAnchoredWithdrawPSBTFor(t *testing.T, sealOutpoint string, burnHash []byte) []byte {
+	t.Helper()
 	tss := (&fakeBridge{}).TSSPkScript()
+	commitScript, err := txscript.NullDataScript(append([]byte(withdrawCommitmentPrefix), burnHash...))
+	require.NoError(t, err)
 	return buildWithdrawPSBT(t, sealOutpoint, tss, 5000,
 		wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
 		wire.NewTxOut(546, []byte{0x51}),
 		wire.NewTxOut(4000, tss),
+		wire.NewTxOut(0, commitScript),
 	)
 }
 

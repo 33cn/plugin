@@ -374,7 +374,8 @@ type Adapter struct {
 	// withdrawFeeSource 返回某链上资产符号的提现手续费（该资产最小单位，0 = 未配置）。
 	// 由 neutrino 主包注入（读链上 rgbx 治理配置的 rgb20WithdrawFee，按 symbol）；
 	// nil 时一律返回 0 = 不收取、也不做金额精确比对（旧的宽松口径）。
-	withdrawFeeSource func(symbol string) int64
+	// 查询失败且无缓存时返回 error：调用方拒签/拒绝构建，不折叠成未配置。
+	withdrawFeeSource func(symbol string) (int64, error)
 	// depositSigs 已签充值的落盘产物（签名轮次的产出：提交失败/深度不够时只重发，见 deposit.go 与
 	// depositsig.go）。
 	depositSigs *DepositSignatureStore
@@ -662,15 +663,18 @@ func (a *Adapter) Registry() *Registry         { return a.reg }
 
 // SetWithdrawFeeSource 注入提现手续费的取值来源（由 neutrino 主包接上链上 BridgeConfig）。
 // fn 返回该资产最小单位的手续费；0 表示未配置（不收取，也不做金额精确比对）。
-func (a *Adapter) SetWithdrawFeeSource(fn func(symbol string) int64) { a.withdrawFeeSource = fn }
+func (a *Adapter) SetWithdrawFeeSource(fn func(symbol string) (int64, error)) {
+	a.withdrawFeeSource = fn
+}
 
 // WithdrawFeeFor 返回某个链上资产符号的提现手续费（该资产的最小单位）。
 //
 // 值来自注入的链上配置读取器（rgbx 治理的 rgb20WithdrawFee，按 symbol）。未注入、该符号
 // 没有配置、治理未设置（0）都返回 0 = 不收取、也不做金额比对（保持旧的宽松口径）。
-func (a *Adapter) WithdrawFeeFor(symbol string) int64 {
+// 配置查询失败且无上次成功缓存时返回 error。
+func (a *Adapter) WithdrawFeeFor(symbol string) (int64, error) {
 	if a.withdrawFeeSource == nil {
-		return 0
+		return 0, nil
 	}
 	return a.withdrawFeeSource(symbol)
 }
@@ -686,7 +690,10 @@ func (a *Adapter) WithdrawFeeFor(symbol string) int64 {
 //
 // 协调者与签名节点用**同一个**函数取值（各自读链上同一份治理配置），口径天然一致。
 func (a *Adapter) ExpectedWithdrawPayout(symbol string, pendingAmount int64) (int64, bool, error) {
-	fee := a.WithdrawFeeFor(symbol)
+	fee, err := a.WithdrawFeeFor(symbol)
+	if err != nil {
+		return 0, false, err
+	}
 	if fee <= 0 {
 		return 0, false, nil
 	}

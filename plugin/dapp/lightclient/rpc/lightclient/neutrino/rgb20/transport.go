@@ -45,6 +45,7 @@ func (a *Adapter) runTransportGatewayPolling() {
 		log.Error("rgb20 transport gateway disabled: invalid transportGateway", "endpoint", a.cfg.TransportGateway, "err", err)
 		return
 	}
+	client.SetAuthToken(a.cfg.GatewayToken)
 	log.Info("rgb20 transport gateway polling started", "endpoint", a.cfg.TransportGateway)
 
 	delay := defaultGatewayPollInterval

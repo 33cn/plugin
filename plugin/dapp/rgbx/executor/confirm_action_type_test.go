@@ -131,8 +131,10 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		r := newRgbx().(*rgbx)
 		tx := &types.Transaction{}
 		tx.Sign(types.SECP256K1, testPriv)
+		burnTxHash := []byte("legal-withdraw-burn")
 		btcTx := wire.NewMsgTx(wire.TxVersion)
 		btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+		addWithdrawCommitmentOutput(t, btcTx, burnTxHash)
 		var buf bytes.Buffer
 		require.NoError(t, btcTx.SerializeNoWitness(&buf))
 		txid := btcTx.TxHash()
@@ -146,7 +148,6 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		r.SetStateDB(state)
 		r.SetLocalDB(local)
 
-		burnTxHash := []byte("legal-withdraw-burn")
 		withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 		setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 			rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)

@@ -196,21 +196,22 @@ func (n *neutrinoClient) withdrawMaxFeeRateSatPerVbyte() uint32 {
 //
 // 读该资产自己的链上配置记录里的 rgb20WithdrawFee 表（按 symbol 匹配，忽略大小写）。返回 0 表示
 // "未配置"：不收取，也不做"实际发给用户 == 链上 pending − 手续费"的精确比对（保持旧的宽松口径）。
-// 查询失败且从未成功过同样返回 0 —— 签名节点不会因为治理查询不可用而拒签合法提现。
-func (n *neutrinoClient) rgb20WithdrawFeeForSymbol(symbol string) int64 {
+// 查询失败且没有上次成功缓存时返回 error（调用方必须拒签/拒绝构建），不能把"读不到"折叠成
+// "未配置手续费"从而跳过精确放款校验。
+func (n *neutrinoClient) rgb20WithdrawFeeForSymbol(symbol string) (int64, error) {
 	if n == nil || n.bridgeConfig == nil || symbol == "" {
-		return 0
+		return 0, nil
 	}
 	cfg, err := n.bridgeConfig.get(symbol)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("read rgb20 withdraw fee for %s: %w", symbol, err)
 	}
 	for _, fee := range cfg.GetRgb20WithdrawFee() {
 		if strings.EqualFold(fee.GetSymbol(), symbol) {
-			return fee.GetFeeMinUnits()
+			return fee.GetFeeMinUnits(), nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // rgb20WithdrawFeeLockVbytes 返回 RGB20 的 BTC 付费通道估算 xBTC 锁定上限时采用的保守交易

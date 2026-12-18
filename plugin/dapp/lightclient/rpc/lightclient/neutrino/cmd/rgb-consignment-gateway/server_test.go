@@ -621,3 +621,38 @@ func mustDecodeBase64String(t *testing.T, encoded string) string {
 	require.NoError(t, err)
 	return string(data)
 }
+
+// TestAckPostRequiresBridgeAuthForDepositRecipients covers F5: a positive ACK is terminal
+// (consumed entries vanish from consignment.get), so for a recipient_id belonging to a bridge
+// deposit invoice only the bridge may post an ACK. The payer still needs consignment.post.
+func TestAckPostRequiresBridgeAuthForDepositRecipients(t *testing.T) {
+	g, ts, _ := newTestServer(t, func(c *config) {
+		c.chainTitle = testChainTitle
+		c.bridgeToken = testBridgeTok
+	})
+	recipient := "deposit-recipient"
+	_, err := g.deposits.put(&depositRequestRecord{RequestID: "req-ack"})
+	require.NoError(t, err)
+	_, err = g.deposits.setInvoice("req-ack", "rgb:invoice", "rcv-ack", recipient)
+	require.NoError(t, err)
+
+	// The payer can still upload a consignment anonymously.
+	_, resp := postMultipart(t, ts, consignmentFields(recipient, testTxID, nil), []byte("consignment"), true)
+	requireResult(t, resp, true)
+
+	// An anonymous positive ACK must be rejected and must not consume the entry.
+	body := `{"jsonrpc":"2.0","id":1,"method":"ack.post","params":{"recipient_id":"` + recipient + `","ack":true}}`
+	httpResp, _ := postJSON(t, ts, body)
+	require.Equal(t, http.StatusUnauthorized, httpResp.StatusCode)
+
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	require.Nil(t, resp.Error)
+
+	// The bridge credential can ACK, and only then is the entry consumed.
+	httpResp, resp = postJSONHeader(t, ts, body, map[string]string{"Authorization": "Bearer " + testBridgeTok})
+	require.Equal(t, http.StatusOK, httpResp.StatusCode)
+	requireResult(t, resp, true)
+
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	requireRPCError(t, resp, -400)
+}

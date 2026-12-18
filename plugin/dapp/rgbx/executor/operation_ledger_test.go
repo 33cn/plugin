@@ -426,9 +426,11 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv) // from == rgbxCfg.CommitAddress
 
+	burnTxHash := []byte("ledger-gate-burn")
 	// 单交易区块的有效 SPV：header.merkleRoot == btc txid
 	btcTx := wire.NewMsgTx(wire.TxVersion)
 	btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+	addWithdrawCommitmentOutput(t, btcTx, burnTxHash)
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	txid := btcTx.TxHash()
@@ -442,12 +444,11 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 
-	burnTxHash := []byte("ledger-gate-burn")
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 	// 类别上链后，走 RGB20 分支这件事由链上记录决定，所以先登记该资产。
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
-	// RGB20 分支：链上跳过 OP_RETURN 承诺与金额校验，判据只剩台账这一层，正好用来测接线。
+	// RGB20 分支：链上不核 invoice/金额（只有 OP_RETURN 承诺，已在 btcTx 里），判据只剩台账这一层。
 	require.NoError(t, state.Set(formatPayloadKey(burnTxHash), types.Encode(withdraw)))
 	require.NoError(t, local.Set(formatPendingTxKey(3, 0), types.Encode(&rtypes.PendingTx{
 		ActionType:    rtypes.TyWithdrawAsset,

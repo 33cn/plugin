@@ -31,11 +31,11 @@ func Test_ExpectedWithdrawPayout(t *testing.T) {
 	}, newMemStore())
 	require.NoError(t, err)
 	// 手续费来自链上治理配置（由 neutrino 主包注入）；这里直接注入即可测换算。
-	adapter.SetWithdrawFeeSource(func(symbol string) int64 {
+	adapter.SetWithdrawFeeSource(func(symbol string) (int64, error) {
 		if symbol == "RGB20_USDT" {
-			return testWithdrawFee
+			return testWithdrawFee, nil
 		}
-		return 0
+		return 0, nil
 	})
 
 	t.Run("fee configured: payout is pending minus fee", func(t *testing.T) {
@@ -56,6 +56,22 @@ func Test_ExpectedWithdrawPayout(t *testing.T) {
 		_, configured, err := adapter.ExpectedWithdrawPayout("RGB20_UNKNOWN", testWithdrawPending)
 		require.NoError(t, err)
 		require.False(t, configured)
+	})
+
+	t.Run("fee query failure without cache rejects instead of assuming zero", func(t *testing.T) {
+		adapter.SetWithdrawFeeSource(func(string) (int64, error) {
+			return 0, errors.New("governance query unavailable")
+		})
+		_, configured, err := adapter.ExpectedWithdrawPayout("RGB20_USDT", testWithdrawPending)
+		require.Error(t, err)
+		require.False(t, configured)
+		require.Contains(t, err.Error(), "governance query unavailable")
+		adapter.SetWithdrawFeeSource(func(symbol string) (int64, error) {
+			if symbol == "RGB20_USDT" {
+				return testWithdrawFee, nil
+			}
+			return 0, nil
+		})
 	})
 
 	t.Run("pending does not cover the fee: reject", func(t *testing.T) {
@@ -150,11 +166,11 @@ func Test_Withdraw_RejectsInvoiceWithoutTheFeeDeducted(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 	// 配好手续费的部署（newTestAdapter 的 fixture 没配；手续费由链上治理配置注入）。
-	adapter.SetWithdrawFeeSource(func(symbol string) int64 {
+	adapter.SetWithdrawFeeSource(func(symbol string) (int64, error) {
 		if symbol == "RGB20_USDT" {
-			return testWithdrawFee
+			return testWithdrawFee, nil
 		}
-		return 0
+		return 0, nil
 	})
 
 	psbtBytes := buildAnchoredWithdrawPSBT(t, stickySealA)

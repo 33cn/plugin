@@ -52,7 +52,9 @@ func TestBridgeConfigReader_OnChainValueWins(t *testing.T) {
 
 	require.Equal(t, uint32(42), f.client.withdrawMaxFeeRateSatPerVbyte())
 	require.Equal(t, uint32(500), f.client.rgb20WithdrawFeeLockVbytes())
-	require.Equal(t, int64(1000), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"))
+	fee, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(1000), fee)
 }
 
 func TestBridgeConfigReader_TTLCacheHit(t *testing.T) {
@@ -81,8 +83,8 @@ func TestBridgeConfigReader_FirstFailureFallsBackToDefault(t *testing.T) {
 	})
 
 	require.Equal(t, uint32(defaultSweepMaxFeeRate), f.client.withdrawMaxFeeRateSatPerVbyte())
-	require.Equal(t, int64(0), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"),
-		"从未成功过 ⇒ 手续费按 0（不校验）处理，签名端不拒签合法提现")
+	_, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.Error(t, err, "从未成功过 ⇒ 必须报错让调用方拒签，不能当作未配置")
 	require.Equal(t, uint32(0), f.client.rgb20WithdrawFeeLockVbytes())
 
 	// 失败结果也缓存一个 TTL，避免主链不可用时反复打查询。
@@ -108,14 +110,18 @@ func TestBridgeConfigReader_FailureAfterSuccessUsesLastValue(t *testing.T) {
 	})
 
 	require.Equal(t, uint32(42), f.client.withdrawMaxFeeRateSatPerVbyte())
-	require.Equal(t, int64(1000), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"))
+	fee, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(1000), fee)
 
 	// 成功之后查询开始失败：TTL 过期后仍必须用最后一次成功值。
 	fail = true
 	f.advance(31 * time.Second)
 	require.Equal(t, uint32(42), f.client.withdrawMaxFeeRateSatPerVbyte())
 	require.Equal(t, uint32(500), f.client.rgb20WithdrawFeeLockVbytes())
-	require.Equal(t, int64(1000), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"))
+	fee, err = f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(1000), fee)
 	require.Greater(t, f.calls, 1, "TTL 过期后应真的重新尝试过查询")
 }
 
@@ -127,8 +133,9 @@ func TestBridgeConfigReader_ZeroFallsBackToDefault(t *testing.T) {
 
 	require.Equal(t, uint32(defaultSweepMaxFeeRate), f.client.withdrawMaxFeeRateSatPerVbyte(),
 		"链上值为 0 ⇒ 内置默认上限")
-	require.Equal(t, int64(0), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"),
-		"链上未设置手续费 ⇒ 0 = 不收取")
+	fee, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fee, "链上未设置手续费 ⇒ 0 = 不收取")
 	require.Equal(t, uint32(0), f.client.rgb20WithdrawFeeLockVbytes())
 }
 
@@ -142,11 +149,18 @@ func TestBridgeConfigReader_Rgb20WithdrawFeeBySymbol(t *testing.T) {
 		}, nil
 	})
 
-	require.Equal(t, int64(1000), f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT"))
-	require.Equal(t, int64(0), f.client.rgb20WithdrawFeeForSymbol("RGB20_XBTC"),
-		"显式配置为 0 与未配置同义：不收取")
-	require.Equal(t, int64(0), f.client.rgb20WithdrawFeeForSymbol("RGB20_UNKNOWN"))
-	require.Equal(t, int64(0), f.client.rgb20WithdrawFeeForSymbol(""))
+	fee, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(1000), fee)
+	fee, err = f.client.rgb20WithdrawFeeForSymbol("RGB20_XBTC")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fee, "显式配置为 0 与未配置同义：不收取")
+	fee, err = f.client.rgb20WithdrawFeeForSymbol("RGB20_UNKNOWN")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fee)
+	fee, err = f.client.rgb20WithdrawFeeForSymbol("")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fee)
 }
 
 func TestBridgeConfig_QueryUsesGlobalRecordForSharedFields(t *testing.T) {
@@ -166,6 +180,8 @@ func TestBridgeConfig_QueryUsesGlobalRecordForSharedFields(t *testing.T) {
 func TestBridgeConfig_NilReaderFallsBack(t *testing.T) {
 	n := &neutrinoClient{}
 	require.Equal(t, uint32(defaultSweepMaxFeeRate), n.withdrawMaxFeeRateSatPerVbyte())
-	require.Equal(t, int64(0), n.rgb20WithdrawFeeForSymbol("RGB20_USDT"))
+	fee, err := n.rgb20WithdrawFeeForSymbol("RGB20_USDT")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fee)
 	require.Equal(t, uint32(0), n.rgb20WithdrawFeeLockVbytes())
 }

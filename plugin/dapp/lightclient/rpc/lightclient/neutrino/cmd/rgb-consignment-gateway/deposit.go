@@ -155,6 +155,22 @@ func (s *depositStore) put(rec *depositRequestRecord) (created bool, err error) 
 	return true, nil
 }
 
+// isBridgeRecipient reports whether recipientID was issued by this gateway for a bridge
+// deposit invoice (the bridge is the payee and the only party that may ACK it).
+func (s *depositStore) isBridgeRecipient(recipientID string) bool {
+	if s == nil || recipientID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.byID {
+		if rec.RecipientID == recipientID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *depositStore) get(id string) (*depositRequestRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -78,6 +78,7 @@ func newB8Fixture(t *testing.T) *b8Fixture {
 	btcTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: prevHash, Index: 0}, nil, nil))
 	// 充值交易：付给该用户的 P2WSH program（链上看不到任何 OP_RETURN 承诺）
 	btcTx.AddTxOut(wire.NewTxOut(f.amount, f.user.pkScript))
+	addWithdrawCommitmentOutput(t, btcTx, []byte{1, 2, 3})
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	f.raw = buf.Bytes()
@@ -315,20 +316,20 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	f := newB8Fixture(t)
 	tip := f.expectTip(testB8ProofHeight + required - 1)
 
-	// BTC(XBTC) 提现确认：pending + 一份指向同样高度的、含提现承诺的证明。
-	// 复用 b8Fixture 的 btc 交易（txid 与其 merkle 分支一致），承诺数据换成提现前缀。
+	// BTC(XBTC) 提现确认：pending + 一份指向同样高度的证明。fixture 的 btc 交易带的是
+	// burn {1,2,3} 的提现承诺，这里用别的 burn ⇒ 承诺不匹配。
 	burnTxHash := []byte{1, 2, 3}
-	confirm := &rtypes.ConfirmTx{TxHash: burnTxHash, BtcTxProof: f.deposit(f.raw).TxProof}
+	confirm := &rtypes.ConfirmTx{TxHash: []byte{4, 5, 6}, BtcTxProof: f.deposit(f.raw).TxProof}
 	pending := &rtypes.PendingTx{AssetSymbol: "btc", Amount: f.amount, TargetAddress: f.depositAddr}
 
-	// 该证明的 OP_RETURN 承诺不是提现承诺 → 永久性错误优先于深度（tip 此时深度是够的）
+	// 该证明的 OP_RETURN 承诺不是本笔提现承诺 → 永久性错误优先于深度（tip 此时深度是够的）
 	require.Equal(t, ErrInvalidBtcProofCommitment, f.r.checkWithdrawConfirm("tx", "confirm", confirm, pending))
 
 	// 深度不足时，同一份证明的报错仍是承诺错误（顺序断言），而不是"确认不足"。
 	tip.Height = testB8ProofHeight - 1
 	require.Equal(t, ErrInvalidBtcProofCommitment, f.r.checkWithdrawConfirm("tx", "confirm", confirm, pending))
 
-	// RGB20 分支（跳过承诺/金额校验）：深度不足必须被拒 —— 这是 B8 对提现路径的净效果。
+	// RGB20 分支（只核 burn OP_RETURN 承诺）：深度不足必须被拒 —— 这是 B8 对提现路径的净效果。
 	// 走哪条分支看**链上登记的资产类别**，所以先登记这条 RGB20 资产。
 	setCrossChainInfoForTest(t, f.state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, f.user.tssPub)
@@ -342,7 +343,7 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	mintForTest(t, f.r, f.state, rtypes.RGB20USDTSymbol, "depositor", 1, "b8-withdraw")
 	require.ErrorIs(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending), ErrInsufficientBtcConfirmations)
 
-	// 深度刚好满足 → 通过（RGB20 分支不再有其它链上校验）
+	// 深度刚好满足 → 通过（承诺已匹配，RGB20 分支不再有其它链上校验）
 	tip.Height = testB8ProofHeight + required - 1
 	require.NoError(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending))
 

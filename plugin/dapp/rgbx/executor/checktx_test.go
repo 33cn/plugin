@@ -829,7 +829,7 @@ func Test_checkDeposit(t *testing.T) {
 	r.SetAPI(api)
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
-	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID), []byte("1")))
+	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID, depAddr), []byte("1")))
 
 	for idx, tc := range tcArr {
 		value.Deposit = tc.action.(*rtypes.DepositAsset)

@@ -48,11 +48,11 @@ func Test_validateRgb20WithdrawSign_FeeCheck(t *testing.T) {
 	newSigner := func(t *testing.T, fee int64) (*tssService, *rgb20.MockSidecar) {
 		t.Helper()
 		ts, mock, adapter := newTestSignerService(t)
-		adapter.SetWithdrawFeeSource(func(symbol string) int64 {
+		adapter.SetWithdrawFeeSource(func(symbol string) (int64, error) {
 			if symbol == "RGB20_USDT" {
-				return fee
+				return fee, nil
 			}
-			return 0
+			return 0, nil
 		})
 		return ts, mock
 	}

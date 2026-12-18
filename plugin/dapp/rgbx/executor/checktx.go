@@ -117,6 +117,7 @@ var (
 	ErrDuplicateDKGCommit       = errors.New("duplicate dkg commit")
 	ErrGetGuardianNodeAddress   = errors.New("get guardian node address error")
 	ErrGetDkgConfirmations      = errors.New("get dkg confirmations error")
+	ErrDkgCommitMismatch        = errors.New("dkg commit fields mismatch")
 	ErrInvalidDkgAddress        = errors.New("invalid dkg address")
 	// ErrInvalidConsignmentHash the Confirm carries a consignment hash that is neither empty nor
 	// a 32-byte sha256. Any other length cannot be the digest of a consignment.
@@ -440,9 +441,12 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 		elog.Error("checkCommitDKG getGuardianNodeAddress", "txHash", txHash, "symbol", symbol, "err", err)
 		return ErrGetGuardianNodeAddress
 	}
-	if !strings.Contains(guardianAddrs, fromAddr) {
+	if !isGuardianAddress(guardianAddrs, fromAddr) {
 		elog.Error("checkCommitDKG invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter
+	}
+	if err = r.checkDkgCommitMatchesExisting(symbol, commitDKG); err != nil {
+		return err
 	}
 
 	_, err = r.GetStateDB().Get(formatCrossChainInfoKey(symbol))
@@ -451,6 +455,35 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 		return ErrDuplicateDKGCommit
 	}
 	return nil
+}
+
+// checkDkgCommitMatchesExisting rejects a CommitDKG whose (pubkey, pkScript, assetKind,
+// precision) differs from the first guardian's snapshotted commit for this (symbol, dkgAddress).
+func (r *rgbx) checkDkgCommitMatchesExisting(symbol string, commitDKG *rtypes.CommitDKG) error {
+	rec := &dkgConfirmations{}
+	err := readDkgConfirmations(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commitDKG.GetDkgAddress()), rec)
+	if errors.Is(err, types.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return ErrGetDkgConfirmations
+	}
+	if !dkgCommitMatchesSnapshot(rec, commitDKG) {
+		elog.Error("checkCommitDKG snapshot mismatch", "symbol", symbol,
+			"dkgAddr", commitDKG.GetDkgAddress(), "snapAssetKind", rec.AssetKind,
+			"snapPrecision", rec.Precision, "commitAssetKind", commitDKG.GetAssetKind(),
+			"commitPrecision", commitDKG.GetPrecision())
+		return ErrDkgCommitMismatch
+	}
+	return nil
+}
+
+func dkgCommitMatchesSnapshot(rec *dkgConfirmations, commitDKG *rtypes.CommitDKG) bool {
+	return rec != nil &&
+		bytes.Equal(rec.Pubkey, commitDKG.GetPubkey()) &&
+		bytes.Equal(rec.PkScript, commitDKG.GetPkScript()) &&
+		rec.AssetKind == commitDKG.GetAssetKind() &&
+		rec.Precision == commitDKG.GetPrecision()
 }
 
 // checkCommitDKGPrecision 校验 CommitDKG 里声明的精度与该资产类别是否配套。
@@ -487,6 +520,21 @@ func checkCommitDKGPrecision(kind rtypes.CrossChainAssetKind, precision uint32) 
 //
 // 提交者受与 CommitDKG 相同的 guardian 白名单约束：精度在链上无法自证（没有预言机、也不该有），
 // 只能由受信集合提交 —— 否则任何人都能把某个资产的精度改成别的值，让前端/CLI 静默算错金额。
+// isGuardianAddress reports whether addr is one of the comma-separated guardian node
+// addresses returned by the parachain group status query. Compare whole addresses: a raw
+// substring match would let a shorter address match inside a longer one.
+func isGuardianAddress(guardianAddrs, addr string) bool {
+	if addr == "" {
+		return false
+	}
+	for _, item := range strings.Split(guardianAddrs, ",") {
+		if strings.TrimSpace(item) == addr {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossChainAssetMeta) error {
 	symbol := meta.GetAssetSymbol()
 	if !isValidSymbolCharset(symbol) {
@@ -504,7 +552,7 @@ func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossCh
 		elog.Error("checkCrossChainMeta getGuardianNodeAddress", "txHash", txHash, "symbol", symbol, "err", err)
 		return ErrGetGuardianNodeAddress
 	}
-	if !strings.Contains(guardianAddrs, fromAddr) {
+	if !isGuardianAddress(guardianAddrs, fromAddr) {
 		elog.Error("checkCrossChainMeta invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter
 	}
@@ -590,6 +638,16 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 				"feeRate", withdraw.GetFeeRate())
 			return ErrRgb20WithdrawFeeRateNotAllowed
 		}
+		cfg, err := r.effectiveBridgeConfig(canonical)
+		if err != nil {
+			elog.Error("checkWithdraw bridge config", "txHash", txHash, "symbol", canonical, "err", err)
+			return err
+		}
+		if fee := effectiveRgb20WithdrawFee(cfg, canonical); fee > 0 && withdraw.GetAmount() <= fee {
+			elog.Error("checkWithdraw rgb20 amount must exceed fee", "txHash", txHash,
+				"amount", withdraw.GetAmount(), "fee", fee)
+			return ErrInvalidWithdrawAmount
+		}
 		accDB, err := r.newAccount(symbol)
 		if err != nil {
 			elog.Error("checkWithdraw rgb20 newAccount", "txHash", txHash, "symbol", withdraw.GetAssetSymbol(), "err", err)
@@ -614,8 +672,14 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 		elog.Error("checkWithdraw invalid btc destination", "txHash", txHash, "address", withdraw.GetDestinationAddr(), "err", err)
 		return ErrInvalidWithdrawDestination
 	}
-	if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > maxBtcFeeRate {
-		elog.Error("checkWithdraw feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate())
+	feeCap, err := r.withdrawFeeRateCap(canonical)
+	if err != nil {
+		elog.Error("checkWithdraw fee cap load", "txHash", txHash, "symbol", canonical, "err", err)
+		return err
+	}
+	if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > feeCap {
+		elog.Error("checkWithdraw feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate(),
+			"cap", feeCap)
 		return ErrInvalidWithdrawFeeRate
 	}
 	// E15-a：拒"提现目标 = 发起人自己的充值脚本"。理由与两条前提见 ErrWithdrawToDepositScript。
@@ -668,16 +732,18 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 // 旧口径（TxData 原始字节哈希）可被"同一笔交易的另一份编码"绕过：追加尾部字节后 key 变化、
 // 重复检查不触发，而 merkle/金额/OP_RETURN 校验沿用同一份解析结果 → 同一笔真实充值可重复铸币。
 // 故唯一标识改用交易的规范化身份：先对 TxData 做严格解析（尾部多余字节直接拒绝），
-// 再以解析后交易的 btc txid 查重。txid 对同一笔交易恒定、不随 TxData 的编码变化，
-// 因此"同一笔真实充值的另一份编码"必然命中同一 key。
+// 再以解析后交易的 (btc txid, depositAddress) 查重。txid 对同一笔交易恒定、不随 TxData
+// 的编码变化，因此"同一笔真实充值的另一份编码"必然命中同一 key；带上收款地址使同一笔
+// 交易付给多个用户时各人能独立认领。
 func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset) error {
 	txID, err := parseBtcTxIDStrict(txHash, deposit.GetTxProof().GetTxData())
 	if err != nil {
 		return err
 	}
-	if _, err = r.GetStateDB().Get(formatDepositUsedTxIDKey(txID)); !errors.Is(err, types.ErrNotFound) {
+	if _, err = r.GetStateDB().Get(formatDepositUsedTxIDKey(txID, deposit.GetDepositAddress())); !errors.Is(err, types.ErrNotFound) {
 		elog.Error("checkDeposit duplicate proof", "txHash", txHash, "symbol", deposit.GetAssetSymbol(),
-			"proofID", "btc-txid", "btcTxID", hex.EncodeToString(txID), "err", err)
+			"proofID", "btc-txid", "btcTxID", hex.EncodeToString(txID),
+			"depositAddr", deposit.GetDepositAddress(), "err", err)
 		return ErrDuplicateDepositProof
 	}
 	return nil

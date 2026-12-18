@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
@@ -115,7 +116,7 @@ func Test_checkDeposit_rejectsAppendedTxDataReplay(t *testing.T) {
 	f := newE1DepositFixture(t)
 	require.NoError(t, f.r.checkDeposit("tx-first", f.deposit(f.raw)))
 	// 模拟 Exec_Deposit 写入已消费标记（txid 口径，见 Exec_Deposit）
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes()), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
 
 	// 原始字节重复提交：改动前后都应被拒
 	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-replay-same", f.deposit(f.raw)))
@@ -132,7 +133,7 @@ func Test_checkDeposit_rejectsAppendedTxDataReplay(t *testing.T) {
 // 同一笔交易必须被拒。
 func Test_checkDeposit_duplicateByCanonicalTxID(t *testing.T) {
 	f := newE1DepositFixture(t)
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes()), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
 
 	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-replay", f.deposit(f.raw)))
 }
@@ -142,7 +143,7 @@ func Test_checkDeposit_duplicateByCanonicalTxID(t *testing.T) {
 func Test_checkDeposit_normalAndDistinctTxData(t *testing.T) {
 	f := newE1DepositFixture(t)
 	require.NoError(t, f.r.checkDeposit("tx-fresh", f.deposit(f.raw)))
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes()), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
 
 	// 另一笔不同 txid 的充值：不受影响（把它的 txid 作为已消费记录写入，也不影响上面的 txid）
 	otherTx := &wire.MsgTx{Version: 2}
@@ -186,5 +187,77 @@ func Test_Exec_Deposit_writesDepositTxIDKey(t *testing.T) {
 	for _, item := range recp.GetKV() {
 		kv[string(item.GetKey())] = item.GetValue()
 	}
-	require.Contains(t, kv, string(formatDepositUsedTxIDKey(f.txID.CloneBytes())))
+	require.Contains(t, kv, string(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr)))
+}
+
+// Test_checkDeposit_sameBtcTxPaysTwoUsers covers F1: one BTC transaction may pay several
+// registered P2WSH deposit addresses. Each user's claim must succeed; the same address claiming
+// the same tx twice must still be rejected.
+func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
+	dir, state, _ := util.CreateTestDB()
+	t.Cleanup(func() { util.CloseTestDB(dir, state) })
+	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(cfg)
+	r := newRgbx().(*rgbx)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	userA := newP2WSHDepositFixture(t, frozenVectorA)
+	tssPub, err := hex.DecodeString(frozenVectorA.tssPubHex)
+	require.NoError(t, err)
+	userBAddr := frozenVectorB.userID
+	pkB, err := rtypes.DeriveDepositPkScript(userBAddr, tssPub)
+	require.NoError(t, err)
+
+	btcTx := wire.NewMsgTx(wire.TxVersion)
+	btcTx.TxIn = append(btcTx.TxIn, wire.NewTxIn(
+		&wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("two-users-prevout")), Index: 0}, nil, nil))
+	btcTx.TxOut = append(btcTx.TxOut,
+		wire.NewTxOut(600, userA.pkScript),
+		wire.NewTxOut(400, pkB))
+	var raw bytes.Buffer
+	require.NoError(t, btcTx.SerializeNoWitness(&raw))
+	txID := btcTx.TxHash()
+	leaves := [][]byte{txID.CloneBytes()}
+	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
+	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
+	require.NoError(t, err)
+
+	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+		Hash: "two-users-block", Height: 100, MerkleRoot: rootHash.String(),
+	}, nil)
+	api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{
+		Hash: "two-users-tip", Height: 100 + uint64(defaultMinBtcConfirmations) - 1,
+	}, nil)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+
+	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"),
+		types.Encode(userA.crossChainInfo([]byte{0x51}))))
+	setDepositScriptRegisteredForTest(t, r, state, userA.depositAddr)
+	setDepositScriptRegisteredForTest(t, r, state, userBAddr)
+
+	proof := func() *rtypes.BtcTxProof {
+		return &rtypes.BtcTxProof{
+			TxData:      raw.Bytes(),
+			BlockHeight: 100,
+			BlockHash:   "two-users-block",
+			TxIndex:     0,
+			MerkleProof: branch,
+		}
+	}
+	depA := &rtypes.DepositAsset{Amount: 600, DepositAddress: userA.depositAddr,
+		AssetSymbol: "btc", TxProof: proof()}
+	depB := &rtypes.DepositAsset{Amount: 400, DepositAddress: userBAddr,
+		AssetSymbol: "btc", TxProof: proof()}
+	require.NoError(t, r.checkDeposit("tx-a", depA))
+	require.NoError(t, r.checkDeposit("tx-b", depB))
+
+	// Exec the first claim to write the (txid, address) used-key, then the second user must
+	// still pass the duplicate check; re-claiming the first user's address must fail.
+	recA := testExec(t, r, rtypes.NameDepositAssetAction, depA, nil, 0)
+	applyStateKV(t, state, recA.KV)
+	require.NoError(t, r.checkDeposit("tx-b-after-a", depB))
+	require.Equal(t, ErrDuplicateDepositProof, r.checkDeposit("tx-a-dup", depA))
 }

@@ -222,6 +222,42 @@ func (r *rgbx) loadBridgeConfig(symbol string) (*rtypes.BridgeConfigApply, error
 	return cfg, nil
 }
 
+// effectiveBridgeConfig returns the merged config the executor enforces for symbol
+// (global record merged with the asset record). An empty symbol returns the global record.
+func (r *rgbx) effectiveBridgeConfig(symbol string) (*rtypes.BridgeConfigApply, error) {
+	global, err := r.loadBridgeConfig("")
+	if err != nil {
+		return nil, err
+	}
+	if symbol == "" {
+		if global == nil {
+			return &rtypes.BridgeConfigApply{}, nil
+		}
+		return global, nil
+	}
+	asset, err := r.loadBridgeConfig(symbol)
+	if err != nil {
+		return nil, err
+	}
+	return mergeEffectiveBridgeConfig(global, asset), nil
+}
+
+// withdrawFeeRateCap returns the effective BTC fee-rate cap (sat/vB) for a symbol: the
+// governance-set withdrawMaxFeeRateSatPerVbyte when configured, otherwise the hard cap.
+func (r *rgbx) withdrawFeeRateCap(symbol string) (int64, error) {
+	cfg, err := r.effectiveBridgeConfig(symbol)
+	if err != nil {
+		return 0, err
+	}
+	cap := int64(maxBtcFeeRate)
+	if cfg != nil {
+		if configured := int64(cfg.GetWithdrawMaxFeeRateSatPerVbyte()); configured > 0 && configured < cap {
+			cap = configured
+		}
+	}
+	return cap, nil
+}
+
 // loadBridgeConfigRecord reads the stored (currently effective) config, ignoring scheduled
 // changes. Both spellings of an asset symbol are accepted (exact first); see symbolSpellings.
 func (r *rgbx) loadBridgeConfigRecord(symbol string) (*rtypes.BridgeConfigApply, error) {
@@ -887,7 +923,7 @@ func (r *rgbx) depositExtraConfirmations(deposit *rtypes.DepositAsset) (int64, e
 	if symbol == "" {
 		return 0, nil
 	}
-	cfg, err := r.loadBridgeConfig(symbol)
+	cfg, err := r.effectiveBridgeConfig(symbol)
 	if err != nil {
 		return 0, err
 	}
@@ -977,6 +1013,12 @@ func mergeEffectiveBridgeConfig(global, asset *rtypes.BridgeConfigApply) *rtypes
 		}
 		if merged.GetRgb20WithdrawFeeLockVbytes() == 0 {
 			merged.Rgb20WithdrawFeeLockVbytes = global.GetRgb20WithdrawFeeLockVbytes()
+		}
+		if merged.GetLargeDepositThreshold() == 0 {
+			merged.LargeDepositThreshold = global.GetLargeDepositThreshold()
+		}
+		if merged.GetLargeDepositExtraConfirmations() == 0 {
+			merged.LargeDepositExtraConfirmations = global.GetLargeDepositExtraConfirmations()
 		}
 	}
 	return merged

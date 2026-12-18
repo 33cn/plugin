@@ -250,6 +250,12 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<CreateReceiveRequest>,
     ) -> Result<Response<ReceiveData>, Status> {
         let req = request.into_inner();
+        if req.amount <= 0 {
+            return Err(Status::invalid_argument(format!(
+                "create_receive: amount must be positive, got {}",
+                req.amount
+            )));
+        }
         // RGB20 deposits must name the user's per-user RGB seal script. The invoice's beneficiary
         // is exactly this script; accepting an empty or non-P2WSH value would hand out an invoice
         // the chain can never bind to DeriveRgbSealPkScript, so fail closed here.
@@ -349,13 +355,14 @@ impl RgbSidecar for RgbSidecarService {
         // script), pin the opening to it instead of trusting "any registered script of ours".
         let expected_seal_script = (!req.expected_recipient_seal.is_empty())
             .then(|| ScriptBuf::from_bytes(req.expected_recipient_seal));
-        let insp: ConsignmentInspection = engine
+        let mut insp: ConsignmentInspection = engine
             .validate_consignment(
                 &req.consignment,
                 expected_amount,
                 expected_seal_script.as_ref(),
             )
             .map_err(err)?;
+        crate::engine::apply_expected_closed_seals(&mut insp, &req.expected_closed_seals);
         let synced_height = engine.synced_height();
         Ok(Response::new(validation_response(insp, synced_height)))
     }
@@ -431,12 +438,15 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<BuildWithdrawalRequest>,
     ) -> Result<Response<BuildWithdrawalResponse>, Status> {
         let req = request.into_inner();
+        if req.chain33_tx_hash.len() > 64 {
+            return Err(Status::invalid_argument("chain33_tx_hash too long"));
+        }
         // The candidate outpoint/script/value are authoritative (BIP143 commits to the prevout
         // value). A malformed outpoint is a caller error, not an internal failure.
         let fee_candidates = parse_fee_candidates(&req.fee_input_candidates)?;
         let mut engine = self.engine.lock().await;
         let outcome = engine
-            .build_withdrawal(
+            .build_withdrawal_with_commitment(
                 &req.asset_symbol,
                 req.amount,
                 &req.recipient_invoice,
@@ -444,6 +454,7 @@ impl RgbSidecar for RgbSidecarService {
                 req.fee_rate as u64,
                 &req.input_seals,
                 &fee_candidates,
+                &req.chain33_tx_hash,
             )
             .map_err(build_withdrawal_status)?;
         Ok(Response::new(BuildWithdrawalResponse {
@@ -742,13 +753,14 @@ impl RgbSidecar for ValidatorSidecarService {
         let expected_seal_script = (!req.expected_recipient_seal.is_empty())
             .then(|| ScriptBuf::from_bytes(req.expected_recipient_seal));
         let engine = self.engine.lock().await;
-        let insp = engine
+        let mut insp = engine
             .validate_consignment(
                 &req.consignment,
                 expected_amount,
                 expected_seal_script.as_ref(),
             )
             .map_err(err)?;
+        crate::engine::apply_expected_closed_seals(&mut insp, &req.expected_closed_seals);
         let synced_height = engine.synced_height();
         Ok(Response::new(validation_response(insp, synced_height)))
     }

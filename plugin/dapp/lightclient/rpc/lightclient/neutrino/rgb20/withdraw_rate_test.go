@@ -44,6 +44,8 @@ func Test_Withdraw_UsesBridgeSelectedFeeRate(t *testing.T) {
 	require.Equal(t, uint32(selected), builds[0].FeeRate,
 		"侧车构建必须使用桥选费率，而不是请求里的 pending 费率")
 	require.Equal(t, selected, reservedRate, "费输入预留使用同一份桥选费率")
+	require.Equal(t, req.Chain33TxHash, builds[0].Chain33TxHash,
+		"侧车必须收到 chain33 burn 哈希以写入放款交易的提现承诺")
 	signReq := bridge.signRequest()
 	require.NotNil(t, signReq)
 	require.Equal(t, selected, signReq.FeeRate, "签名载荷携带同一份桥选费率")

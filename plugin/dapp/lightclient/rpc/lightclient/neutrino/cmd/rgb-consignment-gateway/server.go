@@ -154,6 +154,15 @@ func (g *gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Positive ACKs are terminal (consumed entries disappear from consignment.get). For a
+	// recipient_id that belongs to a bridge deposit invoice, only the bridge may record the
+	// ACK; anonymous payer traffic only needs consignment.post.
+	if req.Method == "ack.post" && g.ackTargetsBridgeRecipient(req.Params) {
+		if !g.bridgeAuthOK(w, r) {
+			result = "unauthorized"
+			return
+		}
+	}
 	out, rerr := g.dispatch(req, file)
 	if rerr != nil {
 		result = fmt.Sprintf("error %d", rerr.code)
@@ -161,6 +170,23 @@ func (g *gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRPCResult(w, req.ID, out)
+}
+
+// ackTargetsBridgeRecipient reports whether an ack.post targets a recipient_id registered by
+// a bridge deposit invoice on this gateway.
+func (g *gateway) ackTargetsBridgeRecipient(p *params) bool {
+	if g == nil || g.deposits == nil || p == nil {
+		return false
+	}
+	raw, ok := p.lookup("recipient_id")
+	if !ok {
+		return false
+	}
+	var recipient string
+	if err := json.Unmarshal(raw, &recipient); err != nil || recipient == "" {
+		return false
+	}
+	return g.deposits.isBridgeRecipient(recipient)
 }
 
 func (g *gateway) readRequest(w http.ResponseWriter, r *http.Request) (rpcRequest, []byte, *rpcError) {

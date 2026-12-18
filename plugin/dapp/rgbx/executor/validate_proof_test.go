@@ -18,6 +18,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// addWithdrawCommitmentOutput appends the `rgbx:withdraw:<burn>` OP_RETURN commitment to a
+// BTC payout transaction (required for both BTC and RGB20 withdrawal Confirm).
+func addWithdrawCommitmentOutput(t *testing.T, tx *wire.MsgTx, burn []byte) {
+	t.Helper()
+	script, err := txscript.NullDataScript(append([]byte(withdrawCommitmentPrefix), burn...))
+	require.NoError(t, err)
+	tx.AddTxOut(wire.NewTxOut(0, script))
+}
+
 func Test_btcProof2String_and_merkleProof2String(t *testing.T) {
 	proof := &rtypes.BtcTxProof{
 		BlockHeight: 12,
@@ -537,9 +546,13 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv) // from == rgbxCfg.CommitAddress
 
+	burnA := []byte("burnA")
+	burnB := []byte("burnB")
 	// 单交易区块的有效 SPV：header.merkleRoot == btc txid
 	btcTx := wire.NewMsgTx(wire.TxVersion)
 	btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+	addWithdrawCommitmentOutput(t, btcTx, burnA)
+	addWithdrawCommitmentOutput(t, btcTx, burnB)
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	txid := btcTx.TxHash()
@@ -557,8 +570,6 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 
-	burnA := []byte("burnA")
-	burnB := []byte("burnB")
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 	for i, burn := range [][]byte{burnA, burnB} {
 		require.NoError(t, state.Set(formatPayloadKey(burn), types.Encode(withdraw)))
@@ -622,4 +633,49 @@ func Test_rgbx_getBtcNetName_queryError(t *testing.T) {
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(nil, errors.New("down"))
 	_, err := r.(*rgbx).getBtcNetName()
 	require.Error(t, err)
+}
+
+// Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment covers F2: an RGB20 Confirm must prove
+// the BTC transaction is this burn's payout by carrying `rgbx:withdraw:<burn>`; an unrelated
+// BTC transaction (committed to another burn) must be rejected.
+func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
+	r := newRgbx()
+	dir, state, local := util.CreateTestDB()
+	t.Cleanup(func() { util.CloseTestDB(dir, state) })
+
+	burn := []byte("rgb20-burn-f2")
+	payTx := wire.NewMsgTx(wire.TxVersion)
+	payTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+	addWithdrawCommitmentOutput(t, payTx, []byte("another-burn"))
+	var raw bytes.Buffer
+	require.NoError(t, payTx.SerializeNoWitness(&raw))
+	txid := payTx.TxHash()
+
+	api := mockGuardianAPI(t, testCommitAddr)
+	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(
+		&ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()}, nil)
+	r.SetAPI(api)
+	r.SetStateDB(state)
+	r.SetLocalDB(local)
+
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
+	require.NoError(t, state.Set(formatPayloadKey(burn), types.Encode(withdraw)))
+	recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burn)
+	mintForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "f2")
+
+	pending := &rtypes.PendingTx{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: withdraw.GetAmount()}
+	confirm := &rtypes.ConfirmTx{
+		ActionType: rtypes.TyWithdrawAsset,
+		TxHash:     burn,
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData:      raw.Bytes(),
+			BlockHeight: 100,
+			BlockHash:   "hash1",
+			TxIndex:     0,
+		},
+	}
+	err := r.(*rgbx).checkWithdrawConfirm("tx", "confirm", confirm, pending)
+	require.Equal(t, ErrInvalidBtcProofCommitment, err)
 }

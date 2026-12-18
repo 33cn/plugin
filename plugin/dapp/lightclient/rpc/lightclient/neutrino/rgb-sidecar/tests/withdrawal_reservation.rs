@@ -10,7 +10,9 @@ mod common;
 use anyhow::Result;
 use bitcoin::OutPoint;
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
-use rgb_sidecar::engine::{seal_set_key, FeeInputCandidate, RgbEngine};
+use rgb_sidecar::engine::{
+    apply_expected_closed_seals, seal_set_key, FeeInputCandidate, RgbEngine,
+};
 use rgb_sidecar::invoice::build_address_invoice;
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
 use rgb_sidecar::pb::AbandonWithdrawalRequest;
@@ -457,6 +459,107 @@ fn abandon_rolls_back_memory_when_ledger_save_fails() -> Result<()> {
     assert!(
         !reopened.ledger.is_seal_reserved(&genesis.to_string()),
         "release must be persisted"
+    );
+    Ok(())
+}
+
+#[test]
+fn withdrawal_commits_to_chain33_burn_hash() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let mut engine = open_engine(&data_dir("withdraw-commitment"), &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let burn = [0x42u8; 32];
+    let built = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+        &burn,
+    )?;
+    let mut data = b"rgbx:withdraw:".to_vec();
+    data.extend_from_slice(&burn);
+    let expected = bitcoin::ScriptBuf::new_op_return(
+        bitcoin::script::PushBytesBuf::try_from(data).expect("commitment data fits"),
+    );
+    assert!(
+        built
+            .psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .any(|o| o.script_pubkey == expected),
+        "payout tx must carry the burn OP_RETURN commitment"
+    );
+
+    // The consignment anchored on the commitment-carrying tx must still validate.
+    let insp = engine.validate_consignment(&built.consignment, None, None)?;
+    assert!(
+        insp.valid,
+        "consignment validation failed: {:?}",
+        insp.error
+    );
+    let mut wrong_closed = insp.clone();
+    apply_expected_closed_seals(&mut wrong_closed, &["00".repeat(32) + ":0"]);
+    assert!(
+        !wrong_closed.valid,
+        "expected_closed_seals mismatch must invalidate"
+    );
+    let mut right_closed = insp.clone();
+    apply_expected_closed_seals(&mut right_closed, &insp.closed_seals);
+    assert!(right_closed.valid, "matching closed seals stay valid");
+
+    // Non-positive receive amounts are refused before they can become huge invoices.
+    assert!(engine.create_receive(SYMBOL, 0, None, None).is_err());
+    assert!(engine.create_receive(SYMBOL, -5, None, None).is_err());
+
+    // Replaying the same seal set with the same burn hash returns the same build.
+    let replay = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[genesis.to_string()],
+        std::slice::from_ref(&fee),
+        &burn,
+    )?;
+    assert_eq!(replay.txid, built.txid);
+
+    // Replaying with a different burn hash is refused (the recorded tx is bound to another burn).
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[genesis.to_string()],
+            std::slice::from_ref(&fee),
+            &[0x43u8; 32],
+        )
+        .expect_err("a different burn hash must not replay the recorded payment");
+    assert!(
+        format!("{err:#}").contains("commitment"),
+        "unexpected error: {err:#}"
     );
     Ok(())
 }

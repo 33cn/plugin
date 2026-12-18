@@ -2235,12 +2235,13 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 		Psbt:        psbtBytes,
 		Consignment: consignment,
 		// 金额/费率/高度门槛一律取链上 pending（真值），不取 payload 的声称值。
-		ExpectedAmount:        pendingTx.GetAmount(),
-		ExpectedPayout:        expectedPayout,
-		ExpectedRecipientSeal: invoiceBinding.RecipientSealScript,
-		ExpectedAssetID:       expectedAssetID,
-		ExpectedInvoiceAmount: invoiceBinding.Amount,
-		MinSyncedHeight:       uint64(pendingTx.GetTxBlockHeight()),
+		ExpectedAmount:             pendingTx.GetAmount(),
+		ExpectedPayout:             expectedPayout,
+		ExpectedRecipientSeal:      invoiceBinding.RecipientSealScript,
+		ExpectedAssetID:            expectedAssetID,
+		ExpectedInvoiceAmount:      invoiceBinding.Amount,
+		MinSyncedHeight:            uint64(pendingTx.GetTxBlockHeight()),
+		ExpectedWithdrawCommitment: pendingTx.GetTxHash(),
 		// 费率来自协调者声称值（payload），但已在 checkWithdrawClaims 里核对落在 [1, 治理上限]；
 		// 链上 pending 的 feeRate 恒为 0（RGB20 不接受用户费率），不能再用它做核对。
 		FeeRate:    payload.FeeRate,

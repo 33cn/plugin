@@ -70,7 +70,7 @@ func TestRGB20WithdrawFeeReserveTarget_ConservativeAndBounded(t *testing.T) {
 
 	// 用侧车同样的 4 输出字节模型（10 + 41*n + 31*4 + 68*n，n = 有界输入数）计算最坏情况。
 	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*n + 31*4 + 68*n
+	vbytes := int64(10) + 41*n + 31*4 + 68*n + rgb20WithdrawCommitmentOutputBytes
 	require.EqualValues(t, outputs+vbytes*50, int64(rgb20WithdrawFeeReserveTarget(50)))
 	require.Greater(t, int64(rgb20WithdrawFeeReserveTarget(50)), int64(rgb20WithdrawFeeReserveTarget(10)))
 	// 负费率按 0 处理，不会算出负的预留额。
@@ -95,7 +95,7 @@ func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
 	// The target is exactly the worst-case outputs + the 4-output byte model at the chosen rate
 	// (not the cap's 50): recipient dust + RGB change-seal dust + min plain change + fee.
 	nInputs := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*nInputs + 31*4 + 68*nInputs
+	vbytes := int64(10) + 41*nInputs + 31*4 + 68*nInputs + rgb20WithdrawCommitmentOutputBytes
 	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
 	require.EqualValues(t, outputs+vbytes, int64(rgb20WithdrawFeeReserveTarget(1)))
 

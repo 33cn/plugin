@@ -37,7 +37,7 @@ func newAbandonTestAdapter(t *testing.T, mock *MockSidecar, bridge Chain33Bridge
 func seedUnsignedBuild(t *testing.T, adapter *Adapter, mock *MockSidecar, hash string) *WithdrawRequest {
 	t.Helper()
 	req := withdrawReq(hash)
-	armWithdrawBuild(t, mock, stickySealA, "tx-"+hash)
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-"+hash, req.Chain33TxHash)
 	_, err := adapter.Withdraw(context.Background(), req)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "sign psbt")

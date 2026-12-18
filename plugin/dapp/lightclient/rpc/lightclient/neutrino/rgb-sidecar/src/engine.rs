@@ -278,6 +278,35 @@ pub struct ConsignmentInspection {
     pub recipient_amount: i64,
 }
 
+/// Enforce `ValidateConsignmentRequest::expected_closed_seals` when the caller supplied it:
+/// the transition's closed (spent) seal outpoints must match the expected set (order-insensitive,
+/// case-insensitive). Empty expected set keeps the legacy "no check" contract.
+pub fn apply_expected_closed_seals(inspection: &mut ConsignmentInspection, expected: &[String]) {
+    if !inspection.valid || expected.is_empty() {
+        return;
+    }
+    let normalize = |items: &[String]| {
+        let mut out: Vec<String> = items
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let got = normalize(&inspection.closed_seals);
+    let want = normalize(expected);
+    if got != want {
+        inspection.valid = false;
+        inspection.error = Some(format!(
+            "closed seals {:?} do not match expected {:?}",
+            inspection.closed_seals, expected
+        ));
+        inspection.opened_seals.clear();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenedSealInfo {
     pub outpoint: String,
@@ -1805,6 +1834,11 @@ impl RgbEngine {
         seal_script: Option<&ScriptBuf>,
         min_confirmations: u32,
     ) -> Result<ReceiveCreated> {
+        if amount <= 0 {
+            return Err(anyhow!(
+                "create_receive: amount must be positive, got {amount}"
+            ));
+        }
         // `None` keeps the legacy shared-TSS-script behaviour for internal test drivers; the gRPC
         // entry point requires the per-user RGB seal script (see service.rs).
         let beneficiary = match seal_script {
@@ -2307,6 +2341,24 @@ impl RgbEngine {
 
     /// Build an unsigned PSBT + consignment spending `input_outpoints` (carrying `symbol`
     /// state) to the `recipient_invoice` beneficiary, with change to `change_script`.
+    const WITHDRAW_COMMITMENT_PREFIX: &[u8] = b"rgbx:withdraw:";
+
+    /// Build the OP_RETURN script tying a BTC payout transaction to a chain33 withdrawal burn:
+    /// `OP_RETURN <"rgbx:withdraw:" || chain33TxHash>`. It matches the BTC withdrawal commitment
+    /// format so the chain validates RGB20 confirmations with the same predicate.
+    fn withdrawal_commitment_script(chain33_tx_hash: &[u8]) -> Result<ScriptBuf> {
+        if chain33_tx_hash.is_empty() {
+            return Err(anyhow!("empty withdrawal commitment hash"));
+        }
+        let mut data =
+            Vec::with_capacity(Self::WITHDRAW_COMMITMENT_PREFIX.len() + chain33_tx_hash.len());
+        data.extend_from_slice(Self::WITHDRAW_COMMITMENT_PREFIX);
+        data.extend_from_slice(chain33_tx_hash);
+        let data = bitcoin::script::PushBytesBuf::try_from(data)
+            .map_err(|_| anyhow!("withdrawal commitment exceeds push size limit"))?;
+        Ok(ScriptBuf::new_op_return(data))
+    }
+
     pub fn build_transfer(
         &mut self,
         symbol: &str,
@@ -2327,6 +2379,7 @@ impl RgbEngine {
             fee_rate,
             recipient_btc,
             None,
+            None,
         )
     }
 
@@ -2343,6 +2396,7 @@ impl RgbEngine {
         fee_rate: u64,
         recipient_btc: u64,
         fee_candidates: Option<&[FeeInputCandidate]>,
+        withdraw_commitment: Option<&[u8]>,
     ) -> Result<BuildTransferOutcome> {
         // 同步 TSS watch-only 钱包：否则 bdk list_unspent 看不到 TSS 地址的 BTC UTXO，
         // 构造 PSBT 时 BTC 输入为 0，报 "BTC inputs (0) cannot cover output+fee"。
@@ -2380,6 +2434,7 @@ impl RgbEngine {
             fee_rate,
             recipient_btc,
             fee_candidates,
+            withdraw_commitment,
         )
     }
 
@@ -2398,7 +2453,17 @@ impl RgbEngine {
         fee_rate: u64,
         recipient_btc: u64,
         fee_candidates: Option<&[FeeInputCandidate]>,
+        withdraw_commitment: Option<&[u8]>,
     ) -> Result<BuildTransferOutcome> {
+        let commitment_script = match withdraw_commitment {
+            Some(hash) if !hash.is_empty() => Some(Self::withdrawal_commitment_script(hash)?),
+            _ => None,
+        };
+        // Extra OP_RETURN output bytes (value + varint + script) so the fee estimate covers it.
+        let extra_output_bytes: u64 = commitment_script
+            .as_ref()
+            .map(|s| 8 + 1 + s.as_bytes().len() as u64)
+            .unwrap_or(0);
         let asset = self
             .ledger
             .asset(symbol)
@@ -2491,7 +2556,8 @@ impl RgbEngine {
         // same threshold as SWEEP_DUST_LIMIT). Without RGB change it stays at 3 outputs.
         let n_outputs: usize = if change_amount > 0 { 4 } else { 3 };
         loop {
-            let est_vbytes = (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64;
+            let est_vbytes =
+                (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64 + extra_output_bytes;
             let fee = est_vbytes * fee_rate;
             let base_need = recipient_btc + fee;
             let leftover = total_btc.saturating_sub(base_need);
@@ -2566,7 +2632,8 @@ impl RgbEngine {
                 }
             }
         }
-        let est_vbytes = (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64;
+        let est_vbytes =
+            (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64 + extra_output_bytes;
         let fee = est_vbytes * fee_rate;
         let change_btc = total_btc - recipient_btc - fee;
 
@@ -2632,6 +2699,12 @@ impl RgbEngine {
             tx.output.push(TxOut {
                 value: bitcoin::Amount::from_sat(change_btc),
                 script_pubkey: change_script.clone(),
+            });
+        }
+        if let Some(script) = commitment_script {
+            tx.output.push(TxOut {
+                value: bitcoin::Amount::from_sat(0),
+                script_pubkey: script,
             });
         }
         let mut psbt = Psbt::from_unsigned_tx(tx)?;
@@ -2760,6 +2833,33 @@ impl RgbEngine {
         input_seals: &[String],
         fee_candidates: &[FeeInputCandidate],
     ) -> Result<BuildTransferOutcome> {
+        self.build_withdrawal_with_commitment(
+            symbol,
+            amount,
+            recipient_invoice,
+            change_address,
+            fee_rate,
+            input_seals,
+            fee_candidates,
+            &[],
+        )
+    }
+
+    /// Build a withdrawal whose BTC payout transaction carries the chain33 burn commitment
+    /// (`rgbx:withdraw:<chain33_tx_hash>` OP_RETURN), so on-chain Confirm can bind the BTC
+    /// transaction to this burn. `chain33_tx_hash` empty keeps the legacy shape (tests only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_withdrawal_with_commitment(
+        &mut self,
+        symbol: &str,
+        amount: i64,
+        recipient_invoice: &str,
+        change_address: &str,
+        fee_rate: u64,
+        input_seals: &[String],
+        fee_candidates: &[FeeInputCandidate],
+        chain33_tx_hash: &[u8],
+    ) -> Result<BuildTransferOutcome> {
         // 先从链上对账 seal 生命周期：上一笔提现的 change seal 只有在其锚定 tx 上链后
         // （PendingMint -> Minted，sync 依据 TSS UTXO 集合推导）才可花。否则紧接的下一笔
         // 提现在 select_seals 阶段会报 "0 minted seals"（充值 settle 路径在 test_sim 里
@@ -2795,6 +2895,7 @@ impl RgbEngine {
                     symbol,
                     recipient_invoice,
                     change_address,
+                    chain33_tx_hash,
                 );
             }
         }
@@ -2806,6 +2907,7 @@ impl RgbEngine {
             fee_rate,
             546, // dust to the withdrawal recipient
             Some(fee_candidates),
+            (!chain33_tx_hash.is_empty()).then_some(chain33_tx_hash),
         )?;
         let asset_id = self
             .ledger
@@ -2873,6 +2975,7 @@ impl RgbEngine {
         symbol: &str,
         recipient_invoice: &str,
         change_address: &str,
+        chain33_tx_hash: &[u8],
     ) -> Result<BuildTransferOutcome> {
         if rec.asset_symbol != symbol {
             return Err(anyhow!(
@@ -2883,6 +2986,20 @@ impl RgbEngine {
         }
         let psbt = Psbt::deserialize(&hex_decode(&rec.psbt_hex)?)
             .map_err(|e| anyhow!("recorded withdrawal {}: bad psbt: {e}", rec.txid))?;
+        if !chain33_tx_hash.is_empty() {
+            let expected = Self::withdrawal_commitment_script(chain33_tx_hash)?;
+            if !psbt
+                .unsigned_tx
+                .output
+                .iter()
+                .any(|o| o.script_pubkey == expected)
+            {
+                return Err(anyhow!(
+                    "recorded withdrawal {}: withdraw commitment differs from the request",
+                    rec.txid
+                ));
+            }
+        }
         let invoice = parse_invoice(recipient_invoice)?;
         let recipient_script = invoice
             .witness_script
@@ -3313,6 +3430,7 @@ impl RgbEngine {
             fee_rate,
             Self::CONSOLIDATION_DUST_SAT,
             Some(fee_candidates),
+            None,
         )?;
         if outcome.change_amount != 0 {
             return Err(anyhow!(

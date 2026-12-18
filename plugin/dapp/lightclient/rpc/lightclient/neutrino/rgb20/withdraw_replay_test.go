@@ -33,7 +33,12 @@ func withdrawReq(hash string) *WithdrawRequest {
 // armWithdrawBuild 让假侧车按给定 seal 返回一份可校验的提现构建。
 func armWithdrawBuild(t *testing.T, mock *MockSidecar, seal string, txid string) {
 	t.Helper()
-	psbtBytes := buildAnchoredWithdrawPSBT(t, seal)
+	armWithdrawBuildFor(t, mock, seal, txid, []byte("chain33-withdraw-hash"))
+}
+
+func armWithdrawBuildFor(t *testing.T, mock *MockSidecar, seal string, txid string, burnHash []byte) {
+	t.Helper()
+	psbtBytes := buildAnchoredWithdrawPSBTFor(t, seal, burnHash)
 	mock.BuildResp = &pb.BuildWithdrawalResponse{
 		Psbt:        psbtBytes,
 		Consignment: []byte("consignment-" + seal),

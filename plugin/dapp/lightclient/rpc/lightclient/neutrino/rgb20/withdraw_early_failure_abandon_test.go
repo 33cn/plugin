@@ -21,7 +21,7 @@ func Test_Withdraw_ValidationFailureAbandonsBuiltPsbt(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	armWithdrawBuild(t, mock, stickySealA, "tx-validate")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-validate", req.Chain33TxHash)
 	mock.ValidateResp = []*pb.ConsignmentValidation{{Valid: false, ErrorMessage: "bad consignment"}}
 
 	_, err := adapter.Withdraw(context.Background(), req)
@@ -45,7 +45,7 @@ func Test_Withdraw_ReplayLeaseFailureAbandonsBuiltPsbt(t *testing.T) {
 	newFee := &FeeInputCandidate{Outpoint: feeCandidateB, PkScript: []byte{0x52}, Amount: 2000}
 
 	// First attempt: sticky/PSBT recorded, signing fails => must NOT abandon (sticky replay).
-	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
 		return []*FeeInputCandidate{oldFee}, nil
@@ -62,7 +62,7 @@ func Test_Withdraw_ReplayLeaseFailureAbandonsBuiltPsbt(t *testing.T) {
 	bridge.setReserveFeeFn(func(int64) ([]*FeeInputCandidate, error) {
 		return []*FeeInputCandidate{newFee}, nil
 	})
-	armWithdrawBuild(t, mock, stickySealA, "tx-replay")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
 	mock.BuildResp.UsedFeeInputs = []string{oldFee.Outpoint}
 	bridge.setLeaseFeeFn(func([]string) ([]*FeeInputCandidate, error) {
 		return nil, errors.New("old fee input already spent")
@@ -84,7 +84,7 @@ func Test_Withdraw_RecordWithdrawBuildFailureAbandonsBuiltPsbt(t *testing.T) {
 
 	// Pre-seed a conflicting sticky seal so RecordWithdrawBuild rejects the new build.
 	require.NoError(t, adapter.SetStickySeal(req.Chain33TxHash, []string{stickySealB}))
-	armWithdrawBuild(t, mock, stickySealA, "tx-record")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-record", req.Chain33TxHash)
 
 	_, err := adapter.Withdraw(context.Background(), req)
 	require.Error(t, err)
@@ -102,7 +102,7 @@ func Test_Withdraw_SuccessDoesNotAbandon(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	armWithdrawBuild(t, mock, stickySealA, "tx-success")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-success", req.Chain33TxHash)
 	_, err := adapter.Withdraw(context.Background(), req)
 	require.NoError(t, err)
 	require.Empty(t, mock.AbandonRequests(), "successful recorded build must not be abandoned")
@@ -116,7 +116,7 @@ func Test_Withdraw_AbandonFailurePersistedAndRetried(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	armWithdrawBuild(t, mock, stickySealA, "tx-abandon")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-abandon", req.Chain33TxHash)
 	validateFail := []*pb.ConsignmentValidation{{Valid: false, ErrorMessage: "bad consignment"}}
 	mock.ValidateResp = validateFail
 	mock.AbandonErr = errors.New("sidecar unavailable")
@@ -144,7 +144,7 @@ func Test_Withdraw_ConsecutiveFailuresEachReleaseTheirBuild(t *testing.T) {
 	var want, got [][]byte
 	for i, seal := range []string{stickySealA, stickySealB} {
 		req := withdrawReq("chain33-consecutive-" + string(rune('a'+i)))
-		armWithdrawBuild(t, mock, seal, "tx-consecutive")
+		armWithdrawBuildFor(t, mock, seal, "tx-consecutive", req.Chain33TxHash)
 		mock.ValidateResp = []*pb.ConsignmentValidation{{Valid: false, ErrorMessage: "bad consignment"}}
 		_, err := adapter.Withdraw(context.Background(), req)
 		require.Error(t, err)
@@ -162,7 +162,7 @@ func Test_RetryPendingAbandons_SkipsRecordedBuildMarker(t *testing.T) {
 	defer cleanup()
 
 	req := withdrawReq("chain33-recorded-marker")
-	armWithdrawBuild(t, mock, stickySealA, "tx-recorded")
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-recorded", req.Chain33TxHash)
 	psbt := mock.BuildResp.Psbt
 	// Crash window: RecordWithdrawBuild succeeded but the temporary marker was not cleared.
 	require.NoError(t, adapter.persistPendingAbandon(psbt))

@@ -171,3 +171,45 @@ func Test_WithdrawValidate_RegisteredDepositScriptWithoutWitnessScriptRejected(t
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no witness script")
 }
+
+// Test_WithdrawValidate_SharedSealScriptInput covers F4: after consolidation the minted seals
+// live on the shared seal script (derived from the TSS group key + fixed label), which is not
+// in the per-user deposit registration table. A withdrawal spending one must pass the input
+// cross-check, and a PSBT that omits witnessScript for it must still be rejected.
+func Test_WithdrawValidate_SharedSealScriptInput(t *testing.T) {
+	poolScript, err := rtypes.DeriveSharedSealPkScript(testRgbSealTssPub)
+	require.NoError(t, err)
+	poolWitness, err := rtypes.DeriveSharedSealWitnessScript(testRgbSealTssPub)
+	require.NoError(t, err)
+
+	t.Run("shared seal input with witness script is accepted", func(t *testing.T) {
+		psbtBytes := buildWithdrawPSBTWithWitnessScript(t, coverageSealOutpoint, poolScript, 5000, poolWitness)
+		adapter, cleanup := p2wshWithdrawAdapter(t, psbtBytes, poolScript, "", false)
+		defer cleanup()
+		require.NoError(t, adapter.ValidateWithdrawPsbt(p2wshWithdrawRequest(psbtBytes)))
+	})
+
+	t.Run("shared seal input without witness script is rejected", func(t *testing.T) {
+		psbtBytes := buildWithdrawPSBTWithWitnessScript(t, coverageSealOutpoint, poolScript, 5000, nil)
+		adapter, cleanup := p2wshWithdrawAdapter(t, psbtBytes, poolScript, "", false)
+		defer cleanup()
+		err := adapter.ValidateWithdrawPsbt(p2wshWithdrawRequest(psbtBytes))
+		require.ErrorContains(t, err, "shared seal script")
+		require.ErrorContains(t, err, "no witness script")
+	})
+}
+
+// Test_WithdrawValidate_RequiresBurnCommitment covers the signing-node side of F2: when the
+// burn hash is supplied the PSBT must carry the matching `rgbx:withdraw:<burn>` OP_RETURN.
+func Test_WithdrawValidate_RequiresBurnCommitment(t *testing.T) {
+	userID, _, witnessScript, pkScript := loadP2WSHVector(t)
+	psbtBytes := buildWithdrawPSBTWithWitnessScript(t, coverageSealOutpoint, pkScript, 5000, witnessScript)
+	adapter, cleanup := p2wshWithdrawAdapter(t, psbtBytes, pkScript, userID, true)
+	defer cleanup()
+
+	req := p2wshWithdrawRequest(psbtBytes)
+	req.ExpectedWithdrawCommitment = []byte("burn-hash")
+	err := adapter.ValidateWithdrawPsbt(req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "withdrawal commitment")
+}

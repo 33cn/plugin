@@ -2,6 +2,7 @@ package executor
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -27,7 +28,7 @@ const (
 
 	dkgConfirmationsKeyPrefix = KeyPrefixStateDB + "dkg-confirmations-"
 	crossChainInfoKeyPrefix   = KeyPrefixStateDB + "crosschain-info-"
-	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid。
+	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress。
 	depositUsedTxIDKeyPrefix = KeyPrefixStateDB + "deposited-txid-"
 	// withdrawFinalKeyPrefix indexes the terminal state of a withdrawal burn (S3).
 	// key = prefix + sha256(burnTxHash), value = withdrawFinalSettled or withdrawFinalReleased.
@@ -68,17 +69,45 @@ func formatDkgConfirmationsKey(symbol, dkgAddress string) []byte {
 	return []byte(dkgConfirmationsKeyPrefix + formatSymbol(symbol) + "-" + dkgAddress)
 }
 
+// dkgConfirmations is the persisted confirmation record for one (symbol, dkgAddress).
+// The first guardian's commit snaps (pubkey, pkScript, assetKind, precision); every later
+// commit must match that snapshot and the CrossChainInfo is built from it, so the last
+// submitter cannot decide the asset class (which gates deposit/withdraw validation).
+type dkgConfirmations struct {
+	Addrs     []string `json:"addrs"`
+	Pubkey    []byte   `json:"pubkey,omitempty"`
+	PkScript  []byte   `json:"pkScript,omitempty"`
+	AssetKind uint32   `json:"assetKind"`
+	Precision uint32   `json:"precision"`
+}
+
 func formatCrossChainInfoKey(symbol string) []byte {
 	return []byte(crossChainInfoKeyPrefix + formatSymbol(symbol))
 }
 
-// formatDepositUsedTxIDKey 以解析后 btc 交易的 txid 作为充值唯一标识（E1 修复）。
-// 旧口径是对 TxData 原始字节取哈希，而那不是交易的规范身份：同一笔 BTC 交易的任意一份
-// "字节不同但解析结果相同"的编码（尾部追加字节等，见 parseBtcTxIDStrict）都会得到不同的 key，
-// 使重复检查失效。txid 由交易的规范序列化（无 witness）算出，对同一笔交易恒定，
-// 因此"同一笔真实充值的另一份编码"必然命中同一 key。
-func formatDepositUsedTxIDKey(txID []byte) []byte {
-	return append([]byte(depositUsedTxIDKeyPrefix), txID...)
+// formatDepositUsedTxIDKey 以解析后 btc 交易的 (txid, depositAddress) 作为充值唯一标识。
+//
+// 同一笔 BTC 交易可以同时付给多个用户的 P2WSH 充值脚本（validateDepositTxContent 按
+// destination 汇总金额），因此去重键必须带上收款地址；只用整笔 txid 会让第二个用户的
+// 合法认领被 ErrDuplicateDepositProof 拒绝。txid 仍是交易的规范身份（不随 TxData 编码变化）。
+func formatDepositUsedTxIDKey(txID []byte, depositAddr string) []byte {
+	key := make([]byte, 0, len(depositUsedTxIDKeyPrefix)+len(txID)+1+len(depositAddr))
+	key = append(key, depositUsedTxIDKeyPrefix...)
+	key = append(key, txID...)
+	key = append(key, '-')
+	return append(key, depositAddr...)
+}
+
+// readDkgConfirmations reads the JSON-encoded DKG confirmation record for one (symbol, dkgAddress).
+func readDkgConfirmations(kdb db.KV, key []byte, out *dkgConfirmations) error {
+	val, err := kdb.Get(key)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(val, out); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Terminal state values stored under formatWithdrawFinalKey.

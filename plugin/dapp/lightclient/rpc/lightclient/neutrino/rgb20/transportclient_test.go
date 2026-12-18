@@ -172,3 +172,21 @@ func TestTransportClient_EmptyRecipient(t *testing.T) {
 }
 
 var _ transportGateway = (*TransportClient)(nil)
+
+// TestTransportClient_AuthTokenHeader checks the optional bearer token used by the gateway
+// poller (gateway enforces bridge auth for ACKs on deposit recipients).
+func TestTransportClient_AuthTokenHeader(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"0.2","version":"0.2.0","uptime":1}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestTransportClient(t, srv.URL)
+	c.SetAuthToken("bridge-secret")
+	_, err := c.ServerInfo(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "Bearer bridge-secret", gotAuth)
+}

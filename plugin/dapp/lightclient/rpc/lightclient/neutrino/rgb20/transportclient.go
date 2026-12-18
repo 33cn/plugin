@@ -66,6 +66,17 @@ type TransportClient struct {
 	endpoint   string
 	httpClient *http.Client
 	nextID     atomic.Uint64
+	// authToken is an optional bearer token sent on JSON-RPC calls. It is used by the bridge's
+	// gateway poller so the gateway can authenticate positive ACKs for bridge deposit invoices.
+	// Delivery clients for third-party endpoints leave it empty.
+	authToken string
+}
+
+// SetAuthToken configures the bearer token sent with every JSON-RPC call.
+func (c *TransportClient) SetAuthToken(token string) {
+	if c != nil {
+		c.authToken = token
+	}
 }
 
 // NormalizeTransportEndpoint turns an invoice transport into an HTTP URL.
@@ -353,6 +364,9 @@ func (c *TransportClient) callRaw(ctx context.Context, method string, params any
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 	return c.doRequest(req, method)
 }
 

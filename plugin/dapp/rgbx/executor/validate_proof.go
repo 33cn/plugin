@@ -51,7 +51,7 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  * 其它已冻结的边界：
  *   - 主托管（TSS 主池）脚本形态不变，仍是 P2WPKH：P2WSH 只作用于"BTC 充值收款"。
  *   - RGB20 分支不走这条路（金额在 consignment 内，链上只验 TSS 阈值签名，H4）。
- *   - `withdrawCommitmentPrefix` 保留：提现确认仍要 OP_RETURN 承诺（只有 RGB20 跳过）。
+ *   - `withdrawCommitmentPrefix` 保留：提现确认（BTC 与 RGB20）都要 OP_RETURN 承诺。
  */
 
 func btcProof2String(txProof *rtypes.BtcTxProof) string {
@@ -110,13 +110,16 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
 		return ErrConsignmentHashNotAllowed
 	}
-	// RGB20 分支：跳过链上 OP_RETURN 承诺与链上金额校验（H4：提现 correlation 走 txid↔pending 映射）。
+	// 所有提现（含 RGB20）都必须把 BTC 放款交易绑定到本笔 burn：交易里要带
+	// `rgbx:withdraw:<burn tx hash>` 的 OP_RETURN 承诺。任意一笔达到确认数的 BTC 交易
+	// 都不能用来结算别的 burn。
+	if !hasWithdrawCommitment(btcTx, confirm.GetTxHash()) {
+		elog.Error("checkWithdrawConfirm commitment mismatch", "txHash", txHash, "confirmHash", confirmHash,
+			"btcProof", btcProof2String(confirm.GetBtcTxProof()))
+		return ErrInvalidBtcProofCommitment
+	}
+	// RGB20 分支：金额/收款脚本在 consignment 内（链上没有 invoice 解析能力），只需上面的承诺绑定。
 	if !rtypes.IsRgb20CrossChainAsset(info) {
-		if !hasWithdrawCommitment(btcTx, confirm.GetTxHash()) {
-			elog.Error("checkWithdrawConfirm commitment mismatch", "txHash", txHash, "confirmHash", confirmHash,
-				"btcProof", btcProof2String(confirm.GetBtcTxProof()))
-			return ErrInvalidBtcProofCommitment
-		}
 		if err = r.validateWithdrawTxContent(txHash, pendingTx, btcTx); err != nil {
 			return err
 		}

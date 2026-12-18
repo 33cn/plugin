@@ -233,6 +233,10 @@ message BuildWithdrawalRequest {
   // 两者都不能覆盖收款 dust + 矿工费时，侧车返回 RESOURCE_EXHAUSTED（见 service.rs），
   // 由桥补充候选后重试 —— 侧车不会自己再挑一笔主池 UTXO。
   repeated FeeInputCandidate fee_input_candidates = 8;
+  // chain33_tx_hash 是链上这笔提现 burn 的交易哈希。非空时侧车在 BTC 放款交易里追加一条
+  // OP_RETURN 承诺 `rgbx:withdraw:<hash>`（与 BTC 提现同形），链上确认时据此把该 BTC 交易
+  // 绑定到这笔 burn；空值仅用于旧调用方/引擎测试（链上会拒绝没有承诺的 RGB20 确认）。
+  bytes chain33_tx_hash = 9;
 }
 message BuildWithdrawalResponse {
   bytes psbt = 1;                      // 未签 PSBT（TSS 将签名）

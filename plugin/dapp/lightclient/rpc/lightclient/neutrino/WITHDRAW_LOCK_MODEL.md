@@ -37,7 +37,7 @@
 | ⑧ 桥拉取 | `rgbx.go:109-170` `pullPendingTx`（每 10s） | `Query_ListPendingTx` → `withdrawReqChan`（`rgbx.go:142-145`） | — |
 | ⑨ 桥构造+签名+广播 | 见 §1.2 | — | 桥本地 bolt（`neutrino.db`） |
 | ⑩ 桥提交确认 | `bitcoin.go:716-728` `commitWithdrawConfirm` | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}` | chain33 交易 |
-| ⑪ 确认校验 | `checktx.go:495` `checkConfirm` → `validate_proof.go:67` `checkWithdrawConfirm` | S3 去重 → SPV 证明 → （非 RGB20）OP_RETURN 承诺 + 金额脚本 → 台账 → 确认深度 | — |
+| ⑪ 确认校验 | `checktx.go:495` `checkConfirm` → `validate_proof.go:67` `checkWithdrawConfirm` | S3 去重 → SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → 确认深度 | — |
 | ⑫ 销毁 | `exec.go:221` `confirmWithdrawSettlement` | 复验台账（`exec.go:238-251`）→ **从锁定地址 Burn**（`exec.go:256-257`）→ 写已消费键（`exec.go:265-268`）→ `burned += amount`（`exec.go:271`） | stateDB（共识） |
 
 关键点：
@@ -97,7 +97,7 @@
 | from | to | 触发者 | 授权要求 | 链上判据 |
 |---|---|---|---|---|
 | — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:335-427` |
-| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:500-505`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（非 RGB20）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
+| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:500-505`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
 | `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 
 ### 2.3 禁止的迁移

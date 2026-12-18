@@ -112,6 +112,10 @@ type ValidateWithdrawRequest struct {
 	ExpectedInvoiceAmount int64
 	ExpectedClosedSeals   []string
 	MinSyncedHeight       uint64
+	// ExpectedWithdrawCommitment is the chain33 withdrawal burn tx hash that the BTC payout
+	// transaction must commit to via `rgbx:withdraw:<hash>` OP_RETURN. Required by callers
+	// (coordinator and signing node); empty skips the check only for legacy direct callers.
+	ExpectedWithdrawCommitment []byte
 	// FeeRate sat/vB：协调者在签名轮次里声称的、本笔构建使用的桥选费率。签名节点据此核对
 	// 提现交易手续费在合理范围（防桥自有费输入被超收），并结合 MaxFeeRate 核对实际生效费率。
 	FeeRate int64
@@ -140,6 +144,10 @@ type ValidateWithdrawRequest struct {
 // RGB 提现收款输出只承载 dust（侧车硬编码 546 sat）使接收方 UTXO 可花；其它 BTC 必须
 // 找零回 TSS。此上限防止"费输入"被用来向任意地址超付（extfiltrate）。
 const rgb20RecipientDustCap int64 = 100_000
+
+// withdrawCommitmentPrefix is the OP_RETURN commitment prefix shared with the rgbx executor
+// and the BTC withdrawal path: `rgbx:withdraw:<32-byte chain33 withdrawal tx hash>`.
+const withdrawCommitmentPrefix = "rgbx:withdraw:"
 
 // UnrecoverableWithdrawError 标记"重试永远不可能成功"的 RGB20 提现失败：链上 pending 指向的
 // 状态在侧车已不存在（最典型的是账本被重建后资产被重新发行 → pending 的 invoice 编码的是老
@@ -311,6 +319,9 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if req == nil || req.Amount <= 0 || req.RecipientInvoice == "" {
 		return nil, fmt.Errorf("invalid withdraw request")
 	}
+	if len(req.Chain33TxHash) == 0 {
+		return nil, fmt.Errorf("invalid withdraw request: missing chain33 tx hash")
+	}
 	contract, ok := a.reg.Get(req.AssetSymbol)
 	if !ok {
 		return nil, fmt.Errorf("asset not registered: %s", req.AssetSymbol)
@@ -362,7 +373,10 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if err != nil {
 		return nil, err
 	}
-	withdrawFee := a.WithdrawFeeFor(req.AssetSymbol)
+	withdrawFee, err := a.WithdrawFeeFor(req.AssetSymbol)
+	if err != nil {
+		return nil, fmt.Errorf("resolve withdraw fee: %w", err)
+	}
 	// Audit: the chain moved the pending amount into the lock address when the user submitted
 	// the withdraw. Recorded before any build/sign so the ledger shows the subject even if the
 	// withdrawal is later refused and unlocked.
@@ -415,6 +429,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		FeeRate:            uint32(feeRate),
 		InputSeals:         decodeStickySeals(a.GetStickySeal(req.Chain33TxHash)),
 		FeeInputCandidates: pbCandidates,
+		Chain33TxHash:      req.Chain33TxHash,
 	})
 	if err != nil {
 		// 构建失败：候选一个都没被采用，全部释放。分类在这一层做（而不是调用方）：只有这里看得到
@@ -502,16 +517,17 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// 自己的合法提现也拒掉（见 CheckSpentSeals 的注释）。
 	var stickySeals []string
 	valReq := &ValidateWithdrawRequest{
-		Psbt:                  rsp.Psbt,
-		Consignment:           rsp.Consignment,
-		ExpectedAmount:        req.Amount,
-		ExpectedPayout:        expectedPayout,
-		ExpectedRecipientSeal: invoiceBinding.RecipientSealScript,
-		ExpectedAssetID:       contract.AssetID,
-		ExpectedInvoiceAmount: invoiceBinding.Amount,
-		MinSyncedHeight:       uint64(req.TxBlockHeight),
-		FeeRate:               feeRate,
-		MaxFeeRate:            maxFeeRate,
+		Psbt:                       rsp.Psbt,
+		Consignment:                rsp.Consignment,
+		ExpectedAmount:             req.Amount,
+		ExpectedPayout:             expectedPayout,
+		ExpectedRecipientSeal:      invoiceBinding.RecipientSealScript,
+		ExpectedAssetID:            contract.AssetID,
+		ExpectedInvoiceAmount:      invoiceBinding.Amount,
+		MinSyncedHeight:            uint64(req.TxBlockHeight),
+		ExpectedWithdrawCommitment: req.Chain33TxHash,
+		FeeRate:                    feeRate,
+		MaxFeeRate:                 maxFeeRate,
 		CheckSpentSeals: func(spentSeals []string) error {
 			stickySeals = spentSeals
 			return nil
@@ -730,6 +746,23 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if p.UnsignedTx == nil {
 		return fmt.Errorf("psbt missing unsigned tx")
 	}
+	if len(req.ExpectedWithdrawCommitment) > 0 {
+		expectData := append([]byte(withdrawCommitmentPrefix), req.ExpectedWithdrawCommitment...)
+		expectScript, err := txscript.NullDataScript(expectData)
+		if err != nil {
+			return fmt.Errorf("encode withdraw commitment script: %w", err)
+		}
+		found := false
+		for _, out := range p.UnsignedTx.TxOut {
+			if bytes.Equal(out.PkScript, expectScript) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("psbt lacks the withdrawal commitment to burn %x", req.ExpectedWithdrawCommitment)
+		}
+	}
 	psbtInputs := psbtInputOutpoints(p)
 	// outpoint -> 输入下标，并累计各输入 prevout 值（witness_utxo / non_witness_utxo）。
 	opIndex := make(map[string]int, len(p.Inputs))
@@ -794,6 +827,13 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if len(tssScript) == 0 {
 		return fmt.Errorf("tss script unavailable for input cross-check")
 	}
+	// 共享 seal 脚本：合并（consolidate.go）把 minted seal 收到的脚本，同样由 TSS 群钥控制；
+	// 它不在用户登记表里（由群公钥 + 固定 label 派生），所以提现输入必须单独认它，否则
+	// 合并后的第一笔提现会在所有签名节点被拒（"not a TSS-controlled utxo"）。
+	var poolScript []byte
+	if a.bridge != nil {
+		poolScript = a.bridge.RgbSealPoolPkScript()
+	}
 	for _, key := range psbtInputs {
 		i := opIndex[key]
 		var prevScript []byte
@@ -805,6 +845,12 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		}
 		if bytes.Equal(prevScript, tssScript) {
 			continue // 主池 TSS P2WPKH：桥直接控制
+		}
+		if len(poolScript) > 0 && bytes.Equal(prevScript, poolScript) {
+			if len(p.Inputs[i].WitnessScript) == 0 {
+				return fmt.Errorf("input %s is a shared seal script but the psbt carries no witness script", key)
+			}
+			continue
 		}
 		// C3：用户 P2WSH 充值脚本（`<push userID> OP_DROP <push tssPub> OP_CHECKSIG`）的
 		// program 收进来的 BTC 同样只有 CGGMP 群签名才能花掉 —— 花费它的 PSBT 输入必须带

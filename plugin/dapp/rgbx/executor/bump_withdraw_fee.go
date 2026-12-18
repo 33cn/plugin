@@ -133,10 +133,16 @@ func (r *rgbx) validateBumpWithdrawFee(fromAddr, txHash string,
 	}
 
 	feeRate := bump.GetFeeRate()
-	if feeRate > maxBtcFeeRate {
+	feeCap, err := r.withdrawFeeRateCap(r.bridgeLimitSymbol(withdraw.GetAssetSymbol()))
+	if err != nil {
+		elog.Error("checkBumpWithdrawFee load fee cap", "txHash", txHash,
+			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash), "err", err)
+		return 0, err
+	}
+	if feeRate > feeCap {
 		elog.Error("checkBumpWithdrawFee fee rate too high", "txHash", txHash,
 			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash),
-			"feeRate", feeRate, "maxBtcFeeRate", maxBtcFeeRate)
+			"feeRate", feeRate, "feeCap", feeCap)
 		return 0, ErrInvalidWithdrawFeeRate
 	}
 	if feeRate <= withdraw.GetFeeRate() {

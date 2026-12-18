@@ -90,6 +90,10 @@ const (
 	// rgb20WithdrawPlainChangeDust 明文找零输出（P2WPKH）的最小非灰尘金额（294 sat，与
 	// rgb-sidecar 引擎的 SWEEP_DUST_LIMIT 同值口径）。
 	rgb20WithdrawPlainChangeDust int64 = 294
+	// rgb20WithdrawCommitmentOutputBytes 放款交易里追加的提现承诺 OP_RETURN 输出字节数
+	// （value 8 + script 长度前缀 1 + OP_RETURN 1 + push 1 + "rgbx:withdraw:" 14 + 32 字节哈希 = 57），
+	// 与侧车 engine.rs 的 extra_output_bytes 同口径。
+	rgb20WithdrawCommitmentOutputBytes int64 = 57
 	// rgb20ConsolidationSealInputVBytes 合并交易里一枚 RGB seal 输入的最坏体积（P2WSH
 	// CHECKSIG 输入按 109 vbytes 计，与侧车的字节模型同源）。
 	rgb20ConsolidationSealInputVBytes = 109
@@ -121,7 +125,7 @@ func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
 		maxFeeRate = 0
 	}
 	n := int64(rgb20WithdrawMaxSealInputs + rgb20WithdrawMaxFeeInputs)
-	vbytes := int64(10) + 41*n + 31*4 + 68*n
+	vbytes := int64(10) + 41*n + 31*4 + 68*n + rgb20WithdrawCommitmentOutputBytes
 	outputs := 2*rgb20WithdrawRecipientDust + rgb20WithdrawPlainChangeDust
 	return btcutil.Amount(outputs + vbytes*maxFeeRate)
 }

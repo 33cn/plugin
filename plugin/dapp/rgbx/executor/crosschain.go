@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -14,63 +15,91 @@ import (
 
 const defaultGuardianParachainTitle = "user.p.rgbxguardians."
 
+// guardianAddressCount counts the non-empty guardian node addresses in the comma-separated
+// group status list.
+func guardianAddressCount(guardianAddrs string) int {
+	n := 0
+	for _, item := range strings.Split(guardianAddrs, ",") {
+		if strings.TrimSpace(item) != "" {
+			n++
+		}
+	}
+	return n
+}
+
 func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, index int) (*types.Receipt, error) {
 
 	symbol := formatSymbol(commit.GetAssetSymbol())
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	txHash := hex.EncodeToString(tx.Hash())
 	commitAddr := tx.From()
-	addrs := &types.ReqAddrs{}
-	err := readDB(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commit.DkgAddress), addrs)
+	rec := &dkgConfirmations{}
+	err := readDkgConfirmations(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commit.DkgAddress), rec)
 	if err != nil && !errors.Is(err, types.ErrNotFound) {
 		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "dkgAddr", commit.DkgAddress, "readDB err", err)
 		return nil, ErrGetDkgConfirmations
 	}
-	for _, addr := range addrs.Addrs {
+	if errors.Is(err, types.ErrNotFound) {
+		// First guardian to confirm: snapshot the fields that decide the asset class.
+		rec = &dkgConfirmations{
+			Pubkey:    append([]byte(nil), commit.GetPubkey()...),
+			PkScript:  append([]byte(nil), commit.GetPkScript()...),
+			AssetKind: commit.GetAssetKind(),
+			Precision: commit.GetPrecision(),
+		}
+	} else if !dkgCommitMatchesSnapshot(rec, commit) {
+		elog.Error("Exec_CommitDKG snapshot mismatch", "txHash", txHash, "symbol", symbol,
+			"dkgAddr", commit.DkgAddress, "snapAssetKind", rec.AssetKind, "snapPrecision", rec.Precision,
+			"commitAssetKind", commit.GetAssetKind(), "commitPrecision", commit.GetPrecision())
+		return nil, ErrDkgCommitMismatch
+	}
+	for _, addr := range rec.Addrs {
 		if commitAddr == addr {
 			return receipt, nil
 		}
 	}
-	addrs.Addrs = append(addrs.Addrs, commitAddr)
+	rec.Addrs = append(rec.Addrs, commitAddr)
 	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
 	if err != nil {
 		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "getGuardianNodeAddress err", err)
 		return nil, ErrGetGuardianNodeAddress
 	}
 
-	encodeAddrs := types.Encode(addrs)
+	encodeRec, err := json.Marshal(rec)
+	if err != nil {
+		elog.Error("Exec_CommitDKG encode confirmations", "txHash", txHash, "err", err)
+		return nil, ErrGetDkgConfirmations
+	}
 	receipt.KV = append(receipt.KV, &types.KeyValue{
 		Key:   formatDkgConfirmationsKey(symbol, commit.GetDkgAddress()),
-		Value: encodeAddrs,
+		Value: encodeRec,
 	})
 
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
 		Ty:  rtypes.TyCommitDKGLog,
-		Log: encodeAddrs,
+		Log: types.Encode(&types.ReqAddrs{Addrs: rec.Addrs}),
 	})
 
-	if len(strings.Split(guardianAddrs, ",")) == len(addrs.Addrs) {
+	if guardianAddressCount(guardianAddrs) == len(rec.Addrs) {
 
 		info := &rtypes.CrossChainInfo{
 			AssetSymbol:   symbol,
 			WrappedSymbol: formatCrossChainSymbol(symbol),
 			TssAddress:    commit.DkgAddress,
-			PkScript:      commit.PkScript,
+			PkScript:      rec.PkScript,
 			// RGB20 分支（BL-1）：TSS 组公钥，供 checkDeposit/Exec_Deposit 验 thresholdSig。
-			// 同一 (symbol,address) 的所有 CommitDKG 必须提交相同 pubkey。
-			Pubkey: commit.GetPubkey(),
-			// 类别与精度都是**载荷里带来**的链上登记事实（checkCommitDKG 已校验配套关系：
-			// BTC 类只能 8、RGB20 类只能是"尚未回填"哨兵）。前端 / CLI / 执行器之后一律读它们，
-			// 不再按符号字面量猜类别、也不再要求调用方手填精度。
-			AssetKind: commit.GetAssetKind(),
-			Precision: commit.GetPrecision(),
+			// 同一 (symbol,address) 的所有 CommitDKG 必须提交相同 pubkey（快照校验保证）。
+			Pubkey: rec.Pubkey,
+			// 类别与精度取自第一笔提交的快照，后续不一致的提交在 CheckTx/Exec 均被拒绝。
+			AssetKind: rec.AssetKind,
+			Precision: rec.Precision,
 			// RGB 资产身份（contractId / schemaId / seal 派生版本）是发行期事实：CommitDKG 时
 			// 合约可能还没发行，所以这里留零值（0 / empty），由桥核对出合约后经
 			// crossChainAssetMeta 一次性回填。回填前 RGB20 充值 fail-closed；BTC 分支不读它们。
 		}
 		// BTC 充值脚本派生方案在建记录时就已确定（不依赖任何发行后事实），因此随 CommitDKG
 		// 一起落链；登记与充值路径据此拒绝本版不认识的方案。RGB20 记录不使用 BTC 脚本，留 0。
-		if rtypes.CrossChainAssetKind(commit.GetAssetKind()) == rtypes.CrossChainAssetBtc {
+		if rtypes.CrossChainAssetKind(rec.AssetKind) == rtypes.CrossChainAssetBtc {
 			info.BtcDepositScriptVersion = rtypes.BtcDepositScriptVersionV1
 		}
 		receipt.KV = append(receipt.KV, &types.KeyValue{
@@ -101,7 +130,7 @@ func (r *rgbx) Exec_CrossChainMeta(meta *rtypes.CrossChainAssetMeta, tx *types.T
 		elog.Error("Exec_CrossChainMeta getGuardianNodeAddress", "txHash", txHash, "err", err)
 		return nil, ErrGetGuardianNodeAddress
 	}
-	if !strings.Contains(guardianAddrs, tx.From()) {
+	if !isGuardianAddress(guardianAddrs, tx.From()) {
 		elog.Error("Exec_CrossChainMeta invalid committer", "txHash", txHash, "fromAddr", tx.From())
 		return nil, ErrInvalidGuardianCommitter
 	}
@@ -307,7 +336,7 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 	// 铸造成功才登记：防双铸标记（E1 的 txid 口径）+ 全局操作台账（S2：记录 + 下标 + 供应量）。
 	// 三者都是回执 KV，随 stateDB 一起提交/回滚。
 	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatDepositUsedTxIDKey(txID),
+		Key:   formatDepositUsedTxIDKey(txID, owner),
 		Value: []byte("used"),
 	})
 	// RGB20: burn the request id so the same signed request cannot mint twice.
