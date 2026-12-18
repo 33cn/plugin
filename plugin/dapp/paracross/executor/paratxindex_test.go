@@ -15,6 +15,7 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/paracross/testnode"
 	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -86,15 +87,18 @@ func newIndexTestStatus(cfg *types.Chain33Config, detail *types.BlockDetail, bit
 
 // newIndexTestAPI 构造mock, 同时提供区块体和索引
 func newIndexTestAPI(t *testing.T, cfg *types.Chain33Config, detail *types.BlockDetail,
-	index *types.HeightParaIndex, indexErr error) *mocks.QueueProtocolAPI {
+	status *pt.ParacrossNodeStatus, index *types.HeightParaIndex, indexErr error) *mocks.QueueProtocolAPI {
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(cfg)
 	api.On("GetBlockByHashes", mock.Anything).Return(
 		&types.BlockDetails{Items: []*types.BlockDetail{detail}}, nil)
+	req := mock.MatchedBy(func(r *types.ReqParaTxIndex) bool {
+		return r.GetHeight() == status.MainBlockHeight && r.GetTitle() == status.Title
+	})
 	if indexErr != nil {
-		api.On("GetParaTxIndex", mock.Anything).Return(nil, indexErr)
+		api.On("GetParaTxIndex", req).Return(nil, indexErr)
 	} else {
-		api.On("GetParaTxIndex", mock.Anything).Return(index, nil)
+		api.On("GetParaTxIndex", req).Return(index, nil)
 	}
 	return api
 }
@@ -140,6 +144,19 @@ func TestParaTxIndexEquivalence(t *testing.T) {
 			wantBit: true,
 		},
 		{
+			name: "non-cross para tx between cross txs",
+			txs: []*types.Transaction{
+				newIndexTestTxNonce(t, cfg, indexTestExec, 0, 1),
+				newIndexTestTxNonce(t, cfg, indexTestParaTx, 0, 2),
+				newIndexTestTxNonce(t, cfg, indexTestExec, int32(pt.ParacrossActionAssetTransfer), 3),
+				newIndexTestTxNonce(t, cfg, indexTestParaTx, 0, 4),
+				newIndexTestTxNonce(t, cfg, indexTestExec, int32(pt.ParacrossActionCrossAssetTransfer), 5),
+			},
+			// 位图按base下标: base0和base4置位; 索引元素下标与base下标不同(i=1对应base2, i=2对应base4)
+			bits:    []uint{0, 4},
+			wantBit: true,
+		},
+		{
 			name: "without asset transfer",
 			txs: []*types.Transaction{
 				newIndexTestTxNonce(t, cfg, indexTestExec, 0, 1),
@@ -178,7 +195,7 @@ func TestParaTxIndexEquivalence(t *testing.T) {
 				index.GetBaseHashCount())
 
 			indexTxs, indexRst, done, err := getCrossTxsFromIndex(
-				newIndexTestAPI(t, cfg, detail, index, nil), status)
+				newIndexTestAPI(t, cfg, detail, status, index, nil), status, indexTestHeight)
 			require.NoError(t, err)
 			require.True(t, done)
 
@@ -264,8 +281,8 @@ func TestParaTxIndexFallback(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			api := newIndexTestAPI(t, cfg, detail, tc.index, tc.err)
-			crossTxs, crossRst, done, err := getCrossTxsFromIndex(api, status)
+			api := newIndexTestAPI(t, cfg, detail, status, tc.index, tc.err)
+			crossTxs, crossRst, done, err := getCrossTxsFromIndex(api, status, indexTestHeight)
 			// 索引不可用不能向上抛错, 必须交给调用方回退
 			require.NoError(t, err)
 			require.False(t, done)
@@ -324,4 +341,107 @@ func TestParaCrossActionTypeMatchesAssetFilter(t *testing.T) {
 	require.False(t, isParaCrossAssetAction(uint32(pt.ParacrossActionNodeGroupApply)))
 	require.False(t, isParaCrossAssetAction(uint32(pt.ParacrossActionSelfStageConfig)))
 	require.False(t, isParaCrossAssetAction(0))
+}
+
+// TestGetCrossTxsFromIndexForkMismatch 锚定块高度与执行高度的title分叉态不一致时必须回退读区块体,
+// 否则索引路径会跳过执行侧的title校验, 与区块体路径执行结果不一致
+func TestGetCrossTxsFromIndexForkMismatch(t *testing.T) {
+	cfg := newTitleForkTestCfg(100)
+	cfg.SetDappFork(pt.ParaX, pt.ForkLoopCheckCommitTxDone, 0)
+	const (
+		title      = "user.p.super."
+		prefixExec = "user.p.super.x.paracross"
+	)
+	buildIndex := func(height int64) (*types.BlockDetail, *types.HeightParaIndex) {
+		detail := newIndexTestDetail(newIndexTestTxNonce(t, cfg, prefixExec, 0, 1))
+		detail.Block.Height = height
+		indexes, err := buildParaTxIndex(cfg, detail)
+		require.NoError(t, err)
+		index := findParaTxIndex(t, indexes, title)
+		require.NotNil(t, index)
+		return detail, index
+	}
+	newStatus := func(detail *types.BlockDetail) *pt.ParacrossNodeStatus {
+		return &pt.ParacrossNodeStatus{
+			Title:           title,
+			Height:          1,
+			MainBlockHeight: detail.Block.Height,
+			MainBlockHash:   detail.Block.Hash(cfg),
+			TxResult:        []byte(hex.EncodeToString(big.NewInt(1).Bytes())),
+			CrossTxResult:   []byte("01"),
+		}
+	}
+
+	detailPre, indexPre := buildIndex(10)
+	statusPre := newStatus(detailPre)
+	// 分叉前后一致: 正常使用索引
+	_, _, done, err := getCrossTxsFromIndex(
+		newIndexTestAPI(t, cfg, detailPre, statusPre, indexPre, nil), statusPre, 10)
+	require.NoError(t, err)
+	require.True(t, done)
+
+	// 锚定块在分叉前, 执行高度在分叉后: 回退读区块体
+	api := newIndexTestAPI(t, cfg, detailPre, statusPre, indexPre, nil)
+	txs, rst, done, err := getCrossTxsFromIndex(api, statusPre, 200)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Nil(t, txs)
+	require.Nil(t, rst)
+
+	detailPost, indexPost := buildIndex(200)
+	statusPost := newStatus(detailPost)
+	_, _, done, err = getCrossTxsFromIndex(
+		newIndexTestAPI(t, cfg, detailPost, statusPost, indexPost, nil), statusPost, 200)
+	require.NoError(t, err)
+	require.True(t, done)
+
+	// 回退到区块体路径后, execCrossTxs按执行高度做title校验并返回ErrInvalidTitle
+	blockApi := apiWithConfigOnly(cfg, detailPre)
+	blockTxs, blockRst, err := getCrossTxsByRst(blockApi, statusPre)
+	require.NoError(t, err)
+	require.Len(t, blockTxs, 1)
+	exec, _, err := newTitleOnlyExec(cfg)
+	require.NoError(t, err)
+	exec.SetEnv(200, 0, 0)
+	a := &action{exec: exec, api: blockApi}
+	receipt, err := a.execCrossTxs(title, statusPre.Height, newParaCrossTxs(blockTxs), blockRst)
+	require.Nil(t, receipt)
+	require.Equal(t, pt.ErrInvalidTitle, errors.Cause(err))
+}
+
+// TestBuildParaTxIndexFiltersExactTitle 分叉后builder必须过滤掉仅前缀匹配title的跨链交易,
+// 保证索引和区块体路径保留的跨链交易一致
+func TestBuildParaTxIndexFiltersExactTitle(t *testing.T) {
+	cfg := newTitleForkTestCfg(100)
+	cfg.SetDappFork(pt.ParaX, pt.ForkLoopCheckCommitTxDone, 0)
+	const (
+		title          = "user.p.super."
+		exactExec      = "user.p.super.paracross"
+		prefixOnlyExec = "user.p.super.x.paracross"
+	)
+	detail := newIndexTestDetail(
+		newIndexTestTxNonce(t, cfg, exactExec, 0, 1),
+		newIndexTestTxNonce(t, cfg, prefixOnlyExec, 0, 2),
+	)
+	detail.Block.Height = 200
+
+	indexes, err := buildParaTxIndex(cfg, detail)
+	require.NoError(t, err)
+	index := findParaTxIndex(t, indexes, title)
+	require.NotNil(t, index)
+	require.Len(t, index.GetItems(), 1)
+
+	// 与区块体路径一致
+	status := &pt.ParacrossNodeStatus{
+		Title:           title,
+		Height:          1,
+		MainBlockHeight: 200,
+		MainBlockHash:   detail.Block.Hash(cfg),
+		TxResult:        []byte(hex.EncodeToString(big.NewInt(1).Bytes())),
+		CrossTxResult:   []byte("01"),
+	}
+	blockTxs, _, err := getCrossTxsByRst(apiWithConfigOnly(cfg, detail), status)
+	require.NoError(t, err)
+	require.Len(t, blockTxs, 1)
+	require.Equal(t, exactExec, string(blockTxs[0].Execer))
 }

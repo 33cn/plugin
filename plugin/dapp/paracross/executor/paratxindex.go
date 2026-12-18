@@ -143,9 +143,16 @@ func paraCrossActionType(tx *types.Transaction) (uint32, error) {
 // getCrossTxsFromIndex 用区块索引重建跨链交易和位图
 // done为true时结果可以直接使用, 为false时调用方需要回退到读取区块体
 // 索引缺失、不可用以及区块里没有跨链交易都通过done和空结果表达, 不返回错误
-func getCrossTxsFromIndex(api client.QueueProtocolAPI, status *pt.ParacrossNodeStatus) ([]*paraCrossTx, []byte, bool, error) {
-	//只有ForkLoopCheckCommitTxDone之后的路径才读区块体, 之前的老路径不走索引
-	if !pt.IsParaForkHeight(api.GetConfig(), status.MainBlockHeight, pt.ForkLoopCheckCommitTxDone) {
+func getCrossTxsFromIndex(api client.QueueProtocolAPI, status *pt.ParacrossNodeStatus, execMainHeight int64) ([]*paraCrossTx, []byte, bool, error) {
+	cfg := api.GetConfig()
+	//只有分叉之后的路径才使用索引, 之前的老路径直接读区块体
+	if !pt.IsParaForkHeight(cfg, status.MainBlockHeight, pt.ForkLoopCheckCommitTxDone) {
+		return nil, nil, false, nil
+	}
+	//索引构建按锚定块高度做title过滤, 执行侧按执行高度做title校验;
+	//两处分叉态不一致时索引结果和执行结果可能不同, 回退读区块体以保持与执行侧一致
+	if cfg.IsDappFork(status.MainBlockHeight, pt.ParaX, pt.ForkParaTitleExecMatch) !=
+		cfg.IsDappFork(execMainHeight, pt.ParaX, pt.ForkParaTitleExecMatch) {
 		return nil, nil, false, nil
 	}
 
