@@ -49,6 +49,18 @@ function rgbx_query() {
     return 0
 }
 
+# query_onchain_rgb20_withdraw_fee：查询 `${RGB20_SYMBOL}` 当前生效的链上提现手续费
+# （rgb20WithdrawFee，最小单位）。干净链上治理尚未落值时返回 0。
+function query_onchain_rgb20_withdraw_fee() {
+    local fee
+    fee=$(rgbx_query "GetBridgeConfig" "{\"data\":\"${RGB20_SYMBOL}\"}" 2>/dev/null |
+        jq -r '[.result.rgb20WithdrawFee[]? | select((.symbol | ascii_upcase) == "'"${RGB20_SYMBOL}"'") | .feeMinUnits] | first // 0' 2>/dev/null)
+    if [ -z "${fee}" ] || ! [ "${fee}" -ge 0 ] 2>/dev/null; then
+        fee=0
+    fi
+    printf '%s' "${fee}"
+}
+
 # normalize_tx_hash：去掉 0x 前缀并转小写。CLI/日志用带 0x 的哈希，节点日志与查询载荷用裸
 # 64-hex；比较前统一成同一份拼写（与 #70 场景同一口径）。
 function normalize_tx_hash() {
@@ -685,12 +697,12 @@ function scenario_rgb20_consignment_hint_mismatch() {
 #
 # 金额口径（两处**必须**对齐，否则桥的手续费校验会正确地拒掉它）：
 #   - chain33 提现（burn）额 = amount；
-#   - 用户发票金额 = amount − RGB20_WITHDRAW_FEE（桥核对"实际发给用户 == 链上 pending − 手续费"）。
+#   - 用户发票金额 = amount − 当前链上手续费（桥核对"实际发给用户 == 链上 pending − 手续费"）。
 # 用户实收 = amount − 手续费，链上余额减少 amount（burn ≠ 实收，是这条链路的正常形态）。
 function rgb20_withdraw_once() {
     local amount="$1"
     local label="${2:-withdraw}"
-    local before after before_units after_units amt withdraw_hash payout
+    local before after before_units after_units amt withdraw_hash payout fee
 
     # 余额口径：`asset balance` 的显示值只保留 4 位小数（截断），而提现额可以是任意最小单位
     # （备份演练按"还原后余额的一半"取额，常见 14999 这类值）。用显示值做差值会在 4 位小数
@@ -698,10 +710,11 @@ function rgb20_withdraw_once() {
     before=$(query_rgb20_balance "${USER_MAIN_ADDR}")
     before_units=$(query_rgb20_balance_units "${USER_MAIN_ADDR}")
     assert_non_empty "${before_units}" "rgb20 balance (min units) unreadable for ${USER_MAIN_ADDR} (${label})"
-    # 1. 侧车 test-sim 创建用户发票（提现收款方）：金额按手续费扣减后的应发额
-    payout=$((amount - RGB20_WITHDRAW_FEE))
+    # 1. 侧车 test-sim 创建用户发票（提现收款方）：金额按当前链上手续费扣减后的应发额
+    fee=$(query_onchain_rgb20_withdraw_fee)
+    payout=$((amount - fee))
     assert_true "$(awk "BEGIN{print (${payout} > 0)?\"true\":\"false\"}")" \
-        "rgb20 withdraw amount ${amount} does not cover the configured fee ${RGB20_WITHDRAW_FEE} (${label})"
+        "rgb20 withdraw amount ${amount} does not cover the on-chain fee ${fee} (${label})"
     local user_invoice
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
         -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
@@ -878,9 +891,10 @@ function scenario_rgb20_two_withdrawals() {
     # 账本里全部可花 seal（修复桥找零入账后,账本里还持有大额 seal,选择器只按需取子集）。
     # 注意不是减提现额：提现额是链上 burn 掉的数，真正离开桥的是发票金额 `提现额 − 手续费`，
     # 差额（手续费）作为找零留在桥手里 —— 找到这里正的差额就是"桥把手续费留下了"的直接证据。
-    local spent_min_unit expect_change_min_unit
+    local spent_min_unit expect_change_min_unit onchain_fee
+    onchain_fee=$(query_onchain_rgb20_withdraw_fee)
     spent_min_unit=$(wait_rgb20_ledger_consumed_delta "${consumed_before}")
-    expect_change_min_unit=$((spent_min_unit - (RGB20_TWO_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE)))
+    expect_change_min_unit=$((spent_min_unit - (RGB20_TWO_WITHDRAW_AMOUNT - onchain_fee)))
     assert_eq "$(rgb20_ledger_seal_field "${change_seal}" amount)" "${expect_change_min_unit}" \
         "change seal amount mismatch"
     log_step "  change seal of withdrawal #1: ${change_seal} (amount=${expect_change_min_unit})"
@@ -967,16 +981,17 @@ function scenario_rgb20_truncation_withdraw() {
     assert_true "$(awk "BEGIN{print (${sidecar_before} >= ${RGB20_TRUNCATION_WITHDRAW_AMOUNT})?\"true\":\"false\"}")" \
         "rgb20 sidecar holdings too low for truncation withdrawal: have=${sidecar_before}, need=${RGB20_TRUNCATION_WITHDRAW_AMOUNT}"
 
-    local before after amt user_invoice withdraw_hash burn_amount expected started_at
+    local before after amt user_invoice withdraw_hash burn_amount expected started_at onchain_fee
+    onchain_fee=$(query_onchain_rgb20_withdraw_fee)
     before=$(query_rgb20_balance "${USER_MAIN_ADDR}")
     started_at=$(date +%s)
 
-    # 1. 侧车 test-sim 发票：金额用精确的最小单位数（应发额 = burn − 配置手续费，见 rgb20_withdraw_once
+    # 1. 侧车 test-sim 发票：金额用精确的最小单位数（应发额 = burn − 当前链上手续费，见 rgb20_withdraw_once
     #    的注释：桥核对"实际发给用户 == 链上 pending − 手续费"，发票不扣手续费会被正确拒掉）
     user_invoice=$(curl -s -X POST http://127.0.0.1:50064/sim/user_invoice \
         -H "Authorization: Bearer ${RGB_SIDECAR_AUTH_TOKEN:-rgbx-ci-sidecar-auth-token}" \
         -H 'Content-Type: application/json' \
-        -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":$((RGB20_TRUNCATION_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE))}" | jq -r '.invoice // empty')
+        -d "{\"asset_symbol\":\"${RGB20_SIDECAR_SYMBOL}\",\"amount\":$((RGB20_TRUNCATION_WITHDRAW_AMOUNT - onchain_fee))}" | jq -r '.invoice // empty')
     assert_non_empty "${user_invoice}" "rgb20 truncation user invoice empty"
 
     # 2. chain33 发起提现（-a 口径 = min units / 1e8；旧实现下 ${RGB20_TRUNCATION_WITHDRAW_AMOUNT} 会少 1）
@@ -1009,7 +1024,7 @@ function scenario_rgb20_truncation_withdraw() {
         fail "rgb20 truncation withdraw retried ${retries} times (spam); burn/payout amount mismatch?"
     fi
 
-    log_step "RGB20 truncation withdraw OK: burn == ${RGB20_TRUNCATION_WITHDRAW_AMOUNT} == invoice ($((RGB20_TRUNCATION_WITHDRAW_AMOUNT - RGB20_WITHDRAW_FEE))) + fee (${RGB20_WITHDRAW_FEE}) min units (retry logs=${retries})"
+    log_step "RGB20 truncation withdraw OK: burn == ${RGB20_TRUNCATION_WITHDRAW_AMOUNT} == invoice ($((RGB20_TRUNCATION_WITHDRAW_AMOUNT - onchain_fee))) + fee (${onchain_fee}) min units (retry logs=${retries})"
 }
 
 # =====================================================================
@@ -1037,14 +1052,15 @@ function scenario_rgb20_truncation_withdraw() {
 function scenario_rgb20_withdraw_fee_mismatch() {
     log_step "scenario: a withdrawal whose invoice does not deduct the fee must be refused (E-fee negative case)"
 
-    # The fee is the on-chain governance value (rgb20WithdrawFee), not a bridge-local knob.
-    # governance_test.sh (run after run_rgb20_all) approves it, so on a fresh chain the value
-    # is still 0 while this scenario runs; the bridge then deliberately skips the exact payout
-    # check. On an in-place rerun the previous run already put the fee on chain, and this
-    # scenario exercises the guard. Skip instead of failing when it is not seeded yet.
+    # The fee is the on-chain governance value (rgb20WithdrawFee), not a bridge-local knob,
+    # and the bridge enforces exact payout for every fee, including 0 (fee=0 means the invoice
+    # must equal the full pending amount). governance_test.sh (run after run_rgb20_all) approves
+    # it, so on a fresh chain the value is still 0 while this scenario runs, and a fee-less
+    # invoice would equal the pending amount and simply be paid. On an in-place rerun the
+    # previous run already put the fee on chain, and this scenario exercises the guard. Skip
+    # instead of failing when it is not seeded yet.
     local onchain_fee
-    onchain_fee=$(rgbx_query "GetBridgeConfig" "{\"data\":\"${RGB20_SYMBOL}\"}" |
-        jq -r '[.result.rgb20WithdrawFee[]? | select((.symbol | ascii_upcase) == "'"${RGB20_SYMBOL}"'") | .feeMinUnits] | first // 0' 2>/dev/null)
+    onchain_fee=$(query_onchain_rgb20_withdraw_fee)
     if [ -z "${onchain_fee}" ] || [ "${onchain_fee}" -le 0 ] 2>/dev/null; then
         log_step "SKIP: on-chain rgb20WithdrawFee is ${onchain_fee:-0} (governance not seeded); the fee-deduction guard cannot be exercised"
         return 0
@@ -1166,11 +1182,11 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     log_step "scenario: permanently rejected withdrawal -> TSS unlock -> on-chain released -> refund (#70)"
 
     local amount="${RGB20_UNLOCK_WITHDRAW_AMOUNT}"
-    local payout=$((amount - RGB20_WITHDRAW_FEE))
-    assert_true "$(awk "BEGIN{print (${RGB20_WITHDRAW_FEE} > 0)?\"true\":\"false\"}")" \
-        "this scenario needs a non-zero RGB20_WITHDRAW_FEE (the invoice must deduct it)"
+    local onchain_fee payout
+    onchain_fee=$(query_onchain_rgb20_withdraw_fee)
+    payout=$((amount - onchain_fee))
     assert_true "$(awk "BEGIN{print (${payout} > 0)?\"true\":\"false\"}")" \
-        "rgb20 unlock amount ${amount} does not cover the configured fee ${RGB20_WITHDRAW_FEE}"
+        "rgb20 unlock amount ${amount} does not cover the on-chain fee ${onchain_fee}"
 
     local before amount_decimal lock_addr lock_before
     before=$(query_rgb20_balance "${USER_MAIN_ADDR}")

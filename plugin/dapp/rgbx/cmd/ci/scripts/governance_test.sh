@@ -53,8 +53,9 @@ GOV_BTC_TIGHT_MAX_PER_TX="${GOV_BTC_TIGHT_MAX_PER_TX:-1000000}"
 # 普通提现（证明未暂停资产照常工作）：10000 最小单位 = 0.0001，低于用户余额，也低于 maxPerTx。
 GOV_NORMAL_WITHDRAW_UNITS="${GOV_NORMAL_WITHDRAW_UNITS:-10000}"
 GOV_OVER_LIMIT_WITHDRAW_UNITS="${GOV_OVER_LIMIT_WITHDRAW_UNITS:-600000}"
-# 治理提案的投票窗口：start = 当前高度+3（留 2 块给提案交易落块），end = start+30。
-GOV_HEIGHT_OFFSET="${GOV_HEIGHT_OFFSET:-3}"
+# 治理提案的投票窗口：start = 当前高度 + 偏移（solo 链出块很快，偏移必须覆盖提案交易的
+# 提交/落块延迟，否则提案会落在 start 之后被 autonomy 以 ErrSetBlockHeight 拒绝），end = start+30。
+GOV_HEIGHT_OFFSET="${GOV_HEIGHT_OFFSET:-20}"
 GOV_HEIGHT_WINDOW="${GOV_HEIGHT_WINDOW:-30}"
 
 # 资金：total 20000 coin -> 2 票（ticketPrice=10000）；ticket 账户 10100 coin -> 开 1 张票

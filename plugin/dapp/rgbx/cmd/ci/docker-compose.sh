@@ -163,13 +163,15 @@ RGB20_WITHDRAW_AMOUNT="${RGB20_WITHDRAW_AMOUNT:-500000}"  # 0.5 USDT
 # rgbx 治理配置的 rgb20WithdrawFee（`bridge-config-apply` + autonomy 审批 → `bridge-config-approve`，
 # 见 CONFIG.md §4.4.5）。本地配置会让每个签名节点各有一份，漏配/配错就给出不同结论。
 #
-# 这个变量表示本 harness **期望**链上生效的值，rgb20_test.sh 用它构造"发票扣手续费"的金额。
+# 这个变量表示本 harness **期望**链上生效的值（rgb20_test.sh 不再直接使用它，而是在运行时查询
+# 当前生效的链上手续费来构造"发票扣手续费"的金额）。
 # 治理流程由 scripts/governance_test.sh 跑通（apply -> autonomy 董事会表决 -> approve），把该值
 # （连同限额与 BTC 费率上限）写到主链；见 testcase.sh 的接入位置。
-# 注意它是在当轮 RGB20 场景**之后**才落地：首次运行（干净链）跑 RGB20 提现时链上仍是 0
-# （不收取、也不做金额精确比对），rerun 时链上已是该值并会精确校验。两条路径都要能过。
+# 桥对**每一笔**提现都按实际生效的链上手续费精确核对应发额，包括手续费为 0 时（此时应发额必须
+# 等于链上 pending 全额）。RGB20 场景在运行时查询当前生效的链上手续费，而不是假设本变量：首次
+# 运行（干净链）治理尚未落值，查到的就是 0；rerun 时链上已是本值。
 #
-# CI 用非零值（0 会让本场景失去判别力：0 = 不校验，退回"只判上界"的旧行为），但要远小于各场景的
+# CI 用非零值（0 会让依赖"发票扣手续费"的负例失去判别力），但要远小于各场景的
 # 提现额（最小的一笔是 RGB20_TRUNCATION_WITHDRAW_AMOUNT），否则手续费会把应发金额算成 0 而被拒。
 RGB20_WITHDRAW_FEE="${RGB20_WITHDRAW_FEE:-1000}"                # 0.00001 USDT
 # 两连提现场景每笔金额（0.2 USDT）：两笔合计不超过上一场景提现后的剩余额（默认 0.5），

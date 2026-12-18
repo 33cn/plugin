@@ -24,12 +24,6 @@ function testcase_entry() {
     # ---- RGB20 全部：env + 充值 + 提现 + sidecar smoke ----
     run_rgb20_all
 
-    # ---- 桥配置治理（bridge config autonomy）：apply -> 董事会提案/表决 -> approve -> 生效配置 ----
-    # 放在 RGB20 之后：此时 RGB20_USDT 已在主链登记（手续费/限额提案要求资产已登记）。
-    # 放在备份演练之前：暂停场景只落在 BTC 的 pauseWithdraw 记录上，后续 RGB20 场景不受影响；
-    # 解暂停属放松方向要等 14400 块，脚本断言它被调度而不等待生效（见脚本头注释）。
-    run_governance_all
-
     # ---- E6(b)：BTC 头查询的共识权威校验必须"武装 + 在活跃路径上服务" ----
     # 放在 RGB20 之后：本场景直接查主链头链（lightcli btc last/header），要求头链已提交。
     scenario_btc_header_guard_armed
@@ -45,8 +39,16 @@ function testcase_entry() {
 
     # ---- EVM 资产映射（P1/P2）：包装合约 + balanceOf/decimals/totalSupply + EVM 转账 + 转回/提现 ----
     # 放在 P2WSH 充值之后：此时 USER_MAIN_ADDR 已有 XBTC 可转入 eth 格式账户。
+    # 放在治理之前：治理的暂停场景最终把 BTC 提现置为 pauseWithdraw=true（解暂停要等时间锁），
+    # 本场景会从 EVM 账户发起 XBTC 提现，必须在暂停生效前跑。
     # 放在备份演练之前：演练会销毁并还原全部链数据。
     run_evm_mapping_scenario
+
+    # ---- 桥配置治理（bridge config autonomy）：apply -> 董事会提案/表决 -> approve -> 生效配置 ----
+    # 放在 RGB20 之后：此时 RGB20_USDT 已在主链登记（手续费/限额提案要求资产已登记）。
+    # 放在 EVM 映射之后：暂停场景只落在 BTC 的 pauseWithdraw 记录上，后续不再有 BTC 提现场景；
+    # 解暂停属放松方向要等 14400 块，脚本断言它被调度而不等待生效（见脚本头注释）。
+    run_governance_all
 
     # ---- 上游 native asset 场景（合并 upstream 时保留）：纯 chain33 原生资产 mint
     # + btcMintSpend 的 OP_RETURN 承诺确认。放最后：它覆盖的是**链上原生资产**这条
