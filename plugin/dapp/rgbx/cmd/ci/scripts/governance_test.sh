@@ -334,11 +334,11 @@ function gov_expect_pending_nonzero() {
     log_step "  ${desc}: pendingActivationHeight=${pending} (old value still in force)"
 }
 
-# 普通提现：证明未被暂停的资产照常执行。只断言链上 Withdraw 回执 ExecOk（治理门已放行），
-# 不等待桥结算 —— 后续的备份演练会按当时的余额自行计算提现额。
+# 普通提现：证明未被暂停的资产照常执行。断言链上 Withdraw 回执 ExecOk（治理门已放行），
+# 并等待桥结算完成 —— 后续备份演练会校验 sidecar 账本指纹，未完成的结算会在恢复后改动该指纹。
 function gov_normal_withdraw() {
     local amount="${GOV_NORMAL_WITHDRAW_UNITS}"
-    local fee payout balance_units invoice decimal
+    local fee payout balance_units invoice decimal withdraw_hash
 
     fee=$(gov_effective_value "${GOV_ASSET_SYMBOL}" '.withdrawFeeMinUnits // 0')
     assert_eq "${fee}" "${GOV_FEE_MIN_UNITS}" "governance: effective withdrawFeeMinUnits before normal withdraw"
@@ -357,9 +357,10 @@ function gov_normal_withdraw() {
     assert_non_empty "${invoice}" "governance: normal withdraw invoice empty"
 
     decimal=$(awk "BEGIN{printf \"%.8f\", ${amount}/100000000}")
-    gov_require_ok "governance: normal RGB20 withdraw ($((amount)) min units)" \
+    withdraw_hash=$(gov_require_ok "governance: normal RGB20 withdraw ($((amount)) min units)" \
         ${MAIN_CLI} send rgbx withdraw -a "${decimal}" -f 0 -d "${invoice}" \
-        -s "${GOV_ASSET_SYMBOL}" -k "${GOV_BOARD_KEY}" >/dev/null
+        -s "${GOV_ASSET_SYMBOL}" -k "${GOV_BOARD_KEY}")
+    wait_no_withdraw_pending_for_user "${USER_MAIN_ADDR}" "${withdraw_hash}"
     log_step "governance: normal withdrawal of ${amount} min units executed (bridge config gate allows it)"
 }
 
