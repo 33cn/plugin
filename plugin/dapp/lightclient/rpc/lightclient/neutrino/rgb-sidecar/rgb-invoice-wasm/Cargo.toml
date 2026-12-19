@@ -1,0 +1,36 @@
+[package]
+name = "rgb-invoice-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Browser-loadable RGB invoice parser/builder (wasm-bindgen wrapper around rgb-invoicing)"
+
+[lib]
+name = "rgb_invoice_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Same RGB protocol pin as the sidecar. The library name is `rgbinvoice`.
+rgb-invoicing = "=0.11.2-rc.2"
+# ContractId / SchemaId / ChainNet live in the consensus crate, not re-exported by rgb-invoicing.
+rgb-consensus = "=0.11.2-rc.2"
+# Pin the strict encoding/armor stack exactly as the sidecar does. Without these the resolver
+# picks 1.0.7, whose rgb-ascii-armor pulls a newer baid64 and fails to compile rgb-consensus.
+rgb-strict-encoding = "=1.0.6"
+rgb-strict-types = "=1.0.6"
+rgb-ascii-armor = "=1.0.6"
+rgb-aluvm = "=0.11.2-rc.2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Must match the wasm-bindgen CLI used by `make wasm` (wasm-bindgen=0.2.127 is what the
+# sidecar's lockfile already resolves for rgb-consensus).
+wasm-bindgen = "=0.2.127"
+serde-wasm-bindgen = "=0.6.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

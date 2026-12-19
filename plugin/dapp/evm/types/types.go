@@ -75,6 +75,11 @@ const (
 	// Enable it at the same height as ForkEVMTransferRevert: the latter rolls back the value
 	// attached to a failed CREATE, which this fork alone does not do.
 	ForkEVMCompat = "ForkEVMCompat"
+	// ForkEVMRgbxMapping enables the rgbx cross-chain asset EVM mapping precompile
+	// (address 0x...200003), wrapper authorization registry and rgbx transfer path.
+	// Registered at MaxHeight so a chain opts in explicitly. Transfers additionally
+	// require ForkEVMTransferRevert to be active (fail closed).
+	ForkEVMRgbxMapping = "ForkEVMRgbxMapping"
 )
 
 var (

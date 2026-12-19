@@ -1,0 +1,5 @@
+.env
+bin/
+grafana/certs/*.crt
+grafana/certs/*.key
+*.pem
