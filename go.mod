@@ -2,7 +2,7 @@ module github.com/33cn/plugin
 
 go 1.23
 
-toolchain go1.23.4
+toolchain go1.23.12
 
 replace github.com/ava-labs/avalanchego => github.com/33cn/avalanchego v1.10.10-0.20240529041529-ada691598153
 
