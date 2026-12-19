@@ -249,7 +249,7 @@ func (r *rgbx) withdrawFeeRateCap(symbol string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	cap := int64(maxBtcFeeRate)
+	cap := maxBtcFeeRate
 	if cfg != nil {
 		if configured := int64(cfg.GetWithdrawMaxFeeRateSatPerVbyte()); configured > 0 && configured < cap {
 			cap = configured

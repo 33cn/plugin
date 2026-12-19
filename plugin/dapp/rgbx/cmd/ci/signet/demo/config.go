@@ -449,12 +449,7 @@ func (c *Config) safe() safeConfig {
 		ABI:                   json.RawMessage(evmWrapperABI),
 	}
 	for _, asset := range c.EVM.Assets {
-		out.EVM.Assets = append(out.EVM.Assets, safeEVMAsset{
-			Symbol:       asset.Symbol,
-			Name:         asset.Name,
-			Address:      asset.Address,
-			SourceSymbol: asset.SourceSymbol,
-		})
+		out.EVM.Assets = append(out.EVM.Assets, safeEVMAsset(asset))
 	}
 	return out
 }

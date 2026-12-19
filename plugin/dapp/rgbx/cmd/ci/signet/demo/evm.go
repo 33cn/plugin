@@ -763,5 +763,5 @@ func (a *app) handleEVMReceipt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"configured": true, "hash": hash, "receipt": nil})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "hash": hash, "receipt": json.RawMessage(raw)})
+	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "hash": hash, "receipt": raw})
 }
