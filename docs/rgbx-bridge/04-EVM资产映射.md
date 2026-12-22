@@ -96,6 +96,9 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 7. **跨执行器写态限制**：`rgbx.IsFriend` 只放行 EVM 执行器（含 `user.evm.*`）对
    `mavl-rgbx-<UPPERCASE_SYMBOL>-<addr>` 普通账户键的写入，且符号必须是当前已登记、精度可用的
    映射资产；`exec-` 账户键、内部前缀键一律拒绝。
+   不变量：**这些账户键的唯一写入口是 RGBX 预编译的 `transfer`（`RgbxTransfer`）**。`IsFriend`
+   无法识别 EVM 调用栈，只按交易执行器前缀与键形放行；新增任何 EVM 侧写 rgbx 状态的路径必须走
+   该预编译，或在此收口（拒绝矩阵见 `plugin/dapp/rgbx/executor/is_friend_test.go`）。
 
 ## 5. 分期与实现状态
 

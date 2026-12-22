@@ -54,8 +54,16 @@ func TestRgbxIsFriendAllowsEVMAccountWrite(t *testing.T) {
 	userEvmTx := &ctypes.Transaction{Execer: []byte("user.evm.contract")}
 	require.True(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), userEvmTx))
 
-	// Non-EVM execers and nil tx are rejected.
-	require.False(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), &ctypes.Transaction{Execer: []byte("coins")}))
+	// Non-EVM execers, including other user.* namespaces, and nil tx are rejected.
+	nonEvmTx := []*ctypes.Transaction{
+		{Execer: []byte("coins")},
+		{Execer: []byte("user.other.contract")},
+		{Execer: []byte("user.evmx.contract")},
+	}
+	for _, tx := range nonEvmTx {
+		require.Falsef(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), tx),
+			"execer %q must not write rgbx account keys", tx.Execer)
+	}
 	require.False(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), nil))
 
 	// Non-account keys, exec accounts, unregistered symbols and non-account spellings are rejected.

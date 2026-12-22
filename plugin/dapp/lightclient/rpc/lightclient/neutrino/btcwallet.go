@@ -1004,7 +1004,7 @@ func (b *btcWallet) replacePendingTx(pending *btcPendingTx) {
 
 // parseWithdrawCommitment 解析提现承诺 OP_RETURN：`rgbx:withdraw:<32 字节 chain33 提现哈希>`。
 //
-// 只有提现走 OP_RETURN（H4 只对 RGB20 跳过），充值侧已硬切到 P2WSH 派生 —— 归属由
+// 只有提现放款走 OP_RETURN（所有资产含 RGB20 都带该承诺），充值侧已硬切到 P2WSH 派生 —— 归属由
 // "付给了谁的派生脚本" 认定，tx 里不需要（也不再接受）任何充值承诺。
 // 严格校验前缀与总长：旧实现按 ":" 切分取第 3 段，格式不符时会把任意 OP_RETURN 的
 // 中段当成提现哈希。

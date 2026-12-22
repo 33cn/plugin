@@ -20,6 +20,12 @@ import (
 // Gates: ForkEVMRgbxMapping is the opt-in fork; the precompile itself only
 // performs transfers for registered wrapper contracts, and each write is
 // captured by the EVM state change/revert path.
+//
+// Invariant: the only writer of these rgbx account keys is the RGBX precompile
+// (vm/runtime/rgbx.go) through RgbxTransfer. IsFriend cannot inspect the EVM
+// call stack, so it deliberately checks only the tx execer namespace and the
+// key shape; any new EVM-side write path to rgbx state must go through that
+// precompile or be rejected here (regression matrix: is_friend_test.go).
 func (r *rgbx) IsFriend(myexec, writekey []byte, othertx *types.Transaction) bool {
 	if othertx == nil {
 		return false

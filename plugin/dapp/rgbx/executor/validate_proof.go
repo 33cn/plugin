@@ -579,7 +579,8 @@ func (r *rgbx) getBtcHeader(height uint64) (*ltypes.BtcHeader, error) {
 	return header, nil
 }
 
-// 提现确认仍要求 OP_RETURN 承诺 rgbx:withdraw:<chain33 burn txHash>（只有 RGB20 跳过，H4）。
+// 提现确认一律要求 OP_RETURN 承诺 rgbx:withdraw:<chain33 burn txHash>，所有资产（含 RGB20）都把放款
+// 交易绑定到该笔 burn；RGB20 的金额/收款方由 consignment 承载，不走链上的 validateWithdrawTxContent。
 // 充值侧自 v1 起**没有**这一层：绑定改由 P2WSH 派生承担（见文件头的"充值绑定"注释）。
 func hasWithdrawCommitment(tx *wire.MsgTx, chain33TxHash []byte) bool {
 	expectData := append([]byte(withdrawCommitmentPrefix), chain33TxHash...)
