@@ -23,6 +23,7 @@ chain33 `rgbx` 跨链桥（XBTC / RGB20 USDT）的文档总入口。按**读者�
 | [02-3-监控与告警.md](02-3-监控与告警.md) | 运维、值班 | 健康检查、日志关键字、事件账本、指标与告警接入 | 现行 |
 | [02-4-应急预案.md](02-4-应急预案.md) | 值班、SRE | 按故障场景的处置表 | 现行 |
 | [02-5-治理与日常操作.md](02-5-治理与日常操作.md) | 运维、治理 | 治理提案/审批、暂停、手续费、加价、放弃、急停、熔断 | 现行 |
+| [02-6-上线安全验收清单.md](02-6-上线安全验收清单.md) | 上线人、复核人、运维 | 上线/重大变更前的逐项安全核验模板、合格标准与证据留存 | 现行 |
 | [CONFIG.md](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/CONFIG.md) | 运维、测试 | 主链/平行链/Neutrino/侧车配置项的逐项权威说明（含 BFA EVM claim resolver） | 现行 |
 | [网关 README](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/cmd/rgb-consignment-gateway/README.md) | 网关运维、钱包开发 | RGB HTTP JSON-RPC 0.2、鉴权与限流、健康检查、事件账本 | 现行 |
 | [rgb-tss-tool README](../../plugin/dapp/lightclient/rpc/lightclient/neutrino/cmd/rgb-tss-tool/README.md) | 运维 | 单节点 CGGMP 密钥材料的离线导出/导入，避免整库备份 | 现行 |
