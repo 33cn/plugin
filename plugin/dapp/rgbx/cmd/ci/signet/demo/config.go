@@ -455,12 +455,5 @@ func (c *Config) safe() safeConfig {
 }
 
 func (a AssetConfig) toSafeAsset() safeAsset {
-	return safeAsset{
-		SourceSymbol:  a.SourceSymbol,
-		MappedSymbol:  a.MappedSymbol,
-		SidecarSymbol: a.SidecarSymbol,
-		Precision:     a.Precision,
-		ContractID:    a.ContractID,
-		Kind:          a.Kind,
-	}
+	return safeAsset(a)
 }
