@@ -5,6 +5,8 @@
 package executor
 
 import (
+	"encoding/hex"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -295,11 +297,55 @@ func (suite *TitleTakeoverTestSuite) TestExecCrossTxsTitleGuard() {
 	a := &action{exec: suite.exec, api: suite.api}
 	realCrossTx := &types.Transaction{Execer: []byte(realParaExec)}
 	//前缀title
-	receipt, err := a.execCrossTxs(fakeParaTitle, 10, []*types.Transaction{realCrossTx}, []byte{1})
+	receipt, err := a.execCrossTxs(fakeParaTitle, 10, newParaCrossTxs([]*types.Transaction{realCrossTx}), []byte{1})
 	suite.Nil(receipt)
 	suite.Equal(pt.ErrInvalidTitle, errors.Cause(err))
 	//"真实链title去掉结尾'.'"
-	receipt, err = a.execCrossTxs("user.p.superx", 10, []*types.Transaction{realCrossTx}, []byte{1})
+	receipt, err = a.execCrossTxs("user.p.superx", 10, newParaCrossTxs([]*types.Transaction{realCrossTx}), []byte{1})
+	suite.Nil(receipt)
+	suite.Equal(pt.ErrInvalidTitle, errors.Cause(err))
+}
+
+// TestExecCrossTxsTitleGuardMixedIndexTxs 索引路径生成的noAction+资产转移混合交易进入执行入口时,
+// noAction项被跳过, 资产项仍须经过title校验, 实际被拒绝的就是资产项
+func (suite *TitleTakeoverTestSuite) TestExecCrossTxsTitleGuardMixedIndexTxs() {
+	suite.exec.SetEnv(200, 0, 0)
+	defer suite.exec.SetEnv(0, 0, 0)
+	cfg := chain33TestMainCfg
+	detail := newIndexTestDetail(
+		newIndexTestTxNonce(suite.T(), cfg, realParaExec, 0, 1),
+		newIndexTestTxNonce(suite.T(), cfg, realParaExec, int32(pt.ParacrossActionAssetTransfer), 2),
+	)
+	status := &pt.ParacrossNodeStatus{
+		Title:           realParaTitle,
+		Height:          1,
+		MainBlockHeight: detail.Block.Height,
+		MainBlockHash:   detail.Block.Hash(cfg),
+		TxResult:        []byte(hex.EncodeToString(big.NewInt(3).Bytes())),
+		CrossTxResult:   []byte("01"),
+	}
+	indexes, err := buildParaTxIndex(cfg, detail)
+	suite.NoError(err)
+	index := findParaTxIndex(suite.T(), indexes, realParaTitle)
+	if !suite.NotNil(index) {
+		return
+	}
+
+	api := &apimock.QueueProtocolAPI{}
+	api.On("GetConfig").Return(cfg)
+	api.On("GetParaTxIndex", mock.MatchedBy(func(r *types.ReqParaTxIndex) bool {
+		return r.GetHeight() == status.MainBlockHeight && r.GetTitle() == status.Title
+	})).Return(index, nil)
+	indexTxs, indexRst, done, err := getCrossTxsFromIndex(api, status, 200)
+	suite.NoError(err)
+	suite.True(done)
+	suite.Len(indexTxs, 2)
+	suite.True(indexTxs[0].noAction)
+	suite.NotNil(indexTxs[1].tx)
+
+	// 伪造前缀title执行索引路径生成的混合交易, 资产交易必须被拒绝
+	a := &action{exec: suite.exec, api: api}
+	receipt, err := a.execCrossTxs(fakeParaTitle, 10, indexTxs, indexRst)
 	suite.Nil(receipt)
 	suite.Equal(pt.ErrInvalidTitle, errors.Cause(err))
 }
