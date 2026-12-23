@@ -1637,13 +1637,13 @@ function scenario_btc_header_guard_armed() {
     #   b) 同时钉住"窗口外不得因为校验不了就拒"这条**语义**（放行而不是报错）。
     # 它证明的是"护栏进入了并且放行了不可比的高度"，**不是**"判定分支（窗口内 hash 比对）
     # 拒绝过什么"—— 后者在健康的 E2E 里不可构造（localdb 恒等于 statedb），见文件头注释。
-    local log_path line_before probe_heights out_height probe_out probe_hash ok_probe guard_logs
+    local log_path log_dir probe_heights out_height probe_out probe_hash ok_probe guard_logs probe_height
     log_path=$(main_log_file_path)
     assert_non_empty "${log_path}" \
         "E6(b) 取证失败：读不到主链日志文件（候选：${MAIN_LOG_FILE_CANDIDATES}）。护栏的'进入'证据是 Debug 级、只写文件不上 stdout（CI 的 logConsoleLevel=info），没有它就没有证据，故判失败而不是静默通过"
+    log_dir=$(dirname "${log_path}")
     log_step "  main log file: ${log_path}"
 
-    line_before=$(main_log_line_count "${log_path}")
     probe_heights="$((tip_height - 30)) 1"
     ok_probe=""
     for out_height in ${probe_heights}; do
@@ -1662,9 +1662,16 @@ function scenario_btc_header_guard_armed() {
 
     # The node's file logger flushes asynchronously, so the debug line can land a few ms after the
     # query response. Poll briefly instead of reading once (avoids a race on loaded CI runners).
-    local guard_logs="" guard_retries=40 guard_i
+    # Lumberjack rotates `chain33.log` to `chain33-<timestamp>.log` once it reaches maxFileSize
+    # (debug-level runs can cross that mid-scenario), so a line-offset tail can read the truncated
+    # new file and miss the diagnostic. Search every chain33*.log in the same directory for this
+    # probe height instead (CI containers start with an empty log directory).
+    probe_height="${ok_probe%%:*}"
+    guard_logs=""
+    local guard_retries=40 guard_i
     for ((guard_i = 0; guard_i < guard_retries; guard_i++)); do
-        guard_logs=$(main_log_file_since_line "${log_path}" "$((line_before + 1))")
+        guard_logs=$(compose_cmd exec -T main sh -c \
+            "grep -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | grep -E 'height=${probe_height}([^0-9]|$)'" 2>&1 || true)
         if grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
             break
         fi
