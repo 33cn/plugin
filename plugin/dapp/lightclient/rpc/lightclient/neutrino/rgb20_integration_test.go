@@ -80,8 +80,8 @@ func Test_analyzeTransaction_skipsKnownRgbTx(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(0, opRet))
 	tx.AddTxOut(wire.NewTxOut(100000, []byte{txscript.OP_0, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}))
 
-	pending := b.analyzeTransaction(knownHash, tx)
-	require.Nil(t, pending, "known rgb tx must be skipped from BTC deposit path")
+	pendings := b.analyzeTransaction(knownHash, tx)
+	require.Empty(t, pendings, "known rgb tx must be skipped from BTC deposit path")
 }
 
 // Test_analyzeTransaction_normalDepositUsesDerivedScript 非 RGB 的普通充值走 BTC 路径，
@@ -113,15 +113,15 @@ func Test_analyzeTransaction_normalDepositUsesDerivedScript(t *testing.T) {
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxOut(wire.NewTxOut(100000, depositScript))
 	hash := tx.TxHash()
-	pending := b.analyzeTransaction(&hash, tx)
-	require.NotNil(t, pending, "付给用户派生脚本的输出必须被认成充值")
-	require.Equal(t, transactionTypeDeposit, pending.txType)
-	require.Equal(t, userID, pending.chain33DepositAddress)
+	pendings := b.analyzeTransaction(&hash, tx)
+	require.Len(t, pendings, 1, "付给用户派生脚本的输出必须被认成充值")
+	require.Equal(t, transactionTypeDeposit, pendings[0].txType)
+	require.Equal(t, userID, pendings[0].chain33DepositAddress)
 
 	tx2 := wire.NewMsgTx(wire.TxVersion)
 	tx2.AddTxOut(wire.NewTxOut(100000, poolScript))
 	hash2 := tx2.TxHash()
-	require.Nil(t, b.analyzeTransaction(&hash2, tx2),
+	require.Empty(t, b.analyzeTransaction(&hash2, tx2),
 		"主池脚本不再是充值地址：充值只认派生 P2WSH 脚本")
 }
 
@@ -250,7 +250,7 @@ func Test_processWithdrawConfirm_rgb20EmptyHash(t *testing.T) {
 	require.NoError(t, adapter.ReceiveStore().Put(rec))
 	require.NoError(t, adapter.ReceiveStore().Settle("recv-w", testKnownRgbTxid, 0, testKnownRgbTxid+":0"))
 
-	bw := &btcWallet{removePendingChan: make(chan chainhash.Hash, 4)}
+	bw := &btcWallet{removePendingChan: make(chan btcPendingKey, 4)}
 	n := &neutrinoClient{rgb20: adapter, rgbx: newRGBX(), bw: bw}
 
 	knownHash, err := chainhash.NewHashFromStr(testKnownRgbTxid)
@@ -523,12 +523,12 @@ func (s *stubRgb20Bridge) SignConsolidatePsbt(*rgb20.ConsolidateSignRequest) ([]
 	return nil, fmt.Errorf("stubRgb20Bridge: SignConsolidatePsbt not implemented")
 }
 func (s *stubRgb20Bridge) RgbSealPoolPkScript() []byte { return nil }
-func (s *stubRgb20Bridge) ReserveConsolidationFeeInputs(int64, uint32) ([]*rgb20.FeeInputCandidate, error) {
+func (s *stubRgb20Bridge) ReserveConsolidationFeeInputs(string, int64, uint32) ([]*rgb20.FeeInputCandidate, error) {
 	return nil, nil
 }
 
 // ReserveWithdrawFeeInputs / ReleaseWithdrawFeeInputs：本用例不跑完整提现编排（只调校验），占位。
-func (s *stubRgb20Bridge) ReserveWithdrawFeeInputs(int64) ([]*rgb20.FeeInputCandidate, error) {
+func (s *stubRgb20Bridge) ReserveWithdrawFeeInputs(string, int64) ([]*rgb20.FeeInputCandidate, error) {
 	return nil, nil
 }
 func (s *stubRgb20Bridge) ReleaseWithdrawFeeInputs([]*rgb20.FeeInputCandidate) {}

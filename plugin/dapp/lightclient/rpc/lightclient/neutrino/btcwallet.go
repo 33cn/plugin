@@ -153,7 +153,7 @@ type btcWallet struct {
 	depositChan       chan *btcPendingTx
 	withdrawChan      chan *btcPendingTx
 	addPendingChan    chan *btcPendingTx
-	removePendingChan chan chainhash.Hash
+	removePendingChan chan btcPendingKey
 	// replacePendingChan 用新版本的替换交易顶替同一 burn 的旧 pending 记录（RBF 加价）。
 	// 单独一条 channel：先删后加必须是原子的，否则 replay 可能选中已作废的旧版本。
 	replacePendingChan chan *btcPendingTx
@@ -162,7 +162,10 @@ type btcWallet struct {
 	requiredConfs int32
 
 	// 交易监控
-	pendingTxs map[chainhash.Hash]*btcPendingTx
+	//
+	// Key 由 (txHash, depositAddress) 组成：同一笔 BTC 充值交易可能同时付给多个已登记用户，
+	// 每个用户各有一条 pending；提现没有 depositAddress（空串），仍按 txHash 唯一。
+	pendingTxs map[btcPendingKey]*btcPendingTx
 	rescanDone bool
 	// txLock     sync.RWMutex
 
@@ -242,6 +245,32 @@ func (w *rescanWatchdog) observe(synced, best int32, now time.Time) bool {
 	return true
 }
 
+// btcPendingKey identifies one pending transaction entry. A BTC deposit transaction can pay
+// several registered users in one tx; each user gets its own entry keyed by
+// (txHash, depositAddress). Withdrawals have no depositAddress (empty), so they stay unique per
+// txHash.
+type btcPendingKey struct {
+	txHash         chainhash.Hash
+	depositAddress string
+}
+
+func withdrawPendingKey(txHash chainhash.Hash) btcPendingKey {
+	return btcPendingKey{txHash: txHash}
+}
+
+func depositPendingKey(txHash chainhash.Hash, depositAddress string) btcPendingKey {
+	return btcPendingKey{txHash: txHash, depositAddress: depositAddress}
+}
+
+// pendingKeyOf returns the pending-map key for a pending transaction. Withdraw entries carry an
+// empty chain33DepositAddress, so their key is just the txHash.
+func pendingKeyOf(p *btcPendingTx) btcPendingKey {
+	if p == nil {
+		return btcPendingKey{}
+	}
+	return btcPendingKey{txHash: p.txHash, depositAddress: p.chain33DepositAddress}
+}
+
 type btcPendingTx struct {
 	tx                    *wire.MsgTx
 	submitTime            time.Time
@@ -267,10 +296,10 @@ func newBtcWallet(n *neutrinoClient) (*btcWallet, error) {
 		depositChan:        make(chan *btcPendingTx, 100),
 		withdrawChan:       make(chan *btcPendingTx, 100),
 		addPendingChan:     make(chan *btcPendingTx, 100),
-		removePendingChan:  make(chan chainhash.Hash, 100),
+		removePendingChan:  make(chan btcPendingKey, 100),
 		replacePendingChan: make(chan *btcPendingTx, 100),
 		requiredConfs:      int32(n.cfg.BlockConfirmations),
-		pendingTxs:         make(map[chainhash.Hash]*btcPendingTx),
+		pendingTxs:         make(map[btcPendingKey]*btcPendingTx),
 		blockCache:         newBtcBlockCache(defaultBtcBlockCacheSize),
 	}
 
@@ -791,24 +820,24 @@ func (b *btcWallet) monitorTransactions() {
 			b.handleNotify(ntfn.AttachedBlocks, ntfn.UnminedTransactions)
 
 		case pending := <-b.addPendingChan:
-			b.pendingTxs[pending.txHash] = pending
+			b.pendingTxs[pendingKeyOf(pending)] = pending
 			log.Debug("addPendingTx", "txHash", pending.txHash.String(), "txType", pending.txType)
 		case pending := <-b.replacePendingChan:
 			// 一笔 burn 的任何时刻只能有一版交易可能在链上确认：先移除同一 burn 的旧版本，
 			// 再放入替换版本（两个动作在同一事件里完成，replay 不会看到中间态）。
-			for txHash, existing := range b.pendingTxs {
+			for key, existing := range b.pendingTxs {
 				if existing != nil && existing.txType == transactionTypeWithdraw &&
 					bytes.Equal(existing.chain33WithdrawTxHash, pending.chain33WithdrawTxHash) {
-					delete(b.pendingTxs, txHash)
+					delete(b.pendingTxs, key)
 				}
 			}
-			b.pendingTxs[pending.txHash] = pending
+			b.pendingTxs[pendingKeyOf(pending)] = pending
 			log.Debug("replacePendingTx", "txHash", pending.txHash.String(),
 				"burnTxHash", hex.EncodeToString(pending.chain33WithdrawTxHash))
-		case txHash := <-b.removePendingChan:
-			delete(b.pendingTxs, txHash)
-			log.Debug("removePendingTx", "txHash", txHash.String(), "txLen", len(b.pendingTxs),
-				"processedHeight", b.processedHeight, "minPendingHeight", b.minPendingHeight)
+		case key := <-b.removePendingChan:
+			delete(b.pendingTxs, key)
+			log.Debug("removePendingTx", "txHash", key.txHash.String(), "depositAddress", key.depositAddress,
+				"txLen", len(b.pendingTxs), "processedHeight", b.processedHeight, "minPendingHeight", b.minPendingHeight)
 			if len(b.pendingTxs) > 0 {
 				b.updateMinPendingHeight()
 			}
@@ -832,39 +861,49 @@ func (b *btcWallet) monitorTransactions() {
 // handleTransaction 处理单个交易
 func (b *btcWallet) handleTransaction(tx *wallet.TransactionSummary, blockHeight int32, blockHash chainhash.Hash) {
 	txHash := *tx.Hash
-	// 检查提现交易是否已在pending缓存中（避免重复解析），如果存在，则更新区块高度和区块哈希
-	pending, exists := b.pendingTxs[txHash]
-	if exists {
-		pending.blockHeight = blockHeight
-		pending.blockHash = blockHash
-		log.Debug("handleTransaction already in pending", "txHash", txHash.String())
-		return
-	}
 
 	log.Debug("handleTransaction processing", "txHash", txHash.String(), "blockHeight", blockHeight,
 		"inputs", len(tx.Tx.TxIn), "outputs", len(tx.Tx.TxOut))
 
-	// 分析交易类型和相关信息
-	pending = b.analyzeTransaction(tx.Hash, tx.Tx)
-	if pending == nil {
+	// 分析交易类型和相关信息。一笔 BTC tx 可能同时给多个已登记用户充值，因此可能产出多条
+	// pending；每条按 (txHash, depositAddress) 单独缓存，互不覆盖。
+	pendings := b.analyzeTransaction(tx.Hash, tx.Tx)
+	if len(pendings) == 0 {
 		log.Debug("handleTransaction not deposit/withdraw", "txHash", txHash.String())
 		return
 	}
-	pending.tx = tx.Tx
-	pending.blockHeight = blockHeight
-	pending.blockHash = blockHash
-	pending.txHash = txHash
-	// 记录关键交易信息
-	log.Info("handleTransaction detected "+pending.txType, "blockHeight", blockHeight, "txHash", txHash.String(),
-		"depositAmount", pending.depositAmount, "withdrawAmount", pending.withdrawAmount)
+	for _, pending := range pendings {
+		if pending == nil {
+			continue
+		}
+		pending.tx = tx.Tx
+		pending.blockHeight = blockHeight
+		pending.blockHash = blockHash
+		pending.txHash = txHash
+		key := pendingKeyOf(pending)
+		if existing, exists := b.pendingTxs[key]; exists {
+			existing.blockHeight = blockHeight
+			existing.blockHash = blockHash
+			log.Debug("handleTransaction already in pending", "txHash", txHash.String(),
+				"depositAddress", key.depositAddress)
+			continue
+		}
+		// 记录关键交易信息
+		log.Info("handleTransaction detected "+pending.txType, "blockHeight", blockHeight,
+			"txHash", txHash.String(), "depositAddress", pending.chain33DepositAddress,
+			"depositAmount", pending.depositAmount, "withdrawAmount", pending.withdrawAmount)
 
-	// 添加到待确认列表
-	b.pendingTxs[txHash] = pending
+		// 添加到待确认列表
+		b.pendingTxs[key] = pending
+	}
 }
 
 // handleUnminedTransaction 处理未确认交易（重置确认数）
 func (b *btcWallet) handleUnminedTransaction(txHash chainhash.Hash) {
-	if pending, exists := b.pendingTxs[txHash]; exists && pending.blockHeight > 0 {
+	for key, pending := range b.pendingTxs {
+		if key.txHash != txHash || pending == nil || pending.blockHeight <= 0 {
+			continue
+		}
 		// 重置确认数和区块高度
 		oldConfirmations := pending.confirmations
 		oldBlockHeight := pending.blockHeight
@@ -874,6 +913,7 @@ func (b *btcWallet) handleUnminedTransaction(txHash chainhash.Hash) {
 		pending.notified = false
 
 		log.Debug("handleUnminedTransaction reset confirmations", "txHash", txHash.String(),
+			"depositAddress", key.depositAddress,
 			"oldConfirmations", oldConfirmations, "oldBlockHeight", oldBlockHeight, "type", pending.txType)
 	}
 }
@@ -882,18 +922,22 @@ func (b *btcWallet) handleUnminedTransaction(txHash chainhash.Hash) {
 func (b *btcWallet) updateTransactionConfirmations() {
 	bestHeight := b.client.getBestBlockHeight()
 	log.Debug("updateTransactionConfirmations", "bestBlock", bestHeight, "pendingTxs", len(b.pendingTxs))
-	for txHash, pending := range b.pendingTxs {
+	for key, pending := range b.pendingTxs {
+		if pending == nil {
+			continue
+		}
 		if pending.blockHeight <= 0 && !pending.notified {
-			b.resolvePendingBlockFromChain(txHash, pending)
+			b.resolvePendingBlockFromChain(key.txHash, pending)
 		}
 		if pending.blockHeight > 0 && bestHeight > 0 {
 			pending.confirmations = bestHeight - pending.blockHeight + 1
 		}
 		// 如果达到要求的确认数，发送通知
 		if !pending.notified && pending.confirmations >= b.requiredConfs {
-			log.Debug("updateTransactionConfirmations ready for notification", "txHash", txHash.String(), "type", pending.txType,
+			log.Debug("updateTransactionConfirmations ready for notification", "txHash", key.txHash.String(),
+				"depositAddress", key.depositAddress, "type", pending.txType,
 				"confirmations", pending.confirmations, "required", b.requiredConfs)
-			b.sendTransactionNotification(txHash, pending)
+			b.sendTransactionNotification(key.txHash, pending)
 			pending.notified = true
 		}
 
@@ -990,8 +1034,26 @@ func (b *btcWallet) addPendingTx(pending *btcPendingTx) {
 	b.addPendingChan <- pending
 }
 
-func (b *btcWallet) removePendingTx(txHash chainhash.Hash) {
-	b.removePendingChan <- txHash
+// removePendingTx removes one pending entry. Without depositAddress it targets the withdrawal
+// entry for txHash; with depositAddress it targets that user's deposit claim (several users may
+// be paid by the same BTC transaction).
+func (b *btcWallet) removePendingTx(txHash chainhash.Hash, depositAddress ...string) {
+	key := withdrawPendingKey(txHash)
+	if len(depositAddress) > 0 {
+		key = depositPendingKey(txHash, depositAddress[0])
+	}
+	b.removePendingChan <- key
+}
+
+// pendingTxByHash returns any pending entry for txHash (deposits can have several, one per
+// deposit address). Used by callers that only need the transaction bytes.
+func (b *btcWallet) pendingTxByHash(txHash chainhash.Hash) *btcPendingTx {
+	for key, pending := range b.pendingTxs {
+		if key.txHash == txHash && pending != nil {
+			return pending
+		}
+	}
+	return nil
 }
 
 // replacePendingTx 以新版本交易顶替同一 burn 的旧 pending 记录（RBF 替换）。
@@ -1009,7 +1071,7 @@ func (b *btcWallet) replacePendingTx(pending *btcPendingTx) {
 // 严格校验前缀与总长：旧实现按 ":" 切分取第 3 段，格式不符时会把任意 OP_RETURN 的
 // 中段当成提现哈希。
 func parseWithdrawCommitment(pkScript []byte) ([]byte, bool) {
-	// OP_RETURN + 长度字节 + 数据（<76 字节走最小 push，前缀 13 + 32 字节哈希）
+	// OP_RETURN + 长度字节 + 数据（<76 字节走最小 push，前缀 14 + 32 字节哈希）
 	if len(pkScript) != 2+withdrawOpReturnDataLen || pkScript[0] != txscript.OP_RETURN ||
 		pkScript[1] != byte(withdrawOpReturnDataLen) {
 		return nil, false
@@ -1021,10 +1083,19 @@ func parseWithdrawCommitment(pkScript []byte) ([]byte, bool) {
 	return payload[len(withdrawOpReturnPrefix):], true
 }
 
-// analyzeTransaction 分析交易类型
-// 返回: ("deposit"|"withdraw"|"", pendingTx)
-func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) *btcPendingTx {
+// analyzeTransaction 分析交易类型，返回该交易产生的全部 pending：
+//   - 充值：一笔 BTC tx 可以同时付给多个已登记用户的 P2WSH 充值脚本，每个命中用户各产出
+//     一条 pending（金额为该用户脚本收到金额之和），并按 userID 升序排列；
+//   - 提现：至多一条；
+//   - 都不是：nil。
+func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*btcPendingTx {
 	info := &btcPendingTx{}
+	txHash := chainhash.Hash{}
+	if hash != nil {
+		txHash = *hash
+	} else if tx != nil {
+		txHash = tx.TxHash()
+	}
 
 	// 分类排除（BL-5/HR-2 定案：侧车状态排除）：
 	// 先查"已知 RGB txid"集合（来自侧车 ListTransfers 轮询 + RGB20 提现 txid 映射）。
@@ -1048,7 +1119,7 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) *bt
 	for i, output := range tx.TxOut {
 		if payload, ok := parseWithdrawCommitment(output.PkScript); ok {
 			withdrawTxHash = payload
-			log.Debug("analyzeTransaction withdraw commitment found", "txHash", hash.String(),
+			log.Debug("analyzeTransaction withdraw commitment found", "txHash", txHash.String(),
 				"outputIndex", i, "chain33WithdrawHash", hex.EncodeToString(payload))
 			continue
 		}
@@ -1057,14 +1128,14 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) *bt
 		// 认定归属，所以"能反解出 userID"就等于"链上会把这笔算给该 userID"。
 		if userID, ok := b.client.deposits.lookupUser(output.PkScript); ok {
 			deposits[userID] += btcutil.Amount(output.Value)
-			log.Debug("analyzeTransaction user deposit script found", "txHash", hash.String(),
+			log.Debug("analyzeTransaction user deposit script found", "txHash", txHash.String(),
 				"outputIndex", i, "userID", userID, "amount", btcutil.Amount(output.Value))
 			continue
 		}
 
 		// 主池脚本：既不是充值（不再有 OP_RETURN 承诺），也不是提现目标。
 		if len(b.tssPkScript) > 0 && bytes.Equal(output.PkScript, b.tssPkScript) {
-			log.Debug("analyzeTransaction tss pool output found", "txHash", hash.String(),
+			log.Debug("analyzeTransaction tss pool output found", "txHash", txHash.String(),
 				"outputIndex", i, "amount", btcutil.Amount(output.Value))
 			continue
 		}
@@ -1075,7 +1146,7 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) *bt
 			_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, &b.chainParams)
 			if err == nil && len(addrs) > 0 {
 				firstNonTssOutputAddress = addrs[0].String()
-				log.Debug("analyzeTransaction non-TSS output found", "txHash", hash.String(),
+				log.Debug("analyzeTransaction non-TSS output found", "txHash", txHash.String(),
 					"outputIndex", i, "address", firstNonTssOutputAddress, "amount", btcutil.Amount(output.Value))
 			}
 		}
@@ -1094,47 +1165,45 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) *bt
 	// 提现交易特征：有TSS输入，有非TSS输出。顺序不能反：桥的自有付款若落到用户 P2WSH
 	// （被 E15-a 与提现护栏挡住，但顺序在这里是第二道），也必须是提现而不是充值。
 	if hasTssInput && firstNonTssOutputAddress != "" {
+		info.tx = tx
+		info.txHash = txHash
 		info.withdrawAddress = firstNonTssOutputAddress
 		info.txType = transactionTypeWithdraw
 		info.withdrawAmount = withdrawAmount
 		info.chain33WithdrawTxHash = withdrawTxHash
-		return info
+		return []*btcPendingTx{info}
 	}
 
 	// 充值交易特征：无TSS输入，且付给了用户 P2WSH 充值脚本（不看 OP_RETURN）。
+	// 链上按 (btc txid, depositAddress) 去重，同一笔 tx 付给多个已登记用户时每个用户都可认领：
+	// 这里为每个命中用户各生成一条 pending，金额是该用户脚本收到的金额之和。
 	if len(deposits) > 0 && !hasTssInput {
-		userID, amount := pickDepositUser(hash, deposits)
-		info.depositAmount = amount
-		info.txType = transactionTypeDeposit
-		info.chain33DepositAddress = userID
-		return info
+		users := make([]string, 0, len(deposits))
+		for userID := range deposits {
+			users = append(users, userID)
+		}
+		sort.Strings(users)
+		out := make([]*btcPendingTx, 0, len(users))
+		for _, userID := range users {
+			out = append(out, &btcPendingTx{
+				tx:                    tx,
+				txHash:                txHash,
+				txType:                transactionTypeDeposit,
+				depositAmount:         deposits[userID],
+				chain33DepositAddress: userID,
+			})
+		}
+		if len(users) > 1 {
+			log.Info("analyzeTransaction one btc tx pays several deposit scripts; each user gets its own pending",
+				"txHash", txHash.String(), "users", len(users))
+		}
+		return out
 	}
 
 	// 不符合充值或提现特征，可能是小额合并交易
-	log.Debug("analyzeTransaction not deposit/withdraw", "txHash", hash.String(),
+	log.Debug("analyzeTransaction not deposit/withdraw", "txHash", txHash.String(),
 		"hasTssInput", hasTssInput, "depositUsers", len(deposits), "firstNonTssAddress", firstNonTssOutputAddress)
 	return nil
-}
-
-// pickDepositUser 一笔充值 tx 命中多个用户的 P2WSH 时选一个认领（金额最大者）。
-//
-// 链上同一笔 btc txid 只能被认领一次（checkDepositDuplicate 按 btc txid 去重，见
-// executor/checktx.go），所以"一笔 tx 付给多个用户"这件事本身只能有一个用户拿到账：
-// 这里取最大额那笔并告警，剩下的只能等 bridge/C4 侧另想办法（例如按用户分别付款）。
-func pickDepositUser(hash *chainhash.Hash, deposits map[string]btcutil.Amount) (string, btcutil.Amount) {
-	var bestUser string
-	var bestAmount btcutil.Amount
-	for userID, amount := range deposits {
-		if bestUser == "" || amount > bestAmount {
-			bestUser, bestAmount = userID, amount
-		}
-	}
-	if len(deposits) > 1 {
-		log.Error("analyzeTransaction one btc tx pays several deposit scripts: only one of them can ever be "+
-			"claimed (the chain dedups deposit proofs by btc txid), claiming the largest",
-			"txHash", hash.String(), "users", len(deposits), "claimedUser", bestUser, "claimedAmount", bestAmount)
-	}
-	return bestUser, bestAmount
 }
 
 // sendTransactionNotification 发送交易确认通知

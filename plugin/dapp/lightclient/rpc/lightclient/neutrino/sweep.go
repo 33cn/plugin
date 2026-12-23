@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcjson"
 )
 
@@ -71,7 +72,7 @@ func (n *neutrinoClient) sweepSettings() sweepSettings {
 		interval:         time.Second * defaultSweepIntervalSeconds,
 		minUtxos:         defaultSweepMinUtxos,
 		feeRate:          defaultSweepFeeRate,
-		maxFeeRate:       n.withdrawMaxFeeRateSatPerVbyte(),
+		maxFeeRate:       n.withdrawMaxFeeRateSatPerVbyteForSymbol(rtypes.BTCSymbol),
 		minConfirmations: defaultSweepMinConfirmations,
 	}
 	if c.IntervalSeconds > 0 {

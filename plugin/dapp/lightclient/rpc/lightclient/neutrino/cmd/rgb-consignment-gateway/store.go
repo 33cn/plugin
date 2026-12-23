@@ -35,6 +35,11 @@ type entry struct {
 	Size        int64     `json:"size"`
 	CreatedAt   time.Time `json:"created_at"`
 	Ack         *bool     `json:"ack,omitempty"`
+	// BridgePosted is true when the consignment was uploaded with valid bridge credentials
+	// (the bridge's withdrawal delivery). It lets the gateway tell a bridge-posted withdrawal
+	// consignment apart from a user-posted bridge deposit consignment sharing the same
+	// recipient_id when deciding whether an ACK must be authenticated as the bridge.
+	BridgePosted bool `json:"bridge_posted,omitempty"`
 }
 
 // store keeps consignments on disk, indexed by recipient_id and addressed by
@@ -186,6 +191,12 @@ func (s *store) expired(e *entry, now time.Time) bool {
 // txid is queued behind the existing consignments. Expired entries are
 // dropped first, so a recipient ID can be reused after its TTL.
 func (s *store) post(recipientID, txid string, vout *uint32, data []byte) (bool, error) {
+	return s.postWithAuth(recipientID, txid, vout, data, false)
+}
+
+// postWithAuth is post with the bridge-posted flag recorded on a newly stored entry. An
+// idempotent repeat by the authenticated bridge promotes an existing entry to BridgePosted.
+func (s *store) postWithAuth(recipientID, txid string, vout *uint32, data []byte, bridgePosted bool) (bool, error) {
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 
@@ -200,6 +211,13 @@ func (s *store) post(recipientID, txid string, vout *uint32, data []byte) (bool,
 		}
 		s.entries[recipientID] = queue
 		if prev.Hash == hash {
+			if bridgePosted && !prev.BridgePosted {
+				prev.BridgePosted = true
+				if err := s.writeIndex(prev); err != nil {
+					prev.BridgePosted = false
+					return false, err
+				}
+			}
 			return false, nil
 		}
 		return false, errFileConflict
@@ -209,12 +227,13 @@ func (s *store) post(recipientID, txid string, vout *uint32, data []byte) (bool,
 		return false, err
 	}
 	e := &entry{
-		RecipientID: recipientID,
-		TxID:        txid,
-		Vout:        copyUint32(vout),
-		Hash:        hash,
-		Size:        int64(len(data)),
-		CreatedAt:   now,
+		RecipientID:  recipientID,
+		TxID:         txid,
+		Vout:         copyUint32(vout),
+		Hash:         hash,
+		Size:         int64(len(data)),
+		CreatedAt:    now,
+		BridgePosted: bridgePosted,
 	}
 	if err := s.writeIndex(e); err != nil {
 		return false, err
@@ -314,6 +333,36 @@ func (s *store) getAck(recipientID, txid string) (*bool, error) {
 		return nil, errNotFound
 	}
 	return copyBool(target.Ack), nil
+}
+
+// ackTarget looks up the entry ack.post would target for (recipientID, txid) using the same
+// selection as postAck. found is false when no live consignment matches.
+func (s *store) ackTarget(recipientID, txid string) (bridgePosted, found bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	var target *entry
+	if txid == "" {
+		target = s.pendingLocked(recipientID, now)
+		if target == nil {
+			target = s.newestLocked(recipientID, now)
+		}
+	} else {
+		for _, e := range s.entries[recipientID] {
+			if s.expired(e, now) {
+				continue
+			}
+			if e.TxID == txid {
+				target = e
+				break
+			}
+		}
+	}
+	if target == nil {
+		return false, false
+	}
+	return target.BridgePosted, true
 }
 
 // postAck records an ACK. With txid set it targets that consignment; otherwise it targets the

@@ -340,21 +340,21 @@ func TestAnalyzeTransaction_attributesDepositByDerivedScript(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(50_000, mustPkScriptOfAddr(t, "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080", &b.chainParams)))
 
 	hash := tx.TxHash()
-	pending := b.analyzeTransaction(&hash, tx)
-	require.NotNil(t, pending, "付给用户充值脚本的交易必须被认成充值")
-	assert.Equal(t, transactionTypeDeposit, pending.txType)
-	assert.Equal(t, user1, pending.chain33DepositAddress, "必须归到派生脚本对应的 userID")
-	assert.Equal(t, btcutil.Amount(120_000), pending.depositAmount)
+	pendings := b.analyzeTransaction(&hash, tx)
+	require.Len(t, pendings, 1, "付给用户充值脚本的交易必须被认成充值")
+	assert.Equal(t, transactionTypeDeposit, pendings[0].txType)
+	assert.Equal(t, user1, pendings[0].chain33DepositAddress, "必须归到派生脚本对应的 userID")
+	assert.Equal(t, btcutil.Amount(120_000), pendings[0].depositAmount)
 
 	// 付给 user2 的脚本 → 只能归到 user2（换人不能错认）。
 	tx2 := wire.NewMsgTx(wire.TxVersion)
 	tx2.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 0}, nil, nil))
 	tx2.AddTxOut(wire.NewTxOut(7_000, depositPkScript(t, user2, pub)))
 	hash2 := tx2.TxHash()
-	pending2 := b.analyzeTransaction(&hash2, tx2)
-	require.NotNil(t, pending2)
-	assert.Equal(t, user2, pending2.chain33DepositAddress)
-	assert.Equal(t, btcutil.Amount(7_000), pending2.depositAmount)
+	pendings2 := b.analyzeTransaction(&hash2, tx2)
+	require.Len(t, pendings2, 1)
+	assert.Equal(t, user2, pendings2[0].chain33DepositAddress)
+	assert.Equal(t, btcutil.Amount(7_000), pendings2[0].depositAmount)
 }
 
 // TestAnalyzeTransaction_depositDoesNotDependOnOpReturn 归因不依赖 OP_RETURN：
@@ -379,7 +379,7 @@ func TestAnalyzeTransaction_depositDoesNotDependOnOpReturn(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(9_000, b.tssPkScript))
 	tx.AddTxOut(wire.NewTxOut(0, depositOpReturn))
 	hash := tx.TxHash()
-	assert.Nil(t, b.analyzeTransaction(&hash, tx),
+	assert.Empty(t, b.analyzeTransaction(&hash, tx),
 		"OP_RETURN 不再是充值承诺：钱没付给派生脚本就不能算充值")
 
 	// ② 钱付给了派生脚本、同时带 deposit OP_RETURN → 归因仍来自脚本（不是 OP_RETURN）。
@@ -388,28 +388,76 @@ func TestAnalyzeTransaction_depositDoesNotDependOnOpReturn(t *testing.T) {
 	tx2.AddTxOut(wire.NewTxOut(9_000, depositPkScript(t, user1, pub)))
 	tx2.AddTxOut(wire.NewTxOut(0, depositOpReturn))
 	hash2 := tx2.TxHash()
-	pending := b.analyzeTransaction(&hash2, tx2)
-	require.NotNil(t, pending)
-	assert.Equal(t, user1, pending.chain33DepositAddress)
-	assert.Equal(t, btcutil.Amount(9_000), pending.depositAmount)
+	pendings := b.analyzeTransaction(&hash2, tx2)
+	require.Len(t, pendings, 1)
+	assert.Equal(t, user1, pendings[0].chain33DepositAddress)
+	assert.Equal(t, btcutil.Amount(9_000), pendings[0].depositAmount)
 }
 
-// TestAnalyzeTransaction_multiUserDeposit 一笔 tx 付给多个用户的充值脚本：链上按 btc txid 去重，
-// 只能有一个用户拿到账，桥取金额最大的那个并告警。
+// TestAnalyzeTransaction_multiUserDeposit 一笔 tx 付给多个用户的充值脚本：链上按
+// (btc txid, depositAddress) 去重，每个命中用户各生成一条 pending，金额为该用户脚本收到的
+// 金额之和，并按 userID 确定顺序排列。
 func TestAnalyzeTransaction_multiUserDeposit(t *testing.T) {
 	vectors := loadDepositVectors(t)
 	b, pub, _ := newAttributionWallet(t, vectors)
 	user1, user2 := vectors[0].UserID, vectors[1].UserID
+	require.Less(t, user1, user2, "test vectors keep user1 < user2 for deterministic ordering")
 
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{0x05}, Index: 0}, nil, nil))
 	tx.AddTxOut(wire.NewTxOut(1_000, depositPkScript(t, user1, pub)))
+	tx.AddTxOut(wire.NewTxOut(2_500, depositPkScript(t, user1, pub)))
 	tx.AddTxOut(wire.NewTxOut(5_000, depositPkScript(t, user2, pub)))
 	hash := tx.TxHash()
-	pending := b.analyzeTransaction(&hash, tx)
-	require.NotNil(t, pending)
-	assert.Equal(t, user2, pending.chain33DepositAddress, "取金额最大的那个用户")
-	assert.Equal(t, btcutil.Amount(5_000), pending.depositAmount)
+	pendings := b.analyzeTransaction(&hash, tx)
+	require.Len(t, pendings, 2, "every paying user gets its own pending")
+	assert.Equal(t, user1, pendings[0].chain33DepositAddress)
+	assert.Equal(t, btcutil.Amount(3_500), pendings[0].depositAmount, "outputs to one user are summed")
+	assert.Equal(t, user2, pendings[1].chain33DepositAddress)
+	assert.Equal(t, btcutil.Amount(5_000), pendings[1].depositAmount)
+}
+
+// TestHandleTransaction_multiUserDepositKeepsSeparatePending 同一 BTC tx 的多条 pending 按
+// (txHash, depositAddress) 分别缓存、互相不覆盖；重复通知不重复添加；未确认通知会重置各自状态。
+func TestHandleTransaction_multiUserDepositKeepsSeparatePending(t *testing.T) {
+	vectors := loadDepositVectors(t)
+	b, pub, _ := newAttributionWallet(t, vectors)
+	b.pendingTxs = make(map[btcPendingKey]*btcPendingTx)
+	user1, user2 := vectors[0].UserID, vectors[1].UserID
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{0x0a}, Index: 0}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1_000, depositPkScript(t, user1, pub)))
+	tx.AddTxOut(wire.NewTxOut(5_000, depositPkScript(t, user2, pub)))
+	hash := tx.TxHash()
+	blockHash := chainhash.Hash{0xbb}
+	summary := &wallet.TransactionSummary{Hash: &hash, Tx: tx}
+
+	b.handleTransaction(summary, 100, blockHash)
+	require.Len(t, b.pendingTxs, 2, "both deposits must be cached independently")
+	p1 := b.pendingTxs[depositPendingKey(hash, user1)]
+	p2 := b.pendingTxs[depositPendingKey(hash, user2)]
+	require.NotNil(t, p1)
+	require.NotNil(t, p2)
+	assert.Equal(t, btcutil.Amount(1_000), p1.depositAmount)
+	assert.Equal(t, btcutil.Amount(5_000), p2.depositAmount)
+	assert.Equal(t, int32(100), p1.blockHeight)
+	assert.Equal(t, int32(100), p2.blockHeight)
+
+	// Duplicate notification must not add entries nor overwrite each other.
+	b.handleTransaction(summary, 101, blockHash)
+	require.Len(t, b.pendingTxs, 2)
+	assert.Equal(t, int32(101), b.pendingTxs[depositPendingKey(hash, user1)].blockHeight)
+	assert.Equal(t, int32(101), b.pendingTxs[depositPendingKey(hash, user2)].blockHeight)
+
+	// Unmined notification resets every pending entry for the tx.
+	b.handleUnminedTransaction(hash)
+	for _, key := range []btcPendingKey{depositPendingKey(hash, user1), depositPendingKey(hash, user2)} {
+		p := b.pendingTxs[key]
+		require.NotNil(t, p)
+		assert.Equal(t, int32(-1), p.blockHeight)
+		assert.False(t, p.notified)
+	}
 }
 
 // TestAnalyzeTransaction_withdrawStillUsesCommitment 提现路径不变：主池输入 + 非主池输出 +
@@ -436,10 +484,10 @@ func TestAnalyzeTransaction_withdrawStillUsesCommitment(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(30_000, dest))
 	tx.AddTxOut(wire.NewTxOut(0, commitment))
 	hash := tx.TxHash()
-	pending := b.analyzeTransaction(&hash, tx)
-	require.NotNil(t, pending)
-	assert.Equal(t, transactionTypeWithdraw, pending.txType)
-	assert.Equal(t, withdrawHash, pending.chain33WithdrawTxHash)
+	pendings := b.analyzeTransaction(&hash, tx)
+	require.Len(t, pendings, 1)
+	assert.Equal(t, transactionTypeWithdraw, pendings[0].txType)
+	assert.Equal(t, withdrawHash, pendings[0].chain33WithdrawTxHash)
 
 	// 同一笔但 OP_RETURN 不是提现承诺（充值前缀）→ 不能当成提现哈希。
 	badCommitment, err := txscript.NullDataScript([]byte("rgbx:deposit:" + vectors[0].UserID))
@@ -452,10 +500,10 @@ func TestAnalyzeTransaction_withdrawStillUsesCommitment(t *testing.T) {
 	tx2.AddTxOut(wire.NewTxOut(30_000, dest))
 	tx2.AddTxOut(wire.NewTxOut(0, badCommitment))
 	hash2 := tx2.TxHash()
-	pending2 := b.analyzeTransaction(&hash2, tx2)
-	require.NotNil(t, pending2)
-	assert.Equal(t, transactionTypeWithdraw, pending2.txType)
-	assert.Empty(t, pending2.chain33WithdrawTxHash, "非提现承诺的 OP_RETURN 不得被当成提现哈希")
+	pendings2 := b.analyzeTransaction(&hash2, tx2)
+	require.Len(t, pendings2, 1)
+	assert.Equal(t, transactionTypeWithdraw, pendings2[0].txType)
+	assert.Empty(t, pendings2[0].chain33WithdrawTxHash, "非提现承诺的 OP_RETURN 不得被当成提现哈希")
 }
 
 // TestValidatePendingDeposit 待提交充值的门控：归属必须是派生反解出来的 chain33 地址。

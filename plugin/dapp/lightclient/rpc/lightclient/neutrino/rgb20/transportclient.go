@@ -301,6 +301,9 @@ func (c *TransportClient) ConsignmentPost(ctx context.Context, recipientID, txid
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("Accept", "application/json")
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 
 	raw, err := c.doRequest(req, "consignment.post")
 	if err != nil {

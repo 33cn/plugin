@@ -3,6 +3,7 @@ package rgb20
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
@@ -41,6 +42,64 @@ type ConsolidateRequest struct {
 // （节点不可达、回包丢失），重建会选到"剩下的" seal，而这一笔花掉的 seal 会从账本视图里消失。
 // 把定稿交易落盘、下一轮先重播它（广播是幂等的），才能保证"账本说花掉的 seal 最终真的上链"。
 var consolidationPendingBucket = []byte("rgb20-consolidation-pending")
+
+// consolidationBuiltBucket persists a built-but-not-yet-finalized consolidation PSBT
+// (txid -> PSBT bytes). The sidecar reserves the input seals when BuildConsolidation succeeds;
+// if this process crashes (or AbandonConsolidation fails) before Finalize/Abandon, that
+// reservation would otherwise be orphaned forever. The next Consolidate call abandons every
+// leftover entry before retrying pending finalizations.
+var consolidationBuiltBucket = []byte("rgb20-consolidation-built")
+
+func consolidationBuiltKey(built *pb.BuildConsolidationResponse) []byte {
+	if built != nil && built.GetTxid() != "" {
+		return []byte(built.GetTxid())
+	}
+	sum := sha256.Sum256(built.GetPsbt())
+	return sum[:]
+}
+
+// recoverOrphanedConsolidations releases sidecar seal reservations for consolidations this
+// process built but never finalized nor abandoned. Successful entries are deleted; failures keep
+// the record so the next round retries. Finalized outbox entries live in a separate bucket and
+// are never touched here.
+func (a *Adapter) recoverOrphanedConsolidations(ctx context.Context, sc *Sidecar) {
+	if a == nil || a.store == nil || sc == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type entry struct{ key, psbt []byte }
+	var orphans []entry
+	if err := a.store.ForEach(consolidationBuiltBucket, func(k, v []byte) error {
+		if len(v) == 0 {
+			return nil
+		}
+		orphans = append(orphans, entry{
+			key:  append([]byte(nil), k...),
+			psbt: append([]byte(nil), v...),
+		})
+		return nil
+	}); err != nil {
+		log.Warn("recoverOrphanedConsolidations read built bucket failed", "err", err)
+		return
+	}
+	sort.Slice(orphans, func(i, j int) bool { return bytes.Compare(orphans[i].key, orphans[j].key) < 0 })
+	for _, o := range orphans {
+		if _, err := sc.AbandonConsolidation(ctx, o.psbt); err != nil {
+			log.Warn("recoverOrphanedConsolidations AbandonConsolidation failed; keeping record for retry",
+				"txid", string(o.key), "err", err)
+			continue
+		}
+		if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
+			log.Error("recoverOrphanedConsolidations delete built record failed",
+				"txid", string(o.key), "err", err)
+			continue
+		}
+		log.Info("recoverOrphanedConsolidations abandoned a stale built consolidation",
+			"txid", string(o.key))
+	}
+}
 
 // flushPendingConsolidations 重播已定稿但上次广播失败的合并交易（幂等；成功的删除）。
 func (a *Adapter) flushPendingConsolidations() {
@@ -137,19 +196,21 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if a.bridge == nil {
 		return nil, fmt.Errorf("chain33 bridge not set")
 	}
-	// Retry a previously finalized consolidation before building a new one: that tx spends seals
-	// the sidecar already marked consumed, so it must reach the chain.
+	// Clean up built consolidations left behind by a crash or a failed AbandonConsolidation first,
+	// then retry previously finalized consolidations before building a new one: a finalized tx
+	// spends seals the sidecar already marked consumed, so it must reach the chain.
+	a.recoverOrphanedConsolidations(ctx, sc)
 	a.flushPendingConsolidations()
 	contract, ok := a.reg.Get(req.AssetSymbol)
 	if !ok {
 		return nil, fmt.Errorf("asset not registered: %s", req.AssetSymbol)
 	}
 
-	feeRate := a.bridge.Rgb20WithdrawFeeRate()
+	feeRate := a.bridge.Rgb20WithdrawFeeRate(req.AssetSymbol)
 	if feeRate < 1 {
 		feeRate = 1
 	}
-	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate()
+	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate(req.AssetSymbol)
 	if maxFeeRate < 1 {
 		maxFeeRate = 1
 	}
@@ -159,7 +220,7 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
 		return nil, fmt.Errorf("refresh seal index before selecting consolidation fee inputs: %w", err)
 	}
-	candidates, err := a.bridge.ReserveConsolidationFeeInputs(feeRate, req.MaxInputs)
+	candidates, err := a.bridge.ReserveConsolidationFeeInputs(req.AssetSymbol, feeRate, req.MaxInputs)
 	if err != nil {
 		return nil, fmt.Errorf("reserve consolidation fee inputs: %w", err)
 	}
@@ -196,10 +257,25 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 		return nil, nil
 	}
 
-	// Any failure after BuildConsolidation leaves a persisted sidecar reservation + pending
-	// consolidation; release it explicitly unless finalize succeeded.
-	finalized := false
 	builtPsbt := built.GetPsbt()
+	builtKey := consolidationBuiltKey(built)
+	// Persist the built PSBT before signing: if the coordinator crashes before Finalize or
+	// Abandon, the next run finds this record and releases the sidecar seal reservation.
+	if perr := a.store.Put(consolidationBuiltBucket, builtKey, builtPsbt); perr != nil {
+		log.Error("consolidation built PSBT persist failed; abandoning sidecar reservation",
+			"txid", built.GetTxid(), "err", perr)
+		if _, aerr := sc.AbandonConsolidation(context.Background(), builtPsbt); aerr != nil {
+			log.Error("consolidation built PSBT persist failed and AbandonConsolidation also failed; "+
+				"sidecar seal reservation may persist", "txid", built.GetTxid(), "err", aerr)
+		}
+		a.bridge.ReleaseWithdrawFeeInputs(candidates)
+		return nil, fmt.Errorf("persist built consolidation: %w", perr)
+	}
+
+	// Any failure after BuildConsolidation leaves a persisted sidecar reservation + pending
+	// consolidation; release it explicitly unless finalize succeeded. A successful abandon also
+	// clears the built marker so a later restart does not abandon it again.
+	finalized := false
 	defer func() {
 		if err == nil || finalized || len(builtPsbt) == 0 {
 			return
@@ -207,6 +283,11 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 		if _, aerr := sc.AbandonConsolidation(context.Background(), builtPsbt); aerr != nil {
 			log.Error("consolidation failed and AbandonConsolidation also failed; sidecar seal reservation may persist",
 				"txid", built.GetTxid(), "err", aerr)
+			return
+		}
+		if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
+			log.Error("consolidation abandoned but deleting built marker failed",
+				"txid", built.GetTxid(), "err", derr)
 		}
 	}()
 
@@ -260,6 +341,12 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if err := a.store.Put(consolidationPendingBucket, []byte(fin.GetTxid()), fin.GetRawTx()); err != nil {
 		log.Error("consolidation finalized but the broadcast outbox write failed; broadcasting now anyway",
 			"btcTxid", fin.GetTxid(), "err", err)
+	}
+	// The consolidation is finalized now (not an orphan); clear the built marker after the outbox
+	// write so a later restart never abandons a finalized consolidation.
+	if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
+		log.Error("consolidation finalized but deleting built marker failed",
+			"btcTxid", fin.GetTxid(), "err", derr)
 	}
 	if err := a.bridge.BroadcastRawTx(fin.GetRawTx(), fin.GetTxid()); err != nil {
 		// Keep the used candidates leased: the finalized tx spends them, and a later broadcast

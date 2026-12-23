@@ -104,7 +104,7 @@ func (n *neutrinoClient) BuildSpvProof(txid string) (*rgb20.SpvProof, error) {
 	}
 	// 2) 回退：钱包 pending 缓存（充值交易若被跟踪）。
 	if n.bw != nil {
-		if pending, ok := n.bw.pendingTxs[*hash]; ok && pending.tx != nil {
+		if pending := n.bw.pendingTxByHash(*hash); pending != nil && pending.tx != nil {
 			return n.buildSpvFromPending(pending)
 		}
 	}

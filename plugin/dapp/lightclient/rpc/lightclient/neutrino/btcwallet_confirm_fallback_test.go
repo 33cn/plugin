@@ -19,7 +19,7 @@ import (
 func newConfirmTestWallet(bestHeight int32) *btcWallet {
 	return &btcWallet{
 		client:        &neutrinoClient{bestBlock: &headerfs.BlockStamp{Height: bestHeight}},
-		pendingTxs:    make(map[chainhash.Hash]*btcPendingTx),
+		pendingTxs:    make(map[btcPendingKey]*btcPendingTx),
 		requiredConfs: 1,
 		depositChan:   make(chan *btcPendingTx, 8),
 		withdrawChan:  make(chan *btcPendingTx, 8),
@@ -37,7 +37,7 @@ func TestUpdateTransactionConfirmationsFallsBackToNodeRPC(t *testing.T) {
 	b := newConfirmTestWallet(100)
 	txHash := chainhash.Hash{0x01}
 	pending := minePendingTx(0)
-	b.pendingTxs[txHash] = pending
+	b.pendingTxs[withdrawPendingKey(txHash)] = pending
 
 	blockHash, err := chainhash.NewHashFromStr("0000000000000000000000000000000000000000000000000000000000000002")
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestUpdateTransactionConfirmationsIgnoresUnminedTx(t *testing.T) {
 	b := newConfirmTestWallet(100)
 	txHash := chainhash.Hash{0x02}
 	pending := minePendingTx(0)
-	b.pendingTxs[txHash] = pending
+	b.pendingTxs[withdrawPendingKey(txHash)] = pending
 
 	b.txVerboseFn = func(*chainhash.Hash) (*btcjson.TxRawResult, error) {
 		return &btcjson.TxRawResult{BlockHash: "", Confirmations: 0}, nil
@@ -129,7 +129,7 @@ func TestWarnIfNotifyStreamStalledOnlyWhenPendingAndLagging(t *testing.T) {
 	b.warnIfNotifyStreamStalled()
 	require.True(t, b.notifyStalledLoggedAt.IsZero())
 
-	b.pendingTxs[chainhash.Hash{0x05}] = minePendingTx(0)
+	b.pendingTxs[withdrawPendingKey(chainhash.Hash{0x05})] = minePendingTx(0)
 	b.warnIfNotifyStreamStalled()
 	require.False(t, b.notifyStalledLoggedAt.IsZero())
 

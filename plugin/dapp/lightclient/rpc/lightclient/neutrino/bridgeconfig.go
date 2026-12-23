@@ -27,7 +27,7 @@ import (
  *     构建/签名，不折叠成 0；扫集上界回退到内置默认上限，WARN）；
  *   - 曾成功过、之后查询失败 → 用最后一次成功值（WARN）；
  *   - 链上值为 0（治理未设置）→ 提现手续费为 0 = 不收费（应发额 = pending，仍做精确比对）；
- *     扫集上界回退到内置默认上限。
+ *     费率上限按资产记录优先、未配置回落全局记录、再未配置用内置默认上限。
  *
  * 失败绝不向调用方返回"一个看起来正常但未经治理认可的高费率"：调用方拿到的要么是链上
  * （或最近一次链上）的值，要么是错误 —— 由它按各自的安全默认值处理。
@@ -167,29 +167,39 @@ func (n *neutrinoClient) queryBridgeConfig(symbol string) (*rtypes.BridgeConfigA
 	return cfg, nil
 }
 
-// withdrawMaxFeeRateSatPerVbyte 返回扫集/提现的费率上限（sat/vB）。
+// withdrawMaxFeeRateSatPerVbyteForSymbol 返回某资产符号生效的扫集/提现费率上限（sat/vB），
+// 与链上 mergeEffectiveBridgeConfig 的口径一致：
+//  1. 该资产自己的链上配置记录里 withdrawMaxFeeRateSatPerVbyte 非 0 → 用资产值；
+//  2. 否则用全局记录（symbol 为空）的值；
+//  3. 都未配置（为 0）或查询从未成功过 → 内置默认值 defaultSweepMaxFeeRate。
 //
-// 读链上全局记录的 withdrawMaxFeeRateSatPerVbyte（BTC 提现与 RGB20 的 BTC 付费通道共用，
-// 因此是全局而非按资产的旋钮）。以下情况回退到内置默认值 defaultSweepMaxFeeRate：
-//   - 查询失败且从未成功过（reader 已打 WARN）；
-//   - 链上值为 0（治理未设置）。
-//
-// 回退值是**有界的安全默认**：它只决定"估算费率超过多少就跳过本轮"，取默认值不会让桥用
-// 一个未经治理认可的高费率去扫集。
-func (n *neutrinoClient) withdrawMaxFeeRateSatPerVbyte() uint32 {
+// 查询走同一个 bridgeConfigReader（按 symbol TTL 缓存；曾成功过后查询失败时沿用最后一次
+// 成功值）。回退值是**有界的安全默认**：它只决定"估算费率超过多少就跳过本轮"，取默认值不会
+// 让桥用一个未经治理认可的高费率去扫集/提现。
+func (n *neutrinoClient) withdrawMaxFeeRateSatPerVbyteForSymbol(symbol string) uint32 {
 	if n == nil || n.bridgeConfig == nil {
 		return defaultSweepMaxFeeRate
 	}
-	cfg, err := n.bridgeConfig.get("")
-	if err != nil {
-		return defaultSweepMaxFeeRate
+	if symbol != "" {
+		if cfg, err := n.bridgeConfig.get(symbol); err == nil {
+			if rate := cfg.GetWithdrawMaxFeeRateSatPerVbyte(); rate > 0 {
+				return rate
+			}
+		}
 	}
-	if rate := cfg.GetWithdrawMaxFeeRateSatPerVbyte(); rate > 0 {
-		return rate
+	if cfg, err := n.bridgeConfig.get(""); err == nil {
+		if rate := cfg.GetWithdrawMaxFeeRateSatPerVbyte(); rate > 0 {
+			return rate
+		}
 	}
 	log.Debug("bridge config withdrawMaxFeeRateSatPerVbyte is unset, using the built-in default",
-		"default", defaultSweepMaxFeeRate)
+		"symbol", symbol, "default", defaultSweepMaxFeeRate)
 	return defaultSweepMaxFeeRate
+}
+
+// withdrawMaxFeeRateSatPerVbyte 是 BTC 符号的生效费率上限（兼容旧调用点）。
+func (n *neutrinoClient) withdrawMaxFeeRateSatPerVbyte() uint32 {
+	return n.withdrawMaxFeeRateSatPerVbyteForSymbol(rtypes.BTCSymbol)
 }
 
 // rgb20WithdrawFeeForSymbol 返回某链上资产符号的 RGB20 提现手续费（该资产最小单位）。

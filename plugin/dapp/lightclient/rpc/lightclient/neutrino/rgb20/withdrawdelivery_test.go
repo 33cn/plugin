@@ -231,3 +231,39 @@ func TestPostConsignmentToAnyEndpointFallsThrough(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+// TestTransportClient_ConsignmentPostSendsAuthToken verifies the multipart consignment.post
+// carries the configured bearer token, which the gateway uses to mark a bridge-posted
+// withdrawal consignment (BridgePosted).
+func TestTransportClient_ConsignmentPostSendsAuthToken(t *testing.T) {
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":true}`))
+	}))
+	defer ts.Close()
+	client, err := NewTransportClient(ts.URL, nil)
+	if err != nil {
+		t.Fatalf("NewTransportClient: %v", err)
+	}
+	client.SetAuthToken("bridge-secret")
+	if _, err := client.ConsignmentPost(context.Background(), "r", testTxID, nil, []byte("bytes")); err != nil {
+		t.Fatalf("ConsignmentPost: %v", err)
+	}
+	if gotAuth != "Bearer bridge-secret" {
+		t.Fatalf("Authorization = %q, want Bearer bridge-secret", gotAuth)
+	}
+}
+
+func TestGatewayTokenForEndpointOnlyOwnGateway(t *testing.T) {
+	a := &Adapter{cfg: Config{
+		TransportGateway: "rpc://gw:8080/0.2/json-rpc",
+		GatewayToken:     "secret",
+	}}
+	if got := a.gatewayTokenForEndpoint("http://gw:8080/0.2/json-rpc"); got != "secret" {
+		t.Fatalf("own gateway token = %q, want secret", got)
+	}
+	if got := a.gatewayTokenForEndpoint("https://third-party.example/0.2/json-rpc"); got != "" {
+		t.Fatalf("third-party endpoint must not receive bridge token, got %q", got)
+	}
+}

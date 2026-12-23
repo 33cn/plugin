@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
@@ -86,7 +87,7 @@ func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
 	// No bridgeConfig ⇒ the cap falls back to defaultSweepMaxFeeRate (50 sat/vB).
 	n := &neutrinoClient{bw: w}
 
-	cands, err := n.ReserveWithdrawFeeInputs(1)
+	cands, err := n.ReserveWithdrawFeeInputs(rtypes.BTCSymbol, 1)
 	require.NoError(t, err, "1 sat/vB target (~dust + model) fits in the single 60k UTXO")
 	require.Len(t, cands, 1)
 	require.EqualValues(t, 60_000, cands[0].Amount)
@@ -107,7 +108,7 @@ func TestReserveWithdrawFeeInputs_UsesChosenRateNotGovernanceCap(t *testing.T) {
 		f0 := newFakeSelectionWallet(60_000)
 		w0 := &btcWallet{Wallet: &wallet.Wallet{}}
 		f0.install(w0)
-		cands, err := (&neutrinoClient{bw: w0}).ReserveWithdrawFeeInputs(0)
+		cands, err := (&neutrinoClient{bw: w0}).ReserveWithdrawFeeInputs(rtypes.BTCSymbol, 0)
 		require.NoError(t, err)
 		require.Len(t, cands, 1)
 	})

@@ -78,7 +78,7 @@ func TestRgb20WithdrawFeeRate(t *testing.T) {
 				}, time.Minute)
 			}
 			withSweepFeeEstimateFn(t, tt.estimate)
-			require.Equal(t, tt.want, n.Rgb20WithdrawFeeRate())
+			require.Equal(t, tt.want, n.Rgb20WithdrawFeeRate(rtypes.BTCSymbol))
 		})
 	}
 }
@@ -87,15 +87,15 @@ func TestRgb20WithdrawFeeRate(t *testing.T) {
 // 且始终 ≥ 1（保证 [1, cap] 区间非空）。
 func TestRgb20WithdrawMaxFeeRate(t *testing.T) {
 	n := &neutrinoClient{}
-	require.Equal(t, int64(defaultSweepMaxFeeRate), n.Rgb20WithdrawMaxFeeRate())
+	require.Equal(t, int64(defaultSweepMaxFeeRate), n.Rgb20WithdrawMaxFeeRate(rtypes.BTCSymbol))
 
 	n.bridgeConfig = newBridgeConfigReader(func(string) (*rtypes.BridgeConfigApply, error) {
 		return &rtypes.BridgeConfigApply{WithdrawMaxFeeRateSatPerVbyte: 42}, nil
 	}, time.Minute)
-	require.Equal(t, int64(42), n.Rgb20WithdrawMaxFeeRate())
+	require.Equal(t, int64(42), n.Rgb20WithdrawMaxFeeRate(rtypes.BTCSymbol))
 
 	n.bridgeConfig = newBridgeConfigReader(func(string) (*rtypes.BridgeConfigApply, error) {
 		return &rtypes.BridgeConfigApply{}, nil
 	}, time.Minute)
-	require.Equal(t, int64(defaultSweepMaxFeeRate), n.Rgb20WithdrawMaxFeeRate())
+	require.Equal(t, int64(defaultSweepMaxFeeRate), n.Rgb20WithdrawMaxFeeRate(rtypes.BTCSymbol))
 }

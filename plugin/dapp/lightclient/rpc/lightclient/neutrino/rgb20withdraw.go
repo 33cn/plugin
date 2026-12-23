@@ -35,15 +35,16 @@ func (n *neutrinoClient) TSSPkScript() []byte {
 	return n.tss.pkScript
 }
 
-// Rgb20WithdrawFeeRate 见 rgb20.Chain33Bridge：RGB20 提现的桥选矿工费率（sat/vB）。
+// Rgb20WithdrawFeeRate 见 rgb20.Chain33Bridge：某资产 RGB20 提现的桥选矿工费率（sat/vB）。
 //
 // 与扫集共用同一份动态估算（estimatesmartfee，6 个确认目标）：估算失败 / 节点无估算
 // （regtest 常态）/ 结果为 0 时回退到下限 1 sat/vB；估算值向上取整后夹到
-// [1, withdrawMaxFeeRateSatPerVbyte]（链上治理值，未设置时用内置默认上限）。
+// [1, withdrawMaxFeeRateSatPerVbyteForSymbol(symbol)]（资产记录优先、未配置回落全局，
+// 再未配置用内置默认上限）。
 //
 // 与 sweepFeeRate 的差别只在"超上限"的处理：扫集只是 UTXO 整理，超上限可以跳过本轮；
 // 提现不能跳过，所以夹到上限继续，而不是放弃这笔提现。
-func (n *neutrinoClient) Rgb20WithdrawFeeRate() int64 {
+func (n *neutrinoClient) Rgb20WithdrawFeeRate(symbol string) int64 {
 	rate := int64(1)
 	res, err := sweepFeeRateEstimateFn(n)
 	switch {
@@ -57,7 +58,7 @@ func (n *neutrinoClient) Rgb20WithdrawFeeRate() int64 {
 	if rate < 1 {
 		rate = 1
 	}
-	if maxRate := n.Rgb20WithdrawMaxFeeRate(); rate > maxRate {
+	if maxRate := n.Rgb20WithdrawMaxFeeRate(symbol); rate > maxRate {
 		log.Info("Rgb20WithdrawFeeRate estimated fee rate exceeds the governance cap, clamp it",
 			"estimatedFeeRate", rate, "maxFeeRate", maxRate)
 		rate = maxRate
@@ -66,11 +67,11 @@ func (n *neutrinoClient) Rgb20WithdrawFeeRate() int64 {
 	return rate
 }
 
-// Rgb20WithdrawMaxFeeRate 见 rgb20.Chain33Bridge：本机视图下的提现费率上限（sat/vB）。
-// 读链上全局治理配置 withdrawMaxFeeRateSatPerVbyte；未设置/查询失败时回退到内置默认值。
-// 至少返回 1，保证调用方拿到的区间 [1, cap] 非空。
-func (n *neutrinoClient) Rgb20WithdrawMaxFeeRate() int64 {
-	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
+// Rgb20WithdrawMaxFeeRate 见 rgb20.Chain33Bridge：某资产本机视图下的提现费率上限（sat/vB）。
+// 读该资产链上治理配置 withdrawMaxFeeRateSatPerVbyte（资产记录优先、未配置回落全局）；
+// 未配置/查询失败时回退到内置默认值。至少返回 1，保证调用方拿到的区间 [1, cap] 非空。
+func (n *neutrinoClient) Rgb20WithdrawMaxFeeRate(symbol string) int64 {
+	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyteForSymbol(symbol))
 	if maxRate < 1 {
 		return 1
 	}
@@ -137,7 +138,7 @@ func rgb20WithdrawFeeReserveTarget(maxFeeRate int64) btcutil.Amount {
 // 治理上限只在签名阶段核对，**不参与预留** —— 用 max(费率, 上限) 乘字节模型会多锁定
 // 「上限/实际费率」倍的主池 BTC，把费池过早锁死（并发或后续提现拿不到候选），而侧车构建
 // 实际只花掉按本次费率算出的那部分。
-func (n *neutrinoClient) ReserveWithdrawFeeInputs(feeRate int64) ([]*rgb20.FeeInputCandidate, error) {
+func (n *neutrinoClient) ReserveWithdrawFeeInputs(symbol string, feeRate int64) ([]*rgb20.FeeInputCandidate, error) {
 	if n == nil || n.bw == nil || n.bw.Wallet == nil {
 		return nil, fmt.Errorf("btc wallet not started")
 	}
@@ -157,7 +158,7 @@ func (n *neutrinoClient) ReserveWithdrawFeeInputs(feeRate int64) ([]*rgb20.FeeIn
 			Amount:   int64(u.Amount),
 		})
 	}
-	log.Debug("ReserveWithdrawFeeInputs", "count", len(out), "targetSat", int64(target),
+	log.Debug("ReserveWithdrawFeeInputs", "symbol", symbol, "count", len(out), "targetSat", int64(target),
 		"feeRate", feeRate)
 	return out, nil
 }
@@ -211,11 +212,11 @@ func (n *neutrinoClient) LeaseWithdrawFeeInputs(outpoints []string) ([]*rgb20.Fe
 // ReserveConsolidationFeeInputs 见 rgb20.Chain33Bridge：为 seal 合并预留主池费输入候选。
 // 与提现共用同一个费池/锁定机制，目标金额按 maxInputs 枚 P2WSH seal 输入 + 有界费输入的最坏
 // 体积计算；费率取「链上上限」与本次费率的较大者，保证覆盖最坏情况。
-func (n *neutrinoClient) ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*rgb20.FeeInputCandidate, error) {
+func (n *neutrinoClient) ReserveConsolidationFeeInputs(symbol string, feeRate int64, maxInputs uint32) ([]*rgb20.FeeInputCandidate, error) {
 	if n == nil || n.bw == nil || n.bw.Wallet == nil {
 		return nil, fmt.Errorf("btc wallet not started")
 	}
-	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyte())
+	maxRate := int64(n.withdrawMaxFeeRateSatPerVbyteForSymbol(symbol))
 	if feeRate > maxRate {
 		maxRate = feeRate
 	}
@@ -232,7 +233,7 @@ func (n *neutrinoClient) ReserveConsolidationFeeInputs(feeRate int64, maxInputs 
 			Amount:   int64(u.Amount),
 		})
 	}
-	log.Debug("ReserveConsolidationFeeInputs", "count", len(out), "targetSat", int64(target),
+	log.Debug("ReserveConsolidationFeeInputs", "symbol", symbol, "count", len(out), "targetSat", int64(target),
 		"maxFeeRate", maxRate, "maxInputs", maxInputs)
 	return out, nil
 }
@@ -269,7 +270,8 @@ func (n *neutrinoClient) IsBtcDepositScript(pkScript []byte) (string, bool) {
 	return n.isWatchedDepositScript(pkScript)
 }
 
-// SubmitConfirm 提交 rgbx Confirm 交易（RGB20 提现确认销毁；合约 RGB20 分支跳过 commitment）。
+// SubmitConfirm 提交 rgbx Confirm 交易（RGB20 提现确认销毁）。所有提现（含 RGB20）的放款
+// 交易都带 `rgbx:withdraw:<burn>` 承诺；RGB20 仅金额/收款方在 consignment 中。
 func (n *neutrinoClient) SubmitConfirm(confirm *rtypes.ConfirmTx) error {
 	_, err := n.submitMainChainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
 	return err
@@ -458,7 +460,8 @@ func broadcastOutcomeIsSuccess(lookup txLookup, txid string, broadcastErr error)
 }
 
 // BroadcastTx 从已签 PSBT 提取交易并广播，同时登记到 btcwallet pending 缓存用于确认跟踪
-// （确认后经 withdrawChan → processWithdrawConfirm 提交 rgbx Confirm，合约 RGB20 分支跳过 commitment）。
+// （确认后经 withdrawChan → processWithdrawConfirm 提交 rgbx Confirm）。所有提现（含 RGB20）
+// 的放款交易都带 `rgbx:withdraw:<burn>` 承诺；RGB20 仅金额/收款方在 consignment 中。
 //
 // 广播是**幂等**的：本笔可能已经在本节点可见——上一次广播其实成功了但回包丢失（连接超时/重置，
 // 见 E9 的事故形态），或侧车按 input_seals 重放出了同一笔交易。这两种情况下节点会以「已在
@@ -477,7 +480,8 @@ func (n *neutrinoClient) BroadcastTx(psbtSigned []byte, txid string) error {
 	if err != nil {
 		return fmt.Errorf("extract tx: %w", err)
 	}
-	// 通过 txid↔chain33 提现哈希映射找到 pending（H4：弃用 OP_RETURN correlation）。
+	// 通过 txid↔chain33 提现哈希映射找到 pending（确认关联按 txid 映射；放款交易的
+	// `rgbx:withdraw:<burn>` 承诺仍由链上校验，两者并存）。
 	var chain33Hash []byte
 	if n.rgb20 != nil {
 		chain33Hash, _ = n.rgb20.GetChain33HashByTxid(txid)

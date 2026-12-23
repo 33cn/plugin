@@ -221,18 +221,19 @@ type Chain33Bridge interface {
 	RgbxMinBtcConfirmations() (uint64, error)
 	// BroadcastTx 广播已签提现交易（由 neutrino 主包实现，走 btcwallet）。
 	BroadcastTx(psbtSigned []byte, txid string) error
-	// Rgb20WithdrawFeeRate 返回本笔 RGB20 提现使用的 BTC 矿工费率（sat/vB）。
+	// Rgb20WithdrawFeeRate 返回指定资产本笔 RGB20 提现使用的 BTC 矿工费率（sat/vB）。
 	//
 	// RGB20 提现不接受用户自带费率：链上该字段必须为 0，由桥在这里选一个费率并下发给
 	// 侧车构建、签名轮次。实现方按 estimatesmartfee（6 个确认目标）估算，再夹到
-	// [1, Rgb20WithdrawMaxFeeRate()]（治理上限；未设置时用内置默认上限），因此协调者
-	// 构建时使用的费率是确定的。签名节点不要求与自己的估算相等（估算是本地读数），
-	// 只核对声称费率与实际生效费率都落在同一区间。
-	Rgb20WithdrawFeeRate() int64
-	// Rgb20WithdrawMaxFeeRate 返回本机视图下的提现费率上限（sat/vB），即链上治理配置的
-	// withdrawMaxFeeRateSatPerVbyte（未设置时用内置默认值，见实现方）。
-	// 用于协调者自检与签名节点核对"实际生效费率 ≤ 治理上限"。
-	Rgb20WithdrawMaxFeeRate() int64
+	// [1, Rgb20WithdrawMaxFeeRate(symbol)]（该资产生效的治理上限；资产记录优先、未配置
+	// 回落全局，仍未配置时用内置默认上限），因此协调者构建时使用的费率是确定的。签名
+	// 节点不要求与自己的估算相等（估算是本地读数），只核对声称费率与实际生效费率都落在
+	// 同一区间。
+	Rgb20WithdrawFeeRate(symbol string) int64
+	// Rgb20WithdrawMaxFeeRate 返回指定资产本机视图下的提现费率上限（sat/vB），即链上治理
+	// 配置的 withdrawMaxFeeRateSatPerVbyte（资产记录非 0 优先，否则回落全局记录；未配置时
+	// 用内置默认值，见实现方）。用于协调者自检与签名节点核对"实际生效费率 ≤ 治理上限"。
+	Rgb20WithdrawMaxFeeRate(symbol string) int64
 	// ReserveWithdrawFeeInputs 通过 btcwallet 为 RGB20 提现预留（LeaseOutput）主池费输入候选。
 	//
 	// 实现方（neutrino 主包）必须：
@@ -240,7 +241,7 @@ type Chain33Bridge interface {
 	//   - 按确定顺序选取并锁定**足够覆盖最坏情况**的 UTXO（链上最大费率 × 有界输入数）；
 	//   - 返回候选（含 outpoint / 脚本 / 面额），失败时释放已锁定的部分。
 	// 侧车只会从返回集合里取费输入；拿不到足够的候选时调用方必须自行失败，不能退回"自己挑"。
-	ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandidate, error)
+	ReserveWithdrawFeeInputs(symbol string, feeRate int64) ([]*FeeInputCandidate, error)
 	// ReleaseWithdrawFeeInputs 释放 ReserveWithdrawFeeInputs 预留的候选锁（幂等）。
 	// 未被侧车使用的候选应立即释放；已使用的保留到 broadcast/放弃（与既有 lease 生命周期一致）。
 	// seal 合并（consolidation）复用同一个释放入口。
@@ -250,10 +251,10 @@ type Chain33Bridge interface {
 	// 任一 outpoint 不可用即返回错误（调用方在签名前失败）；成功后返回的候选须由调用方在
 	// 失败路径上经 ReleaseWithdrawFeeInputs 释放（与普通候选同一生命周期）。
 	LeaseWithdrawFeeInputs(outpoints []string) ([]*FeeInputCandidate, error)
-	// ReserveConsolidationFeeInputs 为 seal 合并预留主池费输入候选。与提现同一个费池、
-	// 同一条约束（只由 Go 侧 btcwallet 选池/锁池），但金额目标按 maxInputs 枚 P2WSH seal
-	// 输入 + 有界费输入的最坏体积计算。
-	ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error)
+	// ReserveConsolidationFeeInputs 为指定资产的 seal 合并预留主池费输入候选。与提现同一个
+	// 费池、同一条约束（只由 Go 侧 btcwallet 选池/锁池），但金额目标按 maxInputs 枚 P2WSH
+	// seal 输入 + 有界费输入的最坏体积计算；费率上限按该资产生效配置取值。
+	ReserveConsolidationFeeInputs(symbol string, feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error)
 	// SignConsolidatePsbt 通过 TSS 组对一笔 seal 合并 PSBT 签名。签名节点独立核对
 	// "输入正是那组 seal、输出只有一枚共享 seal 脚本 + 主池找零、费率在 [1, 治理上限]"后参与签名
 	// （见 Adapter.ValidateConsolidatePsbt）。
@@ -566,6 +567,11 @@ func (a *Adapter) Start(ctx context.Context) error {
 				}
 			}
 		}
+		// Release any consolidation seal reservations left behind by a crash before normal
+		// background work starts. Later Consolidate calls retry any failures.
+		a.withdrawMu.Lock()
+		a.recoverOrphanedConsolidations(a.ctx, a.sidecar.Load())
+		a.withdrawMu.Unlock()
 		a.wg.Add(1)
 		go a.pollTransfers()
 		if a.cfg.TransportGateway != "" {

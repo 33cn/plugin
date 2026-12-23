@@ -136,6 +136,11 @@ type fakeBridge struct {
 	// 未设置时费率默认 1，上限 0 表示跳过上限检查。
 	withdrawFeeRate    int64
 	withdrawMaxFeeRate int64
+	// 调用点传入的资产符号记录（断言协调者/合并按资产符号取费率上限）。
+	withdrawFeeSymbols          []string
+	withdrawMaxFeeSymbols       []string
+	reserveFeeSymbols           []string
+	reserveConsolidationSymbols []string
 }
 
 // registerDepositScript 登记一个用户充值脚本（模拟桥发放地址时写 watch 集）。
@@ -466,9 +471,10 @@ func (f *fakeBridge) setWithdrawPaymentKnown(known bool) {
 }
 
 // Rgb20WithdrawFeeRate 桥选提现费率（默认 1；测试可显式设置）。
-func (f *fakeBridge) Rgb20WithdrawFeeRate() int64 {
+func (f *fakeBridge) Rgb20WithdrawFeeRate(symbol string) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.withdrawFeeSymbols = append(f.withdrawFeeSymbols, symbol)
 	if f.withdrawFeeRate > 0 {
 		return f.withdrawFeeRate
 	}
@@ -476,16 +482,18 @@ func (f *fakeBridge) Rgb20WithdrawFeeRate() int64 {
 }
 
 // Rgb20WithdrawMaxFeeRate 治理上限（默认 0 = 跳过上限检查；测试可显式设置）。
-func (f *fakeBridge) Rgb20WithdrawMaxFeeRate() int64 {
+func (f *fakeBridge) Rgb20WithdrawMaxFeeRate(symbol string) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.withdrawMaxFeeSymbols = append(f.withdrawMaxFeeSymbols, symbol)
 	return f.withdrawMaxFeeRate
 }
 
 // ReserveWithdrawFeeInputs 记录预留调用；reserveFeeFn 可注入候选或错误。
-func (f *fakeBridge) ReserveWithdrawFeeInputs(feeRate int64) ([]*FeeInputCandidate, error) {
+func (f *fakeBridge) ReserveWithdrawFeeInputs(symbol string, feeRate int64) ([]*FeeInputCandidate, error) {
 	f.mu.Lock()
 	f.reserveCalls++
+	f.reserveFeeSymbols = append(f.reserveFeeSymbols, symbol)
 	fn := f.reserveFeeFn
 	f.mu.Unlock()
 	if fn != nil {
@@ -534,9 +542,10 @@ func (f *fakeBridge) ReleaseWithdrawFeeInputs(candidates []*FeeInputCandidate) {
 }
 
 // ReserveConsolidationFeeInputs 记录合并预留调用；reserveConsolidationFn / reserveFeeFn 可注入。
-func (f *fakeBridge) ReserveConsolidationFeeInputs(feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error) {
+func (f *fakeBridge) ReserveConsolidationFeeInputs(symbol string, feeRate int64, maxInputs uint32) ([]*FeeInputCandidate, error) {
 	f.mu.Lock()
 	f.reserveCalls++
+	f.reserveConsolidationSymbols = append(f.reserveConsolidationSymbols, symbol)
 	fn := f.reserveConsolidationFn
 	fallback := f.reserveFeeFn
 	f.mu.Unlock()

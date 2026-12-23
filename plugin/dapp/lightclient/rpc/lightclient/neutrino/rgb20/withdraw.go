@@ -21,7 +21,7 @@ import (
 
 var (
 	// withdrawTxidBucket 保存 RGB20 提现交易 txid -> chain33 提现交易哈希 的映射。
-	// 提现确认后按 txid 关联到 pending（H4：放弃 OP_RETURN correlation）。
+	// 提现确认后按 txid 关联到 pending；放款交易本身仍带 `rgbx:withdraw:<burn>` 承诺。
 	withdrawTxidBucket = []byte("rgb20-withdraw-txid")
 	// withdrawStickySealBucket 保存 chain33 提现哈希 -> 绑定的 sticky seal outpoint。
 	withdrawStickySealBucket = []byte("rgb20-withdraw-sticky-seal")
@@ -349,11 +349,11 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	}
 	// 桥选费率：RGB20 提现不接受用户自带费率（链上要求为 0）。同一份值贯穿费输入预留、
 	// 侧车构建、交叉核对与签名载荷，协调者与签名节点核对的就是这一个数。
-	feeRate := a.bridge.Rgb20WithdrawFeeRate()
+	feeRate := a.bridge.Rgb20WithdrawFeeRate(req.AssetSymbol)
 	if feeRate < 1 {
 		feeRate = 1
 	}
-	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate()
+	maxFeeRate := a.bridge.Rgb20WithdrawMaxFeeRate(req.AssetSymbol)
 	// 与 BTC 侧同构的状态门（bitcoin.go 的 withdrawReqChan 分支：state 非空且 stickyUTXO 为空
 	// 则跳过重试）：状态非空 = 本笔已经走到过广播（见 neutrino.BroadcastTx 落盘 withdrawStatusSent），
 	// 而 sticky 记录为空 = 我们已经无法重建"上一次到底花了哪组 seal"（记录丢失/存储被清）——此时
@@ -403,7 +403,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
 		return nil, fmt.Errorf("refresh seal index before selecting rgb20 fee inputs: %w", err)
 	}
-	candidates, err := a.bridge.ReserveWithdrawFeeInputs(feeRate)
+	candidates, err := a.bridge.ReserveWithdrawFeeInputs(req.AssetSymbol, feeRate)
 	if err != nil {
 		return nil, fmt.Errorf("reserve rgb20 withdrawal fee inputs: %w", err)
 	}
@@ -602,7 +602,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		return nil, fmt.Errorf("sidecar FinalizeWithdrawal: %w", err)
 	}
 
-	// txid ↔ chain33 提现哈希 映射（跨重启，H4）。
+	// txid ↔ chain33 提现哈希 映射（跨重启）。
 	if err := a.putTxidMap(fin.Txid, req.Chain33TxHash); err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -30,12 +31,12 @@ import (
  *
  * Correctness does not depend on the RPC or on the address round-trip: ownership is decided by
  * comparing the transaction output scriptPubKey bytes against the registered P2WSH scripts, exactly
- * like btcWallet.analyzeTransaction does. Confirmation gating, RGB-tx exclusion, the processed-txid
- * dedupe and the chain33 submission path are the same as the watch source.
+ * like btcWallet.analyzeTransaction does. Confirmation gating, RGB-tx exclusion, the (txid, depositAddress)
+ * processed-state dedupe and the chain33 submission path are the same as the watch source.
  *
  * Watermarks: a per-script persisted "last fully scanned height" bounds re-processing. A restart
  * resumes from watermark - depositAddrIndexReorgDepth (6 blocks); transactions in that overlap are
- * re-examined, which is safe because getDepositState dedupes by txid. The watermark only advances
+ * re-examined, which is safe because getDepositState dedupes by (txid, depositAddress). The watermark only advances
  * after every eligible transaction of that script was handled successfully; a failed commit or RPC
  * leaves it in place so the transaction is retried (and, after a restart, rescanned). All updates of
  * one round are applied in a single walletdb.Update, so either the whole batch lands or none does.
@@ -88,8 +89,8 @@ type depositAddrIndexScanner struct {
 
 	// scripts returns a snapshot of the registered userID -> P2WSH pkScript mappings.
 	scripts func() []depositScriptEntry
-	// processed reports whether a deposit txid was already committed to chain33.
-	processed func(txid chainhash.Hash) bool
+	// processed reports whether a deposit claim for (txid, userID) was already committed to chain33.
+	processed func(txid chainhash.Hash, userID string) bool
 	// knownRgbTxid reports whether the txid belongs to a known RGB transfer. Such transactions are
 	// minted through the RGB20 path and must never be minted again as BTC deposits.
 	knownRgbTxid func(txid string) bool
@@ -107,8 +108,9 @@ type depositAddrIndexScanner struct {
 	lastBestHash  *chainhash.Hash
 	headerHeights map[chainhash.Hash]int32
 
-	// Per-round state, reset by scanOnce.
-	seen map[chainhash.Hash]struct{}
+	// Per-round state, reset by scanOnce. Keyed by (txid, depositAddress): one BTC transaction
+	// can pay several registered users and each claim is handled independently.
+	seen map[btcPendingKey]struct{}
 }
 
 // scanOnce runs one discovery round over the current registry snapshot.
@@ -145,7 +147,7 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 	for _, e := range entries {
 		owners[hex.EncodeToString(e.pkScript)] = e.userID
 	}
-	s.seen = make(map[chainhash.Hash]struct{}, len(entries))
+	s.seen = make(map[btcPendingKey]struct{}, len(entries))
 
 	batchSize := s.batchSize
 	if batchSize <= 0 {
@@ -428,10 +430,11 @@ func isNoHistoryError(err error) bool {
 	return errors.As(err, &rpcErr) && rpcErr.Code == btcjson.ErrRPCNoTxInfo
 }
 
-// handleResult turns one searchrawtransactions result into a deposit notification when it pays a
-// registered script. It follows analyzeTransaction's attribution semantics: outputs paying
-// registered scripts are summed per userID, and a transaction paying several users claims only the
-// largest share because the chain dedups deposits by btc txid.
+// handleResult turns one searchrawtransactions result into deposit notifications when it pays
+// registered scripts. It follows analyzeTransaction's attribution semantics: outputs paying
+// registered scripts are summed per userID, and each paying user gets its own pending claim
+// (the chain dedups deposits by (btc txid, depositAddress), so a transaction paying several
+// users can be claimed by all of them). Users are processed in sorted order.
 func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransactionsResult,
 	owners map[string]string, bestHeight, ceiling, lowerBound int64) error {
 	if result == nil || result.Hex == "" {
@@ -442,12 +445,6 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 		return fmt.Errorf("decode raw transaction: %w", err)
 	}
 	txid := tx.TxHash()
-	// Mark before handling: the same tx can be returned for several registered scripts, and it
-	// must produce at most one deposit notification per round.
-	if _, ok := s.seen[txid]; ok {
-		return nil
-	}
-	s.seen[txid] = struct{}{}
 
 	deposits := make(map[string]btcutil.Amount)
 	for _, out := range tx.TxOut {
@@ -458,7 +455,20 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 	if len(deposits) == 0 {
 		return nil
 	}
-	if s.processed != nil && s.processed(txid) {
+	users := make([]string, 0, len(deposits))
+	for userID := range deposits {
+		users = append(users, userID)
+	}
+	sort.Strings(users)
+
+	allSeen := true
+	for _, userID := range users {
+		if _, ok := s.seen[depositPendingKey(txid, userID)]; !ok {
+			allSeen = false
+			break
+		}
+	}
+	if allSeen {
 		return nil
 	}
 	if s.knownRgbTxid != nil && s.knownRgbTxid(txid.String()) {
@@ -492,25 +502,36 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 		return nil
 	}
 
-	userID, amount := pickDepositUser(&txid, deposits)
-	pending := &btcPendingTx{
-		tx:                    tx,
-		txHash:                txid,
-		blockHash:             *blockHash,
-		blockHeight:           int32(height),
-		depositAmount:         amount,
-		chain33DepositAddress: userID,
-		txType:                transactionTypeDeposit,
-		confirmations:         int32(confirmations),
-	}
-	if s.validate != nil {
-		if err := s.validate(pending); err != nil {
-			return err
+	for _, userID := range users {
+		key := depositPendingKey(txid, userID)
+		if _, ok := s.seen[key]; ok {
+			continue
 		}
-	}
-	if s.commit != nil {
-		if err := s.commit(pending); err != nil {
-			return err
+		// Mark before handling: the same tx can be returned for several registered scripts, and
+		// each (txid,userID) claim must be attempted at most once per round.
+		s.seen[key] = struct{}{}
+		if s.processed != nil && s.processed(txid, userID) {
+			continue
+		}
+		pending := &btcPendingTx{
+			tx:                    tx,
+			txHash:                txid,
+			blockHash:             *blockHash,
+			blockHeight:           int32(height),
+			depositAmount:         deposits[userID],
+			chain33DepositAddress: userID,
+			txType:                transactionTypeDeposit,
+			confirmations:         int32(confirmations),
+		}
+		if s.validate != nil {
+			if err := s.validate(pending); err != nil {
+				return err
+			}
+		}
+		if s.commit != nil {
+			if err := s.commit(pending); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -700,8 +721,8 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 			// state; treating their BTC output as a deposit would double-mint it.
 			return n.deposits.btcEntries()
 		},
-		processed: func(txid chainhash.Hash) bool {
-			return bytes.Equal(n.getDepositState(txid[:]), depositStatusProcessed)
+		processed: func(txid chainhash.Hash, userID string) bool {
+			return bytes.Equal(n.getDepositState(depositStateKey(txid, userID)), depositStatusProcessed)
 		},
 		knownRgbTxid: func(txid string) bool {
 			return n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(txid)

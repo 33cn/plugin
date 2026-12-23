@@ -175,7 +175,7 @@ func TestSignedWithdrawTxStore_persistsAcrossRestart(t *testing.T) {
 func TestReplaySignedWithdrawTxs_afterRestart(t *testing.T) {
 	store := &memSignedWithdrawTxStore{}
 	n := &neutrinoClient{signedTxs: store}
-	b := &btcWallet{client: n, pendingTxs: make(map[chainhash.Hash]*btcPendingTx)}
+	b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
 
 	burn := []byte("burn-replay")
 	tx := testSignedWithdrawTx(3)
@@ -207,8 +207,8 @@ func TestReplaySignedWithdrawTxs_prefersMemoryPending(t *testing.T) {
 
 	b := &btcWallet{
 		client: n,
-		pendingTxs: map[chainhash.Hash]*btcPendingTx{
-			pendingTx.TxHash(): {
+		pendingTxs: map[btcPendingKey]*btcPendingTx{
+			withdrawPendingKey(pendingTx.TxHash()): {
 				tx:                    pendingTx,
 				txType:                transactionTypeWithdraw,
 				chain33WithdrawTxHash: burn,
@@ -240,7 +240,7 @@ func TestReplaySignedWithdrawTxs_skipsConfirmed(t *testing.T) {
 	t.Run("local state confirmed", func(t *testing.T) {
 		store := &memSignedWithdrawTxStore{}
 		n := &neutrinoClient{signedTxs: store, neutrinoCfg: neutrino.Config{Database: db}}
-		b := &btcWallet{client: n, pendingTxs: make(map[chainhash.Hash]*btcPendingTx)}
+		b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
 
 		burn := []byte("burn-confirmed-state")
 		require.NoError(t, n.persistSignedWithdrawTx(burn, testSignedWithdrawTx(6)))
@@ -264,8 +264,8 @@ func TestReplaySignedWithdrawTxs_skipsConfirmed(t *testing.T) {
 		require.NoError(t, n.persistSignedWithdrawTx(burn, tx))
 		b := &btcWallet{
 			client: n,
-			pendingTxs: map[chainhash.Hash]*btcPendingTx{
-				tx.TxHash(): {
+			pendingTxs: map[btcPendingKey]*btcPendingTx{
+				withdrawPendingKey(tx.TxHash()): {
 					tx:                    tx,
 					txType:                transactionTypeWithdraw,
 					chain33WithdrawTxHash: burn,
@@ -302,7 +302,7 @@ func TestReplaySignedWithdrawTxs_skipsTerminalStates(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := &memSignedWithdrawTxStore{}
 			n := &neutrinoClient{signedTxs: store, neutrinoCfg: neutrino.Config{Database: db}}
-			b := &btcWallet{client: n, pendingTxs: make(map[chainhash.Hash]*btcPendingTx)}
+			b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
 
 			burn := []byte("burn-terminal-" + name)
 			require.NoError(t, n.persistSignedWithdrawTx(burn, testSignedWithdrawTx(8)))
@@ -330,7 +330,7 @@ func TestReplaySignedWithdrawTxs_alreadyKnownIsNotAnError(t *testing.T) {
 		t.Run(msg, func(t *testing.T) {
 			store := &memSignedWithdrawTxStore{}
 			n := &neutrinoClient{signedTxs: store}
-			b := &btcWallet{client: n, pendingTxs: make(map[chainhash.Hash]*btcPendingTx)}
+			b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
 
 			burn := []byte("burn-already-known")
 			require.NoError(t, n.persistSignedWithdrawTx(burn, testSignedWithdrawTx(9)))
@@ -349,7 +349,7 @@ func TestReplaySignedWithdrawTxs_alreadyKnownIsNotAnError(t *testing.T) {
 func TestReplaySignedWithdrawTxs_otherErrorsKeepRecord(t *testing.T) {
 	store := &memSignedWithdrawTxStore{}
 	n := &neutrinoClient{signedTxs: store}
-	b := &btcWallet{client: n, pendingTxs: make(map[chainhash.Hash]*btcPendingTx)}
+	b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
 
 	burn := []byte("burn-transient")
 	require.NoError(t, n.persistSignedWithdrawTx(burn, testSignedWithdrawTx(10)))

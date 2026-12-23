@@ -49,6 +49,15 @@ func Test_Withdraw_UsesBridgeSelectedFeeRate(t *testing.T) {
 	signReq := bridge.signRequest()
 	require.NotNil(t, signReq)
 	require.Equal(t, selected, signReq.FeeRate, "签名载荷携带同一份桥选费率")
+
+	bridge.mu.Lock()
+	feeSymbols := append([]string(nil), bridge.withdrawFeeSymbols...)
+	maxSymbols := append([]string(nil), bridge.withdrawMaxFeeSymbols...)
+	reserveSymbols := append([]string(nil), bridge.reserveFeeSymbols...)
+	bridge.mu.Unlock()
+	require.Contains(t, feeSymbols, req.AssetSymbol, "选费率按资产符号取上限")
+	require.Contains(t, maxSymbols, req.AssetSymbol, "协调者自检按资产符号取上限")
+	require.Contains(t, reserveSymbols, req.AssetSymbol, "费输入预留按资产符号取上限")
 }
 
 // Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds 签名核对：PSBT 实际生效费率必须落在

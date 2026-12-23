@@ -176,8 +176,9 @@ type userDepositSweepConfig struct {
 	// 每轮扫集前会向 btcd 估算动态费率（estimatesmartfee，6 个确认目标）：估算值低于本值时
 	// 仍用本值，避免费率过低导致扫集长期不上链；估算失败 / 节点无估算（regtest 常态）时也回退到本值。
 	FeeRate int `json:"feeRate"`
-	// 费率上限不在这里：它读链上的 withdrawMaxFeeRateSatPerVbyte（rgbx 治理配置），
-	// 见 bridgeconfig.go。上限是共识性参数，放在本地配置会让各节点对同一笔扫集给出不同结论。
+	// 费率上限不在这里：它读链上的 withdrawMaxFeeRateSatPerVbyte（rgbx 治理配置；资产记录
+	// 非 0 优先，否则回落全局记录），见 bridgeconfig.go。上限是共识性参数，放在本地配置会让
+	// 各节点对同一笔扫集给出不同结论。
 	// MinConfirmations 只归集达到该确认数的充值 UTXO。<=0 用默认值（defaultSweepMinConfirmations）。
 	MinConfirmations int `json:"minConfirmations"`
 }

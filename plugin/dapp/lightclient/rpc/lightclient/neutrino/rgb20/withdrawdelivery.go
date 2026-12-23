@@ -80,8 +80,9 @@ func (a *Adapter) deliverWithdrawConsignmentAsync(withdrawHash, consignment []by
 				"channel":         "transport",
 				"endpoint_count":  len(endpoints),
 			})
-			deliverWithdrawWithRetry(a.ctx, endpoints, recipientID, txid, vout,
-				consignment, consignmentPublishRetryBase, maxConsignmentPublishRetryInterval,
+			deliverWithdrawWithRetryWithToken(a.ctx, endpoints, recipientID, txid, vout,
+				consignment, func(endpoint string) string { return a.gatewayTokenForEndpoint(endpoint) },
+				consignmentPublishRetryBase, maxConsignmentPublishRetryInterval,
 				defaultWithdrawAckWait, defaultWithdrawAckPoll)
 			return
 		}
@@ -97,8 +98,8 @@ func (a *Adapter) deliverWithdrawConsignmentAsync(withdrawHash, consignment []by
 				"recipient_id":    recipientID,
 				"channel":         "gateway",
 			})
-			recordWithdrawConsignmentWithRetry(a.ctx, gatewayEndpoint, recipientID, txid, vout,
-				consignment, consignmentPublishRetryBase, maxConsignmentPublishRetryInterval)
+			recordWithdrawConsignmentWithRetryWithToken(a.ctx, gatewayEndpoint, recipientID, txid, vout,
+				consignment, a.cfg.GatewayToken, consignmentPublishRetryBase, maxConsignmentPublishRetryInterval)
 			return
 		}
 		log.Info("rgb20 withdraw delivery: no transport and no gateway to record on, falling back to consignmentPublish",
@@ -136,6 +137,26 @@ func withdrawTransportEndpoints(transports []string) []string {
 	return endpoints
 }
 
+// gatewayTokenForEndpoint returns the configured bridge token only for this node's own gateway
+// endpoint. Third-party endpoints advertised by a user's invoice must never receive the bridge
+// credential. The token lets the gateway mark a bridge-posted withdrawal consignment as
+// BridgePosted so the payee can ACK it even when the recipient_id is shared with a bridge
+// deposit invoice.
+func (a *Adapter) gatewayTokenForEndpoint(endpoint string) string {
+	if a == nil || a.cfg.GatewayToken == "" || a.cfg.TransportGateway == "" {
+		return ""
+	}
+	own, ok := NormalizeTransportEndpoint(a.cfg.TransportGateway)
+	if !ok {
+		return ""
+	}
+	ep, ok := NormalizeTransportEndpoint(endpoint)
+	if !ok || ep != own {
+		return ""
+	}
+	return a.cfg.GatewayToken
+}
+
 // sealOutpointVout parses the recipient vout from a `txid:vout` seal descriptor.
 func sealOutpointVout(outpoint string) *uint32 {
 	i := strings.LastIndex(outpoint, ":")
@@ -154,6 +175,13 @@ func sealOutpointVout(outpoint string) *uint32 {
 // the payee's ACK. base/max/ackWait/ackPoll are parameters so tests can use millisecond scales.
 func deliverWithdrawWithRetry(ctx context.Context, endpoints []string, recipientID, txid string,
 	vout *uint32, consignment []byte, base, max, ackWait, ackPoll time.Duration) {
+	deliverWithdrawWithRetryWithToken(ctx, endpoints, recipientID, txid, vout, consignment, nil,
+		base, max, ackWait, ackPoll)
+}
+
+func deliverWithdrawWithRetryWithToken(ctx context.Context, endpoints []string, recipientID, txid string,
+	vout *uint32, consignment []byte, tokenForEndpoint func(string) string,
+	base, max, ackWait, ackPoll time.Duration) {
 
 	if base <= 0 {
 		base = consignmentPublishRetryBase
@@ -162,7 +190,7 @@ func deliverWithdrawWithRetry(ctx context.Context, endpoints []string, recipient
 		max = base
 	}
 	for attempt := 1; ; attempt++ {
-		endpoint, err := postConsignmentToAnyEndpoint(ctx, endpoints, recipientID, txid, vout, consignment)
+		endpoint, err := postConsignmentToAnyEndpoint(ctx, endpoints, recipientID, txid, vout, consignment, tokenForEndpoint)
 		if err == nil {
 			log.Info("rgb20 withdraw consignment delivered",
 				"endpoint", endpoint, "recipientId", recipientID, "txid", txid,
@@ -203,6 +231,11 @@ func deliverWithdrawWithRetry(ctx context.Context, endpoints []string, recipient
 // stops; a failure never blocks the withdrawal.
 func recordWithdrawConsignmentWithRetry(ctx context.Context, endpoint, recipientID, txid string,
 	vout *uint32, consignment []byte, base, max time.Duration) {
+	recordWithdrawConsignmentWithRetryWithToken(ctx, endpoint, recipientID, txid, vout, consignment, "", base, max)
+}
+
+func recordWithdrawConsignmentWithRetryWithToken(ctx context.Context, endpoint, recipientID, txid string,
+	vout *uint32, consignment []byte, bridgeToken string, base, max time.Duration) {
 
 	if base <= 0 {
 		base = consignmentPublishRetryBase
@@ -213,6 +246,7 @@ func recordWithdrawConsignmentWithRetry(ctx context.Context, endpoint, recipient
 	for attempt := 1; ; attempt++ {
 		client, err := NewTransportClient(endpoint, nil)
 		if err == nil {
+			client.SetAuthToken(bridgeToken)
 			if _, err = client.ConsignmentPost(ctx, recipientID, txid, vout, consignment); err == nil {
 				log.Info("rgb20 withdraw consignment recorded on the gateway",
 					"endpoint", endpoint, "recipientId", recipientID, "txid", txid,
@@ -247,7 +281,11 @@ func recordWithdrawConsignmentWithRetry(ctx context.Context, endpoint, recipient
 // postConsignmentToAnyEndpoint tries the invoice transports in order and returns the first one
 // that accepted the post. An endpoint that is down does not stop the others from being tried.
 func postConsignmentToAnyEndpoint(ctx context.Context, endpoints []string, recipientID, txid string,
-	vout *uint32, consignment []byte) (string, error) {
+	vout *uint32, consignment []byte, tokenForEndpoint ...func(string) string) (string, error) {
+	var tokenFn func(string) string
+	if len(tokenForEndpoint) > 0 {
+		tokenFn = tokenForEndpoint[0]
+	}
 
 	var lastErr error
 	for _, endpoint := range endpoints {
@@ -255,6 +293,9 @@ func postConsignmentToAnyEndpoint(ctx context.Context, endpoints []string, recip
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if tokenFn != nil {
+			client.SetAuthToken(tokenFn(endpoint))
 		}
 		if _, err := client.ConsignmentPost(ctx, recipientID, txid, vout, consignment); err != nil {
 			lastErr = err

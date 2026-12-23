@@ -110,6 +110,7 @@ func TestBridgeConfigReader_FailureAfterSuccessUsesLastValue(t *testing.T) {
 	})
 
 	require.Equal(t, uint32(42), f.client.withdrawMaxFeeRateSatPerVbyte())
+	require.Equal(t, uint32(500), f.client.rgb20WithdrawFeeLockVbytes())
 	fee, err := f.client.rgb20WithdrawFeeForSymbol("RGB20_USDT")
 	require.NoError(t, err)
 	require.Equal(t, int64(1000), fee)
@@ -163,17 +164,68 @@ func TestBridgeConfigReader_Rgb20WithdrawFeeBySymbol(t *testing.T) {
 	require.Equal(t, int64(0), fee)
 }
 
-func TestBridgeConfig_QueryUsesGlobalRecordForSharedFields(t *testing.T) {
+func TestBridgeConfig_QueryUsesAssetThenGlobalRecord(t *testing.T) {
 	var symbols []string
 	f := newBridgeConfigFixture(t, func(symbol string) (*rtypes.BridgeConfigApply, error) {
 		symbols = append(symbols, symbol)
-		return &rtypes.BridgeConfigApply{WithdrawMaxFeeRateSatPerVbyte: 42}, nil
+		if symbol == "" {
+			return &rtypes.BridgeConfigApply{WithdrawMaxFeeRateSatPerVbyte: 42}, nil
+		}
+		return &rtypes.BridgeConfigApply{}, nil // asset record sets no fee cap
 	})
 
-	f.client.withdrawMaxFeeRateSatPerVbyte()
+	require.Equal(t, uint32(42), f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_USDT"))
 	f.client.rgb20WithdrawFeeLockVbytes()
-	require.Equal(t, []string{""}, symbols,
-		"费率上限与锁定体积是全局旋钮：查询空 symbol 的全局记录（同一个 TTL 内共用一次查询）")
+	require.Equal(t, []string{"RGB20_USDT", ""}, symbols,
+		"asset record is queried first, then global fallback; lockVbytes reuses the cached global record")
+}
+
+func TestBridgeConfig_EffectiveFeeRate_AssetOverridesGlobal(t *testing.T) {
+	f := newBridgeConfigFixture(t, func(symbol string) (*rtypes.BridgeConfigApply, error) {
+		switch symbol {
+		case "RGB20_USDT":
+			return &rtypes.BridgeConfigApply{AssetSymbol: symbol, WithdrawMaxFeeRateSatPerVbyte: 100}, nil
+		case "":
+			return &rtypes.BridgeConfigApply{WithdrawMaxFeeRateSatPerVbyte: 20}, nil
+		default:
+			return &rtypes.BridgeConfigApply{}, nil
+		}
+	})
+
+	require.Equal(t, uint32(100), f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_USDT"),
+		"non-zero asset override wins over the global record")
+	require.Equal(t, 1, f.calls, "a set asset override does not need to query the global record")
+
+	require.Equal(t, uint32(20), f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_OTHER"),
+		"asset without its own cap falls back to the global record")
+}
+
+func TestBridgeConfig_EffectiveFeeRate_UnsetFallsBackToGlobalThenDefault(t *testing.T) {
+	t.Run("asset unset, global set", func(t *testing.T) {
+		f := newBridgeConfigFixture(t, func(symbol string) (*rtypes.BridgeConfigApply, error) {
+			if symbol == "" {
+				return &rtypes.BridgeConfigApply{WithdrawMaxFeeRateSatPerVbyte: 20}, nil
+			}
+			return &rtypes.BridgeConfigApply{}, nil
+		})
+		require.Equal(t, uint32(20), f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_USDT"))
+	})
+
+	t.Run("both unset", func(t *testing.T) {
+		f := newBridgeConfigFixture(t, func(string) (*rtypes.BridgeConfigApply, error) {
+			return &rtypes.BridgeConfigApply{}, nil
+		})
+		require.Equal(t, uint32(defaultSweepMaxFeeRate),
+			f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_USDT"))
+	})
+
+	t.Run("queries fail", func(t *testing.T) {
+		f := newBridgeConfigFixture(t, func(string) (*rtypes.BridgeConfigApply, error) {
+			return nil, errors.New("main chain unreachable")
+		})
+		require.Equal(t, uint32(defaultSweepMaxFeeRate),
+			f.client.withdrawMaxFeeRateSatPerVbyteForSymbol("RGB20_USDT"))
+	})
 }
 
 // 未初始化 reader（纯单测/非官方节点路径）不能 panic，一律回退默认值。

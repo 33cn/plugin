@@ -139,6 +139,35 @@ func postMultipart(t *testing.T, ts *httptest.Server, fields map[string]string, 
 	return doRequest(t, ts, req)
 }
 
+func postMultipartHeader(t *testing.T, ts *httptest.Server, fields map[string]string, file []byte, includeFile bool, headers map[string]string) (*http.Response, testRPCResponse) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		require.NoError(t, mw.WriteField(k, fields[k]))
+	}
+	if includeFile {
+		fw, err := mw.CreateFormFile("file", "consignment.bin")
+		require.NoError(t, err)
+		_, err = fw.Write(file)
+		require.NoError(t, err)
+	}
+	require.NoError(t, mw.Close())
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+defaultPath, &buf)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return doRequest(t, ts, req)
+}
+
 func consignmentFields(recipient, txid string, vout *int) map[string]string {
 	params := map[string]any{"recipient_id": recipient, "txid": txid}
 	if vout != nil {
@@ -653,6 +682,59 @@ func TestAckPostRequiresBridgeAuthForDepositRecipients(t *testing.T) {
 	require.Equal(t, http.StatusOK, httpResp.StatusCode)
 	requireResult(t, resp, true)
 
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	requireRPCError(t, resp, -400)
+}
+
+// TestAckPostSharedRecipientBridgeDepositAndWithdrawal covers D3: a bridge deposit invoice and a
+// bridge-delivered withdrawal consignment share one recipient_id. The user may ACK the
+// bridge-posted withdrawal consignment anonymously, while an anonymous ACK of the user-posted
+// deposit consignment is still rejected (F5) unless it carries the bridge token.
+func TestAckPostSharedRecipientBridgeDepositAndWithdrawal(t *testing.T) {
+	g, ts, _ := newTestServer(t, func(c *config) {
+		c.chainTitle = testChainTitle
+		c.bridgeToken = testBridgeTok
+	})
+	recipient := "shared-recipient"
+	_, err := g.deposits.put(&depositRequestRecord{RequestID: "req-shared"})
+	require.NoError(t, err)
+	_, err = g.deposits.setInvoice("req-shared", "rgb:invoice", "rcv-shared", recipient)
+	require.NoError(t, err)
+
+	// Bridge posts a withdrawal consignment with its token (BridgePosted).
+	_, resp := postMultipartHeader(t, ts, consignmentFields(recipient, testTxID2, nil),
+		[]byte("withdraw-consignment"), true, map[string]string{"Authorization": "Bearer " + testBridgeTok})
+	requireResult(t, resp, true)
+
+	// A payer posts the bridge deposit consignment anonymously (BridgePosted=false).
+	_, resp = postMultipart(t, ts, consignmentFields(recipient, testTxID, nil),
+		[]byte("deposit-consignment"), true)
+	requireResult(t, resp, true)
+
+	// User ACKs the bridge-delivered withdrawal anonymously: allowed.
+	httpResp, resp := rpcCall(t, ts, "ack.post", map[string]any{
+		"recipient_id": recipient, "txid": testTxID2, "ack": true,
+	})
+	require.Equal(t, http.StatusOK, httpResp.StatusCode)
+	requireResult(t, resp, true)
+
+	// Anonymous ACK of the user-posted deposit consignment is still rejected (F5).
+	httpResp, _ = rpcCall(t, ts, "ack.post", map[string]any{
+		"recipient_id": recipient, "txid": testTxID, "ack": true,
+	})
+	require.Equal(t, http.StatusUnauthorized, httpResp.StatusCode)
+
+	// The deposit consignment must still be pending after the rejected ACK.
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	require.Nil(t, resp.Error)
+	require.Contains(t, string(resp.Result), testTxID)
+
+	// Bridge credentials can ACK the deposit consignment.
+	body := `{"jsonrpc":"2.0","id":1,"method":"ack.post","params":{"recipient_id":"` + recipient +
+		`","txid":"` + testTxID + `","ack":true}}`
+	httpResp, resp = postJSONHeader(t, ts, body, map[string]string{"Authorization": "Bearer " + testBridgeTok})
+	require.Equal(t, http.StatusOK, httpResp.StatusCode)
+	requireResult(t, resp, true)
 	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
 	requireRPCError(t, resp, -400)
 }

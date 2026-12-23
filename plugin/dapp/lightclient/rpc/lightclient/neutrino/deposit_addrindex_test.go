@@ -155,7 +155,7 @@ func newTestDepositAddrIndexScanner(rpc depositAddrIndexRPC, scripts []depositSc
 		requiredConfs: 6,
 		batchSize:     2,
 		scripts:       func() []depositScriptEntry { return scripts },
-		processed:     func(chainhash.Hash) bool { return false },
+		processed:     func(chainhash.Hash, string) bool { return false },
 		knownRgbTxid:  func(string) bool { return false },
 		validate:      validatePendingDeposit,
 		commit:        func(p *btcPendingTx) error { *commits = append(*commits, p); return nil },
@@ -249,7 +249,7 @@ func Test_depositAddrIndexScanner_skipsProcessedAndRgbTxids(t *testing.T) {
 		{
 			name: "already processed",
 			apply: func(s *depositAddrIndexScanner, txid chainhash.Hash) {
-				s.processed = func(h chainhash.Hash) bool { return h == txid }
+				s.processed = func(h chainhash.Hash, _ string) bool { return h == txid }
 			},
 		},
 		{
@@ -362,9 +362,10 @@ func Test_depositAddrIndexScanner_watermarkOverlap(t *testing.T) {
 	require.Equal(t, int64(16), watermarks[testDepositUserA])
 }
 
-// Test_depositAddrIndexScanner_singleDepositPerTxPicksLargest matches analyzeTransaction: one tx
-// paying several registered scripts yields one claim, for the largest share.
-func Test_depositAddrIndexScanner_singleDepositPerTxPicksLargest(t *testing.T) {
+// Test_depositAddrIndexScanner_multiUserDepositCommitsEachUser matches analyzeTransaction and
+// the chain's (txid, depositAddress) dedupe: one tx paying several registered scripts yields one
+// commit per paying user, in deterministic user order, and each is attempted only once per round.
+func Test_depositAddrIndexScanner_multiUserDepositCommitsEachUser(t *testing.T) {
 	scriptA := testP2WSHDepositScript(testDepositUserA)
 	scriptB := testP2WSHDepositScript(testDepositUserB)
 	tx := testDepositTx(8,
@@ -382,13 +383,51 @@ func Test_depositAddrIndexScanner_singleDepositPerTxPicksLargest(t *testing.T) {
 	var commits []*btcPendingTx
 	watermarks := make(map[string]int64)
 	scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
-		{userID: testDepositUserA, pkScript: scriptA},
 		{userID: testDepositUserB, pkScript: scriptB},
+		{userID: testDepositUserA, pkScript: scriptA},
 	}, watermarks, &commits)
 
 	scanner.scanOnce(context.Background())
 
-	require.Len(t, commits, 1, "one btc tx can only be claimed once")
+	require.Len(t, commits, 2, "each paying user gets its own commit")
+	require.Equal(t, testDepositUserA, commits[0].chain33DepositAddress)
+	require.EqualValues(t, 100, commits[0].depositAmount)
+	require.Equal(t, testDepositUserB, commits[1].chain33DepositAddress)
+	require.EqualValues(t, 900, commits[1].depositAmount)
+	require.Equal(t, tx.TxHash(), commits[0].txHash)
+	require.Equal(t, tx.TxHash(), commits[1].txHash)
+}
+
+// Test_depositAddrIndexScanner_processedPerUser checks processed is evaluated per
+// (txid, userID): one already-processed user is skipped while the other user's claim still commits.
+func Test_depositAddrIndexScanner_processedPerUser(t *testing.T) {
+	scriptA := testP2WSHDepositScript(testDepositUserA)
+	scriptB := testP2WSHDepositScript(testDepositUserB)
+	tx := testDepositTx(10,
+		wire.NewTxOut(100, scriptA),
+		wire.NewTxOut(900, scriptB),
+	)
+	blockHash := testBlockHash("processed")
+
+	rpc := newFakeDepositAddrIndexRPC(10)
+	result := testSearchResult(t, tx, blockHash.String())
+	rpc.results[testP2WSHDepositAddress(t, scriptA)] = []*btcjson.SearchRawTransactionsResult{result}
+	rpc.results[testP2WSHDepositAddress(t, scriptB)] = []*btcjson.SearchRawTransactionsResult{result}
+	rpc.addHeader(blockHash, 5, 6)
+
+	var commits []*btcPendingTx
+	watermarks := make(map[string]int64)
+	scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
+		{userID: testDepositUserA, pkScript: scriptA},
+		{userID: testDepositUserB, pkScript: scriptB},
+	}, watermarks, &commits)
+	scanner.processed = func(h chainhash.Hash, userID string) bool {
+		return h == tx.TxHash() && userID == testDepositUserA
+	}
+
+	scanner.scanOnce(context.Background())
+
+	require.Len(t, commits, 1)
 	require.Equal(t, testDepositUserB, commits[0].chain33DepositAddress)
 	require.EqualValues(t, 900, commits[0].depositAmount)
 }

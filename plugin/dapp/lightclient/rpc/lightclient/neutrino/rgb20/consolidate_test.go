@@ -243,6 +243,14 @@ func TestConsolidate_full_flow_reserves_and_releases_candidates(t *testing.T) {
 	require.NotNil(t, bridge.consolidationSignReq)
 	require.Equal(t, int64(2), bridge.consolidationSignReq.FeeRate)
 	require.Equal(t, int64(3_000), bridge.consolidationSignReq.Amount)
+	bridge.mu.Lock()
+	feeSymbols := append([]string(nil), bridge.withdrawFeeSymbols...)
+	maxSymbols := append([]string(nil), bridge.withdrawMaxFeeSymbols...)
+	reserveSymbols := append([]string(nil), bridge.reserveConsolidationSymbols...)
+	bridge.mu.Unlock()
+	require.Contains(t, feeSymbols, "RGB20_USDT")
+	require.Contains(t, maxSymbols, "RGB20_USDT")
+	require.Contains(t, reserveSymbols, "RGB20_USDT")
 
 	// The unused candidate is released; the used one stays leased for the broadcast.
 	var released []string
@@ -358,4 +366,147 @@ func TestConsolidate_ValidationFailureAbandonsBuiltPsbt(t *testing.T) {
 	require.Equal(t, [][]byte{badPsbt}, mock.consolidationAbandonRequests(),
 		"validation failure must abandon the built consolidation")
 	require.Zero(t, bridge.signConsolidateCalls)
+}
+
+// TestConsolidate_builtRecordPersistedAndClearedOnSuccess: a successful consolidation leaves no
+// built-but-unfinalized marker and no outbox record.
+func TestConsolidate_builtRecordPersistedAndClearedOnSuccess(t *testing.T) {
+	adapter, _, _, cleanup := consolidationAdapter(t)
+	defer cleanup()
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err, "finalize success must clear the built marker")
+	_, err = adapter.store.Get(consolidationPendingBucket, []byte("aa"))
+	require.Error(t, err, "successful broadcast clears the outbox")
+}
+
+// TestConsolidate_ValidationFailureAbandonsBuiltPsbtAssertCleared verifies a failure path that
+// successfully abandons also removes the persisted built record.
+func TestConsolidate_ValidationFailureClearsBuiltRecord(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(f.psbt), false)
+	require.NoError(t, err)
+	p.UnsignedTx.TxOut[1].PkScript = []byte{0x51}
+	var buf bytes.Buffer
+	require.NoError(t, p.Serialize(&buf))
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{
+		Psbt:        buf.Bytes(),
+		InputSeals:  f.sealOuts,
+		TotalAmount: f.totalAsset,
+		Txid:        "bad-txid",
+	}
+	_, err = adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 2,
+	})
+	require.Error(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("bad-txid"))
+	require.Error(t, err, "successful abandon must clear the built record")
+}
+
+// TestConsolidate_recoversOrphanedBuiltConsolidation simulates a crash after build: the built
+// PSBT marker survives, and the next Consolidate abandons it before doing anything else.
+func TestConsolidate_recoversOrphanedBuiltConsolidation(t *testing.T) {
+	adapter, mock, _, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{} // this round is a no-op
+	require.NoError(t, adapter.store.Put(consolidationBuiltBucket, []byte("orphan-txid"), []byte("orphan-psbt")))
+
+	res, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	require.Nil(t, res)
+	require.Equal(t, [][]byte{[]byte("orphan-psbt")}, mock.consolidationAbandonRequests())
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("orphan-txid"))
+	require.Error(t, err, "successful abandon deletes the orphan marker")
+}
+
+// TestConsolidate_recoveryRetriesAfterAbandonFailure: if AbandonConsolidation fails, the built
+// record stays and a later round retries.
+func TestConsolidate_recoveryRetriesAfterAbandonFailure(t *testing.T) {
+	adapter, mock, _, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{}
+	require.NoError(t, adapter.store.Put(consolidationBuiltBucket, []byte("retry-txid"), []byte("retry-psbt")))
+
+	mock.AbandonErr = errors.New("sidecar unavailable")
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("retry-txid"))
+	require.NoError(t, err, "failed abandon keeps the built record for retry")
+	require.Len(t, mock.consolidationAbandonRequests(), 1)
+
+	mock.AbandonErr = nil
+	_, err = adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("retry-txid"))
+	require.Error(t, err, "second round abandons and clears the record")
+	require.Len(t, mock.consolidationAbandonRequests(), 2)
+}
+
+// TestConsolidate_recoveryDoesNotDeletePendingOutbox: cleaning built orphans never removes a
+// finalized outbox entry.
+func TestConsolidate_recoveryDoesNotDeletePendingOutbox(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{}
+	bridge.setBroadcastErr(errors.New("btcd down"))
+	require.NoError(t, adapter.store.Put(consolidationBuiltBucket, []byte("orphan-txid"), []byte("orphan-psbt")))
+	require.NoError(t, adapter.store.Put(consolidationPendingBucket, []byte("aa"), []byte{0x01}))
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("orphan-txid"))
+	require.Error(t, err, "built orphan is abandoned and deleted")
+	raw, err := adapter.store.Get(consolidationPendingBucket, []byte("aa"))
+	require.NoError(t, err, "finalized outbox record must not be deleted by orphan recovery")
+	require.Equal(t, []byte{0x01}, raw)
+}
+
+// failingBucketStore fails Put on one bucket to exercise the built-marker persist failure path.
+type failingBucketStore struct {
+	KVStore
+	failBucket []byte
+}
+
+func (s *failingBucketStore) Put(bucket, key, value []byte) error {
+	if bytes.Equal(bucket, s.failBucket) {
+		return errors.New("disk full")
+	}
+	return s.KVStore.Put(bucket, key, value)
+}
+
+// TestConsolidate_builtPersistFailureAbandonsBeforeSigning: failing to persist the built marker
+// must immediately abandon the sidecar reservation, release candidates, and never sign.
+func TestConsolidate_builtPersistFailureAbandonsBeforeSigning(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	adapter.store = &failingBucketStore{KVStore: adapter.store, failBucket: consolidationBuiltBucket}
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "persist built consolidation")
+	require.Zero(t, bridge.signConsolidateCalls, "must not proceed to signing when persistence fails")
+	require.Len(t, mock.consolidationAbandonRequests(), 1, "built reservation must be abandoned immediately")
+	require.NotEmpty(t, bridge.releaseCalls, "reserved candidates must be released")
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err)
 }

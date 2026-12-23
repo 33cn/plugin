@@ -287,9 +287,11 @@ func validatePendingDeposit(p *btcPendingTx) error {
 }
 
 func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
-	if state := n.getDepositState(pendingTx.txHash[:]); bytes.Equal(state, depositStatusProcessed) {
-		log.Debug("commitDepositTx already processed", "txHash", pendingTx.txHash.String())
-		n.bw.removePendingTx(pendingTx.txHash)
+	stateKey := depositStateKey(pendingTx.txHash, pendingTx.chain33DepositAddress)
+	if state := n.getDepositState(stateKey); bytes.Equal(state, depositStatusProcessed) {
+		log.Debug("commitDepositTx already processed", "txHash", pendingTx.txHash.String(),
+			"depositAddress", pendingTx.chain33DepositAddress)
+		n.bw.removePendingTx(pendingTx.txHash, pendingTx.chain33DepositAddress)
 		return nil
 	}
 	// 分类排除防御（BL-5）：已知 RGB 交易由 RGB20 路径铸造，跳过 BTC 铸造。
@@ -320,10 +322,11 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 		},
 	}
 	n.submitMainChainTxUntilSuccess(rtypes.RgbxX, rtypes.NameDepositAssetAction, deposit)
-	if err = n.setDepositState(pendingTx.txHash[:], depositStatusProcessed); err != nil {
-		log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(), "err", err)
+	if err = n.setDepositState(stateKey, depositStatusProcessed); err != nil {
+		log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(),
+			"depositAddress", pendingTx.chain33DepositAddress, "err", err)
 	}
-	n.bw.removePendingTx(pendingTx.txHash)
+	n.bw.removePendingTx(pendingTx.txHash, pendingTx.chain33DepositAddress)
 	log.Debug("commitDepositTx submit deposit success", "btxHash", pendingTx.txHash.String(),
 		"depositAddr", deposit.GetDepositAddress(), "amount", deposit.GetAmount())
 	return nil
@@ -650,29 +653,36 @@ func (n *neutrinoClient) clearWithdrawStickyUTXO(chain33TxHash []byte) error {
 	})
 }
 
-func (n *neutrinoClient) getDepositState(txHash []byte) []byte {
+// depositStateKey builds the composite processed-state key for one deposit claim:
+// (btc txid, depositAddress). The chain dedups deposit proofs by the same pair, so each user
+// paid by the same BTC transaction is tracked independently.
+func depositStateKey(txHash chainhash.Hash, depositAddress string) []byte {
+	return []byte(txHash.String() + ":" + depositAddress)
+}
+
+func (n *neutrinoClient) getDepositState(key []byte) []byte {
 	var data []byte
 	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
 		bucket := tx.ReadBucket(depositStateBucket)
 		if bucket == nil {
 			return walletdb.ErrBucketNotFound
 		}
-		data = bucket.Get(txHash)
+		data = bucket.Get(key)
 		return nil
 	})
 	if err != nil && !errors.Is(err, walletdb.ErrBucketNotFound) {
-		log.Error("getDepositState", "txHash", hex.EncodeToString(txHash), "err", err)
+		log.Error("getDepositState", "key", string(key), "err", err)
 	}
 	return data
 }
 
-func (n *neutrinoClient) setDepositState(txHash []byte, status []byte) error {
+func (n *neutrinoClient) setDepositState(key []byte, status []byte) error {
 	return walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
 		bucket, err := tx.CreateTopLevelBucket(depositStateBucket)
 		if err != nil {
 			return err
 		}
-		return bucket.Put(txHash, status)
+		return bucket.Put(key, status)
 	})
 }
 

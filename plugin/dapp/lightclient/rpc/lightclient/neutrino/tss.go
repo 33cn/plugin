@@ -1105,8 +1105,9 @@ func (t *tssService) signPsbtTestOnly(psbtBytes []byte) ([]byte, error) {
 
 // sweepSignFeeRate 签名节点核对扫集手续费区间时用的**上界参考费率**（sat/vB）。
 //
-// 与提现不同，扫集没有链上 pending 可作真值。上界读链上治理配置的
-// withdrawMaxFeeRateSatPerVbyte（与协调者选费率时用的是同一个值，见 bridgeconfig.go），
+// 与提现不同，扫集没有链上 pending 可作真值。上界读 BTC 符号生效的链上治理配置
+// withdrawMaxFeeRateSatPerVbyte（资产记录优先、未配置回落全局；与协调者选费率时用的是
+// 同一个值，见 bridgeconfig.go），
 // 因此各节点天然一致，不会因为本地配置不同而拒签合法扫集。取值偏大只会放松上界（对签名的
 // 币安全影响很小：输出已经全部被钉回主池，能被"多付"的只有矿工费），取值偏小则可能误拒合法扫集。
 //
@@ -1117,7 +1118,7 @@ func (t *tssService) sweepSignFeeRate() uint32 {
 	if t == nil || t.client == nil {
 		return 0
 	}
-	return t.client.withdrawMaxFeeRateSatPerVbyte()
+	return t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(rtypes.BTCSymbol)
 }
 
 // signSweepPsbt 协调者侧发起扫集签名：先在自己这里过一遍 ValidateSweepPsbt，再发布 btc-sweep
@@ -1199,7 +1200,11 @@ func (t *tssService) testSignEnabled() bool {
 func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20.ConsolidateSignPayload) *rgb20.ValidateConsolidateRequest {
 	maxRate := int64(0)
 	if t != nil && t.client != nil {
-		maxRate = int64(t.client.withdrawMaxFeeRateSatPerVbyte())
+		symbol := ""
+		if payload != nil {
+			symbol = payload.AssetSymbol
+		}
+		maxRate = int64(t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(symbol))
 	}
 	return &rgb20.ValidateConsolidateRequest{
 		Psbt:       psbtBytes,
@@ -2197,7 +2202,7 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 	// 签名节点用自己的链上治理视图取费率上限；不采信协调者的任何声称值。
 	maxFeeRate := int64(0)
 	if t.client != nil {
-		maxFeeRate = int64(t.client.withdrawMaxFeeRateSatPerVbyte())
+		maxFeeRate = int64(t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(pendingTx.GetAssetSymbol()))
 	}
 	// 信任边界：payload 只是协调者的声称值，必须与链上 pending（真值）逐项一致才继续。
 	if err := checkWithdrawClaims(payload, pendingTx, maxFeeRate); err != nil {
