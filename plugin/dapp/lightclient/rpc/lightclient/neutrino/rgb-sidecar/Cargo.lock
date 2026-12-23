@@ -1729,6 +1729,7 @@ dependencies = [
  "rgb-schemas",
  "rgb-strict-encoding",
  "rgb-strict-types",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

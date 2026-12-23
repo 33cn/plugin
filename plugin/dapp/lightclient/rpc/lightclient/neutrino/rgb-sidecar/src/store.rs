@@ -19,8 +19,14 @@
 //! ignoring them would start an empty RGB state beside a ledger that still lists its assets.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rgbstd::persistence::sqlite::SqliteStock;
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OpenFlags};
+
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// File name of the RGB stock database inside [`crate::config::Config::stock_dir`].
 pub const DB_FILE: &str = "rgb-stock.sqlite";
@@ -107,6 +113,158 @@ pub fn open_stock(dir: &Path) -> Result<SqliteStock, StoreError> {
             ),
         )
     })
+}
+
+fn run_backup(backup: &Backup<'_, '_>, path: &Path) -> Result<(), StoreError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let step = backup
+            .step(1024)
+            .map_err(|e| StoreError::at(path, format!("stock snapshot step failed: {e}")))?;
+        match step {
+            StepResult::Done => return Ok(()),
+            StepResult::More | StepResult::Busy | StepResult::Locked => {
+                if Instant::now() >= deadline {
+                    return Err(StoreError::at(
+                        path,
+                        "stock snapshot timed out while the database stayed busy",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => {
+                return Err(StoreError::at(
+                    path,
+                    format!("stock snapshot stopped unexpectedly: {other:?}"),
+                ));
+            }
+        }
+    }
+}
+
+/// A consistent snapshot of the RGB stock database, taken before a multi-store mutation so a
+/// failed ledger write can restore the stock to its pre-mutation state.
+///
+/// The snapshot is an online SQLite backup (consistent even when the database is in WAL mode) in
+/// a temporary file beside the database; it is removed on drop.
+pub struct StockSnapshot {
+    path: PathBuf,
+    db_path: PathBuf,
+    journal_mode: String,
+}
+
+impl StockSnapshot {
+    /// Copy the database at `db_path` into a temporary snapshot file.
+    pub fn take(db_path: &Path) -> Result<Self, StoreError> {
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join(format!(
+            ".stock-snapshot-{}-{seq}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let take = (|| -> Result<Self, StoreError> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&path)
+                .map_err(|e| StoreError::at(&path, format!("create stock snapshot: {e}")))?;
+
+            let src = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| StoreError::at(db_path, format!("open stock for snapshot: {e}")))?;
+            let journal_mode: String = src
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|e| {
+                StoreError::at(db_path, format!("read stock journal mode: {e}"))
+            })?;
+            let mut dst = Connection::open(&path)
+                .map_err(|e| StoreError::at(&path, format!("open stock snapshot: {e}")))?;
+            {
+                let backup = Backup::new(&src, &mut dst)
+                    .map_err(|e| StoreError::at(db_path, format!("snapshot stock: {e}")))?;
+                run_backup(&backup, db_path)?;
+            }
+            drop(dst);
+            drop(src);
+            Ok(Self {
+                path: path.clone(),
+                db_path: db_path.to_path_buf(),
+                journal_mode,
+            })
+        })();
+        if take.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        take
+    }
+
+    /// Overwrite the database at `db_path` with this snapshot. The caller must have closed every
+    /// connection to the database before calling.
+    pub fn restore(&self) -> Result<(), StoreError> {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = self.db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::at(
+                        &sidecar,
+                        format!("remove stale stock sidecar before restore: {e}"),
+                    ));
+                }
+            }
+        }
+        let src = Connection::open(&self.path)
+            .map_err(|e| StoreError::at(&self.path, format!("open stock snapshot: {e}")))?;
+        let mut dst = Connection::open(&self.db_path)
+            .map_err(|e| StoreError::at(&self.db_path, format!("open stock for restore: {e}")))?;
+        {
+            let backup = Backup::new(&src, &mut dst)
+                .map_err(|e| StoreError::at(&self.db_path, format!("restore stock: {e}")))?;
+            run_backup(&backup, &self.db_path)?;
+        }
+        drop(dst);
+        drop(src);
+
+        let mode = match self.journal_mode.to_ascii_lowercase().as_str() {
+            "delete" | "truncate" | "persist" | "memory" | "wal" | "off" => {
+                self.journal_mode.to_ascii_lowercase()
+            }
+            _ => "delete".to_string(),
+        };
+        if mode != "delete" {
+            let conn = Connection::open(&self.db_path).map_err(|e| {
+                StoreError::at(&self.db_path, format!("reopen restored stock: {e}"))
+            })?;
+            let _: String = conn
+                .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| {
+                    StoreError::at(
+                        &self.db_path,
+                        format!("restore stock journal mode ({mode}): {e}"),
+                    )
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StockSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +411,41 @@ mod test {
             1,
             "and the count survives a restart"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot taken while the stock is in WAL mode restores the pre-mutation state and keeps
+    /// the database usable afterwards.
+    #[test]
+    fn snapshot_restores_a_wal_mode_stock() {
+        let dir = dir("snapshot-wal");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(stock_path(&dir)).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let mut stock = open_stock(&dir).unwrap();
+        stock
+            .import_schema_definition(InflatableFungibleAsset::schema_definition())
+            .unwrap();
+        let snapshot = StockSnapshot::take(&stock_path(&dir)).unwrap();
+        stock
+            .import_schema_definition(BridgedFungibleAsset::schema_definition())
+            .unwrap();
+        drop(stock);
+
+        snapshot.restore().unwrap();
+        let stock = open_stock(&dir).unwrap();
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(stock.schema(BFA_SCHEMA_ID).is_err());
+        let mode: String = Connection::open(stock_path(&dir))
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

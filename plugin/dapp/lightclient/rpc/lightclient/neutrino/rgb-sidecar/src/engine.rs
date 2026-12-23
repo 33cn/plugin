@@ -56,7 +56,7 @@ use crate::ledger::{
     PrevoutRec, ReceiveRec, RecordedWithdrawal,
 };
 use crate::rpc::{BtcdRpc, TransactionConfirmation};
-use crate::store::open_stock;
+use crate::store::{open_stock, stock_path, StockSnapshot};
 use crate::types::{recv_status, SealStatus, SealTxOut};
 use crate::wallet::{BtcWallet, WalletUtxo};
 
@@ -872,6 +872,29 @@ impl RgbEngine {
     /// is already durable. A stock operation that failed never reaches this point.
     pub fn save(&mut self) -> Result<()> {
         self.ledger.save(&self.cfg.ledger_path())?;
+        Ok(())
+    }
+
+    /// Snapshot the RGB stock database before a finalize merges a fascia into it, so a failed
+    /// ledger write can restore both stores together.
+    fn snapshot_stock(&self) -> Result<StockSnapshot> {
+        StockSnapshot::take(&stock_path(&self.cfg.stock_dir()))
+            .map_err(|e| anyhow!("snapshot RGB stock before finalize: {e}"))
+    }
+
+    /// Restore the RGB stock from a snapshot taken before a finalize's mutations. The database
+    /// file can only be overwritten with no open connection, so the stock's SQLite handle is
+    /// replaced and reopened around the restore.
+    fn rollback_stock(&mut self, snapshot: StockSnapshot) -> Result<()> {
+        let placeholder = SqliteStock::in_memory()
+            .map_err(|e| anyhow!("open placeholder stock during rollback: {e}"))?;
+        let old = std::mem::replace(&mut self.stock, placeholder);
+        drop(old);
+        snapshot
+            .restore()
+            .map_err(|e| anyhow!("restore RGB stock snapshot: {e}"))?;
+        self.stock = open_stock(&self.cfg.stock_dir())
+            .map_err(|e| anyhow!("reopen RGB stock after rollback: {e}"))?;
         Ok(())
     }
 
@@ -3493,6 +3516,12 @@ impl RgbEngine {
         // since tentative witnesses take priority over mined ones. The anchor is still in
         // `local_anchors` (resolved as tentative) because the tx is broadcast only after this
         // call returns.
+        //
+        // The Stock commits its own SQL transaction, so snapshot both stores first: if the
+        // ledger write below fails, the Stock is restored from this snapshot and the ledger from
+        // the clone, leaving the withdrawal retryable instead of half-applied.
+        let prev_ledger = self.ledger.clone();
+        let stock_snapshot = self.snapshot_stock()?;
         let resolver = BtcdResolver {
             rpc: self.rpc.clone(),
             chain_net: self.chain_net,
@@ -3501,9 +3530,6 @@ impl RgbEngine {
         self.stock
             .consume_fascia(pending.fascia.clone(), resolver)
             .map_err(|e| anyhow!("consume_fascia: {e:?}"))?;
-
-        // Anchor is being broadcast; drop it from the local resolver cache (btcd will own it now).
-        self.local_anchors.lock().unwrap().remove(&txid);
 
         for o in &pending.input_outpoints {
             let key = o.to_string();
@@ -3547,7 +3573,18 @@ impl RgbEngine {
                 seal_set_digest,
             },
         );
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.ledger = prev_ledger;
+            return match self.rollback_stock(stock_snapshot) {
+                Ok(()) => Err(e),
+                Err(rb) => Err(anyhow!(
+                    "{e:#} (rolling back the RGB stock after the failed ledger save also failed: {rb:#})"
+                )),
+            };
+        }
+        // Anchor is being broadcast; drop it from the local resolver cache now that the transition
+        // is durably recorded (btcd will own it).
+        self.local_anchors.lock().unwrap().remove(&txid);
         self.pending_withdrawals.remove(&txid.to_string());
         Ok((txid, recipient_outpoint, change_outpoint))
     }
@@ -3871,8 +3908,12 @@ impl RgbEngine {
         let (seal_vout, seal_btc) =
             seal_output.ok_or_else(|| anyhow!("consolidation has no shared-seal output"))?;
 
-        // Merge the transition before mutating the ledger, exactly like withdrawals: a failure
-        // here leaves the consolidation retryable rather than half-applied.
+        // Merge the transition before mutating the ledger, exactly like withdrawals. The Stock
+        // commits its own SQL transaction, so snapshot both stores before the merge: if the
+        // ledger write below fails, the Stock is restored from this snapshot and the ledger from
+        // the clone, leaving the consolidation retryable rather than half-applied.
+        let prev_ledger = self.ledger.clone();
+        let stock_snapshot = self.snapshot_stock()?;
         let resolver = BtcdResolver {
             rpc: self.rpc.clone(),
             chain_net: self.chain_net,
@@ -3881,7 +3922,6 @@ impl RgbEngine {
         self.stock
             .consume_fascia(pending.fascia.clone(), resolver)
             .map_err(|e| anyhow!("consume_fascia (consolidation): {e:?}"))?;
-        self.local_anchors.lock().unwrap().remove(&txid);
 
         for o in &pending.input_outpoints {
             if let Some(s) = self.ledger.seals.get_mut(&o.to_string()) {
@@ -3901,18 +3941,18 @@ impl RgbEngine {
             min_confirmations: 0,
         });
         let txid_str = txid.to_string();
-        let prev_reservations = self.ledger.pending_seal_reservations.clone();
-        let prev_pending = self.ledger.pending_consolidations.remove(&txid_str);
+        self.ledger.pending_consolidations.remove(&txid_str);
         self.ledger.release_seal_reservations(&txid_str);
         if let Err(e) = self.save() {
-            self.ledger.pending_seal_reservations = prev_reservations;
-            if let Some(p) = prev_pending {
-                self.ledger
-                    .pending_consolidations
-                    .insert(txid_str.clone(), p);
-            }
-            return Err(e);
+            self.ledger = prev_ledger;
+            return match self.rollback_stock(stock_snapshot) {
+                Ok(()) => Err(e),
+                Err(rb) => Err(anyhow!(
+                    "{e:#} (rolling back the RGB stock after the failed ledger save also failed: {rb:#})"
+                )),
+            };
         }
+        self.local_anchors.lock().unwrap().remove(&txid);
         self.pending_consolidations.remove(&txid_str);
         Ok((txid, outpoint, tx))
     }

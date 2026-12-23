@@ -7,8 +7,9 @@
 
 mod common;
 
-use anyhow::Result;
-use bitcoin::OutPoint;
+use anyhow::{anyhow, Result};
+use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
 use rgb_sidecar::engine::{
     apply_expected_closed_seals, seal_set_key, FeeInputCandidate, RgbEngine,
@@ -18,8 +19,10 @@ use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
 use rgb_sidecar::pb::AbandonWithdrawalRequest;
 use rgb_sidecar::service::RgbSidecarService;
 use rgb_sidecar::SealStatus;
+use rgbcore::ContractId;
 use rgbstd::contract::IssuerWrapper;
 use schemata::InflatableFungibleAsset;
+use std::str::FromStr;
 
 const TSS_SECRET: [u8; 32] = [0x11; 32];
 const USER_SECRET: [u8; 32] = [0x22; 32];
@@ -577,6 +580,150 @@ fn withdrawal_commits_to_chain33_burn_hash() -> Result<()> {
     assert!(
         format!("{err:#}").contains("commitment"),
         "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+/// Sign every input as P2WPKH with the TSS secret (stands in for the CGGMP group).
+fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(secret)?;
+    let pk = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk);
+    let mut psbt = psbt.clone();
+    for i in 0..psbt.inputs.len() {
+        let txout = psbt.inputs[i]
+            .witness_utxo
+            .clone()
+            .ok_or_else(|| anyhow!("input {i}: no witness_utxo"))?;
+        let mut cache = SighashCache::new(&psbt.unsigned_tx);
+        let sh = cache.p2wpkh_signature_hash(
+            i,
+            &txout.script_pubkey,
+            txout.value,
+            EcdsaSighashType::All,
+        )?;
+        let msg = bitcoin::secp256k1::Message::from(sh);
+        let sig = secp.sign_ecdsa(&msg, &sk);
+        let btc_sig = bitcoin::ecdsa::Signature::sighash_all(sig);
+        psbt.inputs[i]
+            .partial_sigs
+            .insert(bitcoin::PublicKey::new(pk), btc_sig);
+        let mut w = Witness::new();
+        w.push(btc_sig.to_vec());
+        w.push(pk.serialize());
+        psbt.inputs[i].final_script_witness = Some(w);
+        psbt.inputs[i].final_script_sig = Some(ScriptBuf::new());
+    }
+    Ok(psbt)
+}
+
+/// A ledger write failure during finalize must roll back both the Stock merge and the ledger
+/// changes, leaving the withdrawal retryable with the same signed PSBT.
+#[test]
+fn finalize_withdrawal_rolls_back_when_ledger_save_fails() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("withdraw-save-fail");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    let tx = signed.clone().extract_tx()?;
+    let txid = tx.compute_txid();
+    let txid_str = txid.to_string();
+    let change_vout = built.change_vout.expect("withdrawal leaves RGB change");
+    let change_outpoint = format!("{txid}:{change_vout}");
+    let contract_id = ContractId::from_str(&asset.asset_id)?;
+
+    let blocker = dir.join("ledger.json.tmp");
+    std::fs::create_dir(&blocker)?;
+    let err = engine
+        .finalize_withdrawal(&signed)
+        .expect_err("a failed ledger save must fail finalize");
+    assert!(
+        format!("{err:#}").contains("ledger.json.tmp"),
+        "unexpected error: {err:#}"
+    );
+
+    assert_eq!(
+        engine.ledger.seal(&genesis.to_string()).map(|s| s.status),
+        Some(SealStatus::Minted),
+        "failed finalize must not consume the input seal"
+    );
+    assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert_eq!(
+        engine
+            .ledger
+            .pending_seal_reservations
+            .get(&genesis.to_string())
+            .map(String::as_str),
+        Some(txid_str.as_str())
+    );
+    assert!(!engine.ledger.finalized_withdrawals.contains_key(&txid_str));
+    assert!(!engine.ledger.seals.contains_key(&change_outpoint));
+
+    let assignments = engine.stock.contract_assignments_for(
+        contract_id,
+        [bitcoin::OutPoint {
+            txid,
+            vout: change_vout,
+        }],
+    )?;
+    let count: usize = assignments.values().map(|m| m.len()).sum();
+    assert_eq!(
+        count, 0,
+        "failed finalize must roll back the Stock merge at {change_outpoint}"
+    );
+
+    std::fs::remove_dir(&blocker)?;
+    let (retry_txid, recipient, change) = engine.finalize_withdrawal(&signed)?;
+    assert_eq!(retry_txid.to_string(), txid_str);
+    assert_eq!(recipient, format!("{txid}:1"));
+    assert_eq!(change, Some(change_outpoint.clone()));
+    assert_eq!(
+        engine.ledger.seal(&genesis.to_string()).map(|s| s.status),
+        Some(SealStatus::Consumed)
+    );
+    assert!(!engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(engine.ledger.finalized_withdrawals.contains_key(&txid_str));
+    assert_eq!(
+        engine.ledger.seal(&change_outpoint).map(|s| s.status),
+        Some(SealStatus::PendingMint)
+    );
+    let assignments = engine.stock.contract_assignments_for(
+        contract_id,
+        [bitcoin::OutPoint {
+            txid,
+            vout: change_vout,
+        }],
+    )?;
+    let count: usize = assignments.values().map(|m| m.len()).sum();
+    assert!(
+        count > 0,
+        "retried finalize must merge the transition into the Stock"
     );
     Ok(())
 }

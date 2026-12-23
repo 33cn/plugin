@@ -553,3 +553,127 @@ fn finalize_consolidation_rejects_prevout_substitution() -> Result<()> {
     }
     Ok(())
 }
+
+/// A ledger write failure during finalize must roll back the Stock and ledger together: input
+/// seals stay Minted/reserved, the pending build survives, the Stock has no state for the new
+/// consolidated seal, and retrying the same signed PSBT succeeds once the ledger is writable.
+#[test]
+fn finalize_consolidation_rolls_back_when_ledger_save_fails() -> Result<()> {
+    use rgbcore::ContractId;
+    use std::str::FromStr;
+
+    let (mut h, _seals) = three_seals("consolidate-save-fail")?;
+    let (fee_tx, fee_out) = funding_tx(&h.tss_script, 100_000, 84);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let built = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[fee_candidate(fee_out, 100_000, &h.tss_script)],
+        )?
+        .expect("threshold reached");
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    let tx = signed.clone().extract_tx()?;
+    let txid = tx.compute_txid();
+    let txid_str = txid.to_string();
+    let seal_vout = tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == *h.engine.shared_seal_script())
+        .expect("consolidation pays the shared seal script");
+    let consolidated_outpoint = format!("{txid}:{seal_vout}");
+    let asset_id = h.engine.ledger.asset(SYMBOL).unwrap().asset_id.clone();
+    let contract_id = ContractId::from_str(&asset_id)?;
+
+    // Make the ledger's atomic stage file uncreatable (it is a directory).
+    let blocker = h.dir.join("ledger.json.tmp");
+    std::fs::create_dir(&blocker)?;
+    let err = h
+        .engine
+        .finalize_consolidation(&signed)
+        .expect_err("a failed ledger save must fail finalize");
+    assert!(
+        format!("{err:#}").contains("ledger.json.tmp"),
+        "unexpected error: {err:#}"
+    );
+
+    for s in &built.input_seals {
+        assert_eq!(
+            h.engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Minted),
+            "failed finalize must not consume {s}"
+        );
+        assert!(
+            h.engine.ledger.is_seal_reserved(s),
+            "failed finalize must restore the reservation for {s}"
+        );
+        assert_eq!(
+            h.engine
+                .ledger
+                .pending_seal_reservations
+                .get(s)
+                .map(String::as_str),
+            Some(txid_str.as_str())
+        );
+    }
+    assert!(h
+        .engine
+        .ledger
+        .pending_consolidations
+        .contains_key(&txid_str));
+    assert!(!h.engine.ledger.seals.contains_key(&consolidated_outpoint));
+
+    let assignments = h.engine.stock.contract_assignments_for(
+        contract_id,
+        [bitcoin::OutPoint {
+            txid,
+            vout: seal_vout as u32,
+        }],
+    )?;
+    let count: usize = assignments.values().map(|m| m.len()).sum();
+    assert_eq!(
+        count, 0,
+        "failed finalize must roll back the Stock merge at {consolidated_outpoint}"
+    );
+
+    std::fs::remove_dir(&blocker)?;
+    let (retry_txid, seal_outpoint, _tx) = h.engine.finalize_consolidation(&signed)?;
+    assert_eq!(retry_txid.to_string(), txid_str);
+    assert_eq!(seal_outpoint, consolidated_outpoint);
+    for s in &built.input_seals {
+        assert_eq!(
+            h.engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Consumed)
+        );
+        assert!(!h.engine.ledger.is_seal_reserved(s));
+    }
+    assert!(!h
+        .engine
+        .ledger
+        .pending_consolidations
+        .contains_key(&txid_str));
+    assert_eq!(
+        h.engine
+            .ledger
+            .seal(&consolidated_outpoint)
+            .map(|x| x.status),
+        Some(SealStatus::PendingMint)
+    );
+    let assignments = h.engine.stock.contract_assignments_for(
+        contract_id,
+        [bitcoin::OutPoint {
+            txid,
+            vout: seal_vout as u32,
+        }],
+    )?;
+    let count: usize = assignments.values().map(|m| m.len()).sum();
+    assert!(
+        count > 0,
+        "retried finalize must merge the transition into the Stock"
+    );
+    Ok(())
+}

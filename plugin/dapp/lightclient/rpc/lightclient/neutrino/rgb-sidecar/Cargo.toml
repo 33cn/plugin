@@ -43,6 +43,8 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 # rustls for trusting btcd's self-signed RPC cert (btcd RPC is TLS; cert is CA:TRUE).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 base64 = "0.22"
+# Used only to snapshot/restore the stock SQLite database when a finalize's ledger write fails.
+rusqlite = { version = "=0.40.2", features = ["backup"] }
 
 [build-dependencies]
 tonic-build = "0.14"
