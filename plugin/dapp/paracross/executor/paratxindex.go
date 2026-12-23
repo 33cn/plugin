@@ -55,6 +55,10 @@ func buildParaTxIndex(cfg *types.Chain33Config, detail *types.BlockDetail) ([]*t
 	if cfg.IsPara() || detail == nil || detail.Block == nil {
 		return nil, nil
 	}
+	//分叉前跨链执行不走索引路径, 不写无用索引, 与getCrossTxsFromIndex的守卫对齐
+	if !pt.IsParaForkHeight(cfg, detail.Block.Height, pt.ForkLoopCheckCommitTxDone) {
+		return nil, nil
+	}
 	//收据缺失时无法复现FilterTxsForPara, 放弃建索引
 	if len(detail.Receipts) != len(detail.Block.Txs) {
 		return nil, types.ErrInvalidParam

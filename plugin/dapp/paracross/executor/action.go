@@ -919,6 +919,7 @@ func (a *action) procCrossTxs(status *pt.ParacrossNodeStatus) (*types.Receipt, e
 		//优先使用区块索引重建跨链交易, 索引缺失或不可用时回退到读取区块体
 		crossTxs, crossTxResult, done, err := getCrossTxsFromIndex(a.api, status, a.exec.GetMainHeight())
 		if err != nil {
+			clog.Error("paracross.Commit getCrossTxsFromIndex", "err", err.Error())
 			return nil, err
 		}
 		if !done {

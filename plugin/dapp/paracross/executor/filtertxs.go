@@ -15,8 +15,8 @@ import (
 )
 
 // discardTxsConfKey flattened key of config.exec.sub.paracross.discardTxs, the same key
-// types.ConfSub(cfg, pt.ParaX).GStrList("discardTxs") resolves to.
-var discardTxsConfKey = "config.exec.sub." + pt.ParaX + ".discardTxs"
+// types.ConfSub(cfg, pt.ParaX).GStrList("discardTxs") resolves to (pt.ParaX is "paracross").
+const discardTxsConfKey = "config.exec.sub.paracross.discardTxs"
 
 // 1,如果全部是paracross的，主链成功会ExecOk，如果有一个不成功，全部回退回PACK，后面检查TyLogErr，OK意味着全部成功
 // 2,如果是paracross+other， other的是PACK，如果有一个是OK，那意味着全部OK，如果全部是PACK，检查TyLogErr

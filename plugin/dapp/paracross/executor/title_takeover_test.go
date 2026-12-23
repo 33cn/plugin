@@ -307,7 +307,7 @@ func (suite *TitleTakeoverTestSuite) TestExecCrossTxsTitleGuard() {
 }
 
 // TestExecCrossTxsTitleGuardMixedIndexTxs 索引路径生成的noAction+资产转移混合交易进入执行入口时,
-// 资产交易仍须经过title校验, 不会被noAction跳过逻辑绕过
+// noAction项被跳过, 资产项仍须经过title校验, 实际被拒绝的就是资产项
 func (suite *TitleTakeoverTestSuite) TestExecCrossTxsTitleGuardMixedIndexTxs() {
 	suite.exec.SetEnv(200, 0, 0)
 	defer suite.exec.SetEnv(0, 0, 0)

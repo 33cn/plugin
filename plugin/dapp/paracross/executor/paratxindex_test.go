@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
@@ -109,7 +110,7 @@ func requireSameCrossTxs(t *testing.T, indexTxs []*paraCrossTx, blockTxs []*type
 	for i := range blockTxs {
 		item := indexTxs[i]
 		if item.noAction {
-			//索引跳过的交易必须确实不需要执行
+			//索引标记为空操作的前提是非资产转移类型(资产类交易必须保留完整字节)
 			require.False(t, isParaCrossAssetAction(item.ty),
 				"tx %d skipped but ty %d needs execution", i, item.ty)
 			continue
@@ -444,4 +445,194 @@ func TestBuildParaTxIndexFiltersExactTitle(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, blockTxs, 1)
 	require.Equal(t, exactExec, string(blockTxs[0].Execer))
+}
+
+// TestBuildParaTxIndexForkGate 分叉前的区块不写无用索引, 到达ForkLoopCheckCommitTxDone后照常构建
+func TestBuildParaTxIndexForkGate(t *testing.T) {
+	const forkHeight = int64(200)
+	newCfg := func() *types.Chain33Config {
+		cfg := types.NewChain33Config(strings.Replace(types.GetDefaultCfgstring(), "Title=\"local\"", "Title=\"test\"", 1))
+		cfg.SetDappFork(pt.ParaX, pt.ForkLoopCheckCommitTxDone, forkHeight)
+		return cfg
+	}
+	cfg := newCfg()
+	preDetail := newIndexTestDetail(newIndexTestTx(t, cfg, indexTestExec, int32(pt.ParacrossActionAssetTransfer)))
+	preDetail.Block.Height = forkHeight - 1
+	indexes, err := buildParaTxIndex(cfg, preDetail)
+	require.NoError(t, err)
+	require.Nil(t, indexes)
+
+	forkDetail := newIndexTestDetail(newIndexTestTx(t, cfg, indexTestExec, int32(pt.ParacrossActionAssetTransfer)))
+	forkDetail.Block.Height = forkHeight
+	indexes, err = buildParaTxIndex(cfg, forkDetail)
+	require.NoError(t, err)
+	require.NotNil(t, findParaTxIndex(t, indexes, indexTestTitle))
+}
+
+// TestGetCrossTxsFromIndexPreFork 锚定块高度在ForkLoopCheckCommitTxDone之前时索引路径不可用, 返回done=false;
+// 分叉前走getCrossTxs的旧分支(按commit携带的CrossTxHashs从区块体取交易), 与分叉后按位图重建的路径不同
+func TestGetCrossTxsFromIndexPreFork(t *testing.T) {
+	cfg := newTitleForkTestCfg(0)
+	cfg.SetDappFork(pt.ParaX, pt.ForkLoopCheckCommitTxDone, 200)
+	detail := newIndexTestDetail(newIndexTestTx(t, cfg, indexTestExec, 0))
+	detail.Block.Height = 100
+	status := newIndexTestStatus(cfg, detail, 0)
+	require.False(t, pt.IsParaForkHeight(cfg, status.MainBlockHeight, pt.ForkLoopCheckCommitTxDone))
+
+	// 构造一个与该区块匹配的有效索引: 去掉守卫时索引路径会直接返回done=true, 用例必须失败
+	index := &types.HeightParaIndex{
+		Height: detail.Block.Height, Title: indexTestTitle, Hash: detail.Block.Hash(cfg),
+		BaseHashCount: 1, Items: []*types.ParaTxIndexItem{{BaseIndex: 0, Ty: 0}},
+	}
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(cfg)
+	api.On("GetParaTxIndex", mock.Anything).Run(func(mock.Arguments) {
+		t.Error("pre-fork block must not query para tx index")
+	}).Return(index, nil)
+
+	crossTxs, crossRst, done, err := getCrossTxsFromIndex(api, status, status.MainBlockHeight)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Nil(t, crossTxs)
+	require.Nil(t, crossRst)
+	api.AssertNotCalled(t, "GetParaTxIndex", mock.Anything)
+}
+
+// newIndexTestCfgWithHeightList 构造带 ignore/hit 高度列表的主链配置
+func newIndexTestCfgWithHeightList(t *testing.T, list ...string) *types.Chain33Config {
+	t.Helper()
+	cfgStr := strings.Replace(types.GetDefaultCfgstring(), "Title=\"local\"", "Title=\"test\"", 1) +
+		"\n[exec.sub.paracross]\nparaCrossAssetTxHeightList = [\"" + strings.Join(list, "\", \"") + "\"]\n"
+	return types.NewChain33Config(cfgStr)
+}
+
+// TestGetCrossTxsFromIndexNeedCrossTxFalse needCrossTx=false时必须返回done=true且不查询索引
+func TestGetCrossTxsFromIndexNeedCrossTxFalse(t *testing.T) {
+	cfgIgnore := newIndexTestCfgWithHeightList(t, "test.ignore.1-10")
+	cases := []struct {
+		name string
+		cfg  *types.Chain33Config
+		// 返回status的构造函数, 依赖detail计算区块hash
+		makeStatus func(detail *types.BlockDetail) *pt.ParacrossNodeStatus
+	}{
+		{
+			name: "legacy bitmap version without cross tx",
+			cfg:  chain33TestMainCfg,
+			makeStatus: func(detail *types.BlockDetail) *pt.ParacrossNodeStatus {
+				status := newIndexTestStatus(chain33TestMainCfg, detail, 0)
+				// 长度等于ParaCrossStatusBitMapVerLen(4): 新版本且没有跨链交易
+				status.CrossTxResult = []byte("v1.0")
+				return status
+			},
+		},
+		{
+			name: "ignore height list hit",
+			cfg:  cfgIgnore,
+			makeStatus: func(detail *types.BlockDetail) *pt.ParacrossNodeStatus {
+				return newIndexTestStatus(cfgIgnore, detail, 0)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := newIndexTestDetail(newIndexTestTx(t, tc.cfg, indexTestExec, 0))
+			status := tc.makeStatus(detail)
+			api := &mocks.QueueProtocolAPI{}
+			api.On("GetConfig").Return(tc.cfg)
+			api.On("GetParaTxIndex", mock.Anything).Run(func(mock.Arguments) {
+				t.Error("needCrossTx=false must not query para tx index")
+			}).Return(&types.HeightParaIndex{}, nil)
+
+			crossTxs, crossRst, done, err := getCrossTxsFromIndex(api, status, detail.Block.Height)
+			require.NoError(t, err)
+			require.True(t, done)
+			require.Nil(t, crossTxs)
+			require.Nil(t, crossRst)
+			api.AssertNotCalled(t, "GetParaTxIndex", mock.Anything)
+		})
+	}
+}
+
+func newProcCrossTxsAction(t *testing.T, cfg *types.Chain33Config, api *mocks.QueueProtocolAPI, height int64) *action {
+	t.Helper()
+	exec, _, err := newTitleOnlyExec(cfg)
+	require.NoError(t, err)
+	exec.SetEnv(height, 0, 0)
+	return &action{exec: exec, api: api}
+}
+
+// newProcCrossTxsAPI 构造procCrossTxs用的mock, blockReadErr非空时读区块体必定失败(用于断言走索引)
+func newProcCrossTxsAPI(t *testing.T, cfg *types.Chain33Config, detail *types.BlockDetail,
+	index *types.HeightParaIndex, indexErr error, blockReadErr error) *mocks.QueueProtocolAPI {
+	t.Helper()
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(cfg)
+	if indexErr != nil {
+		api.On("GetParaTxIndex", mock.Anything).Return(nil, indexErr)
+	} else {
+		api.On("GetParaTxIndex", mock.Anything).Return(index, nil)
+	}
+	if blockReadErr != nil {
+		api.On("GetBlockByHashes", mock.Anything).Return(nil, blockReadErr)
+	} else {
+		api.On("GetBlockByHashes", mock.Anything).Return(
+			&types.BlockDetails{Items: []*types.BlockDetail{detail}}, nil)
+	}
+	return api
+}
+
+// TestProcCrossTxsUsesIndex 索引有效时procCrossTxs走索引路径, 不读区块体
+func TestProcCrossTxsUsesIndex(t *testing.T) {
+	prev := enableParacrossTransfer
+	enableParacrossTransfer = true
+	defer func() { enableParacrossTransfer = prev }()
+
+	cfg := chain33TestMainCfg
+	detail := newIndexTestDetail(newIndexTestTx(t, cfg, indexTestExec, 0))
+	status := newIndexTestStatus(cfg, detail, 0)
+	indexes, err := buildParaTxIndex(cfg, detail)
+	require.NoError(t, err)
+	index := findParaTxIndex(t, indexes, indexTestTitle)
+	require.NotNil(t, index)
+
+	api := newProcCrossTxsAPI(t, cfg, detail, index, nil, errors.New("index path must not read block body"))
+	a := newProcCrossTxsAction(t, cfg, api, status.MainBlockHeight)
+	receipt, err := a.procCrossTxs(status)
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	api.AssertNotCalled(t, "GetBlockByHashes", mock.Anything)
+}
+
+// TestProcCrossTxsFallbackToBlockBody 索引缺失或查询失败时procCrossTxs回退读区块体
+func TestProcCrossTxsFallbackToBlockBody(t *testing.T) {
+	prev := enableParacrossTransfer
+	enableParacrossTransfer = true
+	defer func() { enableParacrossTransfer = prev }()
+
+	cfg := chain33TestMainCfg
+	detail := newIndexTestDetail(newIndexTestTx(t, cfg, indexTestExec, 0))
+	status := newIndexTestStatus(cfg, detail, 0)
+	indexes, err := buildParaTxIndex(cfg, detail)
+	require.NoError(t, err)
+	validIndex := findParaTxIndex(t, indexes, indexTestTitle)
+	require.NotNil(t, validIndex)
+
+	cases := []struct {
+		name     string
+		index    *types.HeightParaIndex
+		indexErr error
+	}{
+		{name: "index query failed", indexErr: types.ErrNotFound},
+		{name: "empty index", index: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newProcCrossTxsAPI(t, cfg, detail, tc.index, tc.indexErr, nil)
+			a := newProcCrossTxsAction(t, cfg, api, status.MainBlockHeight)
+			receipt, err := a.procCrossTxs(status)
+			require.NoError(t, err)
+			require.NotNil(t, receipt)
+			api.AssertCalled(t, "GetBlockByHashes", mock.Anything)
+		})
+	}
 }
