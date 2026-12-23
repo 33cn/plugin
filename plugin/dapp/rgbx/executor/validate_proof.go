@@ -50,8 +50,9 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  *
  * 其它已冻结的边界：
  *   - 主托管（TSS 主池）脚本形态不变，仍是 P2WPKH：P2WSH 只作用于"BTC 充值收款"。
- *   - RGB20 分支不走这条路（金额在 consignment 内，链上只验 TSS 阈值签名，H4）。
- *   - `withdrawCommitmentPrefix` 保留：提现确认（BTC 与 RGB20）都要 OP_RETURN 承诺。
+ *   - RGB20 充值分支不走这条 P2WSH 派生路径（归属由 thresholdSig + signed request 判定，H4）。
+ *   - `withdrawCommitmentPrefix` 保留：所有提现（含 RGB20）都要 OP_RETURN 承诺把放款交易绑定到
+ *     burn；RGB20 仅金额/收款方由 consignment 承载。
  */
 
 func btcProof2String(txProof *rtypes.BtcTxProof) string {

@@ -32,7 +32,8 @@ func TestEffectiveBridgeConfig_MissingRecords(t *testing.T) {
 }
 
 // The merge follows enforcement: numericLimitsEnabled is the asset switch gated by the
-// global master switch, pauses are independent and OR-ed, shared knobs come from global.
+// global master switch, pauses are independent and OR-ed, and shared knobs use the asset
+// record's configured value when non-zero, falling back to the global record.
 func TestEffectiveBridgeConfig_MergesGlobalAndAsset(t *testing.T) {
 	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
 	setCrossChainInfoForTest(t, state, "RGB20_USDT", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})

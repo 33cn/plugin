@@ -13,7 +13,8 @@ import (
 /*
  * Covers fee-bump requests for open withdrawals: only the original sender may submit one, the
  * burn must still be open, and the requested rate must be above the original withdrawal rate
- * and within maxBtcFeeRate. The chain intentionally does not anchor the rate to a previous bump
+ * and within the governance effective fee-rate cap (withdrawFeeRateCap, which falls back to
+ * maxBtcFeeRate). The chain intentionally does not anchor the rate to a previous bump
  * request, so a later lower-but-still-higher-than-original request remains valid.
  */
 

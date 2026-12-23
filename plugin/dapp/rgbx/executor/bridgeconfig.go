@@ -361,9 +361,10 @@ func exceedsLimit(existing, amount, limit int64) bool {
 
 // checkBridgeConfigApply validates the payload shape and the referenced asset.
 //
-// An empty asset symbol is the global record: it may only carry the switches and the
-// large-withdrawal parameters, so the numeric per-asset limits must be zero. A non-empty
-// symbol must name an already registered cross-chain asset (CommitDKG).
+// An empty asset symbol is the global record: it may only carry the switches, shared knobs
+// and the large-withdrawal parameters, so the numeric per-asset limits must be zero and the
+// per-asset RGB20 fee table must be empty. A non-empty symbol must name an already registered
+// cross-chain asset (CommitDKG).
 func (r *rgbx) checkBridgeConfigApply(apply *rtypes.BridgeConfigApply) error {
 	if apply == nil {
 		return ErrInvalidBridgeConfig
@@ -385,6 +386,13 @@ func (r *rgbx) checkBridgeConfigApply(apply *rtypes.BridgeConfigApply) error {
 		elog.Error("checkBridgeConfigApply rgb20 lock vbytes out of range",
 			"symbol", apply.GetAssetSymbol(), "vbytes", apply.GetRgb20WithdrawFeeLockVbytes(),
 			"max", maxRgb20WithdrawFeeLockVbytes)
+		return ErrInvalidBridgeConfig
+	}
+	// The global record never carries the RGB20 fee table: enforcement and the effective
+	// query only read per-asset fee tables, so accepting it would store a field nobody reads.
+	if apply.GetAssetSymbol() == "" && len(apply.GetRgb20WithdrawFee()) > 0 {
+		elog.Error("checkBridgeConfigApply global config with rgb20 withdraw fee table",
+			"feeEntries", len(apply.GetRgb20WithdrawFee()))
 		return ErrInvalidBridgeConfig
 	}
 	if err := r.checkRgb20WithdrawFees(apply.GetRgb20WithdrawFee()); err != nil {
@@ -991,10 +999,10 @@ func (r *rgbx) depositWindowKV(deposit *rtypes.DepositAsset) (*types.KeyValue, e
 //   - numeric limits apply only when the asset switch is on and the global record does not
 //     veto them (numericLimitsEnabled);
 //   - pause flags are independent: either record pauses the direction;
-//   - the shared knobs (BTC fee-rate cap, RGB20 lock size) are global; a per-asset value is
-//     used only when the global record leaves them unset;
-//   - numeric limits, large-deposit parameters and the RGB20 fee table come from the asset
-//     record.
+//   - the shared knobs (BTC fee-rate cap, RGB20 lock size, large-deposit parameters) use the
+//     asset record's configured value when non-zero, otherwise they fall back to the global
+//     record;
+//   - numeric limits and the RGB20 fee table come from the asset record.
 //
 // A nil asset is the "global only" case. The caller handles the empty (global) symbol itself,
 // where the global record is the effective one rather than a master switch.

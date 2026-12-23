@@ -23,7 +23,8 @@ import (
  *   - only the withdrawal's original sender may bump it (tx.From() == the burn ledger owner);
  *   - the burn must still be open: the payload exists and no terminal state (settled by
  *     Confirm, released by Unlock) has been recorded;
- *   - the requested rate is above the original withdrawal rate and within maxBtcFeeRate.
+ *   - the requested rate is above the original withdrawal rate and within the governance
+ *     effective fee-rate cap (withdrawFeeRateCap, which falls back to the hard cap).
  *
  * The chain deliberately does NOT anchor the check to the previous bump request. A request the
  * bridge rejects off chain (for example a rate that would eat into the withdrawal amount) must

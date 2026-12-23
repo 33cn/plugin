@@ -64,12 +64,40 @@ func crossChainInfoAbsent(info *rtypes.CrossChainInfo) bool {
 	return info.GetTssAddress() == "" && len(info.GetPubkey()) == 0
 }
 
-// resolveAssetDecimalsFromChain resolves the amount scale of symbol from the chain.
-//
-// It is shared by transfer and withdraw: precision is read from the chain, never guessed. See
-// resolveAssetDecimals for the selection rules; the queries distinguish "record not found"
-// from an RPC failure so a node failure stops the command instead of looking like a missing
-// asset.
+// queryCrossChainInfoSilent queries the cross-chain record for either spelling of symbol.
+// It returns an empty record (crossChainInfoAbsent) when the node has no record, and an error
+// on an RPC failure so a node failure stops the command instead of looking like a missing asset.
+func queryCrossChainInfoSilent(cmd *cobra.Command, symbol string) (*rtypes.CrossChainInfo, error) {
+	aliases := crossChainSymbolAliases(symbol)
+	if len(aliases) == 0 {
+		aliases = []string{symbol}
+	}
+	for _, spelling := range aliases {
+		reply := &rtypes.CrossChainInfo{}
+		if err := queryChainSilent(cmd, "GetCrossChainInfo", &types.ReqString{Data: spelling}, reply); err != nil && !isRecordNotFound(err) {
+			return nil, fmt.Errorf("cannot read the asset's cross chain record from the node: %w", err)
+		}
+		if !crossChainInfoAbsent(reply) {
+			return reply, nil
+		}
+	}
+	return &rtypes.CrossChainInfo{}, nil
+}
+
+// queryAssetRecordSilent queries the local rgbx asset record. A missing record returns an
+// empty asset; an RPC failure is an error.
+func queryAssetRecordSilent(cmd *cobra.Command, symbol string) (*rtypes.RgbxAsset, error) {
+	asset := &rtypes.RgbxAsset{}
+	if err := queryChainSilent(cmd, "GetAsset", &types.ReqString{Data: symbol}, asset); err != nil && !isRecordNotFound(err) {
+		return nil, fmt.Errorf("cannot read the asset's record from the node: %w", err)
+	}
+	return asset, nil
+}
+
+// resolveAssetDecimalsFromChain resolves the amount scale of symbol from the chain for
+// withdraw: precision is read from the chain, never guessed. See resolveAssetDecimals for the
+// selection rules. Both queries are silent: the command's stdout is the tx hash, so query
+// output mixed into stdout would make callers read a success as a failure.
 func resolveAssetDecimalsFromChain(cmd *cobra.Command, symbol string) (int, error) {
 	// 精度从链上读，两处只能有一处：跨链资产（BTC / RGB20）在 crossChainInfo 上，
 	// 本地发行/铸造的资产在 rgbxAsset 上。先查跨链记录，没有才回落到资产记录 ——
@@ -79,39 +107,73 @@ func resolveAssetDecimalsFromChain(cmd *cobra.Command, symbol string) (int, erro
 	// （XBTC / XRGB20_USDT）。这里两种都试（先试调用方给的那个，执行器内部也是这个顺序），
 	// 否则 `-s XBTC` 会查到空记录、精度解析失败。交易里的 assetSymbol 仍原样使用调用方的写法：
 	// 动作语义不在这里改变。
-	//
-	// 两次查询都走**静默**版本：命令的 stdout 是 tx 哈希（脚本与用户都按它取值），
-	// 内部查询把 JSON 混进 stdout 会让调用方把成功当成失败。
-	aliases := crossChainSymbolAliases(symbol)
-	if len(aliases) == 0 {
-		aliases = []string{symbol}
-	}
-	crossChain := &rtypes.CrossChainInfo{}
-	for _, spelling := range aliases {
-		reply := &rtypes.CrossChainInfo{}
-		if err := queryChainSilent(cmd, "GetCrossChainInfo", &types.ReqString{Data: spelling}, reply); err != nil && !isRecordNotFound(err) {
-			return 0, fmt.Errorf("cannot read the asset's cross chain record from the node: %w", err)
-		}
-		if !crossChainInfoAbsent(reply) {
-			crossChain = reply
-			break
-		}
+	crossChain, err := queryCrossChainInfoSilent(cmd, symbol)
+	if err != nil {
+		return 0, err
 	}
 	chainAsset := &rtypes.RgbxAsset{}
 	if crossChainInfoAbsent(crossChain) {
 		// 没有跨链记录不代表"查询失败"：本地铸造的资产本来就只有资产记录，两侧都没有时由
 		// resolveAssetDecimals 给出可操作的报错（而不是在这里按查询故障提前退出）。
-		if err := queryChainSilent(cmd, "GetAsset", &types.ReqString{Data: symbol}, chainAsset); err != nil && !isRecordNotFound(err) {
-			return 0, fmt.Errorf("cannot read the asset's record from the node: %w", err)
+		chainAsset, err = queryAssetRecordSilent(cmd, symbol)
+		if err != nil {
+			return 0, err
 		}
 	}
 	return resolveAssetDecimals(symbol, crossChain, chainAsset)
 }
 
+// resolveTransferAssetDecimals resolves the amount scale of symbol for `transfer`.
+//
+// Unlike withdraw, the executor dispatches a transfer on the symbol prefix
+// (isCrossChainSymbol): the mapped spelling (XBTC / XRGB20_USDT) takes the cross-chain branch,
+// while a raw spelling (BTC) takes the local-asset branch. The precision must therefore come
+// from the same branch the executor will use, otherwise the amount is off by 10^n or the
+// transaction is rejected for touching a branch that has no asset record.
+func resolveTransferAssetDecimals(cmd *cobra.Command, symbol string) (int, error) {
+	crossChain, err := queryCrossChainInfoSilent(cmd, symbol)
+	if err != nil {
+		return 0, err
+	}
+	if !crossChainInfoAbsent(crossChain) {
+		if rtypes.FormatSymbol(strings.TrimSpace(symbol)) == rtypes.FormatSymbol(strings.TrimSpace(crossChain.GetWrappedSymbol())) {
+			return resolveAssetDecimals(symbol, crossChain, &rtypes.RgbxAsset{})
+		}
+		// A cross-chain record exists but the caller used another spelling (e.g. the raw BTC
+		// symbol). The executor will route it to the local-asset branch, so only a local asset
+		// record can scale it; without one the caller must use the mapped symbol.
+		chainAsset, err := queryAssetRecordSilent(cmd, symbol)
+		if err != nil {
+			return 0, err
+		}
+		if chainAsset.GetSymbol() != "" {
+			return resolveAssetDecimals(symbol, &rtypes.CrossChainInfo{}, chainAsset)
+		}
+		mapped := strings.TrimSpace(crossChain.GetWrappedSymbol())
+		if mapped == "" {
+			mapped = defaultCrossChainAssetPrefix + rtypes.FormatSymbol(strings.TrimSpace(symbol))
+		}
+		return 0, fmt.Errorf("asset %s is a cross-chain asset and no local asset record exists for it: "+
+			"use mapped symbol %s for cross-chain transfer", symbol, mapped)
+	}
+	chainAsset, err := queryAssetRecordSilent(cmd, symbol)
+	if err != nil {
+		return 0, err
+	}
+	if chainAsset.GetSymbol() == "" {
+		return 0, fmt.Errorf("cannot determine the precision of asset %q: the node returned no cross "+
+			"chain record and no local asset record for it (or the queries to the node failed). "+
+			"Transfer routes on the symbol prefix: use the mapped symbol (e.g. %s%s) for a cross-chain "+
+			"asset, or a registered local asset symbol", symbol, defaultCrossChainAssetPrefix,
+			rtypes.FormatSymbol(strings.TrimSpace(symbol)))
+	}
+	return resolveAssetDecimals(symbol, &rtypes.CrossChainInfo{}, chainAsset)
+}
+
 // resolveAssetDecimals 决定资产的十进制口径（最小单位 = 10^decimals）。
 //
-// 精度**只从链上读**：调用方（resolveAssetDecimalsFromChain）已按符号把两种链上记录查了出来，
-// 这里只做选择与校验，不猜、也没有 `-p` 这种"让人填一个数"的入口。
+// 精度**只从链上读**：调用方已按符号把链上记录查了出来，这里只做选择与校验，不猜、也没有
+// `-p` 这种"让人填一个数"的入口。
 //
 // 选择顺序，每一档都有出处；**没有出处就报错，绝不回落成 8**：
 //
@@ -139,9 +201,7 @@ func resolveAssetDecimals(symbol string, crossChain *rtypes.CrossChainInfo, asse
 				"(%d): cannot tell how its amounts are scaled; this node's rgbx executor is probably "+
 				"older than the chain state", symbol, crossChain.GetAssetKind())
 		}
-		// 旧 4 字段记录（assetKind/precision 字段出现之前写入）解码后 precision 为 0：
-		// EffectivePrecision() 把这类 BTC 记录归一为 BTCChainPrecision（8），RGB20 的 0 位保持。
-		precision := crossChain.EffectivePrecision()
+		precision := crossChain.GetPrecision()
 		if !rtypes.IsKnownPrecision(precision) {
 			return 0, fmt.Errorf("cannot determine the amount scale of %s: the bridge has not recorded its "+
 				"precision on chain yet (crossChainInfo.precision is the \"not backfilled\" sentinel). For an "+

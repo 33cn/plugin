@@ -367,7 +367,7 @@ func TestBridgeConfig_ExecWithdrawEnforcesWindow(t *testing.T) {
 	require.NoError(t, err)
 	_, err = acc.Mint(testCommitAddr, 1000)
 	require.NoError(t, err)
-	setBridgeConfigForTest(t, state, "BTC", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow1H: 500})
+	setBridgeConfigForTest(t, state, "BTC", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow1H: 700})
 	r.SetEnv(10, 0, 0)
 
 	withdraw := func(amount int64) *rtypes.WithdrawAsset {
@@ -378,11 +378,11 @@ func TestBridgeConfig_ExecWithdrawEnforcesWindow(t *testing.T) {
 			AssetSymbol:     "BTC",
 		}
 	}
-	first, err := r.Exec_Withdraw(withdraw(400), signedTestTx("withdraw-first"), 0)
+	first, err := r.Exec_Withdraw(withdraw(600), signedTestTx("withdraw-first"), 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, first.GetKV())
 
-	_, err = r.Exec_Withdraw(withdraw(400), signedTestTx("withdraw-second"), 1)
+	_, err = r.Exec_Withdraw(withdraw(600), signedTestTx("withdraw-second"), 1)
 	require.ErrorIs(t, err, ErrBridgeWithdrawLimitExceeded)
 }
 
@@ -625,18 +625,21 @@ func TestBridgeConfig_Rgb20WithdrawFeeValidation(t *testing.T) {
 
 	// fee = 0 is legal.
 	_, err := r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "usdt", FeeMinUnits: 0}},
 	}, signedTestTx("fee-zero"), 0)
 	require.NoError(t, err)
 
 	// Negative fee is rejected.
 	_, err = r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "usdt", FeeMinUnits: -1}},
 	}, signedTestTx("fee-negative"), 0)
 	require.ErrorIs(t, err, ErrInvalidBridgeConfig)
 
 	// Duplicate symbols are rejected after normalization.
 	_, err = r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{
 			{Symbol: "usdt", FeeMinUnits: 1},
 			{Symbol: "USDT", FeeMinUnits: 2},
@@ -646,21 +649,46 @@ func TestBridgeConfig_Rgb20WithdrawFeeValidation(t *testing.T) {
 
 	// Empty symbol is invalid.
 	_, err = r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "", FeeMinUnits: 1}},
 	}, signedTestTx("fee-empty-symbol"), 0)
 	require.ErrorIs(t, err, ErrInvalidAssetSymbol)
 
 	// A registered BTC-kind asset is not allowed.
 	_, err = r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "btc", FeeMinUnits: 1}},
 	}, signedTestTx("fee-btc"), 0)
 	require.ErrorIs(t, err, ErrInvalidAssetKind)
 
 	// An unregistered asset is rejected rather than assumed to be RGB20.
 	_, err = r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "unknown", FeeMinUnits: 1}},
 	}, signedTestTx("fee-unknown"), 0)
 	require.ErrorIs(t, err, ErrGetCrossChainInfo)
+}
+
+// The global record must not carry the RGB20 fee table: enforcement and the effective
+// query only read per-asset fee tables.
+func TestBridgeConfig_GlobalApplyRejectsRgb20WithdrawFee(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+
+	_, err := r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{
+		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "usdt", FeeMinUnits: 1}},
+	}, signedTestTx("global-fee"), 0)
+	require.ErrorIs(t, err, ErrInvalidBridgeConfig)
+
+	// The asset record still accepts the fee table, and effective/query keep working.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
+		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "usdt", FeeMinUnits: 7}},
+	}, "asset-fee")
+	effective := queryEffectiveBridgeConfig(t, r, "usdt")
+	require.Equal(t, int64(7), effective.GetWithdrawFeeMinUnits())
+	require.Len(t, effective.GetConfig().GetRgb20WithdrawFee(), 1)
 }
 
 func TestBridgeConfig_FeeRelatedUpperBounds(t *testing.T) {
@@ -721,7 +749,8 @@ func TestBridgeConfig_MaskReplacesFeeListWholesale(t *testing.T) {
 	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
 	setCrossChainInfoForTest(t, state, "other", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
 
-	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{
 			{Symbol: "usdt", FeeMinUnits: 5},
 			{Symbol: "other", FeeMinUnits: 7},
@@ -729,13 +758,14 @@ func TestBridgeConfig_MaskReplacesFeeListWholesale(t *testing.T) {
 	})
 
 	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:      "usdt",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "usdt", FeeMinUnits: 9}},
 		Fields:           []string{rtypes.BridgeConfigFieldRgb20WithdrawFee},
 	}, "list-replace")
 	// Dropping "other" from the list lowers the fees collected: a loosening.
 	advancePastBridgeTimelock(r)
 
-	effective, err := r.loadBridgeConfig("")
+	effective, err := r.loadBridgeConfig("usdt")
 	require.NoError(t, err)
 	require.Len(t, effective.GetRgb20WithdrawFee(), 1, "the list is replaced, not merged")
 	require.Equal(t, "usdt", effective.GetRgb20WithdrawFee()[0].GetSymbol())
@@ -802,10 +832,11 @@ func TestBridgeConfig_ApplyMappedSymbolCanonicalizesFeeEntry(t *testing.T) {
 	setCrossChainInfoForTest(t, state, "rgb20_usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
 
 	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:      "RGB20_USDT",
 		Rgb20WithdrawFee: []*rtypes.Rgb20WithdrawFee{{Symbol: "XRGB20_USDT", FeeMinUnits: 1000}},
 	}, "mapped-fee")
 
-	effective, err := r.loadBridgeConfig("")
+	effective, err := r.loadBridgeConfig("RGB20_USDT")
 	require.NoError(t, err)
 	require.Len(t, effective.GetRgb20WithdrawFee(), 1)
 	require.Equal(t, "RGB20_USDT", effective.GetRgb20WithdrawFee()[0].GetSymbol())
@@ -855,10 +886,10 @@ func TestBridgeConfig_ExecWithdrawAlternateSpellingSharesWindow(t *testing.T) {
 		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	acc, err := r.newAccount("xbtc")
 	require.NoError(t, err)
-	_, err = acc.Mint(testCommitAddr, 1000)
+	_, err = acc.Mint(testCommitAddr, 5000)
 	require.NoError(t, err)
 	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{LimitsEnabled: true})
-	setBridgeConfigForTest(t, state, "BTC", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow1H: 1000})
+	setBridgeConfigForTest(t, state, "BTC", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow1H: 2000})
 
 	height := int64(77)
 	r.SetEnv(height, 0, 0)
@@ -873,19 +904,19 @@ func TestBridgeConfig_ExecWithdrawAlternateSpellingSharesWindow(t *testing.T) {
 	}
 
 	txBtc := signedTestTx("withdraw-btc")
-	receipt, err := r.Exec_Withdraw(withdraw("BTC", 300), txBtc, 0)
+	receipt, err := r.Exec_Withdraw(withdraw("BTC", 600), txBtc, 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, receipt.GetKV())
 
 	txXbtc := signedTestTx("withdraw-xbtc")
-	receipt, err = r.Exec_Withdraw(withdraw("XBTC", 200), txXbtc, 1)
+	receipt, err = r.Exec_Withdraw(withdraw("XBTC", 550), txXbtc, 1)
 	require.NoError(t, err)
 	applyStateKV(t, state, receipt.GetKV())
 
-	// One counter, keyed by the canonical symbol: 300 + 200.
+	// One counter, keyed by the canonical symbol: 600 + 550.
 	counter, err := r.loadBridgeWindowCounter("BTC", bridgeWindowWithdraw, bucket)
 	require.NoError(t, err)
-	require.Equal(t, int64(500), counter)
+	require.Equal(t, int64(1150), counter)
 	_, err = state.Get(formatBridgeWindowKey("XBTC", bridgeWindowWithdraw, bucket))
 	require.ErrorIs(t, err, types.ErrNotFound)
 

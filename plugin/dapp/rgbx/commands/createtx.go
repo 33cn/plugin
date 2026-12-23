@@ -136,7 +136,7 @@ func transferAsset(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	decimals, err := resolveAssetDecimalsFromChain(cmd, symbol)
+	decimals, err := resolveTransferAssetDecimals(cmd, symbol)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
 		return

@@ -621,32 +621,14 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 	}
 
 	// RGB20 分支：destinationAddr 是用户 RGB 钱包 invoice（非 BTC 地址），跳过地址解码；
-	// 金额下限按 token 最小单位口径，不套用 BTC dust（546 sat）。
+	// 金额/费率规则与 Exec_Withdraw 共用 checkWithdrawFeeRules。
 	if rtypes.IsRgb20CrossChainAsset(info) {
-		if withdraw.GetAmount() < minRgb20WithdrawAmount {
-			elog.Error("checkWithdraw rgb20 amount", "txHash", txHash, "amount", withdraw.GetAmount())
-			return ErrInvalidWithdrawAmount
+		if err := r.checkWithdrawFeeRules(txHash, canonical, info, withdraw); err != nil {
+			return err
 		}
 		if withdraw.GetDestinationAddr() == "" {
 			elog.Error("checkWithdraw rgb20 empty invoice", "txHash", txHash)
 			return ErrInvalidWithdrawDestination
-		}
-		// 费率由桥决定（estimatesmartfee 估算后夹到治理上限），链上不接受用户自带费率：
-		// 这个字段在 RGB20 提现里不参与任何判定，写一个非零值只会留下一个看似有效的记录。
-		if withdraw.GetFeeRate() != 0 {
-			elog.Error("checkWithdraw rgb20 feeRate must be zero", "txHash", txHash,
-				"feeRate", withdraw.GetFeeRate())
-			return ErrRgb20WithdrawFeeRateNotAllowed
-		}
-		cfg, err := r.effectiveBridgeConfig(canonical)
-		if err != nil {
-			elog.Error("checkWithdraw bridge config", "txHash", txHash, "symbol", canonical, "err", err)
-			return err
-		}
-		if fee := effectiveRgb20WithdrawFee(cfg, canonical); fee > 0 && withdraw.GetAmount() <= fee {
-			elog.Error("checkWithdraw rgb20 amount must exceed fee", "txHash", txHash,
-				"amount", withdraw.GetAmount(), "fee", fee)
-			return ErrInvalidWithdrawAmount
 		}
 		accDB, err := r.newAccount(symbol)
 		if err != nil {
@@ -662,25 +644,14 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 		return nil
 	}
 
-	if withdraw.GetAmount() < minBtcWithdrawAmount {
-		elog.Error("checkWithdraw amount", "txHash", txHash, "amount", withdraw.GetAmount())
-		return ErrInvalidWithdrawAmount
+	if err := r.checkWithdrawFeeRules(txHash, canonical, info, withdraw); err != nil {
+		return err
 	}
 
 	destScript, err := r.decodeBtcAddressScript(withdraw.GetDestinationAddr())
 	if err != nil {
 		elog.Error("checkWithdraw invalid btc destination", "txHash", txHash, "address", withdraw.GetDestinationAddr(), "err", err)
 		return ErrInvalidWithdrawDestination
-	}
-	feeCap, err := r.withdrawFeeRateCap(canonical)
-	if err != nil {
-		elog.Error("checkWithdraw fee cap load", "txHash", txHash, "symbol", canonical, "err", err)
-		return err
-	}
-	if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > feeCap {
-		elog.Error("checkWithdraw feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate(),
-			"cap", feeCap)
-		return ErrInvalidWithdrawFeeRate
 	}
 	// E15-a：拒"提现目标 = 发起人自己的充值脚本"。理由与两条前提见 ErrWithdrawToDepositScript。
 	//
@@ -724,6 +695,54 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 		elog.Error("checkWithdraw insufficient balance", "txHash", txHash, "from", fromAddr,
 			"symbol", symbol, "need", withdraw.GetAmount(), "balance", balance)
 		return types.ErrInsufficientBalance
+	}
+	return nil
+}
+
+// checkWithdrawFeeRules enforces the withdrawal amount floor and fee/rate rules against the
+// asset's registered kind and the effective governance config at the current height. It is
+// shared by CheckTx (checkWithdraw) and Exec_Withdraw so both reject the same withdrawals:
+//   - RGB20: amount >= minRgb20WithdrawAmount, feeRate == 0, and amount > fixed fee when set;
+//   - BTC: amount >= minBtcWithdrawAmount and 1 <= feeRate <= withdrawFeeRateCap.
+func (r *rgbx) checkWithdrawFeeRules(txHash, canonical string, info *rtypes.CrossChainInfo,
+	withdraw *rtypes.WithdrawAsset) error {
+	if rtypes.IsRgb20CrossChainAsset(info) {
+		if withdraw.GetAmount() < minRgb20WithdrawAmount {
+			elog.Error("checkWithdraw rgb20 amount", "txHash", txHash, "amount", withdraw.GetAmount())
+			return ErrInvalidWithdrawAmount
+		}
+		// 费率由桥决定（estimatesmartfee 估算后夹到治理上限），链上不接受用户自带费率：
+		// 这个字段在 RGB20 提现里不参与任何判定，写一个非零值只会留下一个看似有效的记录。
+		if withdraw.GetFeeRate() != 0 {
+			elog.Error("checkWithdraw rgb20 feeRate must be zero", "txHash", txHash,
+				"feeRate", withdraw.GetFeeRate())
+			return ErrRgb20WithdrawFeeRateNotAllowed
+		}
+		cfg, err := r.effectiveBridgeConfig(canonical)
+		if err != nil {
+			elog.Error("checkWithdraw bridge config", "txHash", txHash, "symbol", canonical, "err", err)
+			return err
+		}
+		if fee := effectiveRgb20WithdrawFee(cfg, canonical); fee > 0 && withdraw.GetAmount() <= fee {
+			elog.Error("checkWithdraw rgb20 amount must exceed fee", "txHash", txHash,
+				"amount", withdraw.GetAmount(), "fee", fee)
+			return ErrInvalidWithdrawAmount
+		}
+		return nil
+	}
+	if withdraw.GetAmount() < minBtcWithdrawAmount {
+		elog.Error("checkWithdraw amount", "txHash", txHash, "amount", withdraw.GetAmount())
+		return ErrInvalidWithdrawAmount
+	}
+	feeCap, err := r.withdrawFeeRateCap(canonical)
+	if err != nil {
+		elog.Error("checkWithdraw fee cap load", "txHash", txHash, "symbol", canonical, "err", err)
+		return err
+	}
+	if withdraw.GetFeeRate() < 1 || withdraw.GetFeeRate() > feeCap {
+		elog.Error("checkWithdraw feeRate", "txHash", txHash, "feeRate", withdraw.GetFeeRate(),
+			"cap", feeCap)
+		return ErrInvalidWithdrawFeeRate
 	}
 	return nil
 }

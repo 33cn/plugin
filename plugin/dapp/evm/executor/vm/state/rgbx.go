@@ -126,14 +126,13 @@ func (mdb *MemoryStateDB) RgbxBalance(accountAddr common.Address, symbol string)
 }
 
 // RgbxDecimals returns the cross-chain asset precision from CrossChainInfo.
-// PrecisionUnknown (and anything above MaxPrecision) is rejected. Legacy BTC-class
-// records without an explicit precision are normalized to BTCChainPrecision.
+// PrecisionUnknown (and anything above MaxPrecision) is rejected.
 func (mdb *MemoryStateDB) RgbxDecimals(symbol string) (uint32, error) {
 	info, err := rtypes.ResolveMappedAsset(mdb.StateDB, symbol)
 	if err != nil {
 		return 0, err
 	}
-	return info.EffectivePrecision(), nil
+	return info.GetPrecision(), nil
 }
 
 // RgbxTotalSupply returns the bridge's outstanding supply for the mapped symbol:

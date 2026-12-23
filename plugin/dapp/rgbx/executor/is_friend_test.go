@@ -12,11 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newIsFriendTestDriver(t *testing.T, forkHeight int64) (*rgbx, *ctypes.Chain33Config) {
+func newIsFriendTestDriver(t *testing.T, mappingForkHeight, transferRevertForkHeight int64) (*rgbx, *ctypes.Chain33Config) {
 	t.Helper()
 	cfgStr := strings.Replace(ctypes.GetDefaultCfgstring(), `Title="local"`, `Title="integration-test"`, 1)
 	cfg := ctypes.NewChain33Config(cfgStr)
-	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping, forkHeight)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping, mappingForkHeight)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert, transferRevertForkHeight)
 
 	api := new(apimock.QueueProtocolAPI)
 	api.On("GetConfig").Return(cfg)
@@ -44,7 +45,7 @@ func seedIsFriendAsset(t *testing.T, r *rgbx) {
 }
 
 func TestRgbxIsFriendAllowsEVMAccountWrite(t *testing.T) {
-	r, cfg := newIsFriendTestDriver(t, 0)
+	r, cfg := newIsFriendTestDriver(t, 0, 0)
 	seedIsFriendAsset(t, r)
 
 	evmTx := &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
@@ -82,8 +83,22 @@ func TestRgbxIsFriendAllowsEVMAccountWrite(t *testing.T) {
 }
 
 func TestRgbxIsFriendForkGate(t *testing.T) {
-	r, cfg := newIsFriendTestDriver(t, ctypes.MaxHeight)
+	r, cfg := newIsFriendTestDriver(t, ctypes.MaxHeight, 0)
 	seedIsFriendAsset(t, r)
 	evmTx := &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
 	require.False(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), evmTx))
+}
+
+func TestRgbxIsFriendRequiresTransferRevertFork(t *testing.T) {
+	r, cfg := newIsFriendTestDriver(t, 0, ctypes.MaxHeight)
+	seedIsFriendAsset(t, r)
+	evmTx := &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
+	require.False(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), evmTx),
+		"ForkEVMRgbxMapping alone must not allow writes while ForkEVMTransferRevert is off")
+
+	// Both forks active at the current height.
+	r, cfg = newIsFriendTestDriver(t, 0, 0)
+	seedIsFriendAsset(t, r)
+	evmTx = &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
+	require.True(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), evmTx))
 }

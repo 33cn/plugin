@@ -17,9 +17,10 @@ import (
 //     with usable precision); internal bookkeeping prefixes such as opsupply-,
 //     crosschain-info- and exec- accounts are rejected.
 //
-// Gates: ForkEVMRgbxMapping is the opt-in fork; the precompile itself only
-// performs transfers for registered wrapper contracts, and each write is
-// captured by the EVM state change/revert path.
+// Gates: ForkEVMRgbxMapping is the opt-in fork and ForkEVMTransferRevert must be
+// active so value transfers and snapshots roll back correctly; both are required.
+// The precompile itself only performs transfers for registered wrapper contracts,
+// and each write is captured by the EVM state change/revert path.
 //
 // Invariant: the only writer of these rgbx account keys is the RGBX precompile
 // (vm/runtime/rgbx.go) through RgbxTransfer. IsFriend cannot inspect the EVM
@@ -34,7 +35,8 @@ func (r *rgbx) IsFriend(myexec, writekey []byte, othertx *types.Transaction) boo
 	if cfg == nil {
 		return false
 	}
-	if !cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) {
+	if !cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) ||
+		!cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert) {
 		return false
 	}
 	exec := cfg.GetParaExec(othertx.Execer)

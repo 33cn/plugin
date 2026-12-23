@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/require"
 )
@@ -342,34 +341,4 @@ func Test_resolveAssetDecimals_AcceptsMappedBtcSymbol(t *testing.T) {
 	// 映射拼写不等于"任何 X 开头的符号都按 BTC 处理"：RGB20 资产仍要求链上记录。
 	_, err = resolveAssetDecimals("XRGB20_USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 	require.Error(t, err)
-}
-
-// Test_resolveAssetDecimals_LegacyFourFieldRecord 旧 4 字段 CrossChainInfo 记录解码后
-// assetKind / precision 都是 0（proto3 缺省值），不能在 BTC 记录上按 0 位精度换算。
-func Test_resolveAssetDecimals_LegacyFourFieldRecord(t *testing.T) {
-	legacy := &rtypes.CrossChainInfo{
-		AssetSymbol:   "BTC",
-		WrappedSymbol: "XBTC",
-		TssAddress:    "bcrt1qexample",
-		PkScript:      []byte{0, 0, 0, 0},
-	}
-	decoded := &rtypes.CrossChainInfo{}
-	require.NoError(t, types.Decode(types.Encode(legacy), decoded))
-	require.Equal(t, uint32(0), decoded.GetAssetKind())
-	require.Equal(t, uint32(0), decoded.GetPrecision())
-
-	decimals, err := resolveAssetDecimals("BTC", decoded, &rtypes.RgbxAsset{})
-	require.NoError(t, err)
-	require.Equal(t, 8, decimals)
-	got, err := parseDecimalAmount("1", decimals)
-	require.NoError(t, err)
-	require.Equal(t, int64(100000000), got)
-	got, err = parseDecimalAmount("0.001", decimals)
-	require.NoError(t, err)
-	require.Equal(t, int64(100000), got)
-
-	// RGB20 的 0 位是合法精度，必须原样保留。
-	decimals, err = resolveAssetDecimals("RGB20_USDT", chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 0), &rtypes.RgbxAsset{})
-	require.NoError(t, err)
-	require.Equal(t, 0, decimals)
 }

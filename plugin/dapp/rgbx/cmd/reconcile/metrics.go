@@ -299,7 +299,7 @@ func renderGovernanceMetrics(b *strings.Builder, g *GovernanceView) {
 			}
 			labels := []label{{"asset", record.Asset}}
 			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "asset_kind"}), float64(record.Info.GetAssetKind()))
-			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "precision"}), float64(record.Info.EffectivePrecision()))
+			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "precision"}), float64(record.Info.GetPrecision()))
 			writeSample(b, "rgbx_governance_crosschain_info", []label{
 				{"asset", record.Asset},
 				{"asset_symbol", record.Info.GetAssetSymbol()},
