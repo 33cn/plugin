@@ -104,6 +104,26 @@ func IsKnownPrecision(precision uint32) bool {
 	return precision != PrecisionUnknown
 }
 
+// EffectivePrecision returns the cross-chain asset precision, normalizing legacy
+// BTC-class records written before assetKind/precision existed.
+//
+// Legacy records only carried fields 1-4 (assetSymbol/wrappedSymbol/tssAddress/pkScript),
+// so proto3 decodes their assetKind as 0 (BTC) and their precision as 0. A BTC-class
+// record written after those fields were introduced can never have precision 0: both
+// checkCommitDKG and the crossChainMeta backfill require BTCChainPrecision for the BTC
+// kind. RGB20 records may legitimately have precision 0 (indivisible assets), so only
+// the BTC-class zero is normalized; PrecisionUnknown and empty records are returned as is.
+func (x *CrossChainInfo) EffectivePrecision() uint32 {
+	precision := x.GetPrecision()
+	if CrossChainAssetKind(x.GetAssetKind()) != CrossChainAssetBtc || precision != 0 {
+		return precision
+	}
+	if x.GetTssAddress() == "" && len(x.GetPubkey()) == 0 && len(x.GetPkScript()) == 0 && x.GetAssetSymbol() == "" {
+		return 0
+	}
+	return BTCChainPrecision
+}
+
 // IsRgb20CrossChainAsset 按**链上登记的资产类别**判断该跨链资产是否走 RGB20 分支。
 //
 // 记录缺失（info 为 nil / 空的零值）时返回 false：调用方必须先自行确认记录存在

@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/spf13/cobra"
 )
@@ -137,17 +136,13 @@ func transferAsset(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	precision := 8
-	req := &types.ReqString{
-		Data: symbol,
-	}
-	reply := &rtypes.RgbxAsset{}
-	sendQueryRPC(cmd, "GetAsset", req, reply, true)
-	if reply.GetSymbol() != "" {
-		precision = int(reply.Precision)
+	decimals, err := resolveAssetDecimalsFromChain(cmd, symbol)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
+		return
 	}
 
-	amount, amountErr := parseDecimalAmount(amountStr, precision)
+	amount, amountErr := parseDecimalAmount(amountStr, decimals)
 	if amountErr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "%v\n", amountErr)
 		return
@@ -171,5 +166,5 @@ func transferAsset(cmd *cobra.Command, args []string) {
 		ChangeAddr:       change,
 		FromUtxoPkScript: pkScript,
 	}
-	sendCreateTxRPC(cmd, rtypes.NameTransferAction, transfer)
+	createTxRPC(cmd, rtypes.NameTransferAction, transfer)
 }

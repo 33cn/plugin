@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/require"
 )
@@ -196,79 +197,79 @@ func chainAssetRecord(symbol string, precision uint32) *rtypes.RgbxAsset {
 	return &rtypes.RgbxAsset{Symbol: symbol, Precision: precision}
 }
 
-// resolveWithdrawDecimals 的每一档都必须有出处；**没有出处就报错**，绝不回落成 8。
+// resolveAssetDecimals 的每一档都必须有出处；**没有出处就报错**，绝不回落成 8。
 // 这一组测试钉住的正是"静默 10^n 倍金额错误"那个缺口。
-func Test_resolveWithdrawDecimals(t *testing.T) {
+func Test_resolveAssetDecimals(t *testing.T) {
 	const usdt = "RGB20_USDT"
 
 	t.Run("桥接资产的精度取自链上跨链记录", func(t *testing.T) {
-		got, err := resolveWithdrawDecimals(usdt, chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 6), &rtypes.RgbxAsset{})
+		got, err := resolveAssetDecimals(usdt, chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 6), &rtypes.RgbxAsset{})
 		require.NoError(t, err)
 		require.Equal(t, 6, got, "精度 6 必须照用，不能取 8")
 	})
 
 	t.Run("BTC 类跨链记录的精度也取自链上", func(t *testing.T) {
-		got, err := resolveWithdrawDecimals("BTC", chainCrossChainInfo(rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision), &rtypes.RgbxAsset{})
+		got, err := resolveAssetDecimals("BTC", chainCrossChainInfo(rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision), &rtypes.RgbxAsset{})
 		require.NoError(t, err)
 		require.Equal(t, 8, got)
 	})
 
 	t.Run("BTC 且链上还没有跨链记录时回落协议常量 8", func(t *testing.T) {
 		for _, s := range []string{"BTC", "btc", "Btc"} {
-			got, err := resolveWithdrawDecimals(s, &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+			got, err := resolveAssetDecimals(s, &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 			require.NoError(t, err, "symbol=%s", s)
 			require.Equal(t, 8, got)
 		}
 	})
 
 	t.Run("本地铸造资产按其链上资产记录的精度换算", func(t *testing.T) {
-		got, err := resolveWithdrawDecimals("MYTOKEN", &rtypes.CrossChainInfo{}, chainAssetRecord("MYTOKEN", 6))
+		got, err := resolveAssetDecimals("MYTOKEN", &rtypes.CrossChainInfo{}, chainAssetRecord("MYTOKEN", 6))
 		require.NoError(t, err)
 		require.Equal(t, 6, got)
 	})
 
 	t.Run("精度 0 的资产是合法的", func(t *testing.T) {
-		got, err := resolveWithdrawDecimals("NFTLIKE", &rtypes.CrossChainInfo{}, chainAssetRecord("NFTLIKE", 0))
+		got, err := resolveAssetDecimals("NFTLIKE", &rtypes.CrossChainInfo{}, chainAssetRecord("NFTLIKE", 0))
 		require.NoError(t, err)
 		require.Equal(t, 0, got)
-		got, err = resolveWithdrawDecimals("NFTLIKE", chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 0), &rtypes.RgbxAsset{})
+		got, err = resolveAssetDecimals("NFTLIKE", chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 0), &rtypes.RgbxAsset{})
 		require.NoError(t, err)
 		require.Equal(t, 0, got)
 	})
 
 	t.Run("链上精度尚未回填时拒绝（不猜）", func(t *testing.T) {
-		_, err := resolveWithdrawDecimals(usdt,
+		_, err := resolveAssetDecimals(usdt,
 			chainCrossChainInfo(rtypes.CrossChainAssetRgb20, rtypes.PrecisionUnknown), &rtypes.RgbxAsset{})
 		require.Error(t, err, "must not silently assume 8 while the bridge has not backfilled the precision")
 		require.Contains(t, err.Error(), "not recorded its precision on chain yet")
 	})
 
 	t.Run("既没有跨链记录也没有资产记录时拒绝", func(t *testing.T) {
-		_, err := resolveWithdrawDecimals("UNKNOWN", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+		_, err := resolveAssetDecimals("UNKNOWN", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "UNKNOWN")
 	})
 
 	t.Run("超出链上口径的精度拒绝", func(t *testing.T) {
-		_, err := resolveWithdrawDecimals("WEIRD", &rtypes.CrossChainInfo{},
+		_, err := resolveAssetDecimals("WEIRD", &rtypes.CrossChainInfo{},
 			chainAssetRecord("WEIRD", rtypes.MaxPrecision+1))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "above the maximum")
 
-		_, err = resolveWithdrawDecimals("WEIRD",
+		_, err = resolveAssetDecimals("WEIRD",
 			chainCrossChainInfo(rtypes.CrossChainAssetRgb20, rtypes.MaxPrecision+1), &rtypes.RgbxAsset{})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "above the maximum")
 	})
 
 	t.Run("链上类别未知时拒绝（而不是按 BTC 处理）", func(t *testing.T) {
-		_, err := resolveWithdrawDecimals(usdt, chainCrossChainInfo(rtypes.CrossChainAssetKind(9), 6), &rtypes.RgbxAsset{})
+		_, err := resolveAssetDecimals(usdt, chainCrossChainInfo(rtypes.CrossChainAssetKind(9), 6), &rtypes.RgbxAsset{})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unknown cross chain asset kind")
 	})
 
 	t.Run("跨链记录优先于资产记录", func(t *testing.T) {
-		got, err := resolveWithdrawDecimals(usdt,
+		got, err := resolveAssetDecimals(usdt,
 			chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 6), chainAssetRecord(usdt, 8))
 		require.NoError(t, err)
 		require.Equal(t, 6, got, "跨链资产的精度在 crossChainInfo 上，资产记录（若有）不得覆盖它")
@@ -276,8 +277,8 @@ func Test_resolveWithdrawDecimals(t *testing.T) {
 }
 
 // 端到端口径：精度 6 的资产，-a 1.5 必须换算成 1_500_000 个最小单位（而不是 1.5e8）。
-func Test_resolveWithdrawDecimals_DrivesTheConversion(t *testing.T) {
-	decimals, err := resolveWithdrawDecimals("RGB20_USDT",
+func Test_resolveAssetDecimals_DrivesTheConversion(t *testing.T) {
+	decimals, err := resolveAssetDecimals("RGB20_USDT",
 		chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 6), &rtypes.RgbxAsset{})
 	require.NoError(t, err)
 
@@ -306,7 +307,7 @@ func Test_WithdrawCmd_HasNoPrecisionFlag(t *testing.T) {
 }
 
 // 端到端：CLI 查到的链上记录（两处互斥）驱动口径选择。
-func Test_resolveWithdrawDecimals_FromQueriedRecords(t *testing.T) {
+func Test_resolveAssetDecimals_FromQueriedRecords(t *testing.T) {
 	// withdrawAsset 的查询口径：先查跨链记录；没有才查资产记录。
 	t.Run("查不到跨链记录时查资产记录", func(t *testing.T) {
 		require.True(t, crossChainInfoAbsent(&rtypes.CrossChainInfo{}))
@@ -325,20 +326,50 @@ func Test_crossChainSymbolAliases(t *testing.T) {
 	require.Empty(t, crossChainSymbolAliases("  "))
 }
 
-func Test_resolveWithdrawDecimals_AcceptsMappedBtcSymbol(t *testing.T) {
+func Test_resolveAssetDecimals_AcceptsMappedBtcSymbol(t *testing.T) {
 	// bytes 口径的 BTC 常量必须认得映射拼写：节点没有（或还查不到）跨链记录时，
 	// `withdraw -s XBTC` 仍应按 8 位换算，而不是报"无法确定精度"。
-	got, err := resolveWithdrawDecimals("XBTC", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+	got, err := resolveAssetDecimals("XBTC", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 	require.NoError(t, err)
 	require.Equal(t, 8, got)
 
 	// 有跨链记录时同样成立（记录里存的是原始符号 BTC 的精度）。
-	got, err = resolveWithdrawDecimals("XBTC",
+	got, err = resolveAssetDecimals("XBTC",
 		chainCrossChainInfo(rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision), &rtypes.RgbxAsset{})
 	require.NoError(t, err)
 	require.Equal(t, 8, got)
 
 	// 映射拼写不等于"任何 X 开头的符号都按 BTC 处理"：RGB20 资产仍要求链上记录。
-	_, err = resolveWithdrawDecimals("XRGB20_USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+	_, err = resolveAssetDecimals("XRGB20_USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 	require.Error(t, err)
+}
+
+// Test_resolveAssetDecimals_LegacyFourFieldRecord 旧 4 字段 CrossChainInfo 记录解码后
+// assetKind / precision 都是 0（proto3 缺省值），不能在 BTC 记录上按 0 位精度换算。
+func Test_resolveAssetDecimals_LegacyFourFieldRecord(t *testing.T) {
+	legacy := &rtypes.CrossChainInfo{
+		AssetSymbol:   "BTC",
+		WrappedSymbol: "XBTC",
+		TssAddress:    "bcrt1qexample",
+		PkScript:      []byte{0, 0, 0, 0},
+	}
+	decoded := &rtypes.CrossChainInfo{}
+	require.NoError(t, types.Decode(types.Encode(legacy), decoded))
+	require.Equal(t, uint32(0), decoded.GetAssetKind())
+	require.Equal(t, uint32(0), decoded.GetPrecision())
+
+	decimals, err := resolveAssetDecimals("BTC", decoded, &rtypes.RgbxAsset{})
+	require.NoError(t, err)
+	require.Equal(t, 8, decimals)
+	got, err := parseDecimalAmount("1", decimals)
+	require.NoError(t, err)
+	require.Equal(t, int64(100000000), got)
+	got, err = parseDecimalAmount("0.001", decimals)
+	require.NoError(t, err)
+	require.Equal(t, int64(100000), got)
+
+	// RGB20 的 0 位是合法精度，必须原样保留。
+	decimals, err = resolveAssetDecimals("RGB20_USDT", chainCrossChainInfo(rtypes.CrossChainAssetRgb20, 0), &rtypes.RgbxAsset{})
+	require.NoError(t, err)
+	require.Equal(t, 0, decimals)
 }

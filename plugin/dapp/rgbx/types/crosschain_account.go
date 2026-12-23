@@ -152,7 +152,7 @@ func ResolveMappedAsset(kv db.KV, accountSymbol string) (*CrossChainInfo, error)
 	if !CrossChainAssetKind(info.GetAssetKind()).Valid() {
 		return nil, fmt.Errorf("%w: symbol %s asset kind %d", ErrMappedAssetUnavailable, accountSymbol, info.GetAssetKind())
 	}
-	precision := info.GetPrecision()
+	precision := info.EffectivePrecision()
 	if !IsKnownPrecision(precision) || precision > MaxPrecision {
 		return nil, fmt.Errorf("%w: symbol %s precision %d", ErrAssetPrecisionUnusable, accountSymbol, precision)
 	}

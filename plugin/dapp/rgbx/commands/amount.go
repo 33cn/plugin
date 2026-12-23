@@ -5,8 +5,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/spf13/cobra"
 )
+
+// queryChainSilent is the seam used by resolveAssetDecimalsFromChain. It is
+// sendQueryRPCSilent in production; tests replace it to observe the queries without a
+// running node.
+var queryChainSilent = sendQueryRPCSilent
 
 // btcWithdrawDecimals 是 BTC 提现的 -a 口径（8 位小数）。
 //
@@ -57,9 +64,53 @@ func crossChainInfoAbsent(info *rtypes.CrossChainInfo) bool {
 	return info.GetTssAddress() == "" && len(info.GetPubkey()) == 0
 }
 
-// resolveWithdrawDecimals 决定 withdraw 的 -a 十进制口径（最小单位 = 10^decimals）。
+// resolveAssetDecimalsFromChain resolves the amount scale of symbol from the chain.
 //
-// 精度**只从链上读**：调用方（withdrawAsset）已按符号把两种链上记录查了出来，
+// It is shared by transfer and withdraw: precision is read from the chain, never guessed. See
+// resolveAssetDecimals for the selection rules; the queries distinguish "record not found"
+// from an RPC failure so a node failure stops the command instead of looking like a missing
+// asset.
+func resolveAssetDecimalsFromChain(cmd *cobra.Command, symbol string) (int, error) {
+	// 精度从链上读，两处只能有一处：跨链资产（BTC / RGB20）在 crossChainInfo 上，
+	// 本地发行/铸造的资产在 rgbxAsset 上。先查跨链记录，没有才回落到资产记录 ——
+	// 跨链符号不可能有 rgbxAsset 记录（充值铸造不写它，checkMint 也拒绝跨链符号）。
+	//
+	// 跨链资产有两个拼写：记录/查询/治理用原始符号（BTC / RGB20_USDT），余额与转账用映射符号
+	// （XBTC / XRGB20_USDT）。这里两种都试（先试调用方给的那个，执行器内部也是这个顺序），
+	// 否则 `-s XBTC` 会查到空记录、精度解析失败。交易里的 assetSymbol 仍原样使用调用方的写法：
+	// 动作语义不在这里改变。
+	//
+	// 两次查询都走**静默**版本：命令的 stdout 是 tx 哈希（脚本与用户都按它取值），
+	// 内部查询把 JSON 混进 stdout 会让调用方把成功当成失败。
+	aliases := crossChainSymbolAliases(symbol)
+	if len(aliases) == 0 {
+		aliases = []string{symbol}
+	}
+	crossChain := &rtypes.CrossChainInfo{}
+	for _, spelling := range aliases {
+		reply := &rtypes.CrossChainInfo{}
+		if err := queryChainSilent(cmd, "GetCrossChainInfo", &types.ReqString{Data: spelling}, reply); err != nil && !isRecordNotFound(err) {
+			return 0, fmt.Errorf("cannot read the asset's cross chain record from the node: %w", err)
+		}
+		if !crossChainInfoAbsent(reply) {
+			crossChain = reply
+			break
+		}
+	}
+	chainAsset := &rtypes.RgbxAsset{}
+	if crossChainInfoAbsent(crossChain) {
+		// 没有跨链记录不代表"查询失败"：本地铸造的资产本来就只有资产记录，两侧都没有时由
+		// resolveAssetDecimals 给出可操作的报错（而不是在这里按查询故障提前退出）。
+		if err := queryChainSilent(cmd, "GetAsset", &types.ReqString{Data: symbol}, chainAsset); err != nil && !isRecordNotFound(err) {
+			return 0, fmt.Errorf("cannot read the asset's record from the node: %w", err)
+		}
+	}
+	return resolveAssetDecimals(symbol, crossChain, chainAsset)
+}
+
+// resolveAssetDecimals 决定资产的十进制口径（最小单位 = 10^decimals）。
+//
+// 精度**只从链上读**：调用方（resolveAssetDecimalsFromChain）已按符号把两种链上记录查了出来，
 // 这里只做选择与校验，不猜、也没有 `-p` 这种"让人填一个数"的入口。
 //
 // 选择顺序，每一档都有出处；**没有出处就报错，绝不回落成 8**：
@@ -80,7 +131,7 @@ func crossChainInfoAbsent(info *rtypes.CrossChainInfo) bool {
 //
 // 链上记录的精度也必须 <= rtypes.MaxPrecision：超过链上口径能表达的范围（或干脆是个哨兵值）时
 // 拒绝，而不是交给 parseDecimalAmount 去截断。
-func resolveWithdrawDecimals(symbol string, crossChain *rtypes.CrossChainInfo, asset *rtypes.RgbxAsset) (int, error) {
+func resolveAssetDecimals(symbol string, crossChain *rtypes.CrossChainInfo, asset *rtypes.RgbxAsset) (int, error) {
 	if !crossChainInfoAbsent(crossChain) {
 		kind := rtypes.CrossChainAssetKind(crossChain.GetAssetKind())
 		if !kind.Valid() {
@@ -88,7 +139,9 @@ func resolveWithdrawDecimals(symbol string, crossChain *rtypes.CrossChainInfo, a
 				"(%d): cannot tell how its amounts are scaled; this node's rgbx executor is probably "+
 				"older than the chain state", symbol, crossChain.GetAssetKind())
 		}
-		precision := crossChain.GetPrecision()
+		// 旧 4 字段记录（assetKind/precision 字段出现之前写入）解码后 precision 为 0：
+		// EffectivePrecision() 把这类 BTC 记录归一为 BTCChainPrecision（8），RGB20 的 0 位保持。
+		precision := crossChain.EffectivePrecision()
 		if !rtypes.IsKnownPrecision(precision) {
 			return 0, fmt.Errorf("cannot determine the amount scale of %s: the bridge has not recorded its "+
 				"precision on chain yet (crossChainInfo.precision is the \"not backfilled\" sentinel). For an "+
@@ -131,7 +184,7 @@ func resolveWithdrawDecimals(symbol string, crossChain *rtypes.CrossChainInfo, a
 // 于是桥每秒重试刷 ERROR——用户资产已 burn，却永远拿不到款。
 //
 // decimals 是小数位数：整数部分左移 decimals 位，小数部分右补零到 decimals 位。
-// 小数位数的**来源**见 resolveWithdrawDecimals（它是资产属性，不是常量）。
+// 小数位数的**来源**见 resolveAssetDecimals（它是资产属性，不是常量）。
 // 小数位数超过 decimals 时，只有多余位全为 0 才接受；否则属于超出精度的输入，
 // 直接报错，而不是静默截断成另一个金额。
 func parseDecimalAmount(s string, decimals int) (int64, error) {
