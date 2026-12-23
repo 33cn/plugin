@@ -146,8 +146,7 @@ func isCompressSupport(err error) bool {
 
 // DialTimeout dial timeout
 func (na *NetAddress) DialTimeout(version int32, creds credentials.TransportCredentials, bList *BlackList) (*grpc.ClientConn, error) {
-	ch := make(chan grpc.ServiceConfig, 1)
-	ch <- P2pComm.GrpcConfig()
+	svcConfig := P2pComm.GrpcConfig()
 
 	var cliparm keepalive.ClientParameters
 	cliparm.Time = 15 * time.Second    //keepalive ping 周期
@@ -201,7 +200,7 @@ func (na *NetAddress) DialTimeout(version int32, creds credentials.TransportCred
 		grpc.WithDefaultCallOptions(grpc.UseCompressor("gzip")),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgSize)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMsgSize)),
-		grpc.WithServiceConfig(ch), keepaliveOp, secOpt,
+		grpc.WithDefaultServiceConfig(svcConfig), keepaliveOp, secOpt,
 		grpc.WithUnaryInterceptor(interceptor), grpc.WithStreamInterceptor(interceptorStream))
 	if err != nil {
 		log.Error("grpc DialCon", "did not connect", err, "addr", na.String())
@@ -220,10 +219,8 @@ func (na *NetAddress) DialTimeout(version int32, creds credentials.TransportCred
 		if err != nil {
 			log.Error("conn", "close err", err)
 		}
-		ch2 := make(chan grpc.ServiceConfig, 1)
-		ch2 <- P2pComm.GrpcConfig()
 		log.Debug("NetAddress", "Dial with unCompressor", na.String())
-		conn, err = grpc.DialContext(ctx, na.String(), secOpt, grpc.WithServiceConfig(ch2), keepaliveOp)
+		conn, err = grpc.DialContext(ctx, na.String(), secOpt, grpc.WithDefaultServiceConfig(svcConfig), keepaliveOp)
 
 	}
 
