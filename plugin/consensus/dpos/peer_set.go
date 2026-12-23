@@ -213,7 +213,7 @@ func (pc *peerConn) ID() ID {
 }
 
 func (pc *peerConn) RemoteIP() (net.IP, error) {
-	if pc.ip != nil && len(pc.ip) > 0 {
+	if len(pc.ip) > 0 {
 		return pc.ip, nil
 	}
 
