@@ -125,7 +125,7 @@ func calcParaNodeGroupIDKey(title, hash string) string {
 }
 
 func calcParaSelfConsStagesKey() []byte {
-	return []byte(fmt.Sprintf(paraSelfConsensStages))
+	return []byte(paraSelfConsensStages)
 }
 
 func calcParaSelfConsensStageIDKey(hash string) string {
@@ -202,7 +202,7 @@ func calcLocalNodeGroupStatusPrefix(status int32) []byte {
 }
 
 func calcLocalNodeGroupAllPrefix() []byte {
-	return []byte(fmt.Sprintf(localNodeGroupStatusTitle))
+	return []byte(localNodeGroupStatusTitle)
 }
 
 /////bind miner
