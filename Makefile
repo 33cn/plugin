@@ -135,7 +135,7 @@ update: ## version 可以是git tag打的具体版本号,也可以是commit hash
 	go get -v github.com/33cn/chain33@master ;fi
 	@go mod tidy
 dep:
-	@go get github.com/golangci/golangci-lint/cmd/golangci-lint@v1.18.0
+	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 	@go get -u golang.org/x/tools/cmd/goimports
 	@go get -u github.com/mitchellh/gox
 	@go get -u github.com/vektra/mockery/.../
@@ -155,7 +155,7 @@ linter_test: ## Use gometalinter check code, for local test
 	@find . -name '*.sh' -not -path "./vendor/*" | xargs shellcheck -e SC2294
 
 ineffassign:
-	@golangci-lint  run --no-config --issues-exit-code=1  --timeout=2m --disable-all   --enable=ineffassign ./...
+	@golangci-lint run --no-config --issues-exit-code=1 --timeout=2m --default=none --enable=ineffassign ./...
 
 race: ## Run data race detector
 	@go test -parallel=8 -race -short `go list ./... | grep -v "pbft"`

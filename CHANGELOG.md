@@ -1,5 +1,14 @@
 changelog
 
+## [1.77.5](https://github.com/33cn/plugin/compare/v1.77.4...v1.77.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ci:** adapt Go 1.27 checks and new chain33 forks ([909b478](https://github.com/33cn/plugin/commit/909b47806b5c280a57d4c5e09b28987a82249296))
+* **ci:** drop unused borrow assignment in bls12381 fallback ([5ae2bc4](https://github.com/33cn/plugin/commit/5ae2bc4b0a5f1b34884911bc29bee422bc0a8f44))
+* **ci:** wait for rollup node group transactions to be mined ([ac2772c](https://github.com/33cn/plugin/commit/ac2772c37c7254a2038f2a26a0f3958bdd830b5b))
+
 ## [1.77.4](https://github.com/33cn/plugin/compare/v1.77.3...v1.77.4) (2026-12-01)
 
 
