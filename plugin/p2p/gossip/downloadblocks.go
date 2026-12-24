@@ -124,7 +124,7 @@ func (d *DownloadJob) removePeer(pid string) {
 func (d *DownloadJob) ResetDownloadPeers(peers []*Peer) {
 	d.mtx.Lock()
 	defer d.mtx.Unlock()
-	copy(d.downloadPeers, peers)
+	d.downloadPeers = append([]*Peer(nil), peers...)
 }
 
 func (d *DownloadJob) avalidPeersNum() int {
@@ -190,27 +190,35 @@ func (d *DownloadJob) DownloadBlock(invs []*pb.Inventory,
 		return nil
 	}
 
-	for _, inv := range invs { //让一个节点一次下载一个区块，下载失败区块，交给下一轮下载
+	retryStart := -1
+	for i, inv := range invs { //让一个节点一次下载一个区块，下载失败区块，交给下一轮下载
 
 		//获取当前任务数最少的节点，相当于 下载速度最快的节点
 		freePeer := d.GetFreePeer(inv.GetHeight())
 		for freePeer == nil {
+			if d.isCancel() || d.avalidPeersNum() == 0 {
+				retryStart = i
+				break
+			}
 			log.Debug("no free peer")
 			time.Sleep(time.Millisecond * 100)
 			freePeer = d.GetFreePeer(inv.GetHeight())
 		}
+		if freePeer == nil {
+			break
+		}
 		d.setBusyPeer(freePeer.GetPeerName())
 		d.wg.Add(1)
 		go func(peer *Peer, inv *pb.Inventory) {
-			defer d.wg.Done()
+			defer func() {
+				d.setFreePeer(peer.GetPeerName())
+				d.wg.Done()
+			}()
 			err := d.syncDownloadBlock(peer, inv, bchan)
 			if err != nil {
 				d.removePeer(peer.GetPeerName())
 				log.Error("DownloadBlock:syncDownloadBlock", "height", inv.GetHeight(), "peer", peer.GetPeerName(), "err", err)
 				d.appendRetryItem(inv) //失败的下载，放在下一轮ReDownload进行下载
-
-			} else {
-				d.setFreePeer(peer.GetPeerName())
 			}
 
 		}(freePeer, inv)
@@ -219,6 +227,14 @@ func (d *DownloadJob) DownloadBlock(invs []*pb.Inventory,
 
 	//等待下载任务
 	d.wg.Wait()
+	if d.isCancel() {
+		return nil
+	}
+	if retryStart >= 0 {
+		for _, inv := range invs[retryStart:] {
+			d.appendRetryItem(inv)
+		}
+	}
 	retryInvs := d.retryItems
 	//存在重试项
 	if retryInvs.Len() > 0 {
