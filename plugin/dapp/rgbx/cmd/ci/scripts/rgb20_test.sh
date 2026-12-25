@@ -1657,7 +1657,7 @@ function scenario_btc_header_guard_armed() {
     local guard_retries=40 guard_i
     for ((guard_i = 0; guard_i < guard_retries; guard_i++)); do
         guard_logs=$(compose_cmd exec -T main sh -c \
-            "grep -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | awk -v since='${start_stamp}' '{ ts = substr(\$0, index(\$0, \"t=\") + 2, 19); if (since == \"\" || ts >= since) print }'" 2>&1 || true)
+            "grep -a -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | awk -v since='${start_stamp}' '{ ts = substr(\$0, index(\$0, \"t=\") + 2, 19); if (since == \"\" || ts >= since) print }'" 2>&1 || true)
         guard_logs=$(grep -E "height=${probe_height}([^0-9]|$)" <<<"${guard_logs}" || true)
         if grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
             break
