@@ -353,12 +353,14 @@ program       = sha256(witnessScript);  address = bech32 v0(program)
     充值发现会持续失败并打 WARN。
   - 无关值：启动时直接报错拒绝（不会带着"静默不发现充值"的配置跑起来）。
   - 两种来源的归属判据一致：都按**输出 scriptPubKey 字节**与已登记脚本比对，确认数门限、RGB 交易排除、
-    已处理 txid 去重与 `DepositAsset` 提交路径也相同。
+    已处理的 `(btc txid, depositAddress)` 去重与 `DepositAsset` 提交路径也相同。去重键带上收款地址，
+    因此一笔 tx 同时付给多个已登记 P2WSH 地址时，各地址可分别认领。
 - `depositPollInterval` (string)
   - 含义：`depositSource="addrindex"` 的轮询间隔，Go duration 字符串（如 `"30s"`、`"5m"`）。
   - 默认行为：未设置时为 `"30s"`；`watch` 模式忽略该项。
   - 说明：每个脚本有一个落盘的"已扫到高度"水位线；重启后从 `水位线 - 6` 个块重扫（重组重叠区，
-    重复处理由 txid 去重兜底）。水位线只在该脚本这一轮所有候选交易都处理成功后才推进，失败项下一轮重试。
+    重复处理由 `(btc txid, depositAddress)` 去重兜底）。水位线只在该脚本这一轮所有候选交易都处理成功后才推进，
+    失败项下一轮重试。
 - `depositSearchBatchSize` (int)
   - 含义：`depositSource="addrindex"` 每轮首查时，一个 JSON-RPC batch 里打包多少个脚本的
     `searchrawtransactions` 子请求（即一次 HTTP 往返携带的子请求数）。这是万地址规模下把
@@ -406,14 +408,18 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   - 来源：链上 rgbx 治理配置的 `withdrawMaxFeeRateSatPerVbyte`。取值与链上
     `mergeEffectiveBridgeConfig` 一致：**资产记录非 0 时优先用资产值**，否则**回落全局记录**
     （查询入口 `GetBridgeConfig`，空 symbol）。扫集按 BTC 符号取值；RGB20 提现按资产符号取值，
-    其 BTC 付费通道（提现、费输入预留、seal 合并、签名核对）都按该资产符号读上限。
+    其 BTC 付费通道中，提现选费率（`Rgb20WithdrawFeeRate`）、seal 合并预留
+    （`ReserveConsolidationFeeInputs`）与签名核对都按该资产符号读上限；提现费输入预留
+    （`ReserveWithdrawFeeInputs`）**不**读上限，只按本次提现实际选定的费率估算并预留（`symbol`
+    仅用于日志）。
   - 行为：动态估算值**超过**上限时**这一轮跳过扫集**（日志 INFO 给出估算值与上限），不降级到上限继续扫，
     下一轮再重新估算；估算值不超过上限时取 `max(估算值, feeRate)`。
   - 签名核对：上限同时是签名节点核对扫集/提现/合并手续费区间的上界参考值。协调者与签名节点按同一
     资产符号读链上生效配置，因此各节点天然一致，不再要求本地配置对齐。
-  - 回退：资产记录未配置（链上值为 0）时回落全局记录；全局记录也为 0、或查询**从未成功过**时用内置
-    默认值 50（sat/vB，有界的安全默认），日志 WARN；曾经成功过、之后查询失败则用最后一次成功值
-    （缓存 30s）。回退不会让签名节点拒签合法扫集。
+  - 回退：资产记录未配置（链上值为 0）时回落全局记录；资产与全局都未配置（链上值为 0）时用内置
+    默认值 50（sat/vB，有界的安全默认），日志 Debug；查询失败且**从未成功过**时同样用该默认值，
+    日志 WARN；曾经成功过、之后查询失败则用最后一次成功值（日志 WARN，缓存 30s）。回退不会让签名
+    节点拒签合法扫集。
 - `userDepositSweep.minConfirmations` (int)
   - 含义：只归集达到该确认数的充值 UTXO。默认 6。
 - 形态与不变式
@@ -638,9 +644,10 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 - 这份落盘产物是**性能缓存，不是重试的唯一依据**：产物丢了就重新签一轮，记录自己能走通，不会卡死。
   重签是安全的 —— 签的是 `C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))`，内容只有金额 /
   目标地址 / 资产符号 + SPV 证明，没有 nonce、时间戳或 UTXO 选择，所以同一笔充值每次重签得到的 `C`
-  逐字节相同；链上还按 txid 去重（`formatDepositUsedTxIDKey`）兜底，不会多铸。
+  逐字节相同；链上还按 `(btc txid, depositAddress)` 去重（`formatDepositUsedTxIDKey`）兜底，不会多铸
+  （一笔 BTC 交易付给多个已登记 P2WSH 地址时，每个地址可分别认领）。
 - 铸造成功后产物被清掉（不只增不删）。
-- 重发被链上按 btc-txid 去重拒绝（`duplicate deposit proof`）时按**已铸造**处理：这是链上已认过这笔
+- 重发被链上按 `(btc txid, depositAddress)` 去重拒绝（`duplicate deposit proof`）时按**已铸造**处理：这是链上已认过这笔
   付款交易的信号（多半是上次提交其实进了链、只是本地没记上 minted），否则会每 30s 重发一次、永远停在
   settled。
 - 重启/崩溃不影响：产物在盘上就继续重发。**落盘失败就不提交**（下一轮重试落盘）；进程若在落盘成功前

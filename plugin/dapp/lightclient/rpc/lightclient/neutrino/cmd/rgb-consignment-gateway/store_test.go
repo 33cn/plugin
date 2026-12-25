@@ -266,6 +266,91 @@ func TestStoreNoTempFilesLeft(t *testing.T) {
 	assertNoFiles(t, s.tmp)
 }
 
+// TestStorePostAckAuthorizedBridgeRecipient covers the single-lock authorization semantics:
+// anonymous ACKs may only target bridge-posted entries on a bridge recipient, and the decision
+// is based on the entry selected in the same critical section as the write.
+func TestStorePostAckAuthorizedBridgeRecipient(t *testing.T) {
+	s, err := openStore(t.TempDir(), time.Hour, testLogger())
+	require.NoError(t, err)
+	recipient := "bridge-recipient"
+	_, err = s.postWithAuth(recipient, testTxID2, nil, []byte("withdraw"), true)
+	require.NoError(t, err)
+	_, err = s.post(recipient, testTxID, nil, []byte("deposit"))
+	require.NoError(t, err)
+
+	// Anonymous ACK targeting the user-posted deposit is refused and leaves it untouched.
+	_, err = s.postAckAuthorized(recipient, testTxID, true, true, false)
+	require.ErrorIs(t, err, errAckUnauthorized)
+	ack, err := s.getAck(recipient, testTxID)
+	require.NoError(t, err)
+	require.Nil(t, ack)
+
+	// Anonymous txid-less ACK selects the pending BridgePosted withdrawal: allowed.
+	created, err := s.postAckAuthorized(recipient, "", true, true, false)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// Now the pending target is the user-posted deposit; another anonymous txid-less ACK is
+	// refused instead of consuming it.
+	_, err = s.postAckAuthorized(recipient, "", true, true, false)
+	require.ErrorIs(t, err, errAckUnauthorized)
+	ack, err = s.getAck(recipient, testTxID)
+	require.NoError(t, err)
+	require.Nil(t, ack)
+
+	// Bridge credentials may ACK the user-posted deposit.
+	created, err = s.postAckAuthorized(recipient, testTxID, true, true, true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// Missing target on a bridge recipient: anonymous requires auth, bridge gets not-found.
+	_, err = s.postAckAuthorized("missing", "", true, true, false)
+	require.ErrorIs(t, err, errAckUnauthorized)
+	_, err = s.postAckAuthorized("missing", "", true, true, true)
+	require.ErrorIs(t, err, errNotFound)
+
+	// Non-bridge recipients keep anonymous ACK behavior.
+	_, err = s.post("plain", testTxID, nil, []byte("plain"))
+	require.NoError(t, err)
+	created, err = s.postAckAuthorized("plain", "", true, false, false)
+	require.NoError(t, err)
+	require.True(t, created)
+}
+
+// TestStoreAuthorizedAckConcurrentTargetSwitch verifies under the race detector that concurrent
+// anonymous ACKs racing an ACK of the BridgePosted withdrawal never consume the user deposit.
+func TestStoreAuthorizedAckConcurrentTargetSwitch(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		s, err := openStore(t.TempDir(), time.Hour, testLogger())
+		require.NoError(t, err)
+		recipient := "race-recipient"
+		_, err = s.postWithAuth(recipient, testTxID2, nil, []byte("withdraw"), true)
+		require.NoError(t, err)
+		_, err = s.post(recipient, testTxID, nil, []byte("deposit"))
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = s.postAckAuthorized(recipient, "", true, true, false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = s.postAckAuthorized(recipient, testTxID2, true, true, false)
+		}()
+		wg.Wait()
+
+		ack, err := s.getAck(recipient, testTxID)
+		require.NoError(t, err)
+		require.Nil(t, ack, "anonymous ACK must never consume the user-posted deposit")
+		ackW, err := s.getAck(recipient, testTxID2)
+		require.NoError(t, err)
+		require.NotNil(t, ackW)
+		require.True(t, *ackW)
+	}
+}
+
 func TestCleanupInterval(t *testing.T) {
 	assert.Equal(t, time.Second, cleanupInterval(100*time.Millisecond))
 	assert.Equal(t, 15*time.Minute, cleanupInterval(time.Hour))

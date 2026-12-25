@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	errNotFound     = errors.New("consignment not found")
-	errFileConflict = errors.New("consignment file cannot be changed")
-	errAckConflict  = errors.New("ack cannot be changed")
+	errNotFound        = errors.New("consignment not found")
+	errFileConflict    = errors.New("consignment file cannot be changed")
+	errAckConflict     = errors.New("ack cannot be changed")
+	errAckUnauthorized = errors.New("bridge authentication required")
 )
 
 // entry is the on-disk metadata record for one consignment. The consignment
@@ -313,90 +314,39 @@ func (s *store) getAck(recipientID, txid string) (*bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := s.now()
-	queue := s.entries[recipientID]
-	var target *entry
-	for _, e := range queue {
-		if s.expired(e, now) {
-			continue
-		}
-		if txid != "" {
-			if e.TxID == txid {
-				target = e
-				break
-			}
-			continue
-		}
-		target = e
-	}
+	target := s.ackTargetLocked(recipientID, txid, s.now())
 	if target == nil {
 		return nil, errNotFound
 	}
 	return copyBool(target.Ack), nil
 }
 
-// ackTarget looks up the entry ack.post would target for (recipientID, txid) using the same
-// selection as postAck. found is false when no live consignment matches.
-func (s *store) ackTarget(recipientID, txid string) (bridgePosted, found bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-	var target *entry
+// ackTargetLocked selects the entry ack.post/getAck would target for (recipientID, txid).
+// With txid set it picks that consignment; otherwise it picks the consignment get would have
+// returned (pendingLocked), falling back to the newest live one so repeating the same ACK is
+// idempotent and a different value is a conflict. Callers must hold s.mu.
+func (s *store) ackTargetLocked(recipientID, txid string, now time.Time) *entry {
 	if txid == "" {
-		target = s.pendingLocked(recipientID, now)
-		if target == nil {
-			target = s.newestLocked(recipientID, now)
+		if target := s.pendingLocked(recipientID, now); target != nil {
+			return target
 		}
-	} else {
-		for _, e := range s.entries[recipientID] {
-			if s.expired(e, now) {
-				continue
-			}
-			if e.TxID == txid {
-				target = e
-				break
-			}
+		return s.newestLocked(recipientID, now)
+	}
+	for _, e := range s.entries[recipientID] {
+		if s.expired(e, now) {
+			continue
+		}
+		if e.TxID == txid {
+			return e
 		}
 	}
-	if target == nil {
-		return false, false
-	}
-	return target.BridgePosted, true
+	return nil
 }
 
-// postAck records an ACK. With txid set it targets that consignment; otherwise it targets the
-// consignment get would have returned (pendingLocked), falling back to the newest live one so
-// repeating the same ACK is idempotent and a different value is a conflict.
-//
-// A NACK is not final: the entry stays pending (and is deferred) so a later consumer that
-// validates the same consignment can still accept it. A positive ACK is final; changing it back
-// is a conflict.
-func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-	var target *entry
-	if txid == "" {
-		target = s.pendingLocked(recipientID, now)
-		if target == nil {
-			target = s.newestLocked(recipientID, now)
-		}
-	} else {
-		for _, e := range s.entries[recipientID] {
-			if s.expired(e, now) {
-				continue
-			}
-			if e.TxID == txid {
-				target = e
-				break
-			}
-		}
-	}
-	if target == nil {
-		return false, errNotFound
-	}
+// applyAckLocked records an ACK on an already-selected entry. A NACK is not final: the entry
+// stays pending (and is deferred) so a later consumer that validates the same consignment can
+// still accept it. A positive ACK is final; changing it back is a conflict. Callers must hold s.mu.
+func (s *store) applyAckLocked(target *entry, ack bool) (bool, error) {
 	if target.Ack != nil {
 		if *target.Ack == ack {
 			return false, nil
@@ -413,6 +363,38 @@ func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// postAck records an ACK without any bridge-recipient authorization checks. It targets the same
+// entry as postAckAuthorized and is used by callers/tests for non-bridge recipients.
+func (s *store) postAck(recipientID, txid string, ack bool) (bool, error) {
+	return s.postAckAuthorized(recipientID, txid, ack, false, false)
+}
+
+// postAckAuthorized atomically selects the targeted entry, decides whether the caller may ACK
+// it, and records the ACK/conflict under a single lock. Selecting and writing in one critical
+// section closes the TOCTOU window where the targeted consignment could change between an
+// authorization pre-check and the actual write.
+//
+// F5 semantics: when recipientID belongs to a bridge deposit invoice (bridgeRecipient), an
+// anonymous caller may only ACK a consignment that was posted by the bridge (BridgePosted, e.g.
+// the bridge's own withdrawal delivery sharing the recipient_id). A user-posted deposit
+// consignment, or a missing target, requires the bridge credential (errAckUnauthorized).
+// Non-bridge recipients are unaffected.
+func (s *store) postAckAuthorized(recipientID, txid string, ack bool, bridgeRecipient, bridgeAuthOK bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	target := s.ackTargetLocked(recipientID, txid, s.now())
+	if bridgeRecipient && !bridgeAuthOK {
+		if target == nil || !target.BridgePosted {
+			return false, errAckUnauthorized
+		}
+	}
+	if target == nil {
+		return false, errNotFound
+	}
+	return s.applyAckLocked(target, ack)
 }
 
 // queueStats is a snapshot of the live consignment queue: how many entries are waiting in

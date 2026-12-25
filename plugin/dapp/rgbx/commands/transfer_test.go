@@ -228,3 +228,77 @@ func Test_transferAsset_RejectsUnknownPrecision(t *testing.T) {
 		})
 	}
 }
+
+// Test_resolveTransferAssetDecimals_UnknownSymbolErrorDoesNotFabricateMappedSymbol 未登记
+// 符号的报错不得把映射前缀直接拼到输入上：已映射的 XBTC 拼出 XXBTC，错写的 USDT 拼出
+// XUSDT（真实登记可能是 RGB20_USDT）。
+func Test_resolveTransferAssetDecimals_UnknownSymbolErrorDoesNotFabricateMappedSymbol(t *testing.T) {
+	oldQuery := queryChainSilent
+	t.Cleanup(func() { queryChainSilent = oldQuery })
+
+	queryChainSilent = func(_ *cobra.Command, _ string, _ types.Message, _ types.Message) error {
+		return nil
+	}
+	cmd := transferAssetCMD()
+
+	_, err := resolveTransferAssetDecimals(cmd, "XBTC")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not registered")
+	require.NotContains(t, err.Error(), "XXBTC")
+
+	_, err = resolveTransferAssetDecimals(cmd, "USDT")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "XUSDT")
+	require.Contains(t, err.Error(), "getCrossChainInfo")
+	require.Contains(t, err.Error(), "mapped")
+}
+
+// Test_resolveTransferAssetDecimals_CrossChainRecordWithoutWrappedSymbol 跨链记录存在但
+// 没带 WrappedSymbol 时，不能用输入拼建议（输入已是 XBTC 会拼成 XXBTC）；若有 WrappedSymbol
+// 则优先用记录里的值。
+func Test_resolveTransferAssetDecimals_CrossChainRecordWithoutWrappedSymbol(t *testing.T) {
+	oldQuery := queryChainSilent
+	t.Cleanup(func() { queryChainSilent = oldQuery })
+
+	queryChainSilent = func(_ *cobra.Command, funcName string, req, reply types.Message) error {
+		switch funcName {
+		case "GetCrossChainInfo":
+			// 任何拼写都命同一条无 wrapped symbol 的记录（旧记录形态）。
+			*reply.(*rtypes.CrossChainInfo) = rtypes.CrossChainInfo{
+				AssetSymbol: "BTC",
+				TssAddress:  "bcrt1qexample",
+				AssetKind:   uint32(rtypes.CrossChainAssetBtc),
+				Precision:   rtypes.BTCChainPrecision,
+			}
+			return nil
+		case "GetAsset":
+			return nil
+		default:
+			return errors.New("unexpected query: " + funcName)
+		}
+	}
+	cmd := transferAssetCMD()
+
+	_, err := resolveTransferAssetDecimals(cmd, "XBTC")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "getCrossChainInfo")
+	require.NotContains(t, err.Error(), "XXBTC")
+
+	_, err = resolveTransferAssetDecimals(cmd, "BTC")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "XXBTC")
+}
+
+// Test_resolveAssetDecimals_MappedUnknownDoesNotDoublePrefix withdraw 路径的未登记映射符号
+// 同样提示未登记/未 CommitDKG，不拼出 XX 前缀。
+func Test_resolveAssetDecimals_MappedUnknownDoesNotDoublePrefix(t *testing.T) {
+	_, err := resolveAssetDecimals("XRGB20_USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not registered")
+	require.NotContains(t, err.Error(), "XX")
+
+	_, err = resolveAssetDecimals("USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "XUSDT")
+	require.Contains(t, err.Error(), "getCrossChainInfo")
+}

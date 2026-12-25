@@ -186,7 +186,7 @@ impl SimulateExt for RgbEngine {
         let contract_id = asset.asset_id.parse()?;
         // Same rule as `create_receive`: the schema comes from the contract, not from a constant.
         let schema_id = self
-            .stock
+            .stock()?
             .contract_data(contract_id)
             .map_err(|e| anyhow!("read contract schema: {e:?}"))?
             .schema()

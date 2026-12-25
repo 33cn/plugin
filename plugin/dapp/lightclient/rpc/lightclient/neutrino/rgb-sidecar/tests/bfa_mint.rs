@@ -87,7 +87,7 @@ struct MintInputs {
 
 fn mint_right(engine: &RgbEngine, contract_id: ContractId) -> Result<MintInputs> {
     let wrapper = engine
-        .stock
+        .stock()?
         .contract_wrapper::<BridgedFungibleAsset>(contract_id)
         .map_err(|e| anyhow!("read BFA contract: {e:?}"))?;
     let right = wrapper
@@ -124,7 +124,7 @@ fn build_mint(
     recipient_script: &ScriptBuf,
 ) -> Result<BuiltMint> {
     let mut builder = engine
-        .stock
+        .stock()?
         .transition_builder(contract_id, "mint")
         .map_err(|e| anyhow!("transition_builder: {e:?}"))?;
     builder = builder.add_metadata("beforeBlock", BlockNumber::from(before_block))?;
@@ -170,7 +170,7 @@ fn build_mint(
 
     let outputs = vec![OutputSeal::with(txid, 1)];
     let (consignment, _proofs) = engine
-        .stock
+        .stock()?
         .transfer_from_fascia(contract_id, outputs, [], [], &fascia, None)
         .map_err(|e| anyhow!("transfer_from_fascia: {e:?}"))?;
     Ok(BuiltMint {
@@ -247,7 +247,7 @@ fn a_bfa_genesis_describes_itself_and_has_zero_supply() -> Result<()> {
 
     // The ticker/name are globals too, readable from the contract the Stock holds.
     let wrapper = engine
-        .stock
+        .stock()?
         .contract_wrapper::<BridgedFungibleAsset>(contract_id)
         .map_err(|e| anyhow!("contract_wrapper: {e:?}"))?;
     assert_eq!(wrapper.ticker().to_string(), TICKER);
@@ -381,7 +381,7 @@ fn a_mint_spending_something_other_than_a_mint_right_is_refused() -> Result<()> 
     engine.mint_bfa(SYMBOL, MINTED, BEFORE_BLOCK, &recipient_script)?;
     let allocation = {
         let wrapper = engine
-            .stock
+            .stock()?
             .contract_wrapper::<BridgedFungibleAsset>(contract_id)
             .map_err(|e| anyhow!("contract_wrapper: {e:?}"))?;
         let next = wrapper
@@ -475,7 +475,7 @@ fn mint_bfa_issues_lands_the_event_and_consumes_the_mint_right() -> Result<()> {
     // has been consumed.
     let contract_id = ContractId::from_str(&asset.asset_id)?;
     let wrapper = engine
-        .stock
+        .stock()?
         .contract_wrapper::<BridgedFungibleAsset>(contract_id)
         .map_err(|e| anyhow!("contract_wrapper: {e:?}"))?;
     assert_eq!(wrapper.total_issued_supply().value(), MINTED);

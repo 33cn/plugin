@@ -359,10 +359,10 @@ func broadcastErrorIsAlreadyKnown(err error) bool {
 	return strings.Contains(msg, "already") || strings.Contains(msg, "txn-already-known")
 }
 
-// pendingWithdrawByBurnHash finds the in-memory pending entry for a burn. The pending map
-// is owned by the monitorTransactions goroutine, which also runs the replay, so no lock is
-// needed here.
+// pendingWithdrawByBurnHash finds the in-memory pending entry for a burn.
 func (b *btcWallet) pendingWithdrawByBurnHash(burnTxHash []byte) *btcPendingTx {
+	b.pendingMu.RLock()
+	defer b.pendingMu.RUnlock()
 	for _, pending := range b.pendingTxs {
 		if pending == nil || pending.tx == nil {
 			continue

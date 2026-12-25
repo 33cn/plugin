@@ -556,9 +556,23 @@ struct OwnedSeal {
 /// returning the same values instead of failing with "no pending withdrawal".
 ///
 /// The record lives in the (persisted) ledger, see [`ledger::FinalizedWithdrawalRec`].
+/// Which step of [`RgbEngine::rollback_stock`] a test wants to fail.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackFailurePhase {
+    Restore,
+    Reopen,
+}
+
 pub struct RgbEngine {
     cfg: Config,
-    pub stock: SqliteStock,
+    /// `None` once a failed finalize rollback has poisoned the stock: the engine must never
+    /// resume on an empty placeholder database (see [`Self::stock`]).
+    stock: Option<SqliteStock>,
+    /// Why the stock was poisoned; included in every subsequent stock error.
+    stock_poisoned: Option<String>,
+    /// Test-only fault injection for [`Self::rollback_stock`].
+    rollback_fail_for_test: Option<RollbackFailurePhase>,
     pub ledger: Ledger,
     /// 冷层：提现构建的重放存档（O3）。热账本里只留 `finalized_withdrawals`，
     /// 构建正文每笔一个文件，只在重放/裁剪时碰。
@@ -695,7 +709,9 @@ impl RgbEngine {
 
         let mut engine = Self {
             cfg,
-            stock,
+            stock: Some(stock),
+            stock_poisoned: None,
+            rollback_fail_for_test: None,
             ledger,
             builds,
             build_retain_confirmations: build_retain_confirmations_from_env(),
@@ -851,6 +867,61 @@ impl RgbEngine {
         Ok(())
     }
 
+    /// Access the RGB stock. Fails closed once a failed finalize rollback has poisoned the stock:
+    /// every stock-using operation must report that error instead of running on an empty database.
+    pub fn stock(&self) -> Result<&SqliteStock> {
+        match self.stock.as_ref() {
+            Some(stock) => Ok(stock),
+            None => Err(self.stock_poisoned_error()),
+        }
+    }
+
+    fn stock_mut(&mut self) -> Result<&mut SqliteStock> {
+        if self.stock.is_none() {
+            return Err(self.stock_poisoned_error());
+        }
+        Ok(self.stock.as_mut().expect("checked above"))
+    }
+
+    /// Whether the engine's stock has been poisoned by a failed rollback and now rejects every
+    /// stock operation until the sidecar is restarted.
+    pub fn is_stock_poisoned(&self) -> bool {
+        self.stock.is_none()
+    }
+
+    /// Test-only fault injection: make the next `rollback_stock` fail at `phase`.
+    #[doc(hidden)]
+    pub fn fail_next_rollback_for_test(&mut self, phase: RollbackFailurePhase) {
+        self.rollback_fail_for_test = Some(phase);
+    }
+
+    fn stock_poisoned_error(&self) -> anyhow::Error {
+        let reason = self
+            .stock_poisoned
+            .as_deref()
+            .unwrap_or("the stock was closed without a successful reopen");
+        anyhow!(
+            "RGB stock is unavailable: a failed finalize rollback left the stock poisoned \
+             ({reason}). Refusing to serve on an empty placeholder Stock. Restart the sidecar \
+             after verifying the RGB stock database {} (restore a consistent backup if the \
+             rollback could not restore it).",
+            stock_path(&self.cfg.stock_dir()).display()
+        )
+    }
+
+    fn poison_stock(&mut self, reason: String) {
+        self.stock = None;
+        self.stock_poisoned = Some(reason);
+    }
+
+    fn injected_rollback_failure(&mut self, phase: RollbackFailurePhase) -> Result<()> {
+        if self.rollback_fail_for_test == Some(phase) {
+            self.rollback_fail_for_test = None;
+            return Err(anyhow!("injected {phase:?} failure (test hook)"));
+        }
+        Ok(())
+    }
+
     fn stock_has_assignment(&self, asset_id: &str, outpoint: &str) -> Result<bool> {
         let contract_id = ContractId::from_str(asset_id)
             .map_err(|e| anyhow!("bad contract id {asset_id:?}: {e}"))?;
@@ -859,7 +930,7 @@ impl RgbEngine {
             .map_err(|e| anyhow!("bad outpoint txid {txid_str:?}: {e}"))?;
         let op = OutPoint { txid, vout };
         let assignments = self
-            .stock
+            .stock()?
             .contract_assignments_for(contract_id, [op])
             .map_err(|e| anyhow!("query Stock assignments: {e:?}"))?;
         Ok(assignments.values().any(|assigns| !assigns.is_empty()))
@@ -869,8 +940,10 @@ impl RgbEngine {
     ///
     /// The RGB stock needs no flush: every stock operation commits its own SQL transaction and
     /// raises any write failure to its caller, so by the time the ledger is written the RGB state
-    /// is already durable. A stock operation that failed never reaches this point.
+    /// is already durable. A stock operation that failed never reaches this point. A poisoned
+    /// stock also refuses ledger writes: with no usable RGB state the two stores are diverged.
     pub fn save(&mut self) -> Result<()> {
+        self.stock()?;
         self.ledger.save(&self.cfg.ledger_path())?;
         Ok(())
     }
@@ -878,24 +951,60 @@ impl RgbEngine {
     /// Snapshot the RGB stock database before a finalize merges a fascia into it, so a failed
     /// ledger write can restore both stores together.
     fn snapshot_stock(&self) -> Result<StockSnapshot> {
+        self.stock()?;
         StockSnapshot::take(&stock_path(&self.cfg.stock_dir()))
             .map_err(|e| anyhow!("snapshot RGB stock before finalize: {e}"))
     }
 
     /// Restore the RGB stock from a snapshot taken before a finalize's mutations. The database
     /// file can only be overwritten with no open connection, so the stock's SQLite handle is
-    /// replaced and reopened around the restore.
+    /// closed, the snapshot is restored (atomically, see [`StockSnapshot::restore`]) and the stock
+    /// is reopened.
+    ///
+    /// Fail-closed: if either the restore or the reopen fails the engine has no trustworthy stock,
+    /// so it is poisoned ([`Self::poison_stock`]) — every later stock operation returns an error
+    /// naming the failure and requiring a restart/repair. It never falls back to an empty in-memory
+    /// stock, which would silently diverge from the ledger.
     fn rollback_stock(&mut self, snapshot: StockSnapshot) -> Result<()> {
-        let placeholder = SqliteStock::in_memory()
-            .map_err(|e| anyhow!("open placeholder stock during rollback: {e}"))?;
-        let old = std::mem::replace(&mut self.stock, placeholder);
+        let old = match self.stock.take() {
+            Some(stock) => stock,
+            None => return Err(self.stock_poisoned_error()),
+        };
         drop(old);
-        snapshot
-            .restore()
-            .map_err(|e| anyhow!("restore RGB stock snapshot: {e}"))?;
-        self.stock = open_stock(&self.cfg.stock_dir())
-            .map_err(|e| anyhow!("reopen RGB stock after rollback: {e}"))?;
-        Ok(())
+
+        let restored = self
+            .injected_rollback_failure(RollbackFailurePhase::Restore)
+            .and_then(|()| {
+                snapshot
+                    .restore()
+                    .map_err(|e| anyhow!("restore RGB stock snapshot: {e}"))
+            });
+        if let Err(e) = restored {
+            let reason = format!("restore RGB stock snapshot failed: {e:#}");
+            self.poison_stock(reason.clone());
+            return Err(anyhow!(
+                "{reason} — RGB stock poisoned; restart the sidecar after verifying/restoring the database"
+            ));
+        }
+
+        let reopened = self
+            .injected_rollback_failure(RollbackFailurePhase::Reopen)
+            .and_then(|()| {
+                open_stock(&self.cfg.stock_dir()).map_err(|e| anyhow!("reopen RGB stock: {e}"))
+            });
+        match reopened {
+            Ok(stock) => {
+                self.stock = Some(stock);
+                Ok(())
+            }
+            Err(e) => {
+                let reason = format!("reopen RGB stock after rollback failed: {e:#}");
+                self.poison_stock(reason.clone());
+                Err(anyhow!(
+                    "{reason} — RGB stock poisoned; restart the sidecar after verifying the database"
+                ))
+            }
+        }
     }
 
     /// 归档保留窗口（确认数）：构建在"已 finalize **且**锚定交易确认满 N 块"之后才可以裁剪。
@@ -1333,7 +1442,7 @@ impl RgbEngine {
             // Stock holds its contract. A ledger that outlived its Stock (a restore that brought
             // back `ledger.json` only) is repaired right here, from the genesis consignment the
             // caller handed us.
-            if !self.stock_has_contract(contract_id) {
+            if !self.stock_has_contract(contract_id)? {
                 self.import_genesis(consignment)?;
             }
             return Ok(existing);
@@ -1408,7 +1517,7 @@ impl RgbEngine {
         // under the same rules; the schema definition itself is already in the stock, which is
         // what `consignment_data` requires and why this does not change what is described.
         let data = self
-            .stock
+            .stock()?
             .consignment_data(&valid)
             .map_err(|e| anyhow!("read genesis contract data: {e:?}"))?;
         let described = describe_contract(&data);
@@ -1417,7 +1526,7 @@ impl RgbEngine {
             chain_net: self.chain_net,
             local_anchors: self.local_anchors.clone(),
         };
-        self.stock
+        self.stock_mut()?
             .import_contract(valid, resolver)
             .map_err(|e| anyhow!("import contract: {e:?}"))?;
         Ok(described)
@@ -1426,8 +1535,8 @@ impl RgbEngine {
     /// Whether the Stock holds this contract (its genesis/state), i.e. whether anything can be
     /// spent or received for it. The ledger's `assets` and the Stock are two files that a restore
     /// can separate, which is what the two callers of this check are about.
-    fn stock_has_contract(&self, contract_id: ContractId) -> bool {
-        self.stock.contract_state(contract_id).is_ok()
+    fn stock_has_contract(&self, contract_id: ContractId) -> Result<bool> {
+        Ok(self.stock()?.contract_state(contract_id).is_ok())
     }
 
     /// Every asset the ledger carries must also be a contract the Stock holds.
@@ -1451,7 +1560,7 @@ impl RgbEngine {
                     asset.asset_id
                 )
             })?;
-            if !self.stock_has_contract(contract_id) {
+            if !self.stock_has_contract(contract_id)? {
                 return Err(anyhow!(
                     "ledger asset {} ({}) is not in the RGB stock ({}): the sidecar state is \
                      inconsistent — a partial restore, or a stock lost/rolled back while \
@@ -1496,7 +1605,7 @@ impl RgbEngine {
         claim_resolver: Option<&(dyn ResolveClaim + Send + Sync)>,
     ) -> Result<ValidConsignment<TRANSFER>> {
         validate_consignment_with(
-            &self.stock,
+            self.stock()?,
             self.chain_net,
             consignment,
             witness_resolver,
@@ -1721,7 +1830,7 @@ impl RgbEngine {
         // The live mint right and the bridge location the contract commits to.
         let (bridge, mint_opout, mint_outpoint) = {
             let wrapper = self
-                .stock
+                .stock()?
                 .contract_wrapper::<BridgedFungibleAsset>(contract_id)
                 .map_err(|e| anyhow!("read BFA contract {}: {e:?}", asset.asset_id))?;
             let bridge = wrapper.bridge_location();
@@ -1741,7 +1850,7 @@ impl RgbEngine {
 
         // ---- the mint transition ----
         let mut builder = self
-            .stock
+            .stock()?
             .transition_builder(contract_id, "mint")
             .map_err(|e| anyhow!("transition_builder (mint): {e:?}"))?;
         builder = builder
@@ -1823,7 +1932,7 @@ impl RgbEngine {
 
         let outputs = vec![OutputSeal::with(txid, 1)];
         let transfer = self
-            .stock
+            .stock()?
             .transfer_from_fascia(contract_id, outputs, [], [], &fascia, None)
             .map(|(consignment, _proofs)| consignment)
             .map_err(|e| anyhow!("transfer_from_fascia (mint): {e:?}"))?;
@@ -1848,8 +1957,13 @@ impl RgbEngine {
         let terminal_opouts = Self::terminal_opouts(&transfer);
         self.ensure_opouts_unspent(&terminal_opouts)?;
         let valid = self.validate_consignment_checked(transfer, &resolver, Some(&claims))?;
-        self.stock
-            .accept_transfer(valid, &self.resolver)
+        let resolver = BtcdResolver {
+            rpc: self.rpc.clone(),
+            chain_net: self.chain_net,
+            local_anchors: self.local_anchors.clone(),
+        };
+        self.stock_mut()?
+            .accept_transfer(valid, &resolver)
             .map_err(|e| anyhow!("accept_transfer (mint): {e:?}"))?;
         for opout in terminal_opouts {
             self.ledger.mark_opout_spent(opout.to_string());
@@ -2034,7 +2148,7 @@ impl RgbEngine {
         // transfer. Reading it from the Stock is also what keeps this correct for any future
         // schema a deployment adopts.
         let schema_id = self
-            .stock
+            .stock()?
             .contract_data(contract_id)
             .map_err(|e| anyhow!("read contract schema for {}: {e:?}", asset.asset_id))?
             .schema()
@@ -2094,7 +2208,7 @@ impl RgbEngine {
     ) -> Result<ConsignmentInspection> {
         let consignment = consignment_from_bytes_with_resolver(bytes, Some(&self.resolver))?;
         let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-        let mut inspection = self.inspect(&consignment, expected_amount, expected_seal_script);
+        let mut inspection = self.inspect(&consignment, expected_amount, expected_seal_script)?;
         let validated = self.validate_consignment_checked(
             consignment,
             &resolver,
@@ -2176,7 +2290,7 @@ impl RgbEngine {
             &consignment,
             hinted.as_ref().map(|r| r.amount_requested),
             expected_seal_script.as_ref(),
-        );
+        )?;
 
         // ⚠️ The hint **narrows** which receive this consignment is for; it must never *skip* the
         // checking. The Go bridge always sends one (`rgb20/deposit.go:111`), so the un-hinted search
@@ -2379,8 +2493,13 @@ impl RgbEngine {
         // Accept into the RGB consensus state BEFORE updating the ledger, so the new seal's
         // assignment (opout) is queryable by later transfers/withdrawals.
         let accepted = {
-            let resolver = OffchainResolver::for_consignment(&consignment, &self.resolver);
-            self.stock.accept_transfer(valid, &resolver)
+            let base_resolver = BtcdResolver {
+                rpc: self.rpc.clone(),
+                chain_net: self.chain_net,
+                local_anchors: self.local_anchors.clone(),
+            };
+            let resolver = OffchainResolver::for_consignment(&consignment, &base_resolver);
+            self.stock_mut()?.accept_transfer(valid, &resolver)
         };
         if let Err(e) = accepted {
             self.ledger.pending_settlements.remove(&rec.receive_id);
@@ -2436,14 +2555,14 @@ impl RgbEngine {
         consignment: &Consignment<true>,
         expected_amount: Option<i64>,
         expected_seal_script: Option<&ScriptBuf>,
-    ) -> ConsignmentInspection {
-        inspect_consignment(
+    ) -> Result<ConsignmentInspection> {
+        Ok(inspect_consignment(
             self,
-            &self.stock,
+            self.stock()?,
             consignment,
             expected_amount,
             expected_seal_script,
-        )
+        ))
     }
 
     /// Update seal lifecycles from the wallet's UTXO set (main pool + every watched user script
@@ -2729,7 +2848,7 @@ impl RgbEngine {
 
         // Gather input opouts + states from the Stock.
         let mut builder: TransitionBuilder = self
-            .stock
+            .stock()?
             .transition_builder(contract_id, "transfer")
             .map_err(|e| anyhow!("transition_builder: {e:?}"))?;
         // watch 集全集（主池 ∪ 已登记的用户充值脚本）：既要按 outpoint 解析**每个输入自己的
@@ -2740,7 +2859,7 @@ impl RgbEngine {
         let mut input_btc: Vec<u64> = Vec::new();
         for outpoint in input_outpoints {
             let assignments = self
-                .stock
+                .stock()?
                 .contract_assignments_for(contract_id, [*outpoint])
                 .map_err(|e| anyhow!("assignments: {e:?}"))?;
             let entry = assignments
@@ -3007,7 +3126,7 @@ impl RgbEngine {
             outputs.push(OutputSeal::with(txid, 2));
         }
         let transfer: Consignment<true> = self
-            .stock
+            .stock()?
             .transfer_from_fascia(contract_id, outputs, [], [], &fascia, None)
             .map(|(consignment, _proofs)| consignment)
             .map_err(|e| anyhow!("transfer_from_fascia: {e:?}"))?;
@@ -3443,7 +3562,7 @@ impl RgbEngine {
             let outpoint =
                 OutPoint::from_str(s).map_err(|e| anyhow!("invalid input seal {s:?}: {e}"))?;
             let assignments = self
-                .stock
+                .stock()?
                 .contract_assignments_for(contract_id, [outpoint])
                 .map_err(|e| anyhow!("assignments: {e:?}"))?;
             if !assignments.contains_key(&OutputSeal::new(outpoint)) {
@@ -3527,7 +3646,7 @@ impl RgbEngine {
             chain_net: self.chain_net,
             local_anchors: self.local_anchors.clone(),
         };
-        self.stock
+        self.stock_mut()?
             .consume_fascia(pending.fascia.clone(), resolver)
             .map_err(|e| anyhow!("consume_fascia: {e:?}"))?;
 
@@ -3919,7 +4038,7 @@ impl RgbEngine {
             chain_net: self.chain_net,
             local_anchors: self.local_anchors.clone(),
         };
-        self.stock
+        self.stock_mut()?
             .consume_fascia(pending.fascia.clone(), resolver)
             .map_err(|e| anyhow!("consume_fascia (consolidation): {e:?}"))?;
 

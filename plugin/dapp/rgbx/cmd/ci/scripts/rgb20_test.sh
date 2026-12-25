@@ -238,27 +238,6 @@ function main_log_file_path() {
     echo ""
 }
 
-# 主链日志文件的当前行数（读不到回 0）。
-function main_log_line_count() {
-    local path="$1" n
-    n=$(compose_cmd exec -T main sh -c "wc -l < '${path}'" 2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "${n}" =~ ^[0-9]+$ ]]; then
-        echo "${n}"
-        return 0
-    fi
-    echo 0
-}
-
-# 打印主链日志文件自 start_line（含）之后的新行。
-function main_log_file_since_line() {
-    local path="$1" start_line="$2" from
-    from="${start_line}"
-    if ! [[ "${from}" =~ ^[0-9]+$ ]] || [ "${from}" -lt 1 ]; then
-        from=1
-    fi
-    compose_cmd exec -T main sh -c "tail -n +${from} '${path}'" 2>&1 || true
-}
-
 # 本轮这笔提现在链上的 pending 金额（= CLI 换算出的最小单位数，= 实际 burn 额）。
 function query_pending_withdraw_amount() {
     local from_addr="$1"
@@ -1638,11 +1617,17 @@ function scenario_btc_header_guard_armed() {
     # 它证明的是"护栏进入了并且放行了不可比的高度"，**不是**"判定分支（窗口内 hash 比对）
     # 拒绝过什么"—— 后者在健康的 E2E 里不可构造（localdb 恒等于 statedb），见文件头注释。
     local log_path log_dir probe_heights out_height probe_out probe_hash ok_probe guard_logs probe_height
+    local start_stamp
     log_path=$(main_log_file_path)
     assert_non_empty "${log_path}" \
         "E6(b) 取证失败：读不到主链日志文件（候选：${MAIN_LOG_FILE_CANDIDATES}）。护栏的'进入'证据是 Debug 级、只写文件不上 stdout（CI 的 logConsoleLevel=info），没有它就没有证据，故判失败而不是静默通过"
     log_dir=$(dirname "${log_path}")
     log_step "  main log file: ${log_path}"
+    # 日志行首的时间戳（chain33 logfmt 的 t=YYYY-MM-DDTHH:MM:SS...，容器本地时区）；用来把
+    # 搜索限定在本场景开始之后，避免同容器重跑时读到上一轮的诊断而假绿。取不到时退回旧行为。
+    start_stamp=$(compose_cmd exec -T main sh -c "date -d '@${started_at}' +%Y-%m-%dT%H:%M:%S" 2>/dev/null |
+        tr -d '\r\n' || true)
+    [[ "${start_stamp}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || start_stamp=""
 
     probe_heights="$((tip_height - 30)) 1"
     ok_probe=""
@@ -1665,13 +1650,15 @@ function scenario_btc_header_guard_armed() {
     # Lumberjack rotates `chain33.log` to `chain33-<timestamp>.log` once it reaches maxFileSize
     # (debug-level runs can cross that mid-scenario), so a line-offset tail can read the truncated
     # new file and miss the diagnostic. Search every chain33*.log in the same directory for this
-    # probe height instead (CI containers start with an empty log directory).
+    # probe height instead, and keep only lines logged at/after this scenario started so a rerun in
+    # the same container cannot match a previous run's diagnostic.
     probe_height="${ok_probe%%:*}"
     guard_logs=""
     local guard_retries=40 guard_i
     for ((guard_i = 0; guard_i < guard_retries; guard_i++)); do
         guard_logs=$(compose_cmd exec -T main sh -c \
-            "grep -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | grep -E 'height=${probe_height}([^0-9]|$)'" 2>&1 || true)
+            "grep -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | awk -v since='${start_stamp}' '{ ts = substr(\$0, index(\$0, \"t=\") + 2, 19); if (since == \"\" || ts >= since) print }'" 2>&1 || true)
+        guard_logs=$(grep -E "height=${probe_height}([^0-9]|$)" <<<"${guard_logs}" || true)
         if grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
             break
         fi

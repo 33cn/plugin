@@ -86,10 +86,18 @@ func (a *Adapter) recoverOrphanedConsolidations(ctx context.Context, sc *Sidecar
 	}
 	sort.Slice(orphans, func(i, j int) bool { return bytes.Compare(orphans[i].key, orphans[j].key) < 0 })
 	for _, o := range orphans {
-		if _, err := sc.AbandonConsolidation(ctx, o.psbt); err != nil {
+		released, err := sc.AbandonConsolidation(ctx, o.psbt)
+		if err != nil {
 			log.Warn("recoverOrphanedConsolidations AbandonConsolidation failed; keeping record for retry",
 				"txid", string(o.key), "err", err)
 			continue
+		}
+		// Only a consolidation the sidecar actually abandoned had its seals unfinalized and its
+		// main-pool fee-input leases still held by this process. When released is false the
+		// consolidation was already finalized and its outbox entry may still be broadcast, so the
+		// fee inputs must stay leased.
+		if released {
+			a.releaseOrphanedConsolidationFeeInputs(o.psbt)
 		}
 		if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
 			log.Error("recoverOrphanedConsolidations delete built record failed",
@@ -97,8 +105,66 @@ func (a *Adapter) recoverOrphanedConsolidations(ctx context.Context, sc *Sidecar
 			continue
 		}
 		log.Info("recoverOrphanedConsolidations abandoned a stale built consolidation",
-			"txid", string(o.key))
+			"txid", string(o.key), "released", released)
 	}
+}
+
+// releaseOrphanedConsolidationFeeInputs releases the main-pool (TSS) fee-input leases held for an
+// abandoned consolidation. The built PSBT is parsed for its non-seal inputs matching the TSS
+// script; missing or malformed PSBT data is logged and skipped (the lease expires on its own).
+func (a *Adapter) releaseOrphanedConsolidationFeeInputs(psbtBytes []byte) {
+	if a == nil || a.bridge == nil {
+		return
+	}
+	tssScript := a.resolveTssScript()
+	if len(tssScript) == 0 {
+		log.Warn("releaseOrphanedConsolidationFeeInputs tss script unavailable; fee input leases not released")
+		return
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	if err != nil {
+		log.Warn("releaseOrphanedConsolidationFeeInputs decode built psbt failed; fee input leases not released", "err", err)
+		return
+	}
+	if p.UnsignedTx == nil || len(p.Inputs) != len(p.UnsignedTx.TxIn) {
+		log.Warn("releaseOrphanedConsolidationFeeInputs built psbt has inconsistent inputs; fee input leases not released")
+		return
+	}
+	var candidates []*FeeInputCandidate
+	for i := range p.Inputs {
+		var prevScript []byte
+		var value int64
+		switch {
+		case p.Inputs[i].WitnessUtxo != nil:
+			prevScript = p.Inputs[i].WitnessUtxo.PkScript
+			value = p.Inputs[i].WitnessUtxo.Value
+		case p.Inputs[i].NonWitnessUtxo != nil:
+			op := p.UnsignedTx.TxIn[i].PreviousOutPoint
+			if int(op.Index) >= len(p.Inputs[i].NonWitnessUtxo.TxOut) {
+				log.Warn("releaseOrphanedConsolidationFeeInputs non-witness utxo out of range", "input", i)
+				continue
+			}
+			prevScript = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].PkScript
+			value = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].Value
+		default:
+			log.Warn("releaseOrphanedConsolidationFeeInputs input missing utxo", "input", i)
+			continue
+		}
+		if !bytes.Equal(prevScript, tssScript) {
+			continue // RGB seal input; only main-pool fee inputs are leased
+		}
+		candidates = append(candidates, &FeeInputCandidate{
+			Outpoint: p.UnsignedTx.TxIn[i].PreviousOutPoint.String(),
+			PkScript: append([]byte(nil), prevScript...),
+			Amount:   value,
+		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	a.bridge.ReleaseWithdrawFeeInputs(candidates)
+	log.Info("releaseOrphanedConsolidationFeeInputs released fee inputs of an abandoned consolidation",
+		"count", len(candidates))
 }
 
 // flushPendingConsolidations 重播已定稿但上次广播失败的合并交易（幂等；成功的删除）。
@@ -161,10 +227,13 @@ type ConsolidateSignRequest struct {
 
 // ValidateConsolidateRequest 签名节点对一笔合并 PSBT 的核对输入。
 type ValidateConsolidateRequest struct {
-	Psbt       []byte
-	InputSeals []string
-	Amount     int64
-	FeeRate    int64
+	Psbt []byte
+	// AssetSymbol 协调者声明的资产符号（声称值）。ValidateConsolidatePsbt 用本地 SealIndex
+	// 解析出的 seal 输入实际资产符号与之核对，并用实际符号决定治理费率上限。
+	AssetSymbol string
+	InputSeals  []string
+	Amount      int64
+	FeeRate     int64
 	// MaxFeeRate 本机视图下的治理费率上限（sat/vB）；0 = 跳过上界检查。
 	MaxFeeRate int64
 }
@@ -312,11 +381,12 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 		FeeRate:     feeRate,
 	}
 	if err := a.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       built.GetPsbt(),
-		InputSeals: payload.InputSeals,
-		Amount:     payload.Amount,
-		FeeRate:    feeRate,
-		MaxFeeRate: maxFeeRate,
+		Psbt:        built.GetPsbt(),
+		AssetSymbol: payload.AssetSymbol,
+		InputSeals:  payload.InputSeals,
+		Amount:      payload.Amount,
+		FeeRate:     feeRate,
+		MaxFeeRate:  maxFeeRate,
 	}); err != nil {
 		return nil, fmt.Errorf("validate consolidation: %w", err)
 	}
@@ -390,6 +460,115 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	}, nil
 }
 
+// normalizeConsolidateAssetSymbol 归一化资产符号以做身份比较：与链上 rgbx 执行器的口径一致
+// 忽略大小写（ToUpper），并去掉首尾空白；空结果视为无效符号。
+func normalizeConsolidateAssetSymbol(symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+// consolidationScripts 返回合并交叉核对需要的两枚桥控制脚本，缺任一即 fail-closed。
+func (a *Adapter) consolidationScripts() (tssScript, poolScript []byte, err error) {
+	tssScript = a.resolveTssScript()
+	if len(tssScript) == 0 {
+		return nil, nil, fmt.Errorf("tss script unavailable for consolidation cross-check")
+	}
+	if a.bridge == nil {
+		return nil, nil, fmt.Errorf("shared seal script unavailable for consolidation cross-check")
+	}
+	poolScript = a.bridge.RgbSealPoolPkScript()
+	if len(poolScript) == 0 {
+		return nil, nil, fmt.Errorf("shared seal script unavailable for consolidation cross-check")
+	}
+	return tssScript, poolScript, nil
+}
+
+// inspectConsolidationInputs 校验合并 PSBT 的输入侧（脚本归属、witnessScript、本地 seal 索引
+// 与资产一致性），返回 seal 输入 outpoint 集合、输入总额，以及本地 SealIndex 解析出的实际
+// 资产符号（已规范化）。任一 seal 不在本地索引、符号为空或 seal 间资产不一致都拒绝。
+func (a *Adapter) inspectConsolidationInputs(p *psbt.Packet, tssScript, poolScript []byte) (
+	sealInputs []string, totalInput int64, actualSymbol string, err error) {
+	sealInputs = make([]string, 0, len(p.Inputs))
+	for i := range p.Inputs {
+		var prevScript []byte
+		var value int64
+		switch {
+		case p.Inputs[i].WitnessUtxo != nil:
+			prevScript = p.Inputs[i].WitnessUtxo.PkScript
+			value = p.Inputs[i].WitnessUtxo.Value
+		case p.Inputs[i].NonWitnessUtxo != nil:
+			op := p.UnsignedTx.TxIn[i].PreviousOutPoint
+			if int(op.Index) >= len(p.Inputs[i].NonWitnessUtxo.TxOut) {
+				return nil, 0, "", fmt.Errorf("input %d non-witness utxo out of range", i)
+			}
+			prevScript = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].PkScript
+			value = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].Value
+		default:
+			return nil, 0, "", fmt.Errorf("input %d missing witness/non-witness utxo", i)
+		}
+		totalInput += value
+		if bytes.Equal(prevScript, tssScript) {
+			continue // main-pool BTC fee input
+		}
+		outpoint := p.UnsignedTx.TxIn[i].PreviousOutPoint.String()
+		if !a.isConsolidationSealScript(prevScript, poolScript) {
+			return nil, 0, "", fmt.Errorf("consolidation input %d (%s) is neither a main-pool utxo nor a bridge-controlled "+
+				"RGB seal script", i, outpoint)
+		}
+		if len(p.Inputs[i].WitnessScript) == 0 {
+			return nil, 0, "", fmt.Errorf("consolidation input %d is a P2WSH seal but carries no witness script", i)
+		}
+		seal, ok := a.seals.Get(outpoint)
+		if !ok {
+			return nil, 0, "", fmt.Errorf("consolidation seal input %d (%s) is not in the local seal index; "+
+				"its asset cannot be verified", i, outpoint)
+		}
+		symbol := normalizeConsolidateAssetSymbol(seal.AssetSymbol)
+		if symbol == "" {
+			return nil, 0, "", fmt.Errorf("consolidation seal input %d (%s) has no asset symbol in the local seal index",
+				i, outpoint)
+		}
+		if actualSymbol == "" {
+			actualSymbol = symbol
+		} else if actualSymbol != symbol {
+			return nil, 0, "", fmt.Errorf("consolidation seal inputs belong to different assets: %s and %s",
+				actualSymbol, symbol)
+		}
+		sealInputs = append(sealInputs, outpoint)
+	}
+	if len(sealInputs) < 2 {
+		return nil, 0, "", fmt.Errorf("consolidation must spend at least two RGB seals, got %d", len(sealInputs))
+	}
+	return sealInputs, totalInput, actualSymbol, nil
+}
+
+// ResolveConsolidateAssetSymbol 从本地 SealIndex 解析一笔合并 PSBT 全部 RGB seal 输入共同的
+// 资产符号（已规范化）。未知 seal、符号为空或 seal 间资产不一致均返回错误。签名节点在查询
+// 治理费率上限之前用它确定实际资产，避免用协调者未验证的声称符号抬高上限。
+func (a *Adapter) ResolveConsolidateAssetSymbol(psbtBytes []byte) (string, error) {
+	if a == nil || len(psbtBytes) == 0 {
+		return "", fmt.Errorf("invalid consolidation psbt")
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	if err != nil {
+		return "", fmt.Errorf("decode psbt: %w", err)
+	}
+	if p.UnsignedTx == nil {
+		return "", fmt.Errorf("psbt missing unsigned tx")
+	}
+	if len(p.Inputs) == 0 || len(p.Inputs) != len(p.UnsignedTx.TxIn) {
+		return "", fmt.Errorf("psbt input count mismatch")
+	}
+	tssScript, poolScript, err := a.consolidationScripts()
+	if err != nil {
+		return "", err
+	}
+	_, _, symbol, err := a.inspectConsolidationInputs(p, tssScript, poolScript)
+	if err != nil {
+		return "", err
+	}
+	return symbol, nil
+}
+
 // ValidateConsolidatePsbt 签名节点对一笔合并 PSBT 的全部判定（不签名、不落盘、不广播）：
 //
 //  1. 每个输入都是桥控制的脚本：主池 TSS（纯 BTC 费输入）或 RGB seal（已登记的用户 RGB seal
@@ -400,8 +579,9 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 //  3. 输出侧：只有一个非主池/非 OP_RETURN 输出，付给**本节点派生的**共享 seal 脚本，金额不超过
 //     dust 上限；其余输出只能是主池脚本（找零）。
 //  4. 手续费在 [1 sat/vB, MaxFeeRate] 内（MaxFeeRate 由签名节点本地填充）。
-//  5. 本地 seal 索引若认识全部输入 seal，其面额合计必须等于声明的 Amount（视图不全时跳过，
-//     不因账本未同步而拒签合法合并）。
+//  5. 本地 seal 索引必须认识每个输入 seal：未知 seal、seal 间资产不一致、或声明的资产符号
+//     与本地索引解析出的实际资产符号不一致（规范化后比较；空符号拒绝）一律拒绝；面额合计
+//     必须等于声明的 Amount（面额未知的条目跳过合计核对）。
 func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error {
 	if req == nil || len(req.Psbt) == 0 {
 		return fmt.Errorf("invalid consolidation validate request")
@@ -416,51 +596,26 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 	if len(p.Inputs) == 0 || len(p.Inputs) != len(p.UnsignedTx.TxIn) {
 		return fmt.Errorf("psbt input count mismatch")
 	}
-	tssScript := a.resolveTssScript()
-	if len(tssScript) == 0 {
-		return fmt.Errorf("tss script unavailable for consolidation cross-check")
-	}
-	poolScript := a.bridge.RgbSealPoolPkScript()
-	if len(poolScript) == 0 {
-		return fmt.Errorf("shared seal script unavailable for consolidation cross-check")
+	tssScript, poolScript, err := a.consolidationScripts()
+	if err != nil {
+		return err
 	}
 
 	// ---- 输入侧 ----
-	var totalInput int64
-	var sealInputs []string
-	for i := range p.Inputs {
-		var prevScript []byte
-		switch {
-		case p.Inputs[i].WitnessUtxo != nil:
-			prevScript = p.Inputs[i].WitnessUtxo.PkScript
-			totalInput += p.Inputs[i].WitnessUtxo.Value
-		case p.Inputs[i].NonWitnessUtxo != nil:
-			op := p.UnsignedTx.TxIn[i].PreviousOutPoint
-			if int(op.Index) >= len(p.Inputs[i].NonWitnessUtxo.TxOut) {
-				return fmt.Errorf("input %d non-witness utxo out of range", i)
-			}
-			prevScript = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].PkScript
-			totalInput += p.Inputs[i].NonWitnessUtxo.TxOut[op.Index].Value
-		default:
-			return fmt.Errorf("input %d missing witness/non-witness utxo", i)
-		}
-		if bytes.Equal(prevScript, tssScript) {
-			continue // main-pool BTC fee input
-		}
-		if !a.isConsolidationSealScript(prevScript, poolScript) {
-			return fmt.Errorf("consolidation input %d (%s) is neither a main-pool utxo nor a bridge-controlled "+
-				"RGB seal script", i, p.UnsignedTx.TxIn[i].PreviousOutPoint.String())
-		}
-		if len(p.Inputs[i].WitnessScript) == 0 {
-			return fmt.Errorf("consolidation input %d is a P2WSH seal but carries no witness script", i)
-		}
-		sealInputs = append(sealInputs, p.UnsignedTx.TxIn[i].PreviousOutPoint.String())
-	}
-	if len(sealInputs) < 2 {
-		return fmt.Errorf("consolidation must spend at least two RGB seals, got %d", len(sealInputs))
+	sealInputs, totalInput, actualSymbol, err := a.inspectConsolidationInputs(p, tssScript, poolScript)
+	if err != nil {
+		return err
 	}
 	if !sameOutpointSet(sealInputs, req.InputSeals) {
 		return fmt.Errorf("consolidation seal inputs %v do not match the declared set %v", sealInputs, req.InputSeals)
+	}
+	expectedSymbol := normalizeConsolidateAssetSymbol(req.AssetSymbol)
+	if expectedSymbol == "" {
+		return fmt.Errorf("consolidation asset symbol is required")
+	}
+	if expectedSymbol != actualSymbol {
+		return fmt.Errorf("consolidation asset symbol %q does not match the local seal asset %q",
+			req.AssetSymbol, actualSymbol)
 	}
 
 	// ---- 输出侧 ----

@@ -238,7 +238,7 @@ fn a_declared_contract_repairs_a_lost_stock() -> Result<()> {
         "repairing the Stock must not invent a balance (adoption never writes a seal)"
     );
     repaired
-        .stock
+        .stock()?
         .transition_builder(ContractId::from_str(&fx.asset_id)?, "transfer")
         .expect("the re-adopted contract must be usable again");
     Ok(())
@@ -304,7 +304,7 @@ fn a_failed_stock_write_is_reported_and_leaves_the_ledger_where_it_was() -> Resu
         "the failed write left no trace"
     );
     reopened
-        .stock
+        .stock()?
         .transition_builder(ContractId::from_str(&fx.asset_id)?, "transfer")
         .expect("and the healthy state is still usable");
     Ok(())

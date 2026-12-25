@@ -17,7 +17,9 @@ use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
-use rgb_sidecar::engine::{FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals, RgbEngine};
+use rgb_sidecar::engine::{
+    FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals, RgbEngine, RollbackFailurePhase,
+};
 use rgb_sidecar::SealStatus;
 use std::sync::{Arc, Mutex};
 
@@ -627,7 +629,7 @@ fn finalize_consolidation_rolls_back_when_ledger_save_fails() -> Result<()> {
         .contains_key(&txid_str));
     assert!(!h.engine.ledger.seals.contains_key(&consolidated_outpoint));
 
-    let assignments = h.engine.stock.contract_assignments_for(
+    let assignments = h.engine.stock()?.contract_assignments_for(
         contract_id,
         [bitcoin::OutPoint {
             txid,
@@ -663,7 +665,7 @@ fn finalize_consolidation_rolls_back_when_ledger_save_fails() -> Result<()> {
             .map(|x| x.status),
         Some(SealStatus::PendingMint)
     );
-    let assignments = h.engine.stock.contract_assignments_for(
+    let assignments = h.engine.stock()?.contract_assignments_for(
         contract_id,
         [bitcoin::OutPoint {
             txid,
@@ -675,5 +677,103 @@ fn finalize_consolidation_rolls_back_when_ledger_save_fails() -> Result<()> {
         count > 0,
         "retried finalize must merge the transition into the Stock"
     );
+    Ok(())
+}
+
+/// A failed reopen inside rollback must fail closed: the engine is poisoned, the ledger is
+/// unchanged, and every later stock-using operation — including a retry — is refused instead of
+/// running on an empty placeholder Stock.
+#[test]
+fn finalize_consolidation_rollback_reopen_failure_poisons_engine() -> Result<()> {
+    let (mut h, _seals) = three_seals("consolidate-reopen-fail")?;
+    let (fee_tx, fee_out) = funding_tx(&h.tss_script, 100_000, 84);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let built = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[fee_candidate(fee_out, 100_000, &h.tss_script)],
+        )?
+        .expect("threshold reached");
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    let tx = signed.clone().extract_tx()?;
+    let txid = tx.compute_txid();
+    let txid_str = txid.to_string();
+    let seal_vout = tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == *h.engine.shared_seal_script())
+        .expect("consolidation pays the shared seal script");
+    let consolidated_outpoint = format!("{txid}:{seal_vout}");
+
+    let blocker = h.dir.join("ledger.json.tmp");
+    std::fs::create_dir(&blocker)?;
+    h.engine
+        .fail_next_rollback_for_test(RollbackFailurePhase::Reopen);
+    let err = h
+        .engine
+        .finalize_consolidation(&signed)
+        .expect_err("a failed reopen during rollback must fail finalize");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ledger.json.tmp")
+            && msg.contains("reopen RGB stock after rollback failed")
+            && msg.contains("poisoned"),
+        "unexpected error: {msg}"
+    );
+
+    assert!(h.engine.is_stock_poisoned());
+    assert!(
+        h.engine.stock().is_err(),
+        "a poisoned engine must not expose its stock"
+    );
+    for s in &built.input_seals {
+        assert_eq!(
+            h.engine.ledger.seal(s).map(|x| x.status),
+            Some(SealStatus::Minted),
+            "failed finalize must not consume {s}"
+        );
+        assert!(h.engine.ledger.is_seal_reserved(s));
+    }
+    assert!(h
+        .engine
+        .ledger
+        .pending_consolidations
+        .contains_key(&txid_str));
+    assert!(!h.engine.ledger.seals.contains_key(&consolidated_outpoint));
+
+    std::fs::remove_dir(&blocker)?;
+    let retry = h
+        .engine
+        .finalize_consolidation(&signed)
+        .expect_err("retrying finalize on a poisoned engine must be refused");
+    let receive = h
+        .engine
+        .create_receive(SYMBOL, 1_000, None, None)
+        .expect_err("create_receive on a poisoned engine must be refused");
+    let save = h
+        .engine
+        .save()
+        .expect_err("ledger save on a poisoned engine must be refused");
+    let stock = h.engine.stock().expect_err("stock access must be refused");
+    for msg in [
+        format!("{retry:#}"),
+        format!("{receive:#}"),
+        format!("{save:#}"),
+        format!("{stock:#}"),
+    ] {
+        assert!(
+            msg.contains("RGB stock is unavailable")
+                && msg.contains("poisoned")
+                && msg.contains("Restart"),
+            "unexpected poisoned error: {msg}"
+        );
+    }
+    // The contract is still in the live ledger; only stock access is refused.
+    assert!(h.engine.ledger.asset(SYMBOL).is_some());
     Ok(())
 }
