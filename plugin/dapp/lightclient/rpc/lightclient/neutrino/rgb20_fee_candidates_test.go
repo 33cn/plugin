@@ -373,7 +373,7 @@ func TestBuildWithdrawReplacementTx_ReusesOnlyPreviousLeasedInputs(t *testing.T)
 		f.locked[op] = utxoLockID
 	}
 
-	w := &btcWallet{}
+	w := &btcWallet{tssPkScript: []byte{0x00, 0x14, 0x01}}
 	f.install(w)
 
 	prev := wire.NewMsgTx(wire.TxVersion)

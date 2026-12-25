@@ -520,15 +520,20 @@ func (b *btcWallet) importTSSPublicKeyFor(pub *btcec.PublicKey) error {
 }
 
 // poolPkScriptForGeneration returns the main pool P2WPKH script of a generation. When no
-// keyring is loaded (legacy/single-generation tests) it falls back to the cached script.
-func (b *btcWallet) poolPkScriptForGeneration(generation uint64) []byte {
+// keyring is loaded (legacy/single-generation tests) it falls back to the cached script; when
+// a keyring is loaded an unknown generation is an explicit error so the caller never builds
+// a withdrawal with a nil pool/change script.
+func (b *btcWallet) poolPkScriptForGeneration(generation uint64) ([]byte, error) {
 	if b.client != nil && b.client.tss != nil && len(b.client.tss.materialsByGen) > 0 {
 		if script := b.client.tss.pkScriptForGeneration(generation); len(script) > 0 {
-			return script
+			return script, nil
 		}
-		return nil
+		return nil, fmt.Errorf("no main pool script for generation %d", generation)
 	}
-	return b.tssPkScript
+	if len(b.tssPkScript) == 0 {
+		return nil, fmt.Errorf("main pool script unavailable")
+	}
+	return b.tssPkScript, nil
 }
 
 // isPoolScript reports whether script is the main pool script of any locally held generation.
@@ -1359,7 +1364,10 @@ func (b *btcWallet) buildWithdrawTx(req *withdrawRequest) (*wire.MsgTx, []int64,
 	}
 
 	// 手动选择UTXO并构建交易（按提现所属代的代次选池/找零）
-	poolScript := b.poolPkScriptForGeneration(req.generation)
+	poolScript, err := b.poolPkScriptForGeneration(req.generation)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	tx, inputAmounts, lockedUTXOs, err := b.buildTransactionForPool(outputs, req.feeRate, req.chain33WithdrawHash, true, req.stickyUTXO, poolScript)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1454,6 +1462,9 @@ func (b *btcWallet) buildTransactionFromInputsForPool(outputs []*wire.TxOut, sel
 	inputTotal btcutil.Amount, feeRate btcutil.Amount, receiverPaysFee bool,
 	chain33Hash []byte, poolScript []byte) (*wire.MsgTx, []int64, error) {
 
+	if len(poolScript) == 0 {
+		return nil, nil, fmt.Errorf("cannot build withdrawal without a target-generation pool script")
+	}
 	var outputTotal btcutil.Amount
 	for _, output := range outputs {
 		outputTotal += btcutil.Amount(output.Value)
@@ -1550,7 +1561,10 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 	// 上一版已签名的输入仍处于本笔提现的 lease 中（同一个 utxoLockID），它们不是"别人在用"的
 	// UTXO：替换交易必须能把它们重新选回来（否则紧资金池下加价会失败、旧 lease 还会悬挂）。
 	// 这里只把**上一版自己的输入**放进 allow 白名单，其它 lease 仍一律排除。
-	poolScript := b.poolPkScriptForGeneration(req.generation)
+	poolScript, err := b.poolPkScriptForGeneration(req.generation)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	allowLeased := previousWithdrawInputOutpoints(req.bump.prevSignedTx)
 	selected, inputTotal, err := b.selectWithdrawInputsForPool(req.amount, 0, req.stickyUTXO, allowLeased, poolScript)
 	if err != nil {
