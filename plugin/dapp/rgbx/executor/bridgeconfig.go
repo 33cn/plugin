@@ -362,7 +362,7 @@ func exceedsLimit(existing, amount, limit int64) bool {
 // checkBridgeConfigApply validates the payload shape and the referenced asset.
 //
 // An empty asset symbol is the global record: it may only carry the switches, shared knobs
-// and the large-withdrawal parameters, so the numeric per-asset limits must be zero and the
+// and the large-deposit parameters, so the numeric per-asset limits must be zero and the
 // per-asset RGB20 fee table must be empty. A non-empty symbol must name an already registered
 // cross-chain asset (CommitDKG).
 func (r *rgbx) checkBridgeConfigApply(apply *rtypes.BridgeConfigApply) error {

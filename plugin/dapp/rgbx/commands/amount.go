@@ -10,7 +10,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// queryChainSilent is the seam used by resolveAssetDecimalsFromChain. It is
+// queryChainSilent is the seam shared by resolveAssetDecimalsFromChain,
+// resolveTransferAssetDecimals, queryCrossChainInfoSilent and queryAssetRecordSilent. It is
 // sendQueryRPCSilent in production; tests replace it to observe the queries without a
 // running node.
 var queryChainSilent = sendQueryRPCSilent
@@ -43,6 +44,16 @@ func crossChainSymbolAliases(symbol string) []string {
 		return []string{normalized, original}
 	}
 	return []string{normalized, prefix + normalized}
+}
+
+// isMappedCrossChainSymbol reports whether symbol already carries the mapping prefix
+// (e.g. "XBTC" / "XRGB20_USDT"). The executor routes cross-chain symbols on this prefix, so a
+// mapped spelling must resolve to a cross-chain record; adding the prefix again would name a
+// different asset ("XXBTC").
+func isMappedCrossChainSymbol(symbol string) bool {
+	normalized := rtypes.FormatSymbol(strings.TrimSpace(symbol))
+	return len(normalized) > len(defaultCrossChainAssetPrefix) &&
+		strings.HasPrefix(normalized, defaultCrossChainAssetPrefix)
 }
 
 // isBtcSymbol reports whether either spelling of symbol is BTC. BTC's precision is a chain
@@ -149,23 +160,33 @@ func resolveTransferAssetDecimals(cmd *cobra.Command, symbol string) (int, error
 		if chainAsset.GetSymbol() != "" {
 			return resolveAssetDecimals(symbol, &rtypes.CrossChainInfo{}, chainAsset)
 		}
-		mapped := strings.TrimSpace(crossChain.GetWrappedSymbol())
-		if mapped == "" {
-			mapped = defaultCrossChainAssetPrefix + rtypes.FormatSymbol(strings.TrimSpace(symbol))
+		if mapped := rtypes.FormatSymbol(strings.TrimSpace(crossChain.GetWrappedSymbol())); mapped != "" {
+			return 0, fmt.Errorf("asset %s is a cross-chain asset and no local asset record exists for it: "+
+				"use mapped symbol %s for cross-chain transfer", symbol, mapped)
 		}
+		// The record exists but carries no wrapped symbol: do not guess one by prefixing the input
+		// (it may already be mapped, which would spell "XXBTC").
 		return 0, fmt.Errorf("asset %s is a cross-chain asset and no local asset record exists for it: "+
-			"use mapped symbol %s for cross-chain transfer", symbol, mapped)
+			"use its mapped symbol for cross-chain transfer (read the wrapped symbol with getCrossChainInfo)",
+			symbol)
 	}
 	chainAsset, err := queryAssetRecordSilent(cmd, symbol)
 	if err != nil {
 		return 0, err
 	}
 	if chainAsset.GetSymbol() == "" {
+		if isMappedCrossChainSymbol(symbol) {
+			return 0, fmt.Errorf("asset %s is not registered on chain: no cross chain asset record exists "+
+				"for it (the bridge has not committed its DKG / the asset is not registered), and no local "+
+				"asset record exists for it (or the queries to the node failed); check the asset's on-chain "+
+				"registration (e.g. getCrossChainInfo) before retrying", symbol)
+		}
 		return 0, fmt.Errorf("cannot determine the precision of asset %q: the node returned no cross "+
-			"chain record and no local asset record for it (or the queries to the node failed). "+
-			"Transfer routes on the symbol prefix: use the mapped symbol (e.g. %s%s) for a cross-chain "+
-			"asset, or a registered local asset symbol", symbol, defaultCrossChainAssetPrefix,
-			rtypes.FormatSymbol(strings.TrimSpace(symbol)))
+			"chain record and no local asset record for it (or the queries to the node failed). The input "+
+			"must match a registered asset symbol: check the on-chain registration (e.g. getCrossChainInfo) "+
+			"and use the registered symbol, or its mapped (wrapped) symbol for a cross-chain asset (mapping "+
+			"prefix %q). Transfer routes on the symbol prefix: a mapped spelling takes the cross-chain "+
+			"branch, a local asset symbol takes the local branch", symbol, defaultCrossChainAssetPrefix)
 	}
 	return resolveAssetDecimals(symbol, &rtypes.CrossChainInfo{}, chainAsset)
 }
@@ -225,11 +246,19 @@ func resolveAssetDecimals(symbol string, crossChain *rtypes.CrossChainInfo, asse
 	if isBtcSymbol(symbol) {
 		return btcWithdrawDecimals, nil
 	}
+	if isMappedCrossChainSymbol(symbol) {
+		return 0, fmt.Errorf("asset %s is not registered on chain: no cross chain asset record exists "+
+			"for it (the bridge has not committed its DKG / the asset is not registered), and no local "+
+			"asset record exists for it (or the queries to the node failed); check the asset's on-chain "+
+			"registration (e.g. getCrossChainInfo) before retrying", symbol)
+	}
 	return 0, fmt.Errorf("cannot determine the precision of asset %q: the node returned no cross chain record "+
 		"and no asset record for it (or the queries to the node failed). A bridged asset's precision is "+
 		"recorded on chain by the bridge (crossChainInfo.precision), a locally minted asset's precision is "+
-		"declared at mint time; if neither exists, the conversion of -a into minimum units has no correct "+
-		"default (is this node on the same chain as the asset, and has the bridge committed its DKG?)", symbol)
+		"declared at mint time; the input must match a registered asset symbol (check with getCrossChainInfo, "+
+		"and for a bridged asset use the registered symbol or its mapped/wrapped symbol). If neither exists, "+
+		"the conversion of -a into minimum units has no correct default (is this node on the same chain as "+
+		"the asset, and has the bridge committed its DKG?)", symbol)
 }
 
 // parseDecimalAmount 把十进制字符串精确换算为最小单位整数，全程定点运算，不经过 float64。
