@@ -116,7 +116,8 @@ const (
 	// TyWithdrawConsignmentLog RGB20 提现确认时登记 consignment 哈希的回执日志。
 	// 必须追加在末尾：log id 会写进回执，插在中间会改变既有 log 的编号。
 	TyWithdrawConsignmentLog
-	// TyThresholdRotationLog 门限公钥换代审批生效的回执日志。
+	// TyThresholdRotationLog 门限公钥换代审批生效（thresholdRotationApprove）的回执日志。
+	// 仅在 approve 落地代次时发出，pending 的 apply 不写该日志。
 	TyThresholdRotationLog
 
 	// ConsignmentHashLen 是 RGB20 提现 consignment 的 sha256 摘要长度（字节）。

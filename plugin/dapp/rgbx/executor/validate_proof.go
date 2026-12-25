@@ -219,57 +219,17 @@ func (r *rgbx) checkRgbDepositSeal(txHash string, deposit *rtypes.DepositAsset) 
 	return ErrInvalidDepositSealScript
 }
 
-// deriveDepositPkScript 按冻结规格确定性重建"该用户在本 symbol 下的 P2WSH program"。
+// validateDepositTxContentWithGeneration checks the BTC payment against the script derived
+// from the registered address's own generation (not the currently effective one), so claims
+// for an older generation stay valid inside the transition window.
 //
-// 执行器侧不需要 bech32、不需要网络参数：只比 34 字节的 pkScript（少一层编解码歧义，
-// 也避免"地址串与 program 谁才是真身份"的二次约定）。逐字节规格见
-// plugin/dapp/rgbx/types/p2wsh_deposit.go，测试向量为三方共用。
-//
-// tssPub 取自链上 CrossChainInfo.Pubkey（CommitDKG 提交，checkCommitDKG 已强制带且
-// 与 DKG 地址的 P2WPKH 绑定）。取不到 ⇒ ErrInvalidCrossChainInfo（**不留旧状态兼容分支**：
-// 本链尚未上线，没有"没有 pubkey 的历史 CrossChainInfo"需要照顾）。
-func (r *rgbx) deriveDepositPkScript(txHash, symbol, depositAddr string) ([]byte, error) {
-	info, err := r.getCrossChainInfo(symbol)
-	if err != nil {
-		elog.Error("deriveDepositPkScript getCrossChainInfo", "txHash", txHash, "symbol", symbol, "err", err)
-		return nil, ErrGetCrossChainInfo
-	}
-	// Fail closed unless the record selects the derivation this build implements: rebuilding a
-	// V1 program for a record that names another scheme would credit a script nobody derives.
-	if err = checkBtcDepositScriptVersion(txHash, info); err != nil {
-		return nil, err
-	}
-	pkScript, err := rtypes.DeriveDepositPkScript(depositAddr, info.GetPubkey())
-	if err != nil {
-		elog.Error("deriveDepositPkScript derive p2wsh", "txHash", txHash, "symbol", symbol,
-			"depositAddr", depositAddr, "tssPubLen", len(info.GetPubkey()), "err", err)
-		return nil, ErrInvalidCrossChainInfo
-	}
-	return pkScript, nil
-}
-
-// validateDepositTxContent 链上金额校验（**只被 BTC 类别分支调用**，见 checkDeposit 的类别分叉：
-// RGB20 的金额在 consignment 内，由 thresholdSig 门禁）：累加"等于该用户 P2WSH program"的输出，
-// 要求总和**恰好等于**申报金额。
-//
-// 两个错误码分得开，便于运维/桥侧区分"地址不对"与"金额不对"：
+// 累加"等于该用户 P2WSH program"的输出，要求总和**恰好等于**申报金额。两个错误码分得开：
 //   - ErrInvalidDepositScript：这笔 tx 里**根本没有**付给该用户 P2WSH 的输出（充值地址错、
 //     tssPub 换代、或用户打到了别的地址）；
 //   - ErrInvalidDepositAmount：有这个输出，但金额与申报不符（多付/少报、想多记别人的付款）。
 //
 // 允许一笔 tx 同时给多个用户的 P2WSH 付款：各用户各自索赔时只累加自己那份（各自
 // deposit.GetAmount() 必须与自己那段相等），互不影响。
-func (r *rgbx) validateDepositTxContent(txHash string, deposit *rtypes.DepositAsset, btcTx *wire.MsgTx) error {
-	expectPkScript, err := r.deriveDepositPkScript(txHash, deposit.GetAssetSymbol(), deposit.GetDepositAddress())
-	if err != nil {
-		return err
-	}
-	return validateDepositOutputs(txHash, deposit, btcTx, expectPkScript)
-}
-
-// validateDepositTxContentWithGeneration checks the BTC payment against the script derived
-// from the registered address's own generation (not the currently effective one), so claims
-// for an older generation stay valid inside the transition window.
 func (r *rgbx) validateDepositTxContentWithGeneration(txHash string, deposit *rtypes.DepositAsset, btcTx *wire.MsgTx, gen *rtypes.CrossChainGeneration) error {
 	if gen == nil {
 		return ErrInvalidCrossChainInfo

@@ -24,8 +24,10 @@ import (
  * a user could make them deposit into a script the bridge does not watch.
  *
  * Registration is idempotent: a second RegisterDepositScript from the same tx.From()
- * returns the stored item without writing anything. The registered item is immutable
- * (the TSS pubkey never changes after DKG; re-keygen would invalidate every address).
+ * returns the stored item without writing anything. The registered item is immutable. A
+ * threshold-key rotation appends a new generation (see generation.go); the old-generation
+ * record stays readable by generation for claims inside its transition window, and users
+ * register again to derive the current generation's address.
  */
 
 const (

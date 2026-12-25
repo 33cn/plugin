@@ -772,6 +772,56 @@ func Test_checkWithdraw_depositScriptGuard(t *testing.T) {
 	}))
 }
 
+// Test_checkWithdraw_depositScriptGuard_pendingGeneration E15-a: a pending (not yet activated)
+// generation's deposit script must already be rejected as a withdrawal target, otherwise the
+// attacker can withdraw to it before activation, register it after activation, and claim the
+// same BTC payment back (self-deposit loop). Both the CheckTx gate and Exec_Withdraw enforce it.
+func Test_checkWithdraw_depositScriptGuard_pendingGeneration(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv)
+	fromAddr := tx.From()
+	require.Equal(t, testCommitAddr, fromAddr)
+
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	r.SetAPI(api)
+	api.On("GetConfig").Return(testCfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+	r.SetStateDB(state)
+	r.SetEnv(100, 0, 0)
+
+	user := newP2WSHDepositFixture(t, frozenVectorA)
+	pendingPub := newP2WSHDepositFixture(t, frozenVectorB).tssPub
+	info := user.crossChainInfo([]byte{0x51})
+	info.Generation = 0
+	info.ActivationHeight = 0
+	info.Generations = []*rtypes.CrossChainGeneration{{
+		Generation:              1,
+		Pubkey:                  pendingPub,
+		ActivationHeight:        1000,
+		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
+	}}
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(info)))
+
+	acc, err := r.newAccount("xbtc")
+	require.NoError(t, err)
+	_, err = acc.Mint(fromAddr, 100000)
+	require.NoError(t, err)
+
+	pendingAddr, err := rtypes.DeriveDepositAddress(fromAddr, pendingPub, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	withdraw := &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: pendingAddr,
+	}
+	require.Equal(t, ErrWithdrawToDepositScript, r.checkWithdraw(fromAddr, "tx", withdraw))
+
+	_, err = r.Exec_Withdraw(withdraw, signedTestTx("withdraw-to-pending-gen"), 0)
+	require.Equal(t, ErrWithdrawToDepositScript, err)
+}
+
 func mustDecodeScript(t *testing.T, r *rgbx, addr string) []byte {
 	t.Helper()
 	script, err := r.decodeBtcAddressScript(addr)
@@ -829,7 +879,7 @@ func Test_checkDeposit(t *testing.T) {
 	r.SetAPI(api)
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
-	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID, depAddr), []byte("1")))
+	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID, depAddr, 1), []byte("1")))
 
 	for idx, tc := range tcArr {
 		value.Deposit = tc.action.(*rtypes.DepositAsset)

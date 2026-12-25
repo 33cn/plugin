@@ -315,6 +315,9 @@ message crossChainGeneration {
     bytes  pkScript         = 3;
     bytes  pubkey           = 4;
     int64  activationHeight = 5;
+    // Audit snapshots of the asset-level script versions at approval time. Effective
+    // derivation uses the top-level CrossChainInfo fields (which crossChainAssetMeta may
+    // backfill later); these fields never override them.
     uint32 btcDepositScriptVersion = 6;
     uint32 rgbSealScriptVersion    = 7;
 }

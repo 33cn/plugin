@@ -10,6 +10,7 @@ import (
 	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -332,8 +333,10 @@ func TestBridgeConfig_ExecDepositTracksMintWindow(t *testing.T) {
 }
 
 func TestBridgeConfig_ExecWithdrawTracksWindow(t *testing.T) {
-	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
-	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
+	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	acc, err := r.newAccount("xBTC")
 	require.NoError(t, err)
 	_, err = acc.Mint(testCommitAddr, 1000)
@@ -343,10 +346,11 @@ func TestBridgeConfig_ExecWithdrawTracksWindow(t *testing.T) {
 
 	height := int64(77)
 	r.SetEnv(height, 0, 0)
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := &rtypes.WithdrawAsset{
 		Amount:          600,
 		FeeRate:         10,
-		DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+		DestinationAddr: destAddr,
 		AssetSymbol:     "BTC",
 	}
 	receipt, err := r.Exec_Withdraw(withdraw, signedTestTx("withdraw"), 0)
@@ -361,8 +365,10 @@ func TestBridgeConfig_ExecWithdrawTracksWindow(t *testing.T) {
 func TestBridgeConfig_ExecWithdrawEnforcesWindow(t *testing.T) {
 	// CheckTx only guards the mempool; Exec must reject the second withdrawal packed into
 	// the same block when the pair exceeds the window.
-	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
-	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
+	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	acc, err := r.newAccount("xBTC")
 	require.NoError(t, err)
 	_, err = acc.Mint(testCommitAddr, 1000)
@@ -370,11 +376,12 @@ func TestBridgeConfig_ExecWithdrawEnforcesWindow(t *testing.T) {
 	setBridgeConfigForTest(t, state, "BTC", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow1H: 700})
 	r.SetEnv(10, 0, 0)
 
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := func(amount int64) *rtypes.WithdrawAsset {
 		return &rtypes.WithdrawAsset{
 			Amount:          amount,
 			FeeRate:         10,
-			DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+			DestinationAddr: destAddr,
 			AssetSymbol:     "BTC",
 		}
 	}
@@ -880,7 +887,8 @@ func TestBridgeConfig_CheckWithdrawAlternateSpellingSharesCounter(t *testing.T) 
 // TestBridgeConfig_ExecWithdrawAlternateSpellingSharesWindow runs both spellings through
 // Exec_Withdraw and checks (a) the window counter, (b) the burn ledger operation id.
 func TestBridgeConfig_ExecWithdrawAlternateSpellingSharesWindow(t *testing.T) {
-	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	// Only the original spelling is registered.
 	setCrossChainInfoForTest(t, state, "btc", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
 		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
@@ -894,11 +902,12 @@ func TestBridgeConfig_ExecWithdrawAlternateSpellingSharesWindow(t *testing.T) {
 	height := int64(77)
 	r.SetEnv(height, 0, 0)
 	bucket := bridgeWindowBucket(height)
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := func(symbol string, amount int64) *rtypes.WithdrawAsset {
 		return &rtypes.WithdrawAsset{
 			Amount:          amount,
 			FeeRate:         10,
-			DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+			DestinationAddr: destAddr,
 			AssetSymbol:     symbol,
 		}
 	}

@@ -7,7 +7,9 @@ import (
 	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -136,6 +138,7 @@ func TestCrossChainDepositWithdrawConfirmExec(t *testing.T) {
 
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(testCfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -169,10 +172,11 @@ func TestCrossChainDepositWithdrawConfirmExec(t *testing.T) {
 	userAcc := accDB.LoadAccount(userAddr)
 	require.Equal(t, int64(1000), userAcc.GetBalance())
 
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := &rtypes.WithdrawAsset{
 		Amount:          600,
 		FeeRate:         10,
-		DestinationAddr: "tb1qwj4z7vmxq0x9mep74jkh0exj4rlzu7xhj4h3kl",
+		DestinationAddr: destAddr,
 		AssetSymbol:     "BTC",
 	}
 	withdrawTx, err := r.GetExecutorType().CreateTransaction(rtypes.NameWithdrawAssetAction, withdraw)

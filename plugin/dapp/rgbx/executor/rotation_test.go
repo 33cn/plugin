@@ -141,6 +141,9 @@ func Test_ThresholdRotation_GovernanceValidationAndActivation(t *testing.T) {
 	early, _, _ := f.applyPayload(t, 1, 100+thresholdRotationTimelockBlocks-1)
 	require.Equal(t, ErrThresholdRotationInvalidActivation,
 		f.r.checkThresholdRotationApply("tx", f.addrA, early))
+	// The timelock boundary is inclusive: activationHeight == height + timelock is accepted.
+	exactBoundary, _, _ := f.applyPayload(t, 1, 100+thresholdRotationTimelockBlocks)
+	require.NoError(t, f.r.checkThresholdRotationApply("tx", f.addrA, exactBoundary))
 
 	// A single guardian cannot approve before quorum: the pending record does not exist yet.
 	recA, err := f.submitApply(t, apply, f.addrA, f.privA, "a")
@@ -165,6 +168,7 @@ func Test_ThresholdRotation_GovernanceValidationAndActivation(t *testing.T) {
 	// Second guardian completes the quorum and creates the pending record.
 	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "b")
 	require.NoError(t, err)
+	require.Empty(t, recB.Logs, "a pending apply must not emit the activation log")
 	applyStateKV(t, f.state, recB.KV)
 	require.NoError(t, f.r.checkThresholdRotationApprove("tx", &rtypes.ThresholdRotationApprove{
 		ApplyId: thresholdRotationApplyID(apply), AutonomyItemId: "item-1",
@@ -195,6 +199,8 @@ func Test_ThresholdRotation_GovernanceValidationAndActivation(t *testing.T) {
 		ApplyId: thresholdRotationApplyID(apply), AutonomyItemId: "item-1",
 	}, approveTx, 0)
 	require.NoError(t, err)
+	require.Len(t, recApprove.Logs, 1)
+	require.Equal(t, int32(rtypes.TyThresholdRotationLog), recApprove.Logs[0].GetTy())
 	applyStateKV(t, f.state, recApprove.KV)
 
 	// Re-approval is rejected (not pending); generation 1 cannot be overwritten by a new apply.
@@ -330,6 +336,133 @@ func Test_DepositScript_GenerationRotation_OldAddressClaimAndRetire(t *testing.T
 	genNew, err := f.r.selectDepositGenerationForPayment("tx-new", depNew, gensNew, btcTxNew)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), genNew.GetGeneration())
+
+	// Same BTC tx paying the same user's old-generation and new-generation scripts:
+	// attribution is by (script, output amount), never by "first candidate".
+	f.r.SetEnv(activation, 0, 0)
+	txBoth := &wire.MsgTx{}
+	txBoth.TxOut = append(txBoth.TxOut,
+		wire.NewTxOut(600, pkOld),
+		wire.NewTxOut(700, pkNew),
+	)
+	dep600 := &rtypes.DepositAsset{AssetSymbol: "btc", DepositAddress: userAddr, Amount: 600}
+	dep700 := &rtypes.DepositAsset{AssetSymbol: "btc", DepositAddress: userAddr, Amount: 700}
+	gen, err = f.r.selectDepositGenerationForPayment("tx-both-600", dep600, gens, txBoth)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), gen.GetGeneration())
+	gen, err = f.r.selectDepositGenerationForPayment("tx-both-700", dep700, gens, txBoth)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), gen.GetGeneration())
+
+	// Equal amounts paid to both scripts cannot be attributed: reject, don't pick the first.
+	txEqual := &wire.MsgTx{}
+	txEqual.TxOut = append(txEqual.TxOut,
+		wire.NewTxOut(600, pkOld),
+		wire.NewTxOut(600, pkNew),
+	)
+	_, err = f.r.selectDepositGenerationForPayment("tx-equal", dep600, gens, txEqual)
+	require.Equal(t, ErrDepositGenerationAmbiguous, err)
+
+	// Paid to a candidate generation but with a different amount: amount mismatch.
+	depWrong := &rtypes.DepositAsset{AssetSymbol: "btc", DepositAddress: userAddr, Amount: 650}
+	_, err = f.r.selectDepositGenerationForPayment("tx-wrong-amount", depWrong, gens, txBoth)
+	require.Equal(t, ErrInvalidDepositAmount, err)
+
+	// No output pays any registered generation script.
+	txNone := buildBtcTxWithOutputs([]byte{0x51}, 600)
+	_, err = f.r.selectDepositGenerationForPayment("tx-none", dep600, gens, txNone)
+	require.Equal(t, ErrInvalidDepositScript, err)
+
+	// A pending generation's script is recognized but not selectable before activation.
+	f.r.SetEnv(activation-1, 0, 0)
+	_, err = f.r.selectDepositGenerationForPayment("tx-pending", depNew, gensNew, btcTxNew)
+	require.Equal(t, ErrDepositGenerationNotActive, err)
+
+	// After generation 0 retires, it is never selectable: the active generation still claims
+	// its own amount, while the retired one is rejected with the retirement error.
+	f.r.SetEnv(retire0, 0, 0)
+	_, err = f.r.selectDepositGenerationForPayment("tx-retired-gen0", dep600, gens, txBoth)
+	require.Equal(t, ErrDepositGenerationRetired, err)
+	gen, err = f.r.selectDepositGenerationForPayment("tx-active-gen1", dep700, gens, txBoth)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), gen.GetGeneration())
+}
+
+// Test_ThresholdRotation_Rgb20MetaBackfilledAfterApproval covers the ordering where a rotation
+// is approved before crossChainAssetMeta backfills the RGB20 seal version: the approved
+// generation's audit snapshot stays 0, but the effective info after activation must carry the
+// backfilled top-level version so RGB deposit identity validation keeps passing.
+func Test_ThresholdRotation_Rgb20MetaBackfilledAfterApproval(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	guardianAddr, guardianPriv := util.Genaddress()
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).
+		Return(&paratypes.ParaNodeGroupStatus{TargetAddrs: guardianAddr}, nil)
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.PrecisionUnknown, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+	height := int64(100)
+	r.SetEnv(height, 0, 0)
+
+	addr, pkScript, pubkey := newTestnetWitnessAddrAndPub(t)
+	activation := height + thresholdRotationTimelockBlocks
+	apply := &rtypes.ThresholdRotationApply{
+		AssetSymbol:      rtypes.RGB20USDTSymbol,
+		Generation:       1,
+		TssAddress:       addr,
+		PkScript:         pkScript,
+		Pubkey:           pubkey,
+		ActivationHeight: activation,
+	}
+	recApply, err := r.Exec_ThresholdRotationApply(apply, signedTxBy(t, guardianPriv, "rgb20-rotate-apply"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, state, recApply.KV)
+
+	recApprove, err := r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
+		ApplyId: rtypes.ThresholdRotationApplyID(apply), AutonomyItemId: "item-1",
+	}, signedTxBy(t, guardianPriv, "rgb20-rotate-approve"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, state, recApprove.KV)
+
+	rawBefore, err := r.readCrossChainInfoRaw(rtypes.RGB20USDTSymbol)
+	require.NoError(t, err)
+	require.Len(t, rawBefore.GetGenerations(), 1)
+	require.Equal(t, uint32(0), rawBefore.GetGenerations()[0].GetRgbSealScriptVersion(),
+		"seal version was still unset when the rotation was approved")
+
+	meta := &rtypes.CrossChainAssetMeta{
+		AssetSymbol:          rtypes.RGB20USDTSymbol,
+		Precision:            6,
+		ContractId:           []byte("contract-id"),
+		SchemaId:             []byte("schema-id"),
+		RgbSealScriptVersion: rtypes.RgbSealScriptVersionV1,
+	}
+	metaTx := signedTxBy(t, guardianPriv, "rgb20-meta")
+	require.NoError(t, r.checkCrossChainMeta(hex.EncodeToString(metaTx.Hash()), metaTx.From(), meta))
+	recMeta, err := r.Exec_CrossChainMeta(meta, metaTx, 0)
+	require.NoError(t, err)
+	applyStateKV(t, state, recMeta.KV)
+
+	// Before activation the base generation already reads the shared top-level version.
+	eff0, err := r.getCrossChainInfo(rtypes.RGB20USDTSymbol)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), eff0.GetGeneration())
+	require.Equal(t, rtypes.RgbSealScriptVersionV1, eff0.GetRgbSealScriptVersion())
+
+	r.SetEnv(activation, 0, 0)
+	eff1, err := r.getCrossChainInfo(rtypes.RGB20USDTSymbol)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), eff1.GetGeneration())
+	require.Equal(t, rtypes.RgbSealScriptVersionV1, eff1.GetRgbSealScriptVersion(),
+		"effective info must use the shared top-level version, not the generation snapshot")
+	require.NoError(t, checkRgbAssetIdentity("tx", eff1))
+
+	// The generation record keeps the approval-time snapshot for audit.
+	rawAfter, err := r.readCrossChainInfoRaw(rtypes.RGB20USDTSymbol)
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), rawAfter.GetGenerations()[0].GetRgbSealScriptVersion())
 }
 
 func buildBtcTxWithOutputs(pkScript []byte, value int64) *wire.MsgTx {

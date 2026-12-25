@@ -42,6 +42,7 @@ func newOperationLedgerFixture(t *testing.T) *operationLedgerFixture {
 	f.state = state
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	f.r = newRgbx().(*rgbx)
 	f.r.SetAPI(api)
 	f.r.SetStateDB(state)
@@ -325,10 +326,11 @@ func Test_OperationLedger_depositThenWithdrawEndToEnd(t *testing.T) {
 	require.True(t, f.r.isOperationSettled(mintRec), "铸造记录在铸造成功那刻即已结算")
 
 	// —— 提现：真 Exec_Withdraw（含派生 opId → 写 burn 台账 + 锁定）——
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := &rtypes.WithdrawAsset{
 		Amount:          600,
 		FeeRate:         10,
-		DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+		DestinationAddr: destAddr,
 		AssetSymbol:     "btc",
 	}
 	withdrawTx, err := f.r.GetExecutorType().CreateTransaction(rtypes.NameWithdrawAssetAction, withdraw)

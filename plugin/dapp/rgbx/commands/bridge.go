@@ -1,14 +1,11 @@
 package commands
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
-	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/spf13/cobra"
 )
@@ -343,10 +340,9 @@ func thresholdRotationApply(cmd *cobra.Command, _ []string) {
 
 // thresholdRotationApplyID is the deterministic identifier of a rotation payload (sha256 of
 // its protobuf encoding). It is the id every guardian confirms and the one autonomy must
-// approve; kept in sync with the executor's thresholdRotationApplyID.
+// approve; the shared types helper is the same code the executor runs.
 func thresholdRotationApplyID(apply *rtypes.ThresholdRotationApply) string {
-	sum := sha256.Sum256(types.Encode(apply))
-	return hex.EncodeToString(sum[:])
+	return rtypes.ThresholdRotationApplyID(apply)
 }
 
 func thresholdRotationApplyIDCMD() *cobra.Command {

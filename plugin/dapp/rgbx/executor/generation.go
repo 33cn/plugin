@@ -153,9 +153,14 @@ func isGenerationRetired(info *rtypes.CrossChainInfo, generation uint64, height 
 	return rh > 0 && height >= rh
 }
 
-// effectiveCrossChainInfo overlays the effective generation's key material and script
-// versions onto the symbol-level metadata. The stored record (base generation at top level
-// plus generations list) is never mutated.
+// effectiveCrossChainInfo overlays the effective generation's key material onto the
+// symbol-level metadata. The stored record (base generation at top level plus generations
+// list) is never mutated.
+//
+// Script versions are asset-level shared fields (CrossChainInfo top level), not per-generation
+// facts: RGB20 seal versions are backfilled by crossChainAssetMeta after CommitDKG and may be
+// written after a rotation was approved. Reading the audit snapshot stored on the generation
+// would pin an old generation to 0 forever, so the top-level value is authoritative.
 func effectiveCrossChainInfo(info *rtypes.CrossChainInfo, height int64) (*rtypes.CrossChainInfo, error) {
 	gen, err := selectGenerationAt(info, height)
 	if err != nil {
@@ -167,8 +172,6 @@ func effectiveCrossChainInfo(info *rtypes.CrossChainInfo, height int64) (*rtypes
 	out.TssAddress = gen.GetTssAddress()
 	out.PkScript = append([]byte(nil), gen.GetPkScript()...)
 	out.Pubkey = append([]byte(nil), gen.GetPubkey()...)
-	out.BtcDepositScriptVersion = gen.GetBtcDepositScriptVersion()
-	out.RgbSealScriptVersion = gen.GetRgbSealScriptVersion()
 	return out, nil
 }
 
@@ -277,14 +280,20 @@ func (r *rgbx) unlockPubkeyForWithdraw(withdraw *rtypes.WithdrawAsset) ([]byte, 
 	return gen.GetPubkey(), nil
 }
 
-// isOwnDepositScriptForAnyGeneration reports whether destScript is any usable generation's
+// isOwnDepositScriptForAnyGeneration reports whether destScript is any recorded generation's
 // deposit script for fromAddr (used by the withdraw self-deposit guard across a rotation).
+//
+// Every recorded generation is checked, including pending and retired ones: a pending
+// generation's address can be derived before activation, and accepting it as a withdrawal
+// target would let the attacker register that address after activation and claim the very same
+// BTC payment back into the bridge (self-deposit loop). Retired generations are checked for the
+// same reason (an accepted withdrawal could still be in flight during the transition window).
 func (r *rgbx) isOwnDepositScriptForAnyGeneration(symbol, fromAddr string, destScript []byte) (bool, error) {
 	raw, err := r.readCrossChainInfoRaw(symbol)
 	if err != nil {
 		return false, ErrGetCrossChainInfo
 	}
-	for _, gen := range activeGenerationsAt(raw, r.GetHeight()) {
+	for _, gen := range allCrossChainGenerations(raw) {
 		pub, perr := rtypes.ParseDepositTssPubKey(gen.GetPubkey())
 		if perr != nil {
 			elog.Error("isOwnDepositScriptForAnyGeneration invalid pubkey", "symbol", symbol,

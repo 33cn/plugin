@@ -339,7 +339,7 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 	// 铸造成功才登记：防双铸标记（E1 的 txid 口径）+ 全局操作台账（S2：记录 + 下标 + 供应量）。
 	// 三者都是回执 KV，随 stateDB 一起提交/回滚。
 	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatDepositUsedTxIDKey(txID, owner),
+		Key:   formatDepositUsedTxIDKey(txID, owner, deposit.GetAmount()),
 		Value: []byte("used"),
 	})
 	// RGB20: burn the request id so the same signed request cannot mint twice.
@@ -395,6 +395,14 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 		elog.Error("Exec_Withdraw withdraw fee rules", "txHash", hex.EncodeToString(txHash),
 			"symbol", canonical, "err", err)
 		return nil, err
+	}
+	// Defense in depth: the E15-a self-deposit guard must hold for blocks that bypass CheckTx.
+	if !rtypes.IsRgb20CrossChainAsset(info) {
+		if err := r.checkWithdrawDestinationNotOwnDeposit(hex.EncodeToString(txHash), tx.From(), canonical, withdraw); err != nil {
+			elog.Error("Exec_Withdraw destination is own deposit script", "txHash", hex.EncodeToString(txHash),
+				"symbol", canonical, "err", err)
+			return nil, err
+		}
 	}
 	symbol := ensureCrossChainSymbol(canonical)
 	accDB, err := r.newAccount(symbol)

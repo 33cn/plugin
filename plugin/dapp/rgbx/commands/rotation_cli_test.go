@@ -32,7 +32,11 @@ func Test_buildThresholdRotationApply(t *testing.T) {
 	require.Error(t, err)
 }
 
-func Test_thresholdRotationApplyID_matches_executor_formula(t *testing.T) {
+// Test_thresholdRotationApplyID_frozenVector pins the deterministic apply id to a literal
+// digest computed from the protobuf encoding. The CLI and executor both delegate to
+// rtypes.ThresholdRotationApplyID, so this vector locks the shared implementation: any change
+// to field numbers, wire encoding, or hash domain turns this test red.
+func Test_thresholdRotationApplyID_frozenVector(t *testing.T) {
 	apply := &rtypes.ThresholdRotationApply{
 		AssetSymbol:      "BTC",
 		Generation:       1,
@@ -41,13 +45,9 @@ func Test_thresholdRotationApplyID_matches_executor_formula(t *testing.T) {
 		Pubkey:           []byte{0x02, 0x01},
 		ActivationHeight: 15400,
 	}
-	id := thresholdRotationApplyID(apply)
-	require.Len(t, id, 64)
-	cloned := *apply
-	cloned.AssetSymbol = "BTC"
-	require.Equal(t, id, thresholdRotationApplyID(&cloned))
-	cloned.ActivationHeight++
-	require.NotEqual(t, id, thresholdRotationApplyID(&cloned))
+	const want = "d72569ba8bdba37759e80d2befd30a9455339a3e205a80224afcaa1a66d58481"
+	require.Equal(t, want, rtypes.ThresholdRotationApplyID(apply))
+	require.Equal(t, want, thresholdRotationApplyID(apply))
 }
 
 func Test_buildThresholdRotationApprove(t *testing.T) {

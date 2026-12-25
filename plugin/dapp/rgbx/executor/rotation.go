@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -76,8 +75,7 @@ func formatThresholdRotationConfirmKey(id string) []byte {
 // guardian submits the same payload, so they all write into one confirmation record; the
 // approval transaction references this id.
 func thresholdRotationApplyID(apply *rtypes.ThresholdRotationApply) string {
-	sum := sha256.Sum256(types.Encode(apply))
-	return hex.EncodeToString(sum[:])
+	return rtypes.ThresholdRotationApplyID(apply)
 }
 
 func thresholdRotationApplyEqual(a, b *rtypes.ThresholdRotationApply) bool {
@@ -269,6 +267,9 @@ func (r *rgbx) Exec_ThresholdRotationApply(apply *rtypes.ThresholdRotationApply,
 	if errors.Is(err, types.ErrNotFound) {
 		rec = &thresholdRotationConfirmations{Snapshot: types.Encode(apply)}
 	} else {
+		// Defense in depth: the apply id is the sha256 of the payload, so two submissions share a
+		// confirmation record only on a hash collision or corrupted state. Keeping the check
+		// guarantees that a collision cannot silently merge two different payloads.
 		snap := &rtypes.ThresholdRotationApply{}
 		if derr := types.Decode(rec.Snapshot, snap); derr != nil || !thresholdRotationApplyEqual(snap, apply) {
 			elog.Error("Exec_ThresholdRotationApply snapshot mismatch", "txHash", txHash, "applyId", id)
@@ -299,10 +300,9 @@ func (r *rgbx) Exec_ThresholdRotationApply(apply *rtypes.ThresholdRotationApply,
 			Key:   formatThresholdRotationApplyKey(id),
 			Value: types.Encode(record),
 		})
-		receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
-			Ty:  rtypes.TyThresholdRotationLog,
-			Log: types.Encode(apply),
-		})
+		// TyThresholdRotationLog is emitted only by Exec_ThresholdRotationApprove: a pending
+		// apply has not taken effect and must not look like an activated generation to
+		// downstream log consumers.
 		elog.Info("Exec_ThresholdRotationApply pending", "applyId", id, "symbol", apply.GetAssetSymbol(),
 			"generation", apply.GetGeneration(), "activationHeight", apply.GetActivationHeight())
 	}
@@ -352,11 +352,14 @@ func (r *rgbx) Exec_ThresholdRotationApprove(approve *rtypes.ThresholdRotationAp
 		return nil, err
 	}
 	raw.Generations = append(raw.Generations, &rtypes.CrossChainGeneration{
-		Generation:              apply.GetGeneration(),
-		TssAddress:              apply.GetTssAddress(),
-		PkScript:                append([]byte(nil), apply.GetPkScript()...),
-		Pubkey:                  append([]byte(nil), apply.GetPubkey()...),
-		ActivationHeight:        apply.GetActivationHeight(),
+		Generation:       apply.GetGeneration(),
+		TssAddress:       apply.GetTssAddress(),
+		PkScript:         append([]byte(nil), apply.GetPkScript()...),
+		Pubkey:           append([]byte(nil), apply.GetPubkey()...),
+		ActivationHeight: apply.GetActivationHeight(),
+		// Audit snapshot of the asset-level script versions at approval time. Effective
+		// derivation reads the top-level shared fields, which crossChainAssetMeta may backfill
+		// later; these fields never override them.
 		BtcDepositScriptVersion: raw.GetBtcDepositScriptVersion(),
 		RgbSealScriptVersion:    raw.GetRgbSealScriptVersion(),
 	})
