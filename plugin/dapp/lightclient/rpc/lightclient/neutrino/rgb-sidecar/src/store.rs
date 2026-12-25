@@ -208,7 +208,36 @@ impl StockSnapshot {
 
     /// Overwrite the database at `db_path` with this snapshot. The caller must have closed every
     /// connection to the database before calling.
+    ///
+    /// The snapshot is copied into a temporary database beside `db_path` first and only renamed
+    /// over the live file after the copy completed, so a failed restore (disk full, unreadable
+    /// snapshot, ...) leaves the original database untouched instead of half-overwritten.
     pub fn restore(&self) -> Result<(), StoreError> {
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.db_path.with_file_name(format!(
+            ".stock-restore-{}-{seq}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let copy = (|| -> Result<(), StoreError> {
+            let src = Connection::open(&self.path)
+                .map_err(|e| StoreError::at(&self.path, format!("open stock snapshot: {e}")))?;
+            let mut dst = Connection::open(&tmp)
+                .map_err(|e| StoreError::at(&tmp, format!("open stock restore target: {e}")))?;
+            {
+                let backup = Backup::new(&src, &mut dst)
+                    .map_err(|e| StoreError::at(&self.db_path, format!("restore stock: {e}")))?;
+                run_backup(&backup, &self.db_path)?;
+            }
+            drop(dst);
+            drop(src);
+            Ok(())
+        })();
+        if let Err(e) = copy {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = self.db_path.as_os_str().to_os_string();
             sidecar.push(suffix);
@@ -217,6 +246,7 @@ impl StockSnapshot {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
                     return Err(StoreError::at(
                         &sidecar,
                         format!("remove stale stock sidecar before restore: {e}"),
@@ -224,17 +254,13 @@ impl StockSnapshot {
                 }
             }
         }
-        let src = Connection::open(&self.path)
-            .map_err(|e| StoreError::at(&self.path, format!("open stock snapshot: {e}")))?;
-        let mut dst = Connection::open(&self.db_path)
-            .map_err(|e| StoreError::at(&self.db_path, format!("open stock for restore: {e}")))?;
-        {
-            let backup = Backup::new(&src, &mut dst)
-                .map_err(|e| StoreError::at(&self.db_path, format!("restore stock: {e}")))?;
-            run_backup(&backup, &self.db_path)?;
-        }
-        drop(dst);
-        drop(src);
+        std::fs::rename(&tmp, &self.db_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            StoreError::at(
+                &self.db_path,
+                format!("replace stock with restored snapshot: {e}"),
+            )
+        })?;
 
         let mode = match self.journal_mode.to_ascii_lowercase().as_str() {
             "delete" | "truncate" | "persist" | "memory" | "wal" | "off" => {
@@ -446,6 +472,46 @@ mod test {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restore that fails partway must leave the live database exactly as it was before the
+    /// attempt (no half-overwritten rows) and leave no temporary files behind.
+    #[test]
+    fn failed_restore_leaves_the_live_database_intact() {
+        let dir = dir("restore-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut stock = open_stock(&dir).unwrap();
+        stock
+            .import_schema_definition(InflatableFungibleAsset::schema_definition())
+            .unwrap();
+        let snapshot = StockSnapshot::take(&stock_path(&dir)).unwrap();
+        stock
+            .import_schema_definition(BridgedFungibleAsset::schema_definition())
+            .unwrap();
+        drop(stock);
+
+        // Corrupt the snapshot so the copy step fails after the restore has started.
+        std::fs::write(&snapshot.path, b"not a sqlite database").unwrap();
+        snapshot
+            .restore()
+            .expect_err("a corrupt snapshot must fail to restore");
+
+        let stock = open_stock(&dir).expect("the live database must still open");
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(
+            stock.schema(BFA_SCHEMA_ID).is_ok(),
+            "the live database must keep the rows written after the snapshot"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.starts_with(".stock-restore-")),
+            "failed restore must clean up its temporary file: {names:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,7 @@ use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
 use rgb_sidecar::engine::{
-    apply_expected_closed_seals, seal_set_key, FeeInputCandidate, RgbEngine,
+    apply_expected_closed_seals, seal_set_key, FeeInputCandidate, RgbEngine, RollbackFailurePhase,
 };
 use rgb_sidecar::invoice::build_address_invoice;
 use rgb_sidecar::pb::rgb_sidecar_server::RgbSidecar;
@@ -685,7 +685,7 @@ fn finalize_withdrawal_rolls_back_when_ledger_save_fails() -> Result<()> {
     assert!(!engine.ledger.finalized_withdrawals.contains_key(&txid_str));
     assert!(!engine.ledger.seals.contains_key(&change_outpoint));
 
-    let assignments = engine.stock.contract_assignments_for(
+    let assignments = engine.stock()?.contract_assignments_for(
         contract_id,
         [bitcoin::OutPoint {
             txid,
@@ -713,7 +713,7 @@ fn finalize_withdrawal_rolls_back_when_ledger_save_fails() -> Result<()> {
         engine.ledger.seal(&change_outpoint).map(|s| s.status),
         Some(SealStatus::PendingMint)
     );
-    let assignments = engine.stock.contract_assignments_for(
+    let assignments = engine.stock()?.contract_assignments_for(
         contract_id,
         [bitcoin::OutPoint {
             txid,
@@ -725,5 +725,92 @@ fn finalize_withdrawal_rolls_back_when_ledger_save_fails() -> Result<()> {
         count > 0,
         "retried finalize must merge the transition into the Stock"
     );
+    Ok(())
+}
+
+/// A failed restore inside rollback must fail closed: the engine is poisoned, the ledger is
+/// unchanged, and every later stock-using operation — including a retry — is refused instead of
+/// running on an empty placeholder Stock.
+#[test]
+fn finalize_withdrawal_rollback_restore_failure_poisons_engine() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("withdraw-save-fail-restore");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    let txid_str = signed.clone().extract_tx()?.compute_txid().to_string();
+
+    let blocker = dir.join("ledger.json.tmp");
+    std::fs::create_dir(&blocker)?;
+    engine.fail_next_rollback_for_test(RollbackFailurePhase::Restore);
+    let err = engine
+        .finalize_withdrawal(&signed)
+        .expect_err("a failed restore during rollback must fail finalize");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ledger.json.tmp")
+            && msg.contains("restore RGB stock snapshot failed")
+            && msg.contains("poisoned"),
+        "unexpected error: {msg}"
+    );
+
+    assert!(engine.is_stock_poisoned());
+    assert!(
+        engine.stock().is_err(),
+        "a poisoned engine must not expose its stock"
+    );
+    assert_eq!(
+        engine.ledger.seal(&genesis.to_string()).map(|s| s.status),
+        Some(SealStatus::Minted),
+        "failed finalize must not consume the input seal"
+    );
+    assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
+    assert!(!engine.ledger.finalized_withdrawals.contains_key(&txid_str));
+
+    std::fs::remove_dir(&blocker)?;
+    for err in [
+        engine
+            .finalize_withdrawal(&signed)
+            .expect_err("retrying finalize on a poisoned engine must be refused"),
+        engine
+            .create_receive(SYMBOL, 1_000, None, None)
+            .expect_err("create_receive on a poisoned engine must be refused"),
+        engine
+            .save()
+            .expect_err("ledger save on a poisoned engine must be refused"),
+    ] {
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("RGB stock is unavailable")
+                && msg.contains("poisoned")
+                && msg.contains("Restart"),
+            "unexpected poisoned error: {msg}"
+        );
+    }
     Ok(())
 }

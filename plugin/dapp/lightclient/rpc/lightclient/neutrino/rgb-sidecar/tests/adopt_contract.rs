@@ -101,7 +101,7 @@ fn a_published_genesis_is_adopted_by_a_fresh_engine_without_a_balance() -> Resul
     // (c) the contract is usable in the Stock (a transfer transition can be built for it)
     let contract_id = ContractId::from_str(&adopted.asset_id)?;
     adopter
-        .stock
+        .stock()?
         .transition_builder(contract_id, "transfer")
         .expect("the adopted contract must be usable for a transfer");
 
@@ -246,7 +246,7 @@ fn a_declared_contract_is_adopted_at_startup() -> Result<()> {
         "adoption still writes no seal"
     );
     adopter
-        .stock
+        .stock()?
         .transition_builder(ContractId::from_str(&published.asset_id)?, "transfer")
         .expect("the declared contract must be usable in the Stock");
     drop(adopter);
