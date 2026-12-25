@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -51,10 +52,9 @@ const (
 	// depositScriptBucket 用户充值脚本 watch 集的持久化 bucket：
 	//   - 有钱包的节点（官方节点）：btcwallet.db —— 与脚本导入共用一个 bolt 事务，发放地址只需
 	//     一次提交（O6）；
-	//   - 没有钱包的节点：neutrino.db —— 它们不 watch，只需持有登记供签名核对。旧版本写在
-	//     neutrino.db 的条目在启动时迁移到主库。
-	// key = "<kind>:<userID>"（chain33 地址串原始字节），value = pkScript（34 字节）。
-	// 旧记录没有 kind 前缀，按 BTC 充值脚本读取。
+	//   - 没有钱包的节点：neutrino.db —— 它们不 watch，只需持有登记供签名核对。
+	// key = pkScript hex（脚本是 watch 与去重的主键，同一 user+kind 的多代脚本并存），
+	// value = depositScriptRecord JSON（userID / kind / generation / pkScript）。
 	depositScriptBucket = "rgbx-deposit-scripts"
 
 	// depositScriptKindBtc 用户 BTC 充值脚本（扫集/watch 对象）。
@@ -79,8 +79,8 @@ const (
 // （每条钱包通知读、发放地址时写），自持锁。
 type depositScriptSet struct {
 	mu        sync.RWMutex
-	byProgram map[string]depositScriptEntry // pkScript hex → entry
-	byUser    map[depositScriptKey]string   // (userID, kind) → pkScript hex
+	byProgram map[string]depositScriptEntry            // pkScript hex → entry (script identity)
+	byUser    map[depositScriptKey]map[string]struct{} // (userID, kind) → set of pkScript hex
 }
 
 // depositScriptKey 一个用户在某一类别下的登记键。
@@ -92,7 +92,7 @@ type depositScriptKey struct {
 func newDepositScriptSet() *depositScriptSet {
 	return &depositScriptSet{
 		byProgram: make(map[string]depositScriptEntry),
-		byUser:    make(map[depositScriptKey]string),
+		byUser:    make(map[depositScriptKey]map[string]struct{}),
 	}
 }
 
@@ -118,6 +118,20 @@ func (s *depositScriptSet) lookupUser(pkScript []byte) (string, bool) {
 	return s.lookupScript(pkScript, depositScriptKindBtc)
 }
 
+// lookupDepositEntry 按输出脚本反解 **BTC 充值**登记条目（含 generation；同用户多代脚本各自命中）。
+func (s *depositScriptSet) lookupDepositEntry(pkScript []byte) (depositScriptEntry, bool) {
+	if s == nil {
+		return depositScriptEntry{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.byProgram[hex.EncodeToString(pkScript)]
+	if !ok || entry.kind != depositScriptKindBtc {
+		return depositScriptEntry{}, false
+	}
+	return entry, true
+}
+
 // lookupRgbSealUser 按输出脚本反解 **RGB seal** 归属。
 func (s *depositScriptSet) lookupRgbSealUser(pkScript []byte) (string, bool) {
 	return s.lookupScript(pkScript, depositScriptKindRgbSeal)
@@ -137,14 +151,24 @@ func (s *depositScriptSet) lookupAnyUser(pkScript []byte) (string, uint32, bool)
 	return entry.userID, entry.kind, true
 }
 
-// watchedKind 该 userID 的某一类别脚本是否已经登记。
+// watchedKind 该 userID 的某一类别脚本是否至少登记了一条（任意代次）。
 func (s *depositScriptSet) watchedKind(userID string, kind uint32) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.byUser[depositScriptKey{userID: userID, kind: kind}]
+	return len(s.byUser[depositScriptKey{userID: userID, kind: kind}]) > 0
+}
+
+// watchedScript 该 pkScript 是否已经登记（脚本主键去重；同 user+kind 的多代脚本各自独立）。
+func (s *depositScriptSet) watchedScript(pkScript []byte) bool {
+	if s == nil || len(pkScript) == 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.byProgram[hex.EncodeToString(pkScript)]
 	return ok
 }
 
@@ -162,8 +186,8 @@ func (s *depositScriptSet) size() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := 0
-	for key := range s.byUser {
-		if key.kind == depositScriptKindBtc {
+	for _, entry := range s.byProgram {
+		if entry.kind == depositScriptKindBtc {
 			n++
 		}
 	}
@@ -177,7 +201,7 @@ func (s *depositScriptSet) totalSize() int {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.byUser)
+	return len(s.byProgram)
 }
 
 // addEntry 记入一条登记（幂等）。
@@ -191,11 +215,15 @@ func (s *depositScriptSet) addEntry(entry depositScriptEntry) {
 		s.byProgram = make(map[string]depositScriptEntry)
 	}
 	if s.byUser == nil {
-		s.byUser = make(map[depositScriptKey]string)
+		s.byUser = make(map[depositScriptKey]map[string]struct{})
 	}
 	program := hex.EncodeToString(entry.pkScript)
 	s.byProgram[program] = entry
-	s.byUser[depositScriptKey{userID: entry.userID, kind: entry.kind}] = program
+	key := depositScriptKey{userID: entry.userID, kind: entry.kind}
+	if s.byUser[key] == nil {
+		s.byUser[key] = make(map[string]struct{})
+	}
+	s.byUser[key][program] = struct{}{}
 }
 
 // add 记入一条 BTC 充值脚本（兼容既有调用）。
@@ -229,26 +257,44 @@ func (s *depositScriptSet) btcEntries() []depositScriptEntry {
 	return out
 }
 
-// depositScriptEntry 登记集的一条（userID + 类别 + 该用户的 34 字节 P2WSH program）。
+// depositScriptEntry 登记集的一条（userID + 类别 + 代次 + 该用户的 34 字节 P2WSH program）。
 type depositScriptEntry struct {
 	userID        string
 	kind          uint32
+	generation    uint64
 	pkScript      []byte
 	witnessScript []byte
 }
 
-// depositScriptStorageKey 持久化键："<kind>:<userID>"。旧记录没有前缀，按 BTC 读取。
-func depositScriptStorageKey(userID string, kind uint32) []byte {
-	return []byte(fmt.Sprintf("%d:%s", kind, userID))
+// depositScriptRecord 是 watch 集持久化的值（键为 pkScript hex）。generation 记录该脚本由哪一代
+// 群公钥派生，重启载入/跨节点校验时按它选对应代公钥，不用 active 代冒充。
+type depositScriptRecord struct {
+	UserID     string `json:"userID"`
+	Kind       uint32 `json:"kind"`
+	Generation uint64 `json:"generation"`
+	PkScript   string `json:"pkScript"`
 }
 
-// parseDepositScriptStorageKey 解析持久化键；没有 kind 前缀的旧记录 = BTC 充值脚本。
-func parseDepositScriptStorageKey(key []byte) (userID string, kind uint32, ok bool) {
-	s := string(key)
-	if len(s) >= 2 && s[1] == ':' && (s[0] == '0' || s[0] == '1') {
-		return s[2:], uint32(s[0] - '0'), s[2:] != ""
+// depositScriptStorageKey 持久化键：脚本的 pkScript hex。脚本是 watch 与去重的主键。
+func depositScriptStorageKey(pkScript []byte) []byte {
+	return []byte(hex.EncodeToString(pkScript))
+}
+
+// encodeDepositScriptEntry 返回一条登记的持久化键与值。
+func encodeDepositScriptEntry(e depositScriptEntry) ([]byte, []byte, error) {
+	if len(e.pkScript) == 0 {
+		return nil, nil, fmt.Errorf("deposit script %s kind %d has empty pkScript", e.userID, e.kind)
 	}
-	return s, depositScriptKindBtc, s != ""
+	raw, err := json.Marshal(depositScriptRecord{
+		UserID:     e.userID,
+		Kind:       e.kind,
+		Generation: e.generation,
+		PkScript:   hex.EncodeToString(e.pkScript),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return depositScriptStorageKey(e.pkScript), raw, nil
 }
 
 // depositTssPubKey 本地 DKG 群公钥（33 字节压缩）。取不到（DKG 还没完成）返回 nil。
@@ -269,14 +315,39 @@ func (n *neutrinoClient) depositTssPubKey() []byte {
 	return n.tss.tssPublicKey.SerializeCompressed()
 }
 
-// depositTssPubKeys returns every locally held generation's group pubkey (current and
-// historical). Loading/merging deposit scripts tries each one so old-generation user scripts
-// remain recognised inside the transition window.
-func (n *neutrinoClient) depositTssPubKeys() [][]byte {
+// depositTssGeneration returns the active generation number (the generation new registrations
+// use). Legacy single-generation services report 0.
+func (n *neutrinoClient) depositTssGeneration() uint64 {
+	if n == nil || n.tss == nil {
+		return 0
+	}
+	if active := n.tss.activeMaterial(); active != nil {
+		return active.Generation
+	}
+	return n.tss.currentGen
+}
+
+// depositTssMaterialForGeneration returns the local key material for one exact generation.
+// It never substitutes the active generation: callers validating an on-chain registration must
+// fail closed when the local keyring lacks that generation.
+func (n *neutrinoClient) depositTssMaterialForGeneration(generation uint64) *generationKeyMaterial {
 	if n == nil || n.tss == nil {
 		return nil
 	}
-	var out [][]byte
+	for _, m := range n.tss.allGenerationMaterials() {
+		if m.Generation == generation && len(m.pubBytes()) > 0 {
+			return m
+		}
+	}
+	return nil
+}
+
+// depositTssMaterials returns every locally held generation's material (deduped by pubkey).
+func (n *neutrinoClient) depositTssMaterials() []*generationKeyMaterial {
+	if n == nil || n.tss == nil {
+		return nil
+	}
+	var out []*generationKeyMaterial
 	seen := make(map[string]bool)
 	for _, m := range n.tss.allGenerationMaterials() {
 		pub := m.pubBytes()
@@ -288,7 +359,18 @@ func (n *neutrinoClient) depositTssPubKeys() [][]byte {
 			continue
 		}
 		seen[key] = true
-		out = append(out, pub)
+		out = append(out, m)
+	}
+	return out
+}
+
+// depositTssPubKeys returns every locally held generation's group pubkey (current and
+// historical). Loading/merging deposit scripts tries each one so old-generation user scripts
+// remain recognised inside the transition window.
+func (n *neutrinoClient) depositTssPubKeys() [][]byte {
+	var out [][]byte
+	for _, m := range n.depositTssMaterials() {
+		out = append(out, m.pubBytes())
 	}
 	if len(out) == 0 {
 		if pub := n.depositTssPubKey(); len(pub) > 0 {
@@ -299,11 +381,13 @@ func (n *neutrinoClient) depositTssPubKeys() [][]byte {
 }
 
 // deriveMatchingDepositEntry finds the generation pubkey whose derivation matches the stored
-// or remote pkScript. Returns the derived entry (with witnessScript) and the matching pubkey.
+// or remote pkScript. Returns the derived entry (with generation and witnessScript) and the
+// matching pubkey.
 func (n *neutrinoClient) deriveMatchingDepositEntry(userID string, kind uint32, pkScript []byte) (depositScriptEntry, []byte, error) {
 	var lastErr error
-	for _, pub := range n.depositTssPubKeys() {
-		derived, err := deriveDepositEntry(userID, kind, pub)
+	for _, m := range n.depositTssMaterials() {
+		pub := m.pubBytes()
+		derived, err := deriveDepositEntry(userID, kind, pub, m.Generation)
 		if err != nil {
 			lastErr = err
 			continue
@@ -317,6 +401,64 @@ func (n *neutrinoClient) deriveMatchingDepositEntry(userID string, kind uint32, 
 		lastErr = fmt.Errorf("no local tss pubkey available")
 	}
 	return depositScriptEntry{}, nil, lastErr
+}
+
+// deriveDepositEntryForGeneration derives one script for an exact generation and verifies it
+// matches pkScript (when given). It fails closed if the local keyring lacks that generation.
+func (n *neutrinoClient) deriveDepositEntryForGeneration(userID string, kind uint32, generation uint64, pkScript []byte) (depositScriptEntry, error) {
+	m := n.depositTssMaterialForGeneration(generation)
+	if m == nil {
+		return depositScriptEntry{}, fmt.Errorf("local keyring has no material for tss generation %d", generation)
+	}
+	derived, err := deriveDepositEntry(userID, kind, m.pubBytes(), generation)
+	if err != nil {
+		return depositScriptEntry{}, err
+	}
+	if len(pkScript) > 0 && !bytes.Equal(derived.pkScript, pkScript) {
+		return depositScriptEntry{}, fmt.Errorf("derived pkScript does not match generation %d stored script", generation)
+	}
+	return derived, nil
+}
+
+// depositRegistration is one on-chain registration (ListDepositRegistrations item) converted
+// to bytes. The generation and pkScript are authoritative and are validated against the local
+// keyring material of that exact generation.
+type depositRegistration struct {
+	userID      string
+	generation  uint64
+	pkScript    []byte
+	rgbPkScript []byte
+}
+
+// deriveRegistrationEntries validates a chain registration against the matching generation's
+// local keyring material and derives both user scripts. It never falls back to the active
+// generation: a missing generation fails closed so the registry retries.
+func (n *neutrinoClient) deriveRegistrationEntries(reg depositRegistration) (depositScriptEntry, depositScriptEntry, error) {
+	if err := validateDepositUserID(reg.userID); err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, err
+	}
+	if len(reg.pkScript) == 0 {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("registration for %s has empty pkScript", reg.userID)
+	}
+	mat := n.depositTssMaterialForGeneration(reg.generation)
+	if mat == nil {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("local keyring has no material for tss generation %d", reg.generation)
+	}
+	btcEntry, rgbEntry, err := deriveUserDepositScripts(reg.userID, mat.pubBytes(), reg.generation)
+	if err != nil {
+		return depositScriptEntry{}, depositScriptEntry{}, err
+	}
+	if !bytes.Equal(btcEntry.pkScript, reg.pkScript) {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf(
+			"registration for %s generation %d: chain pkScript %s does not match local derivation %s",
+			reg.userID, reg.generation, hex.EncodeToString(reg.pkScript), hex.EncodeToString(btcEntry.pkScript))
+	}
+	if len(reg.rgbPkScript) > 0 && !bytes.Equal(rgbEntry.pkScript, reg.rgbPkScript) {
+		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf(
+			"registration for %s generation %d: chain rgbPkScript %s does not match local derivation %s",
+			reg.userID, reg.generation, hex.EncodeToString(reg.rgbPkScript), hex.EncodeToString(rgbEntry.pkScript))
+	}
+	return btcEntry, rgbEntry, nil
 }
 
 // maxWatchedDepositScripts watch 集上限（配置未设则用默认值）。
@@ -339,19 +481,38 @@ func (b *btcWallet) ensureUserDepositScript(userID string) (string, error) {
 	if len(pub) == 0 {
 		return "", fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
 	}
-	// 先算地址与两条脚本：派生失败（userID 超长 / pubkey 非法）就没有必要动 watch 集。
-	addr, err := rtypes.DeriveDepositAddress(userID, pub, &b.chainParams)
-	if err != nil {
-		return "", fmt.Errorf("derive deposit address: %w", err)
-	}
-	btcEntry, rgbEntry, err := deriveUserDepositScripts(userID, pub)
+	generation := b.client.depositTssGeneration()
+	// 先算脚本：派生失败（userID 超长 / pubkey 非法）就没有必要动 watch 集。
+	btcEntry, rgbEntry, err := deriveUserDepositScripts(userID, pub, generation)
 	if err != nil {
 		return "", err
 	}
-	needBtc := !b.client.deposits.watchedKind(userID, depositScriptKindBtc)
-	needRgb := !b.client.deposits.watchedKind(userID, depositScriptKindRgbSeal)
+	return b.ensureDerivedUserDepositScripts(userID, btcEntry, rgbEntry)
+}
+
+// ensureRegisteredDepositScript registers the scripts described by one on-chain registration.
+// The pubkey comes from the registration's own generation; a missing generation fails closed so
+// the registry processor retries instead of substituting the active generation.
+func (b *btcWallet) ensureRegisteredDepositScript(reg depositRegistration) (string, error) {
+	btcEntry, rgbEntry, err := b.client.deriveRegistrationEntries(reg)
+	if err != nil {
+		return "", err
+	}
+	return b.ensureDerivedUserDepositScripts(reg.userID, btcEntry, rgbEntry)
+}
+
+// ensureDerivedUserDepositScripts adds the derived current-generation scripts to the watch set.
+// Dedupe is per script (pkScript), so a user's earlier-generation scripts stay registered while
+// the new generation's scripts are added alongside them.
+func (b *btcWallet) ensureDerivedUserDepositScripts(userID string, btcEntry, rgbEntry depositScriptEntry) (string, error) {
+	addr, err := btcutil.NewAddressWitnessScriptHash(sha256Sum(btcEntry.witnessScript), &b.chainParams)
+	if err != nil {
+		return "", fmt.Errorf("derive deposit address: %w", err)
+	}
+	needBtc := !b.client.deposits.watchedScript(btcEntry.pkScript)
+	needRgb := !b.client.deposits.watchedScript(rgbEntry.pkScript)
 	if !needBtc && !needRgb {
-		return addr, nil
+		return addr.EncodeAddress(), nil
 	}
 	// 只有新增 BTC 充值脚本才占 watch 集上限：它会被导入钱包并触发一次 rescan。RGB seal 脚本
 	// 只登记给侧车（PSBT 填充用），不 import 钱包。
@@ -380,42 +541,33 @@ func (b *btcWallet) ensureUserDepositScript(userID string) (string, error) {
 	if needRgb {
 		b.client.deposits.addEntry(rgbEntry)
 	}
-	log.Info("ensureUserDepositScript watch set grown", "userID", userID, "address", addr,
+	log.Info("ensureUserDepositScript watch set grown", "userID", userID, "address", addr.EncodeAddress(),
+		"generation", btcEntry.generation,
 		"btcAdded", needBtc, "rgbSealAdded", needRgb,
 		"watchSetSize", b.client.deposits.size(), "totalScripts", b.client.deposits.totalSize(),
 		"limit", b.client.maxWatchedDepositScripts())
 	// 立刻下发（不等下一轮轮询）：地址已经发给用户了，签名节点/侧车越早拿到登记，
 	// 那笔充值上账后能立刻被花掉。
 	b.client.syncDepositScriptsWithSidecar()
-	return addr, nil
+	return addr.EncodeAddress(), nil
 }
 
 // deriveUserDepositScripts 从 (userID, tssPub) 派生用户的 BTC 充值脚本与 RGB seal 脚本。
 // 两者都是 TSS 控制的 v0 P2WSH，但脚本标签不同（RGB 带 "rgb-seal:" 域前缀），地址必然不同。
-func deriveUserDepositScripts(userID string, pub []byte) (depositScriptEntry, depositScriptEntry, error) {
-	btcWitness, err := rtypes.DeriveDepositWitnessScript(userID, pub)
+func deriveUserDepositScripts(userID string, pub []byte, generation uint64) (depositScriptEntry, depositScriptEntry, error) {
+	btcEntry, err := deriveDepositEntry(userID, depositScriptKindBtc, pub, generation)
 	if err != nil {
-		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive deposit witness script: %w", err)
+		return depositScriptEntry{}, depositScriptEntry{}, err
 	}
-	btcPk, err := rtypes.DeriveDepositPkScript(userID, pub)
+	rgbEntry, err := deriveDepositEntry(userID, depositScriptKindRgbSeal, pub, generation)
 	if err != nil {
-		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive deposit pk script: %w", err)
+		return depositScriptEntry{}, depositScriptEntry{}, err
 	}
-	rgbWitness, err := rtypes.DeriveRgbSealWitnessScript(userID, pub)
-	if err != nil {
-		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive rgb seal witness script: %w", err)
-	}
-	rgbPk, err := rtypes.DeriveRgbSealPkScript(userID, pub)
-	if err != nil {
-		return depositScriptEntry{}, depositScriptEntry{}, fmt.Errorf("derive rgb seal pk script: %w", err)
-	}
-	return depositScriptEntry{userID: userID, kind: depositScriptKindBtc, pkScript: btcPk, witnessScript: btcWitness},
-		depositScriptEntry{userID: userID, kind: depositScriptKindRgbSeal, pkScript: rgbPk, witnessScript: rgbWitness},
-		nil
+	return btcEntry, rgbEntry, nil
 }
 
 // deriveDepositEntry 按类别派生一条登记（witnessScript + pkScript）。
-func deriveDepositEntry(userID string, kind uint32, pub []byte) (depositScriptEntry, error) {
+func deriveDepositEntry(userID string, kind uint32, pub []byte, generation uint64) (depositScriptEntry, error) {
 	var witnessScript, pkScript []byte
 	var err error
 	switch kind {
@@ -440,7 +592,8 @@ func deriveDepositEntry(userID string, kind uint32, pub []byte) (depositScriptEn
 	default:
 		return depositScriptEntry{}, fmt.Errorf("unknown deposit script kind %d", kind)
 	}
-	return depositScriptEntry{userID: userID, kind: kind, pkScript: pkScript, witnessScript: witnessScript}, nil
+	return depositScriptEntry{userID: userID, kind: kind, generation: generation,
+		pkScript: pkScript, witnessScript: witnessScript}, nil
 }
 
 // validateDepositUserID 校验充值 userID：必须是 chain33 地址串（它同时是 P2WSH 派生里的 userID）。
@@ -496,7 +649,11 @@ func (b *btcWallet) importAndSaveDepositScripts(userID string, entries []deposit
 			return berr
 		}
 		for _, entry := range entries {
-			if berr := bucket.Put(depositScriptStorageKey(entry.userID, entry.kind), entry.pkScript); berr != nil {
+			key, value, eerr := encodeDepositScriptEntry(entry)
+			if eerr != nil {
+				return eerr
+			}
+			if berr := bucket.Put(key, value); berr != nil {
 				return berr
 			}
 			if entry.kind != depositScriptKindBtc {
@@ -639,11 +796,12 @@ func (n *neutrinoClient) loadDepositScripts() {
 	var adds []depositScriptEntry
 	for _, e := range entries {
 		program := hex.EncodeToString(e.pkScript)
-		derived, _, derr := n.deriveMatchingDepositEntry(e.userID, e.kind, e.pkScript)
+		derived, derr := n.deriveDepositEntryForGeneration(e.userID, e.kind, e.generation, e.pkScript)
 		if derr != nil || hex.EncodeToString(derived.pkScript) != program {
 			skipped++
-			log.Warn("loadDepositScripts stale watch entry (derivation mismatch), skip",
-				"userID", e.userID, "kind", e.kind, "storedProgram", program, "err", derr)
+			log.Warn("loadDepositScripts stale watch entry (generation derivation mismatch), skip",
+				"userID", e.userID, "kind", e.kind, "generation", e.generation,
+				"storedProgram", program, "err", derr)
 			continue
 		}
 		// 只有真的在 watch 的节点才需要把 **BTC 充值脚本**导入钱包：非官方节点不跑交易监听，
@@ -698,10 +856,10 @@ func (n *neutrinoClient) syncDepositScriptsWithSidecar() {
 	for _, e := range local {
 		witnessScript := e.witnessScript
 		if len(witnessScript) == 0 {
-			derived, _, derr := n.deriveMatchingDepositEntry(e.userID, e.kind, e.pkScript)
+			derived, derr := n.deriveDepositEntryForGeneration(e.userID, e.kind, e.generation, e.pkScript)
 			if derr != nil {
 				log.Warn("syncDepositScriptsWithSidecar derive witness script, skip",
-					"userID", e.userID, "kind", e.kind, "err", derr)
+					"userID", e.userID, "kind", e.kind, "generation", e.generation, "err", derr)
 				continue
 			}
 			witnessScript = derived.witnessScript
@@ -779,7 +937,7 @@ func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEn
 			log.Warn("mergeRemoteDepositScripts unknown script kind, skip", "userID", e.GetUserId(), "kind", kind)
 			continue
 		}
-		if n.deposits.watchedKind(e.GetUserId(), kind) {
+		if n.deposits.watchedScript(e.GetPkScript()) {
 			continue
 		}
 		if err := validateDepositUserID(e.GetUserId()); err != nil {
@@ -868,11 +1026,25 @@ func readDepositScriptEntries(db walletdb.DB) ([]depositScriptEntry, error) {
 			return nil
 		}
 		return bucket.ForEach(func(k, v []byte) error {
-			userID, kind, ok := parseDepositScriptStorageKey(k)
-			if !ok {
+			var rec depositScriptRecord
+			if err := json.Unmarshal(v, &rec); err != nil {
+				log.Warn("readDepositScriptEntries malformed record, skip", "key", string(k), "err", err)
 				return nil
 			}
-			out = append(out, depositScriptEntry{userID: userID, kind: kind, pkScript: append([]byte(nil), v...)})
+			pkScript, err := hex.DecodeString(rec.PkScript)
+			if err != nil || len(pkScript) == 0 || hex.EncodeToString(pkScript) != string(k) {
+				log.Warn("readDepositScriptEntries invalid pkScript record, skip",
+					"key", string(k), "pkScript", rec.PkScript, "err", err)
+				return nil
+			}
+			if rec.UserID == "" || (rec.Kind != depositScriptKindBtc && rec.Kind != depositScriptKindRgbSeal) {
+				log.Warn("readDepositScriptEntries invalid user/kind record, skip",
+					"key", string(k), "userID", rec.UserID, "kind", rec.Kind)
+				return nil
+			}
+			out = append(out, depositScriptEntry{
+				userID: rec.UserID, kind: rec.Kind, generation: rec.Generation, pkScript: pkScript,
+			})
 			return nil
 		})
 	})
@@ -893,7 +1065,11 @@ func writeDepositScriptEntries(db walletdb.DB, entries []depositScriptEntry) err
 			return err
 		}
 		for _, e := range entries {
-			if err := bucket.Put(depositScriptStorageKey(e.userID, e.kind), e.pkScript); err != nil {
+			key, value, err := encodeDepositScriptEntry(e)
+			if err != nil {
+				return err
+			}
+			if err := bucket.Put(key, value); err != nil {
 				return err
 			}
 		}
@@ -957,12 +1133,13 @@ func (n *neutrinoClient) EnsureRgbSealScript(userID string) ([]byte, error) {
 	if len(pub) == 0 {
 		return nil, fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
 	}
-	if n.deposits.watchedKind(userID, depositScriptKindRgbSeal) {
-		return rtypes.DeriveRgbSealPkScript(userID, pub)
-	}
-	entry, err := deriveDepositEntry(userID, depositScriptKindRgbSeal, pub)
+	generation := n.depositTssGeneration()
+	entry, err := deriveDepositEntry(userID, depositScriptKindRgbSeal, pub, generation)
 	if err != nil {
 		return nil, err
+	}
+	if n.deposits.watchedScript(entry.pkScript) {
+		return entry.pkScript, nil
 	}
 	if err := n.saveDepositScripts([]depositScriptEntry{entry}); err != nil {
 		return nil, fmt.Errorf("persist rgb seal script: %w", err)

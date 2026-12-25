@@ -704,14 +704,15 @@ impl RgbEngine {
             .iter()
             .map(|(g, p)| (*g, p.as_str()))
             .collect();
-        let current_generation = if generation_entries
+        let current_generation = cfg.current_generation;
+        if !generation_entries
             .iter()
-            .any(|(g, _)| *g == cfg.current_generation)
+            .any(|(g, _)| *g == current_generation)
         {
-            cfg.current_generation
-        } else {
-            0
-        };
+            return Err(anyhow!(
+                "current TSS generation {current_generation} is not among the configured generations"
+            ));
+        }
         let mut wallet = BtcWallet::new_multi(
             rpc.clone(),
             &generation_refs,

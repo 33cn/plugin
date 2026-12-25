@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"testing"
@@ -14,14 +15,34 @@ import (
 // 幂等，以及游标/失败集合的持久化（重启恢复）。
 
 func testDepositRegistration(userID string, height int64, index int32) *rtypes.DepositScriptItem {
+	return testDepositRegistrationGen(userID, 0, height, index)
+}
+
+func testDepositRegistrationGen(userID string, generation uint64, height int64, index int32) *rtypes.DepositScriptItem {
 	return &rtypes.DepositScriptItem{
-		UserID:   userID,
-		Address:  "bcrt1q" + userID,
-		PkScript: "0014" + userID,
-		Spec:     rtypes.P2WSHDepositSpecV1,
-		Height:   height,
-		Index:    index,
+		UserID:     userID,
+		Address:    "bcrt1q" + userID,
+		PkScript:   hex.EncodeToString(testP2WSHDepositScript(fmt.Sprintf("%s/%d", userID, generation))),
+		Spec:       rtypes.P2WSHDepositSpecV1,
+		Generation: generation,
+		Height:     height,
+		Index:      index,
 	}
+}
+
+func testRegistrationForUser(t *testing.T, userID string, generation uint64) depositRegistration {
+	t.Helper()
+	reg, err := depositRegistrationFromItem(testDepositRegistrationGen(userID, generation, 0, 0))
+	require.NoError(t, err)
+	return reg
+}
+
+func retryUsers(regs []depositRegistration) []string {
+	out := make([]string, 0, len(regs))
+	for _, reg := range regs {
+		out = append(out, reg.userID)
+	}
+	return out
 }
 
 // fakeDepositQuery 按 (height,index) 游标过滤并按单页条数截断，语义与链上查询一致。
@@ -102,7 +123,7 @@ func Test_depositRegistryProcessor_pollsRegistrations(t *testing.T) {
 	var ensured []string
 	p := &depositRegistryProcessor{
 		query:  fakeDepositQuery(&items, &fail),
-		ensure: func(userID string) error { ensured = append(ensured, userID); return nil },
+		ensure: func(reg depositRegistration) error { ensured = append(ensured, reg.userID); return nil },
 	}
 
 	// Query failure: cursor must not move, nothing is imported.
@@ -142,21 +163,21 @@ func Test_depositRegistryProcessor_singleFailureDoesNotBlockOthers(t *testing.T)
 	failB := true
 	p := &depositRegistryProcessor{
 		query: fakeDepositQuery(&items, &fail),
-		ensure: func(userID string) error {
-			ensured = append(ensured, userID)
-			if failB && userID == "addrB" {
+		ensure: func(reg depositRegistration) error {
+			ensured = append(ensured, reg.userID)
+			if failB && reg.userID == "addrB" {
 				return errors.New("deposit watch set is full (10 >= maxWatchedDepositScripts 10)")
 			}
 			return nil
 		},
-		markFailed: func(userID string) error { failed = append(failed, userID); return nil },
-		markDone:   func(userID string) error { done = append(done, userID); return nil },
+		markFailed: func(reg depositRegistration) error { failed = append(failed, reg.userID); return nil },
+		markDone:   func(reg depositRegistration) error { done = append(done, reg.userID); return nil },
 	}
 
 	p.pollOnce(20)
 	require.Equal(t, []string{"addrA", "addrB", "addrC"}, ensured, "a failing entry must not stop the rest")
 	require.Equal(t, int64(21), p.nextHeight, "the cursor still advances past handled entries")
-	require.Equal(t, []string{"addrB"}, p.retrying)
+	require.Equal(t, []string{"addrB"}, retryUsers(p.retrying))
 	require.Equal(t, []string{"addrB"}, failed, "the failure must be persisted for restart recovery")
 	require.Empty(t, done)
 
@@ -185,10 +206,10 @@ func Test_depositRegistryProcessor_idempotentRepeatedUser(t *testing.T) {
 	p := &depositRegistryProcessor{
 		query: fakeDepositQuery(&items, &fail),
 		// Mirrors ensureUserDepositScript: the first call imports, later calls are no-ops.
-		ensure: func(userID string) error {
+		ensure: func(reg depositRegistration) error {
 			calls++
-			if !seen[userID] {
-				seen[userID] = true
+			if !seen[reg.userID] {
+				seen[reg.userID] = true
 				imports++
 			}
 			return nil
@@ -214,7 +235,7 @@ func Test_depositRegistryProcessor_pagesFullWindow(t *testing.T) {
 	var ensured []string
 	p := &depositRegistryProcessor{
 		query:  fakeDepositQuery(&items, &fail),
-		ensure: func(userID string) error { ensured = append(ensured, userID); return nil },
+		ensure: func(reg depositRegistration) error { ensured = append(ensured, reg.userID); return nil },
 	}
 	p.pollOnce(10)
 	require.Len(t, ensured, depositRegistryQueryCount+1)
@@ -239,10 +260,14 @@ func Test_depositRegistry_persistence(t *testing.T) {
 	require.Empty(t, n.loadDepositRegistryRetries())
 
 	n.saveDepositRegistryCursor(123, 7)
-	require.NoError(t, n.markDepositRegistryRetry("addrA", true))
-	require.NoError(t, n.markDepositRegistryRetry("addrB", true))
+	regA0 := testRegistrationForUser(t, "addrA", 0)
+	regA1 := testRegistrationForUser(t, "addrA", 1)
+	regB := testRegistrationForUser(t, "addrB", 0)
+	require.NoError(t, n.markDepositRegistryRetry(regA0, true))
+	require.NoError(t, n.markDepositRegistryRetry(regA1, true))
+	require.NoError(t, n.markDepositRegistryRetry(regB, true))
 	// Recording the same failure again is harmless.
-	require.NoError(t, n.markDepositRegistryRetry("addrA", true))
+	require.NoError(t, n.markDepositRegistryRetry(regA0, true))
 	require.NoError(t, db.Close())
 
 	// "Restart": reopen the same database and rebuild the processor state.
@@ -257,19 +282,80 @@ func Test_depositRegistry_persistence(t *testing.T) {
 	require.Equal(t, int64(7), index)
 
 	retries := restarted.loadDepositRegistryRetries()
-	require.ElementsMatch(t, []string{"addrA", "addrB"}, retries)
+	require.Len(t, retries, 3, "same-user generations and different scripts must not collide")
+	for _, want := range []depositRegistration{regA0, regA1, regB} {
+		found := false
+		for _, got := range retries {
+			if sameDepositRegistration(want, got) {
+				found = true
+				break
+			}
+		}
+		require.True(t, found, "retry %v must survive the restart", want)
+	}
 
 	// The retry set seeds the processor, and a fixed entry is removed from disk.
-	var ensured []string
+	var ensured []depositRegistration
 	p := &depositRegistryProcessor{
-		ensure:     func(userID string) error { ensured = append(ensured, userID); return nil },
-		markDone:   func(userID string) error { return restarted.markDepositRegistryRetry(userID, false) },
-		markFailed: func(userID string) error { return restarted.markDepositRegistryRetry(userID, true) },
+		ensure: func(reg depositRegistration) error {
+			ensured = append(ensured, reg)
+			return nil
+		},
+		markDone:   func(reg depositRegistration) error { return restarted.markDepositRegistryRetry(reg, false) },
+		markFailed: func(reg depositRegistration) error { return restarted.markDepositRegistryRetry(reg, true) },
 	}
 	p.seedRetries(retries)
-	require.ElementsMatch(t, []string{"addrA", "addrB"}, p.retrying)
+	require.Len(t, p.retrying, 3)
 	p.retryPending()
-	require.ElementsMatch(t, []string{"addrA", "addrB"}, ensured)
+	require.Len(t, ensured, 3)
+	for _, want := range []depositRegistration{regA0, regA1, regB} {
+		found := false
+		for _, got := range ensured {
+			if sameDepositRegistration(want, got) {
+				found = true
+				break
+			}
+		}
+		require.True(t, found, "retry %v must be replayed", want)
+	}
 	require.Empty(t, p.retrying)
 	require.Empty(t, restarted.loadDepositRegistryRetries())
+}
+
+// Test_depositRegistryProcessor_replaysByItemGeneration 同一用户换代后链上会同时存在两代登记：
+// replay 按 item 自带的 generation+pkScript 下发给 ensure，不按本地 active 代重派生，
+// 且重试键覆盖 generation/pkScript，两代失败项互不覆盖。
+func Test_depositRegistryProcessor_replaysByItemGeneration(t *testing.T) {
+	items := []*rtypes.DepositScriptItem{
+		testDepositRegistrationGen("addrA", 0, 10, 0),
+		testDepositRegistrationGen("addrA", 1, 11, 0),
+	}
+	fail := false
+	var got []depositRegistration
+	failGen1 := true
+	p := &depositRegistryProcessor{
+		query: fakeDepositQuery(&items, &fail),
+		ensure: func(reg depositRegistration) error {
+			got = append(got, reg)
+			if failGen1 && reg.generation == 1 {
+				return errors.New("local keyring has no material for tss generation 1")
+			}
+			return nil
+		},
+	}
+	p.pollOnce(20)
+	require.Len(t, got, 2)
+	require.Equal(t, uint64(0), got[0].generation)
+	require.Equal(t, uint64(1), got[1].generation)
+	require.Equal(t, items[0].GetPkScript(), hex.EncodeToString(got[0].pkScript))
+	require.Equal(t, items[1].GetPkScript(), hex.EncodeToString(got[1].pkScript))
+	require.Equal(t, []string{"addrA"}, retryUsers(p.retrying))
+	require.Equal(t, uint64(1), p.retrying[0].generation, "retry must keep the failing item's generation")
+	require.NotEqual(t, items[0].GetPkScript(), hex.EncodeToString(p.retrying[0].pkScript))
+
+	failGen1 = false
+	p.retryPending()
+	require.Empty(t, p.retrying)
+	require.Len(t, got, 3)
+	require.Equal(t, uint64(1), got[2].generation)
 }

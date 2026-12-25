@@ -435,8 +435,10 @@ func TestHandleTransaction_multiUserDepositKeepsSeparatePending(t *testing.T) {
 
 	b.handleTransaction(summary, 100, blockHash)
 	require.Len(t, b.pendingTxs, 2, "both deposits must be cached independently")
-	p1 := b.pendingTxs[depositPendingKey(hash, user1)]
-	p2 := b.pendingTxs[depositPendingKey(hash, user2)]
+	key1 := depositPendingKey(hash, user1, 1_000, depositPkScript(t, user1, pub))
+	key2 := depositPendingKey(hash, user2, 5_000, depositPkScript(t, user2, pub))
+	p1 := b.pendingTxs[key1]
+	p2 := b.pendingTxs[key2]
 	require.NotNil(t, p1)
 	require.NotNil(t, p2)
 	assert.Equal(t, btcutil.Amount(1_000), p1.depositAmount)
@@ -447,12 +449,12 @@ func TestHandleTransaction_multiUserDepositKeepsSeparatePending(t *testing.T) {
 	// Duplicate notification must not add entries nor overwrite each other.
 	b.handleTransaction(summary, 101, blockHash)
 	require.Len(t, b.pendingTxs, 2)
-	assert.Equal(t, int32(101), b.pendingTxs[depositPendingKey(hash, user1)].blockHeight)
-	assert.Equal(t, int32(101), b.pendingTxs[depositPendingKey(hash, user2)].blockHeight)
+	assert.Equal(t, int32(101), b.pendingTxs[key1].blockHeight)
+	assert.Equal(t, int32(101), b.pendingTxs[key2].blockHeight)
 
 	// Unmined notification resets every pending entry for the tx.
 	b.handleUnminedTransaction(hash)
-	for _, key := range []btcPendingKey{depositPendingKey(hash, user1), depositPendingKey(hash, user2)} {
+	for _, key := range []btcPendingKey{key1, key2} {
 		p := b.pendingTxs[key]
 		require.NotNil(t, p)
 		assert.Equal(t, int32(-1), p.blockHeight)

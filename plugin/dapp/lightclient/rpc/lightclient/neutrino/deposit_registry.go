@@ -1,6 +1,9 @@
 package neutrino
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -20,10 +23,12 @@ import (
  * 为什么需要轮询而不是只靠 HTTP：登记是链上事实，用户不再经过某个节点的 HTTP 入口；任何官方节点
  * 重启后都必须能自己补回用户在本进程生命周期之外登记过的地址，否则那些地址上的充值对桥不可见。
  *
- * 去重不靠 processed 集合：ensureUserDepositScript 本身就是幂等的（同一 userID 只 import 一次），
- * 所以游标只负责"不要每次从头扫"。唯一需要额外记住的是**导入失败**的 userID（典型是 watch 集已满）：
- * 游标越过它们以后，如果只留在进程内存里，重启就会永久丢失这条登记 —— 那正是"用户地址无人监听、
- * 充值悄悄丢失"的形态，所以失败集合落盘，修复配置/重启后继续重试。
+ * 去重不靠 processed 集合：每条登记带自己的 generation 与 pkScript，桥侧按 (userID, generation, pkScript)
+ * 校验并按脚本幂等登记（同一脚本只 import 一次，同一用户的多代脚本并存），所以游标只负责
+ * "不要每次从头扫"。唯一需要额外记住的是**导入失败**的登记（典型是 watch 集已满，或本地
+ * keyring 暂时没有该代材料）：游标越过它们以后，如果只留在进程内存里，重启就会永久丢失这条
+ * 登记 —— 那正是"用户地址无人监听、充值悄悄丢失"的形态，所以失败集合按 generation+pkScript
+ * 落盘，修复配置/重启后继续重试。
  */
 
 const (
@@ -50,55 +55,133 @@ var (
 
 // depositRegistryProcessor 按高度区间拉取链上登记并逐条导入充值脚本。
 //
-// query 与 ensure 都可注入（单测不依赖链/钱包）；retrying 是本进程内待重试的 userID。
+// query 与 ensure 都可注入（单测不依赖链/钱包）；retrying 是本进程内待重试的登记条目
+// （key 覆盖 userID + generation + pkScript，同一用户的多代登记各自独立重试）。
 type depositRegistryProcessor struct {
 	query  func(startHeight, startIndex, endHeight int64) (*rtypes.DepositScriptList, error)
-	ensure func(userID string) error
+	ensure func(reg depositRegistration) error
 	// markFailed / markDone 持久化失败集合；nil 表示只保留在进程内（单测用）。
-	markFailed func(userID string) error
-	markDone   func(userID string) error
+	markFailed func(reg depositRegistration) error
+	markDone   func(reg depositRegistration) error
 
 	nextHeight int64
 	nextIndex  int64
-	// retrying 导入失败的 userID，按发现顺序重试（数量小，线性去重即可）。
-	retrying []string
+	// retrying 导入失败的登记，按发现顺序重试（数量小，线性去重即可）。
+	retrying []depositRegistration
 }
 
-// seedRetries 装载重启后仍需重试的 userID（读库结果）。
-func (p *depositRegistryProcessor) seedRetries(userIDs []string) {
-	for _, userID := range userIDs {
-		p.addRetry(userID)
+// depositRegistrationKey 重试持久化的键：覆盖 userID / generation / pkScript / rgbPkScript。
+func depositRegistrationKey(reg depositRegistration) ([]byte, error) {
+	return json.Marshal(struct {
+		UserID      string `json:"userID"`
+		Generation  uint64 `json:"generation"`
+		PkScript    string `json:"pkScript"`
+		RgbPkScript string `json:"rgbPkScript,omitempty"`
+	}{
+		UserID:      reg.userID,
+		Generation:  reg.generation,
+		PkScript:    hex.EncodeToString(reg.pkScript),
+		RgbPkScript: hex.EncodeToString(reg.rgbPkScript),
+	})
+}
+
+func parseDepositRegistrationKey(key []byte) (depositRegistration, error) {
+	var rec struct {
+		UserID      string `json:"userID"`
+		Generation  uint64 `json:"generation"`
+		PkScript    string `json:"pkScript"`
+		RgbPkScript string `json:"rgbPkScript"`
+	}
+	if err := json.Unmarshal(key, &rec); err != nil {
+		return depositRegistration{}, err
+	}
+	pkScript, err := hex.DecodeString(rec.PkScript)
+	if err != nil {
+		return depositRegistration{}, err
+	}
+	rgbPkScript, err := hex.DecodeString(rec.RgbPkScript)
+	if err != nil {
+		return depositRegistration{}, err
+	}
+	return depositRegistration{
+		userID: rec.UserID, generation: rec.Generation, pkScript: pkScript, rgbPkScript: rgbPkScript,
+	}, nil
+}
+
+// depositRegistrationFromItem converts one chain item into a registration. Malformed items are
+// rejected here; the generation and pkScript are kept verbatim for later validation.
+func depositRegistrationFromItem(item *rtypes.DepositScriptItem) (depositRegistration, error) {
+	if item == nil || strings.TrimSpace(item.GetUserID()) == "" {
+		return depositRegistration{}, fmt.Errorf("deposit registration has empty userID")
+	}
+	pkScript, err := hex.DecodeString(strings.TrimSpace(item.GetPkScript()))
+	if err != nil || len(pkScript) == 0 {
+		return depositRegistration{}, fmt.Errorf("deposit registration for %s has invalid pkScript %q: %v",
+			item.GetUserID(), item.GetPkScript(), err)
+	}
+	var rgbPkScript []byte
+	if raw := strings.TrimSpace(item.GetRgbPkScript()); raw != "" {
+		rgbPkScript, err = hex.DecodeString(raw)
+		if err != nil {
+			return depositRegistration{}, fmt.Errorf("deposit registration for %s has invalid rgbPkScript %q: %v",
+				item.GetUserID(), item.GetRgbPkScript(), err)
+		}
+	}
+	return depositRegistration{
+		userID:      strings.TrimSpace(item.GetUserID()),
+		generation:  item.GetGeneration(),
+		pkScript:    pkScript,
+		rgbPkScript: rgbPkScript,
+	}, nil
+}
+
+func sameDepositRegistration(a, b depositRegistration) bool {
+	return a.userID == b.userID && a.generation == b.generation &&
+		bytes.Equal(a.pkScript, b.pkScript) && bytes.Equal(a.rgbPkScript, b.rgbPkScript)
+}
+
+// seedRetries 装载重启后仍需重试的登记（读库结果）。
+func (p *depositRegistryProcessor) seedRetries(regs []depositRegistration) {
+	for _, reg := range regs {
+		p.addRetry(reg)
 	}
 }
 
-// addRetry 登记一条待重试的 userID（去重）。
-func (p *depositRegistryProcessor) addRetry(userID string) {
-	if userID == "" {
+// addRetry 登记一条待重试的条目（去重）。
+func (p *depositRegistryProcessor) addRetry(reg depositRegistration) {
+	if reg.userID == "" {
 		return
 	}
-	for _, u := range p.retrying {
-		if u == userID {
+	for _, existing := range p.retrying {
+		if sameDepositRegistration(existing, reg) {
 			return
 		}
 	}
-	p.retrying = append(p.retrying, userID)
+	p.retrying = append(p.retrying, reg)
 }
 
 // handleEntry 导入一条登记。失败不影响其余条目：记 ERROR/告警、进重试集合，扫描继续。
-func (p *depositRegistryProcessor) handleEntry(userID string) {
-	if err := p.ensure(userID); err != nil {
+func (p *depositRegistryProcessor) handleEntry(item *rtypes.DepositScriptItem) {
+	reg, err := depositRegistrationFromItem(item)
+	if err != nil {
+		log.Error("ALERT deposit registry entry is malformed and cannot be imported: "+
+			"deposits to this user's BTC address stay invisible to the bridge until the chain "+
+			"registration is repaired", "err", err)
+		return
+	}
+	if err := p.ensure(reg); err != nil {
 		// 告警级：watch 集已满/地址非法/群公钥未就绪都会让该用户的充值对桥不可见，
 		// 这是"钱打进来却没人认"的形态，不能只留一条 Debug 或被静默跳过。
 		log.Error("ALERT deposit registry entry cannot be imported: deposits to this user's BTC address "+
 			"stay invisible to the bridge until it is fixed (raise neutrino.maxWatchedDepositScripts, "+
-			"fix the registered userID, or restore the TSS group key)",
-			"userID", userID, "err", err)
-		if userID != "" {
-			p.addRetry(userID)
-			if p.markFailed != nil {
-				if perr := p.markFailed(userID); perr != nil {
-					log.Error("deposit registry: persist retry entry failed", "userID", userID, "err", perr)
-				}
+			"fix the registered userID, or restore the TSS group key for this generation)",
+			"userID", reg.userID, "generation", reg.generation,
+			"pkScript", hex.EncodeToString(reg.pkScript), "err", err)
+		p.addRetry(reg)
+		if p.markFailed != nil {
+			if perr := p.markFailed(reg); perr != nil {
+				log.Error("deposit registry: persist retry entry failed",
+					"userID", reg.userID, "generation", reg.generation, "err", perr)
 			}
 		}
 		return
@@ -111,17 +194,20 @@ func (p *depositRegistryProcessor) retryPending() {
 		return
 	}
 	kept := p.retrying[:0]
-	for _, userID := range p.retrying {
-		if err := p.ensure(userID); err != nil {
+	for _, reg := range p.retrying {
+		if err := p.ensure(reg); err != nil {
 			log.Error("ALERT deposit registry retry still failing: deposits to this user's BTC address "+
-				"stay invisible to the bridge", "userID", userID, "err", err)
-			kept = append(kept, userID)
+				"stay invisible to the bridge", "userID", reg.userID,
+				"generation", reg.generation, "pkScript", hex.EncodeToString(reg.pkScript), "err", err)
+			kept = append(kept, reg)
 			continue
 		}
-		log.Info("deposit registry retry succeeded", "userID", userID)
+		log.Info("deposit registry retry succeeded", "userID", reg.userID,
+			"generation", reg.generation, "pkScript", hex.EncodeToString(reg.pkScript))
 		if p.markDone != nil {
-			if err := p.markDone(userID); err != nil {
-				log.Error("deposit registry: clear retry entry failed", "userID", userID, "err", err)
+			if err := p.markDone(reg); err != nil {
+				log.Error("deposit registry: clear retry entry failed",
+					"userID", reg.userID, "generation", reg.generation, "err", err)
 			}
 		}
 	}
@@ -144,7 +230,7 @@ func (p *depositRegistryProcessor) pollOnce(endHeight int64) {
 		}
 		items := list.GetItems()
 		for _, item := range items {
-			p.handleEntry(strings.TrimSpace(item.GetUserID()))
+			p.handleEntry(item)
 		}
 		// A full page may end in the middle of the window: continue from the last item.
 		if len(items) >= depositRegistryQueryCount {
@@ -209,19 +295,24 @@ func (n *neutrinoClient) saveDepositRegistryCursor(height, index int64) {
 	}
 }
 
-// loadDepositRegistryRetries 读回导入失败的 userID（重启后继续重试）。
-func (n *neutrinoClient) loadDepositRegistryRetries() []string {
+// loadDepositRegistryRetries 读回导入失败的登记（键覆盖 userID/generation/pkScript，重启后继续重试）。
+func (n *neutrinoClient) loadDepositRegistryRetries() []depositRegistration {
 	if n.neutrinoCfg.Database == nil {
 		return nil
 	}
-	var userIDs []string
+	var out []depositRegistration
 	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
 		bucket := tx.ReadBucket(depositRegistryRetryBucket)
 		if bucket == nil {
 			return nil
 		}
 		return bucket.ForEach(func(k, _ []byte) error {
-			userIDs = append(userIDs, string(k))
+			reg, perr := parseDepositRegistrationKey(k)
+			if perr != nil {
+				log.Warn("depositRegistry malformed retry entry, skip", "key", string(k), "err", perr)
+				return nil
+			}
+			out = append(out, reg)
 			return nil
 		})
 	})
@@ -229,13 +320,17 @@ func (n *neutrinoClient) loadDepositRegistryRetries() []string {
 		log.Error("depositRegistry load retry entries failed", "err", err)
 		return nil
 	}
-	return userIDs
+	return out
 }
 
-// markDepositRegistryRetry 记录/清除一条导入失败的 userID。
-func (n *neutrinoClient) markDepositRegistryRetry(userID string, failed bool) error {
+// markDepositRegistryRetry 记录/清除一条导入失败的登记。
+func (n *neutrinoClient) markDepositRegistryRetry(reg depositRegistration, failed bool) error {
 	if n.neutrinoCfg.Database == nil {
 		return nil
+	}
+	key, err := depositRegistrationKey(reg)
+	if err != nil {
+		return err
 	}
 	return walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
 		bucket, err := tx.CreateTopLevelBucket(depositRegistryRetryBucket)
@@ -243,9 +338,9 @@ func (n *neutrinoClient) markDepositRegistryRetry(userID string, failed bool) er
 			return err
 		}
 		if failed {
-			return bucket.Put([]byte(userID), nil)
+			return bucket.Put(key, nil)
 		}
-		return bucket.Delete([]byte(userID))
+		return bucket.Delete(key)
 	})
 }
 
@@ -294,13 +389,13 @@ func (n *neutrinoClient) depositRegistryWorker() {
 	if n.cfg.depositSourceMode() == depositSourceAddrIndex {
 		p.ensure = n.registerDepositScript
 	} else {
-		p.ensure = func(userID string) error {
-			_, err := n.bw.ensureUserDepositScript(userID)
+		p.ensure = func(reg depositRegistration) error {
+			_, err := n.bw.ensureRegisteredDepositScript(reg)
 			return err
 		}
 	}
-	p.markFailed = func(userID string) error { return n.markDepositRegistryRetry(userID, true) }
-	p.markDone = func(userID string) error { return n.markDepositRegistryRetry(userID, false) }
+	p.markFailed = func(reg depositRegistration) error { return n.markDepositRegistryRetry(reg, true) }
+	p.markDone = func(reg depositRegistration) error { return n.markDepositRegistryRetry(reg, false) }
 	p.nextHeight, p.nextIndex = n.loadDepositRegistryCursor()
 	p.seedRetries(n.loadDepositRegistryRetries())
 	log.Info("depositRegistryWorker start", "startHeight", p.nextHeight, "startIndex", p.nextIndex,
