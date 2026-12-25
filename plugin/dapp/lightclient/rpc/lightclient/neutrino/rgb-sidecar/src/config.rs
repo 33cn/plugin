@@ -714,7 +714,10 @@ mod startup_settings_tests {
             ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
             ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
             ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
-            ("RGB_SIDECAR_TSS_PUBKEY", &format!("0X{}", PUB1.to_uppercase())),
+            (
+                "RGB_SIDECAR_TSS_PUBKEY",
+                &format!("0X{}", PUB1.to_uppercase()),
+            ),
         ]))
         .expect("case-insensitive pubkey match");
         assert_eq!(ok.tss_pubkey_hex, PUB1);
