@@ -282,6 +282,109 @@ func bridgeConfigApprove(cmd *cobra.Command, _ []string) {
 	createTxRPC(cmd, rtypes.NameBridgeConfigApproveAction, approve)
 }
 
+func thresholdRotationApplyCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "threshold-rotation-apply",
+		Short: "propose the next threshold-key generation; every guardian submits the identical payload",
+		Run:   thresholdRotationApply,
+		Example: "threshold-rotation-apply --asset-symbol BTC --generation 1 " +
+			"--tss-address <btcAddr> --pk-script <hex> --pubkey <hex> --activation-height 200000",
+	}
+	flags := cmd.Flags()
+	flags.String("asset-symbol", "", "cross-chain asset symbol")
+	flags.Uint64("generation", 0, "next generation number (must be the current count)")
+	flags.String("tss-address", "", "TSS address of the new group key (P2WPKH)")
+	flags.String("pk-script", "", "hex of the new TSS address pkScript (OP_0 <hash160(pubkey)>)")
+	flags.String("pubkey", "", "hex of the new 33-byte compressed TSS group pubkey")
+	flags.Int64("activation-height", 0, "block height at which the new generation activates (must clear the timelock)")
+	markRequired(cmd, "asset-symbol", "generation", "tss-address", "pk-script", "pubkey", "activation-height")
+	return cmd
+}
+
+func buildThresholdRotationApply(cmd *cobra.Command) (*rtypes.ThresholdRotationApply, error) {
+	flags := cmd.Flags()
+	assetSymbol, _ := flags.GetString("asset-symbol")
+	generation, _ := flags.GetUint64("generation")
+	tssAddress, _ := flags.GetString("tss-address")
+	pkScriptHex, _ := flags.GetString("pk-script")
+	pubkeyHex, _ := flags.GetString("pubkey")
+	activationHeight, _ := flags.GetInt64("activation-height")
+	if strings.TrimSpace(assetSymbol) == "" {
+		return nil, fmt.Errorf("--asset-symbol is required")
+	}
+	if strings.TrimSpace(tssAddress) == "" {
+		return nil, fmt.Errorf("--tss-address is required")
+	}
+	pkScript, err := decodeHexAuto(pkScriptHex)
+	if err != nil || len(pkScript) == 0 {
+		return nil, fmt.Errorf("invalid --pk-script %q", pkScriptHex)
+	}
+	pubkey, err := decodeHexAuto(pubkeyHex)
+	if err != nil || len(pubkey) == 0 {
+		return nil, fmt.Errorf("invalid --pubkey %q", pubkeyHex)
+	}
+	if activationHeight <= 0 {
+		return nil, fmt.Errorf("--activation-height must be positive")
+	}
+	return &rtypes.ThresholdRotationApply{
+		AssetSymbol:      strings.TrimSpace(assetSymbol),
+		Generation:       generation,
+		TssAddress:       strings.TrimSpace(tssAddress),
+		PkScript:         pkScript,
+		Pubkey:           pubkey,
+		ActivationHeight: activationHeight,
+	}, nil
+}
+
+func thresholdRotationApply(cmd *cobra.Command, _ []string) {
+	apply, err := buildThresholdRotationApply(cmd)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
+		return
+	}
+	createTxRPC(cmd, rtypes.NameThresholdRotationApplyAction, apply)
+}
+
+func thresholdRotationApproveCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "threshold-rotation-approve",
+		Short:   "activate a guardian-confirmed threshold rotation after autonomy approval",
+		Run:     thresholdRotationApprove,
+		Example: "threshold-rotation-approve --apply-id <applyIdHex> --item-id <autonomyItemId>",
+	}
+	cmd.Flags().String("apply-id", "", "deterministic rotation apply id (sha256 hex of the apply payload)")
+	cmd.Flags().String("item-id", "", "autonomy governance item id that approved the rotation")
+	markRequired(cmd, "apply-id", "item-id")
+	return cmd
+}
+
+func buildThresholdRotationApprove(cmd *cobra.Command) (*rtypes.ThresholdRotationApprove, error) {
+	flags := cmd.Flags()
+	applyID, _ := flags.GetString("apply-id")
+	itemID, _ := flags.GetString("item-id")
+	applyID = strings.TrimSpace(applyID)
+	itemID = strings.TrimSpace(itemID)
+	if applyID == "" {
+		return nil, fmt.Errorf("--apply-id is required")
+	}
+	if _, err := decodeHexAuto(applyID); err != nil {
+		return nil, fmt.Errorf("invalid --apply-id %q: %w", applyID, err)
+	}
+	if itemID == "" {
+		return nil, fmt.Errorf("--item-id is required")
+	}
+	return &rtypes.ThresholdRotationApprove{ApplyId: applyID, AutonomyItemId: itemID}, nil
+}
+
+func thresholdRotationApprove(cmd *cobra.Command, _ []string) {
+	approve, err := buildThresholdRotationApprove(cmd)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
+		return
+	}
+	createTxRPC(cmd, rtypes.NameThresholdRotationApproveAction, approve)
+}
+
 func abandonWithdrawCMD() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "abandon-withdraw",

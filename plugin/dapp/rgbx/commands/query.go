@@ -153,6 +153,57 @@ func getCrossChainInfo(cmd *cobra.Command, _ []string) {
 	sendQueryRPC(cmd, "GetCrossChainInfo", &types.ReqString{Data: symbol}, reply, false)
 }
 
+func getCrossChainGenerationsCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "getCrossChainGenerations",
+		Aliases: []string{"get-cross-chain-generations"},
+		Short:   "list every threshold-key generation of an asset (with effective generation and status)",
+		Run:     getCrossChainGenerations,
+		Example: "get-cross-chain-generations --symbol BTC",
+	}
+	cmd.Flags().StringP("symbol", "s", "", "cross-chain asset symbol")
+	markRequired(cmd, "symbol")
+	return cmd
+}
+
+func getCrossChainGenerations(cmd *cobra.Command, _ []string) {
+	symbol, _ := cmd.Flags().GetString("symbol")
+	if symbol == "" || len(symbol) > rtypes.MaxAssetSymbolLength {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid asset symbol: %s, length must less than %d\n", symbol, rtypes.MaxAssetSymbolLength)
+		return
+	}
+	reply := &rtypes.CrossChainGenerations{}
+	sendQueryRPC(cmd, "GetCrossChainGenerations", &rtypes.ReqCrossChainGenerations{AssetSymbol: symbol}, reply, false)
+}
+
+func getCrossChainGenerationCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "getCrossChainGeneration",
+		Aliases: []string{"get-cross-chain-generation"},
+		Short:   "get one threshold-key generation of an asset",
+		Run:     getCrossChainGeneration,
+		Example: "get-cross-chain-generation --symbol BTC --generation 1",
+	}
+	cmd.Flags().StringP("symbol", "s", "", "cross-chain asset symbol")
+	cmd.Flags().Uint64("generation", 0, "generation number (0 = initial DKG generation)")
+	markRequired(cmd, "symbol", "generation")
+	return cmd
+}
+
+func getCrossChainGeneration(cmd *cobra.Command, _ []string) {
+	symbol, _ := cmd.Flags().GetString("symbol")
+	generation, _ := cmd.Flags().GetUint64("generation")
+	if symbol == "" || len(symbol) > rtypes.MaxAssetSymbolLength {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid asset symbol: %s, length must less than %d\n", symbol, rtypes.MaxAssetSymbolLength)
+		return
+	}
+	reply := &rtypes.CrossChainGenerationInfo{}
+	sendQueryRPC(cmd, "GetCrossChainGeneration", &rtypes.ReqCrossChainGeneration{
+		AssetSymbol: symbol,
+		Generation:  generation,
+	}, reply, false)
+}
+
 // getOperationCMD 按全局 operationId 查台账记录（S2）。operationId 为 64 位十六进制（32 字节）。
 func getOperationCMD() *cobra.Command {
 	cmd := &cobra.Command{
@@ -514,6 +565,30 @@ func getDepositAddress(cmd *cobra.Command, _ []string) {
 	}
 	reply := &rtypes.DepositScriptItem{}
 	sendQueryRPC(cmd, "GetDepositAddress", &types.ReqString{Data: userID}, reply, false)
+}
+
+func getDepositAddressByGenerationCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "getDepositAddressByGeneration",
+		Aliases: []string{"get-deposit-address-by-generation"},
+		Short:   "get the registered BTC deposit address of a user for one generation",
+		Run:     getDepositAddressByGeneration,
+		Example: "get-deposit-address-by-generation --user-id <chain33Address> --generation 0",
+	}
+	cmd.Flags().String("user-id", "", "chain33 address (P2WSH userID)")
+	cmd.Flags().Uint64("generation", 0, "generation number (0 = initial DKG generation)")
+	markRequired(cmd, "user-id", "generation")
+	return cmd
+}
+
+func getDepositAddressByGeneration(cmd *cobra.Command, _ []string) {
+	userID, _ := cmd.Flags().GetString("user-id")
+	generation, _ := cmd.Flags().GetUint64("generation")
+	reply := &rtypes.DepositScriptItem{}
+	sendQueryRPC(cmd, "GetDepositAddressByGeneration", &rtypes.ReqDepositAddressGeneration{
+		UserID:     userID,
+		Generation: generation,
+	}, reply, false)
 }
 
 func listDepositRegistrationsCMD() *cobra.Command {

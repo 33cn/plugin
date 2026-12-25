@@ -53,12 +53,6 @@ func (r *rgbx) Exec_Unlock(unlock *rtypes.UnlockAsset, tx *types.Transaction, _ 
 			"unlockSymbol", unlock.GetAssetSymbol(), "withdrawSymbol", withdraw.GetAssetSymbol())
 		return nil, ErrOperationMismatch
 	}
-	info, err := r.getCrossChainInfo(withdrawSymbol)
-	if err != nil {
-		elog.Error("Exec_Unlock getCrossChainInfo", "txHash", txHash,
-			"symbol", withdrawSymbol, "err", err)
-		return nil, ErrGetCrossChainInfo
-	}
 	symbol := ensureCrossChainSymbol(withdrawSymbol)
 	opID, err := rtypes.BurnOperationID(symbol, burnTxHash)
 	if err != nil {
@@ -101,8 +95,15 @@ func (r *rgbx) Exec_Unlock(unlock *rtypes.UnlockAsset, tx *types.Transaction, _ 
 			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
 		return nil, err
 	}
-	// Defense in depth: re-verify the group signature (same as Exec_Deposit).
-	if err = verifyUnlockSig(info.GetPubkey(), unlock); err != nil {
+	// Defense in depth: re-verify the group signature with the generation that locked the
+	// withdrawal (same as Exec_Deposit).
+	pubkey, perr := r.unlockPubkeyForWithdraw(withdraw)
+	if perr != nil {
+		elog.Error("Exec_Unlock generation pubkey", "txHash", txHash, "symbol", symbol,
+			"generation", withdraw.GetGeneration(), "err", perr)
+		return nil, perr
+	}
+	if err = verifyUnlockSig(pubkey, unlock); err != nil {
 		elog.Error("Exec_Unlock verifyUnlockSig", "txHash", txHash, "symbol", symbol,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
 		return nil, err

@@ -19,6 +19,8 @@ message RgbxAction {
         abandonWithdraw     abandon            = 12;
         registerDepositScript registerDepositScript = 13;
         bumpWithdrawFee     bumpWithdrawFee     = 14;
+        thresholdRotationApply   thresholdRotationApply   = 15;
+        thresholdRotationApprove thresholdRotationApprove = 16;
     }
 }
 
@@ -43,10 +45,19 @@ message depositScriptItem {
     // front end can hand users one address per chain; the two scripts are never the same.
     string rgbPkScript = 7; // hex of OP_0 <sha256(witnessScript)>
     string rgbAddress  = 8;
+    // Generation of the group key the address was derived from. Older registrations stay
+    // queryable (and claimable during the transition window) after a rotation.
+    uint64 generation  = 9;
 }
 
 message depositScriptList {
     repeated depositScriptItem items = 1;
+}
+
+// reqDepositAddressGeneration asks for the registration of a user in one generation.
+message reqDepositAddressGeneration {
+    string userID     = 1;
+    uint64 generation = 2;
 }
 
 // bridgeConfigApply 桥配置变更申请（第一步）。
@@ -250,6 +261,9 @@ message withdrawAsset {
     int64  feeRate         = 2;
     string destinationAddr = 3;
     string assetSymbol     = 4;
+    // Generation active when the withdrawal was locked. The executor fills it; confirmation
+    // pays out to the matching generation's TSS script.
+    uint64 generation      = 5;
 }
 
 message crossChainInfo {
@@ -280,6 +294,81 @@ message crossChainInfo {
     // BTC-class assets (the scheme is known at DKG, unlike the RGB identity) and both the
     // registration and the deposit paths reject any other value. RGB20 records leave it zero.
     uint32 btcDepositScriptVersion = 11;
+    // Effective generation of the top-level tssAddress / pkScript / pubkey fields at the
+    // queried block height. GetCrossChainInfo returns the effective view; the raw stored
+    // record keeps the base generation in fields 3..5 and additional generations in
+    // `generations`. 0 is the base generation created by the initial CommitDKG.
+    uint64 generation       = 12;
+    // Block height at which the effective generation activates.
+    int64  activationHeight = 13;
+    // Additional generations after the base one, ordered by generation number. Each entry is
+    // immutable once approved; it becomes effective when the confirmed height reaches its
+    // activationHeight and no later generation has activated yet. The base generation lives
+    // in the top-level fields; this list only carries generation >= 1.
+    repeated crossChainGeneration generations = 14;
+}
+
+// crossChainGeneration one threshold-key generation of a cross-chain asset.
+message crossChainGeneration {
+    uint64 generation       = 1;
+    string tssAddress       = 2;
+    bytes  pkScript         = 3;
+    bytes  pubkey           = 4;
+    int64  activationHeight = 5;
+    uint32 btcDepositScriptVersion = 6;
+    uint32 rgbSealScriptVersion    = 7;
+}
+
+// thresholdRotationApply proposes the next generation's key material and activation height.
+// Every guardian node submits the identical payload (same DKG confirmation semantics as
+// CommitDKG); once all guardians have confirmed, the rotation enters the pending table and
+// can be activated by thresholdRotationApprove after autonomy approval.
+message thresholdRotationApply {
+    string assetSymbol       = 1;
+    uint64 generation        = 2;
+    string tssAddress        = 3;
+    bytes  pkScript          = 4;
+    bytes  pubkey            = 5;
+    int64  activationHeight  = 6;
+}
+
+// thresholdRotationApprove activates a fully guardian-confirmed rotation after autonomy
+// approval. The identifier is the deterministic sha256 of the canonical apply payload.
+message thresholdRotationApprove {
+    string applyId        = 1;
+    string autonomyItemId = 2;
+}
+
+// reqCrossChainGenerations asks for every generation of an asset and the effective one.
+message reqCrossChainGenerations {
+    string assetSymbol = 1;
+}
+
+// crossChainGenerationInfo is one generation plus its status at the query height.
+message crossChainGenerationInfo {
+    uint64 generation       = 1;
+    string tssAddress       = 2;
+    bytes  pkScript         = 3;
+    bytes  pubkey           = 4;
+    int64  activationHeight = 5;
+    int64  retireHeight     = 6;
+    uint32 btcDepositScriptVersion = 7;
+    uint32 rgbSealScriptVersion    = 8;
+    // "active", "pending" or "retired" at currentHeight.
+    string status           = 9;
+}
+
+message crossChainGenerations {
+    string assetSymbol       = 1;
+    uint64 currentGeneration = 2;
+    int64  currentHeight     = 3;
+    repeated crossChainGenerationInfo items = 4;
+}
+
+// reqCrossChainGeneration asks for one generation of an asset.
+message reqCrossChainGeneration {
+    string assetSymbol = 1;
+    uint64 generation  = 2;
 }
 
 // crossChainAssetMeta 跨链资产元数据回填（发行后回填路径）。
@@ -317,6 +406,8 @@ message pendingTx {
     string   assetSymbol   = 10;
     string   targetAddress = 11;
     bool     confirmed     = 12;
+    // Generation active when a withdrawal was locked (0 for non-withdraw entries).
+    uint64   generation    = 13;
 }
 
 message pendingTxs {

@@ -31,7 +31,7 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  *   - 想领别人那笔付款：得让 program 命中别人的 userID，做不可行（要 sha256 原像）；
  *   - 想给自己记别人的账：得让对方的地址派生出的 program 命中自己那把钥，同样不可行。
  * 于是"付给谁的 P2WSH"就等于"记谁的账"，不再需要额外在 tx 里写承诺。
- * BTC 充值地址还必须已通过链上 RegisterDepositScript 登记（A4，见 checkDepositScriptRegistered，
+ * BTC 充值地址还必须已通过链上 RegisterDepositScript 登记（A4，见 resolveRegisteredDepositGenerations，
  * 仅作用于本 BTC/P2WSH 分支），所以"能被认领的 BTC 充值脚本"与桥 watch 集里的已登记脚本是
  * 同一集合。下面这条不变式仍须由桥遵守：
  *
@@ -44,7 +44,7 @@ const withdrawCommitmentPrefix = "rgbx:withdraw:"
  * 供给 ±0（烧多少铸多少）、主池 −X、桥控脚本 +X —— 桥的总资产不变、用户也没多拿，
  * 所以它不是"资金被偷"，但会让提现额度与主池流动性被反复抽干（主池被抽干后，
  * 其他用户的提现会因主池不足而失败）。因此活干在三头：
- *   - BTC 充值侧：checkDepositScriptRegistered 只接受已链上登记的充值地址（A4）；
+ *   - BTC 充值侧：resolveRegisteredDepositGenerations 只接受已链上登记的充值地址（A4，按登记代次重建脚本）；
  *   - 提现侧：checkWithdraw 直接拒绝发起人自己的充值脚本（链上可判定，见 E15-a）；
  *   - 扫集/找零/补贴侧：一律回主池 TSS P2WPKH，不许回用户 P2WSH（C4 落地，约束现在立此存照）。
  *
@@ -182,30 +182,41 @@ func (r *rgbx) checkRgbDepositSeal(txHash string, deposit *rtypes.DepositAsset) 
 			"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress())
 		return ErrInvalidDepositSealScript
 	}
-	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
+	raw, err := r.readCrossChainInfoRaw(rtypes.BTCSymbol)
 	if err != nil {
 		elog.Error("checkRgbDepositSeal get btc crossChainInfo", "txHash", txHash, "err", err)
 		return ErrGetCrossChainInfo
 	}
-	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
-	if err != nil {
-		elog.Error("checkRgbDepositSeal invalid btc tss pubkey", "txHash", txHash,
-			"pubkeyLen", len(info.GetPubkey()), "err", err)
-		return ErrInvalidCrossChainInfo
+	height := r.GetHeight()
+	generations := activeGenerationsAt(raw, height)
+	if len(generations) == 0 {
+		elog.Error("checkRgbDepositSeal no active btc generation", "txHash", txHash, "height", height)
+		return ErrNoActiveCrossChainGeneration
 	}
-	expect, err := rtypes.DeriveRgbSealPkScript(deposit.GetDepositAddress(), tssPub)
-	if err != nil {
-		elog.Error("checkRgbDepositSeal derive", "txHash", txHash,
-			"depositAddr", deposit.GetDepositAddress(), "err", err)
-		return ErrInvalidDepositSealScript
+	// The RGB seal is derived from the same BTC group key as the user's BTC deposit script, so
+	// accept every generation still inside its transition window: a consignment bound to an
+	// older generation's seal remains valid until that generation retires (fail-closed after).
+	for _, gen := range generations {
+		tssPub, perr := rtypes.ParseDepositTssPubKey(gen.GetPubkey())
+		if perr != nil {
+			elog.Error("checkRgbDepositSeal invalid btc tss pubkey", "txHash", txHash,
+				"generation", gen.GetGeneration(), "pubkeyLen", len(gen.GetPubkey()), "err", perr)
+			return ErrInvalidCrossChainInfo
+		}
+		expect, derr := rtypes.DeriveRgbSealPkScript(deposit.GetDepositAddress(), tssPub)
+		if derr != nil {
+			elog.Error("checkRgbDepositSeal derive", "txHash", txHash, "generation", gen.GetGeneration(),
+				"depositAddr", deposit.GetDepositAddress(), "err", derr)
+			return ErrInvalidDepositSealScript
+		}
+		if bytes.Equal(sealScript, expect) {
+			return nil
+		}
 	}
-	if !bytes.Equal(sealScript, expect) {
-		elog.Error("checkRgbDepositSeal mismatch", "txHash", txHash,
-			"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress(),
-			"sealScript", hex.EncodeToString(sealScript), "expectSeal", hex.EncodeToString(expect))
-		return ErrInvalidDepositSealScript
-	}
-	return nil
+	elog.Error("checkRgbDepositSeal mismatch", "txHash", txHash,
+		"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress(),
+		"sealScript", hex.EncodeToString(sealScript), "generations", len(generations))
+	return ErrInvalidDepositSealScript
 }
 
 // deriveDepositPkScript 按冻结规格确定性重建"该用户在本 symbol 下的 P2WSH program"。
@@ -253,6 +264,30 @@ func (r *rgbx) validateDepositTxContent(txHash string, deposit *rtypes.DepositAs
 	if err != nil {
 		return err
 	}
+	return validateDepositOutputs(txHash, deposit, btcTx, expectPkScript)
+}
+
+// validateDepositTxContentWithGeneration checks the BTC payment against the script derived
+// from the registered address's own generation (not the currently effective one), so claims
+// for an older generation stay valid inside the transition window.
+func (r *rgbx) validateDepositTxContentWithGeneration(txHash string, deposit *rtypes.DepositAsset, btcTx *wire.MsgTx, gen *rtypes.CrossChainGeneration) error {
+	if gen == nil {
+		return ErrInvalidCrossChainInfo
+	}
+	if err := checkBtcDepositScriptVersionValue(txHash, deposit.GetAssetSymbol(), gen.GetBtcDepositScriptVersion()); err != nil {
+		return err
+	}
+	expectPkScript, err := rtypes.DeriveDepositPkScript(deposit.GetDepositAddress(), gen.GetPubkey())
+	if err != nil {
+		elog.Error("validateDepositTxContentWithGeneration derive p2wsh", "txHash", txHash,
+			"symbol", deposit.GetAssetSymbol(), "depositAddr", deposit.GetDepositAddress(),
+			"generation", gen.GetGeneration(), "tssPubLen", len(gen.GetPubkey()), "err", err)
+		return ErrInvalidCrossChainInfo
+	}
+	return validateDepositOutputs(txHash, deposit, btcTx, expectPkScript)
+}
+
+func validateDepositOutputs(txHash string, deposit *rtypes.DepositAsset, btcTx *wire.MsgTx, expectPkScript []byte) error {
 	var amount int64
 	matched := 0
 	for _, out := range btcTx.TxOut {
@@ -281,11 +316,27 @@ func (r *rgbx) validateWithdrawTxContent(txHash string, pendingTx *rtypes.Pendin
 		return ErrPendingTxNotExist
 	}
 	// 只被 BTC 分支调用（RGB20 的提现金额在链下，见 checkWithdrawConfirm 的类别分叉）。
-	info, err := r.getCrossChainInfo(pendingTx.GetAssetSymbol())
+	raw, err := r.readCrossChainInfoRaw(pendingTx.GetAssetSymbol())
 	if err != nil {
 		elog.Error("validateWithdrawTxContent getCrossChainInfo", "txHash", txHash, "symbol", pendingTx.GetAssetSymbol(), "err", err)
 		return ErrInvalidCrossChainInfo
 	}
+	// Funds belong to the generation active when the withdrawal was locked. Prefer the
+	// consensus payload's generation; the local pending record is only a fallback.
+	generation := pendingTx.GetGeneration()
+	if len(pendingTx.GetTxHash()) > 0 {
+		payload := &rtypes.WithdrawAsset{}
+		if perr := readDB(r.GetStateDB(), formatPayloadKey(pendingTx.GetTxHash()), payload); perr == nil {
+			generation = payload.GetGeneration()
+		}
+	}
+	gen, ok := generationByNumber(raw, generation)
+	if !ok {
+		elog.Error("validateWithdrawTxContent generation not found", "txHash", txHash,
+			"symbol", pendingTx.GetAssetSymbol(), "generation", generation)
+		return ErrInvalidCrossChainInfo
+	}
+	tssScript := gen.GetPkScript()
 	destScript, err := r.decodeBtcAddressScript(pendingTx.GetTargetAddress())
 	if err != nil {
 		elog.Error("validateWithdrawTxContent decode target address", "txHash", txHash, "address", pendingTx.GetTargetAddress(), "err", err)
@@ -300,8 +351,9 @@ func (r *rgbx) validateWithdrawTxContent(txHash string, pendingTx *rtypes.Pendin
 			destAmount += out.Value
 			continue
 		}
-		if !bytes.Equal(out.PkScript, info.GetPkScript()) {
-			elog.Error("validateWithdrawTxContent unexpected output script", "txHash", txHash, "script", hex.EncodeToString(out.PkScript))
+		if !bytes.Equal(out.PkScript, tssScript) {
+			elog.Error("validateWithdrawTxContent unexpected output script", "txHash", txHash,
+				"generation", gen.GetGeneration(), "script", hex.EncodeToString(out.PkScript))
 			return ErrInvalidWithdrawDestinationScript
 		}
 	}
@@ -319,18 +371,15 @@ func (r *rgbx) validateWithdrawTxContent(txHash string, pendingTx *rtypes.Pendin
 // were handed either spelling resolve to the same record. The canonical key is the original
 // symbol written by CommitDKG; this function only widens the lookup, it never rewrites it.
 func (r *rgbx) getCrossChainInfo(symbol string) (*rtypes.CrossChainInfo, error) {
-	if symbol == "" {
-		symbol = rtypes.BTCSymbol
-	}
-	info := &rtypes.CrossChainInfo{}
-	_, value, err := readSymbolRecord(r.GetStateDB(), formatCrossChainInfoKey, symbol)
+	raw, err := r.readCrossChainInfoRaw(symbol)
 	if err != nil {
-		return info, err
+		return raw, err
 	}
-	if err = types.Decode(value, info); err != nil {
-		return info, err
+	effective, err := effectiveCrossChainInfo(raw, r.GetHeight())
+	if err != nil {
+		return raw, err
 	}
-	return info, nil
+	return effective, nil
 }
 
 // canonicalCrossChainSymbol resolves either accepted spelling of a cross-chain asset (BTC /

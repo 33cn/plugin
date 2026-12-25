@@ -37,6 +37,10 @@ const (
 	// TyBumpWithdrawFee 提现发起人请求提高一笔尚未结算提现的矿工费率（见 proto 的 bumpWithdrawFee）。
 	// 必须追加在末尾：action id 是共识判据，插入中间会改变既有 action 的编号。
 	TyBumpWithdrawFee
+	// TyThresholdRotationApply / TyThresholdRotationApprove 门限公钥/地址按高度换代：
+	// guardian 全体确认下一代公钥与激活高度，autonomy 审批后登记到跨链资产记录。
+	TyThresholdRotationApply
+	TyThresholdRotationApprove
 
 	NameMintAction      = "Mint"
 	NameTransferAction  = "Transfer"
@@ -60,6 +64,10 @@ const (
 	NameRegisterDepositScriptAction = "RegisterDepositScript"
 	// NameBumpWithdrawFeeAction 对应 oneof 字段 bumpWithdrawFee。
 	NameBumpWithdrawFeeAction = "BumpWithdrawFee"
+	// NameThresholdRotationApplyAction / NameThresholdRotationApproveAction 对应 oneof 字段
+	// thresholdRotationApply / thresholdRotationApprove。
+	NameThresholdRotationApplyAction   = "ThresholdRotationApply"
+	NameThresholdRotationApproveAction = "ThresholdRotationApprove"
 )
 
 // bridgeConfigApply 的单项更新掩码里使用的字段名。取值与 proto 字段名逐字一致：
@@ -108,6 +116,8 @@ const (
 	// TyWithdrawConsignmentLog RGB20 提现确认时登记 consignment 哈希的回执日志。
 	// 必须追加在末尾：log id 会写进回执，插在中间会改变既有 log 的编号。
 	TyWithdrawConsignmentLog
+	// TyThresholdRotationLog 门限公钥换代审批生效的回执日志。
+	TyThresholdRotationLog
 
 	// ConsignmentHashLen 是 RGB20 提现 consignment 的 sha256 摘要长度（字节）。
 	// 链上只接受空值或该长度：长度不符的哈希不可能是对一份 consignment 的 sha256。
@@ -130,6 +140,8 @@ const (
 	NameBumpWithdrawFeeLog = "BumpWithdrawFeeLog"
 	// NameWithdrawConsignmentLog 回执里记录一次 RGB20 提现 confirm 登记的 consignment 哈希。
 	NameWithdrawConsignmentLog = "WithdrawConsignmentLog"
+	// NameThresholdRotationLog 回执里记录一次生效的门限公钥换代（generation / activationHeight）。
+	NameThresholdRotationLog = "ThresholdRotationLog"
 )
 
 var (
@@ -154,6 +166,9 @@ var (
 		NameRegisterDepositScriptAction: TyRegisterDepositScript,
 
 		NameBumpWithdrawFeeAction: TyBumpWithdrawFee,
+
+		NameThresholdRotationApplyAction:   TyThresholdRotationApply,
+		NameThresholdRotationApproveAction: TyThresholdRotationApprove,
 	}
 	//定义log的id和具体log类型及名称，填入具体自定义log类型
 	logMap = map[int64]*types.LogInfo{
@@ -167,6 +182,7 @@ var (
 		TyDepositScriptLog:       {Ty: reflect.TypeOf(DepositScriptItem{}), Name: NameDepositScriptLog},
 		TyBumpWithdrawFeeLog:     {Ty: reflect.TypeOf(BumpWithdrawFeeItem{}), Name: NameBumpWithdrawFeeLog},
 		TyWithdrawConsignmentLog: {Ty: reflect.TypeOf(WithdrawConsignment{}), Name: NameWithdrawConsignmentLog},
+		TyThresholdRotationLog:   {Ty: reflect.TypeOf(ThresholdRotationApply{}), Name: NameThresholdRotationLog},
 	}
 )
 
@@ -243,6 +259,10 @@ func GetActionName(ty int32) string {
 		return NameRegisterDepositScriptAction
 	case TyBumpWithdrawFee:
 		return NameBumpWithdrawFeeAction
+	case TyThresholdRotationApply:
+		return NameThresholdRotationApplyAction
+	case TyThresholdRotationApprove:
+		return NameThresholdRotationApproveAction
 	default:
 		return "unknownAction"
 	}

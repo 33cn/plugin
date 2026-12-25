@@ -117,7 +117,7 @@ func (r *rgbx) Query_GetCrossChainInfo(req *types.ReqString) (types.Message, err
 
 	symbol := req.GetData()
 	reply := &rtypes.CrossChainInfo{}
-	_, value, err := readSymbolRecord(r.GetStateDB(), formatCrossChainInfoKey, symbol)
+	raw, err := r.readCrossChainInfoRaw(symbol)
 	if errors.Is(err, types.ErrNotFound) {
 		return reply, nil
 	}
@@ -125,14 +125,67 @@ func (r *rgbx) Query_GetCrossChainInfo(req *types.ReqString) (types.Message, err
 		elog.Error("Query_GetCrossChainInfo", "symbol", symbol, "get db err", err)
 		return nil, err
 	}
-
-	err = types.Decode(value, reply)
+	// Compatibility contract: the response reflects the generation effective at the queried
+	// (confirmed) block height; Generation / ActivationHeight make that explicit. The full
+	// generation list is returned in Generations and by GetCrossChainGenerations.
+	effective, err := effectiveCrossChainInfo(raw, r.GetHeight())
 	if err != nil {
-		elog.Error("Query_GetCrossChainInfo", "symbol", symbol, "decode err", err)
+		elog.Error("Query_GetCrossChainInfo select generation", "symbol", symbol,
+			"height", r.GetHeight(), "err", err)
 		return nil, err
 	}
+	return effective, nil
+}
 
+// Query_GetCrossChainGenerations lists every generation of a cross-chain asset together with
+// the effective generation and each generation's status at the queried block height.
+func (r *rgbx) Query_GetCrossChainGenerations(req *rtypes.ReqCrossChainGenerations) (types.Message, error) {
+	symbol := req.GetAssetSymbol()
+	if symbol == "" || !isValidSymbolCharset(symbol) {
+		return nil, types.ErrInvalidParam
+	}
+	height := r.GetHeight()
+	reply := &rtypes.CrossChainGenerations{
+		AssetSymbol:   formatSymbol(symbol),
+		CurrentHeight: height,
+	}
+	raw, err := r.readCrossChainInfoRaw(symbol)
+	if errors.Is(err, types.ErrNotFound) {
+		return reply, nil
+	}
+	if err != nil {
+		elog.Error("Query_GetCrossChainGenerations", "symbol", symbol, "get db err", err)
+		return nil, err
+	}
+	reply.AssetSymbol = raw.GetAssetSymbol()
+	for _, gen := range allCrossChainGenerations(raw) {
+		reply.Items = append(reply.Items, crossChainGenerationQueryItem(raw, gen, height))
+	}
+	if selected, serr := selectGenerationAt(raw, height); serr == nil {
+		reply.CurrentGeneration = selected.GetGeneration()
+	}
 	return reply, nil
+}
+
+// Query_GetCrossChainGeneration returns one generation of a cross-chain asset.
+func (r *rgbx) Query_GetCrossChainGeneration(req *rtypes.ReqCrossChainGeneration) (types.Message, error) {
+	symbol := req.GetAssetSymbol()
+	if symbol == "" || !isValidSymbolCharset(symbol) {
+		return nil, types.ErrInvalidParam
+	}
+	raw, err := r.readCrossChainInfoRaw(symbol)
+	if errors.Is(err, types.ErrNotFound) {
+		return nil, types.ErrNotFound
+	}
+	if err != nil {
+		elog.Error("Query_GetCrossChainGeneration", "symbol", symbol, "get db err", err)
+		return nil, err
+	}
+	gen, ok := generationByNumber(raw, req.GetGeneration())
+	if !ok {
+		return nil, types.ErrNotFound
+	}
+	return crossChainGenerationQueryItem(raw, gen, r.GetHeight()), nil
 }
 
 // Query_GetOperation 按全局 operationId 查询一条台账记录（S2 的可审计入口）。

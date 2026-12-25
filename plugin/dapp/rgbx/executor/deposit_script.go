@@ -117,10 +117,15 @@ func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 // derivation this build implements. Missing (0) counts as unsupported: registration and
 // deposits must never assume V1 for a record that does not say so.
 func checkBtcDepositScriptVersion(txHash string, info *rtypes.CrossChainInfo) error {
-	if info.GetBtcDepositScriptVersion() != rtypes.BtcDepositScriptVersionV1 {
+	return checkBtcDepositScriptVersionValue(txHash, info.GetAssetSymbol(), info.GetBtcDepositScriptVersion())
+}
+
+// checkBtcDepositScriptVersionValue checks one generation's BTC deposit script version.
+func checkBtcDepositScriptVersionValue(txHash, symbol string, version uint32) error {
+	if version != rtypes.BtcDepositScriptVersionV1 {
 		elog.Error("btc deposit script version unsupported", "txHash", txHash,
-			"symbol", info.GetAssetSymbol(),
-			"btcDepositScriptVersion", info.GetBtcDepositScriptVersion(),
+			"symbol", symbol,
+			"btcDepositScriptVersion", version,
 			"supportedVersion", rtypes.BtcDepositScriptVersionV1)
 		return ErrUnsupportedBtcDepositScriptVersion
 	}
@@ -192,15 +197,19 @@ func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem
 		Spec:        rtypes.P2WSHDepositSpecV1,
 		RgbPkScript: hex.EncodeToString(rgbPkScript),
 		RgbAddress:  rgbAddress,
+		Generation:  info.GetGeneration(),
 	}, nil
 }
 
 // Exec_RegisterDepositScript binds the sender's deposit address on chain.
 //
 // The user id is tx.From(); it is the same raw byte string used as the P2WSH derivation
-// label, so the receipt and every later deposit check agree on the owner.
-// If a registration already exists, it is returned unchanged: no KV is written, so the
-// per-height index and its counter are never duplicated.
+// label, so the receipt and every later deposit check agree on the owner. The address is
+// derived from the BTC generation effective at the current height and records that
+// generation. Registration is idempotent per generation: re-registering the same generation
+// returns the stored item without writing anything; after a rotation the user registers
+// once more for the new generation and the previous registration is archived (still
+// claimable inside its transition window).
 func (r *rgbx) Exec_RegisterDepositScript(_ *rtypes.RegisterDepositScript, tx *types.Transaction, index int) (*types.Receipt, error) {
 	txHash := hex.EncodeToString(tx.Hash())
 	userID := tx.From()
@@ -208,18 +217,35 @@ func (r *rgbx) Exec_RegisterDepositScript(_ *rtypes.RegisterDepositScript, tx *t
 		elog.Error("Exec_RegisterDepositScript empty user id", "txHash", txHash)
 		return nil, ErrInvalidDepositScriptRequest
 	}
+	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
+	if err != nil {
+		elog.Error("Exec_RegisterDepositScript getCrossChainInfo", "txHash", txHash, "err", err)
+		return nil, ErrGetCrossChainInfo
+	}
+	currentGeneration := info.GetGeneration()
 	key := formatDepositScriptKey(userID)
+	genKey := formatDepositScriptGenerationKey(currentGeneration, userID)
 
-	registered := &rtypes.DepositScriptItem{}
-	if err := readDB(r.GetStateDB(), key, registered); err == nil {
-		elog.Info("Exec_RegisterDepositScript already registered", "txHash", txHash,
-			"userID", userID, "address", registered.GetAddress(), "height", registered.GetHeight())
-		return &types.Receipt{
-			Ty: types.ExecOk,
-			Logs: []*types.ReceiptLog{
-				{Ty: rtypes.TyDepositScriptLog, Log: types.Encode(registered)},
-			},
-		}, nil
+	// Already registered for this generation (archived key, or the head item itself for the
+	// base generation): return it unchanged.
+	existing := &rtypes.DepositScriptItem{}
+	if err = readDB(r.GetStateDB(), genKey, existing); err == nil {
+		return depositScriptReceipt(existing, nil), nil
+	} else if !errors.Is(err, types.ErrNotFound) {
+		elog.Error("Exec_RegisterDepositScript read generation registration", "txHash", txHash,
+			"userID", userID, "generation", currentGeneration, "err", err)
+		return nil, err
+	}
+	head := &rtypes.DepositScriptItem{}
+	headFound := false
+	if err = readDB(r.GetStateDB(), key, head); err == nil {
+		headFound = true
+		if head.GetGeneration() == currentGeneration {
+			elog.Info("Exec_RegisterDepositScript already registered", "txHash", txHash,
+				"userID", userID, "address", head.GetAddress(), "height", head.GetHeight(),
+				"generation", head.GetGeneration())
+			return depositScriptReceipt(head, nil), nil
+		}
 	} else if !errors.Is(err, types.ErrNotFound) {
 		elog.Error("Exec_RegisterDepositScript read registration", "txHash", txHash,
 			"userID", userID, "err", err)
@@ -233,25 +259,43 @@ func (r *rgbx) Exec_RegisterDepositScript(_ *rtypes.RegisterDepositScript, tx *t
 	height := r.GetHeight()
 	item.Height = height
 	item.Index = int32(index)
+	item.Generation = currentGeneration
 
 	sequence, err := r.depositScriptHeightCount(height)
 	if err != nil {
 		return nil, err
 	}
+	kvs := []*types.KeyValue{{Key: key, Value: types.Encode(item)}}
+	if headFound && head.GetGeneration() != currentGeneration {
+		// Keep the previous head queryable by generation for old-address claims.
+		archiveKey := formatDepositScriptGenerationKey(head.GetGeneration(), userID)
+		archived := &rtypes.DepositScriptItem{}
+		if aerr := readDB(r.GetStateDB(), archiveKey, archived); errors.Is(aerr, types.ErrNotFound) {
+			kvs = append(kvs, &types.KeyValue{Key: archiveKey, Value: types.Encode(head)})
+		} else if aerr != nil {
+			return nil, aerr
+		}
+	}
+	if currentGeneration != 0 {
+		kvs = append(kvs, &types.KeyValue{Key: genKey, Value: types.Encode(item)})
+	}
+	kvs = append(kvs,
+		&types.KeyValue{Key: formatDepositScriptIndexKey(height, sequence), Value: types.Encode(item)},
+		&types.KeyValue{Key: formatDepositScriptHeightCountKey(height), Value: types.Encode(&types.Int64{Data: sequence + 1})},
+	)
 	elog.Info("Exec_RegisterDepositScript registered", "txHash", txHash, "userID", userID,
 		"address", item.GetAddress(), "pkScript", item.GetPkScript(), "spec", item.GetSpec(),
-		"height", height, "index", index)
+		"generation", item.GetGeneration(), "height", height, "index", index)
+	return depositScriptReceipt(item, kvs), nil
+}
+
+// depositScriptReceipt builds the registration receipt/log; kvs nil means idempotent return.
+func depositScriptReceipt(item *rtypes.DepositScriptItem, kvs []*types.KeyValue) *types.Receipt {
 	return &types.Receipt{
-		Ty: types.ExecOk,
-		KV: []*types.KeyValue{
-			{Key: key, Value: types.Encode(item)},
-			{Key: formatDepositScriptIndexKey(height, sequence), Value: types.Encode(item)},
-			{Key: formatDepositScriptHeightCountKey(height), Value: types.Encode(&types.Int64{Data: sequence + 1})},
-		},
-		Logs: []*types.ReceiptLog{
-			{Ty: rtypes.TyDepositScriptLog, Log: types.Encode(item)},
-		},
-	}, nil
+		Ty:   types.ExecOk,
+		KV:   kvs,
+		Logs: []*types.ReceiptLog{{Ty: rtypes.TyDepositScriptLog, Log: types.Encode(item)}},
+	}
 }
 
 // Query_GetDepositAddress returns the registered deposit address of a user id.
@@ -272,6 +316,34 @@ func (r *rgbx) Query_GetDepositAddress(req *types.ReqString) (*rtypes.DepositScr
 		return nil, err
 	}
 	return item, nil
+}
+
+// Query_GetDepositAddressByGeneration returns the registration of a user for a specific
+// generation. It reads the archived per-generation record when the head item has already
+// moved to a newer generation; missing registrations return types.ErrNotFound.
+func (r *rgbx) Query_GetDepositAddressByGeneration(req *rtypes.ReqDepositAddressGeneration) (*rtypes.DepositScriptItem, error) {
+	userID := req.GetUserID()
+	if userID == "" {
+		return nil, types.ErrInvalidParam
+	}
+	item := &rtypes.DepositScriptItem{}
+	if err := readDB(r.GetStateDB(), formatDepositScriptKey(userID), item); err == nil {
+		if item.GetGeneration() == req.GetGeneration() {
+			return item, nil
+		}
+	} else if !errors.Is(err, types.ErrNotFound) {
+		elog.Error("Query_GetDepositAddressByGeneration read head", "userID", userID, "err", err)
+		return nil, err
+	}
+	archived := &rtypes.DepositScriptItem{}
+	if err := readDB(r.GetStateDB(), formatDepositScriptGenerationKey(req.GetGeneration(), userID), archived); err != nil {
+		if !errors.Is(err, types.ErrNotFound) {
+			elog.Error("Query_GetDepositAddressByGeneration read generation", "userID", userID,
+				"generation", req.GetGeneration(), "err", err)
+		}
+		return nil, err
+	}
+	return archived, nil
 }
 
 // Query_ListDepositRegistrations lists registrations in a height range. StartIndex skips
