@@ -41,7 +41,14 @@ const (
 	keyringIndexKey        = "cggmp-keyring-generations"
 	dkgResultGenPrefix     = "cggmp-dkg-result-gen-"
 	refreshResultGenPrefix = "cggmp-refresh-result-gen-"
+	// rotationApplyRetryInterval is how often a failed thresholdRotationApply submission is
+	// retried in the background.
+	rotationApplyRetryInterval = time.Minute
 )
+
+// errRotationActivationNotConfigured means the node is not configured to submit rotation
+// applies automatically (tss.rotationActivationHeight == 0); retrying cannot fix it.
+var errRotationActivationNotConfigured = errors.New("rotation activation height not configured")
 
 func dkgResultGenKey(gen uint64) string     { return fmt.Sprintf("%s%d", dkgResultGenPrefix, gen) }
 func refreshResultGenKey(gen uint64) string { return fmt.Sprintf("%s%d", refreshResultGenPrefix, gen) }
@@ -299,13 +306,133 @@ func (t *tssService) validateSignersAnyGeneration(signers []string) error {
 	return lastErr
 }
 
+// pickSignersForGeneration selects exactly threshold signers from the given connected peers
+// using the target generation's Birkhoff table. A returning error means no valid combination
+// can be formed with this peer set.
+func (t *tssService) pickSignersForGeneration(generation uint64, connected []string) ([]string, error) {
+	mat := t.materialForGeneration(generation)
+	if mat == nil || mat.DKG == nil || len(mat.DKG.Bks) == 0 {
+		return nil, fmt.Errorf("no usable birkhoff parameters for generation %d", generation)
+	}
+	candidates := make([]string, 0, len(connected))
+	for _, peer := range connected {
+		if bk, ok := mat.DKG.Bks[peer]; ok && bk != nil {
+			candidates = append(candidates, peer)
+		}
+	}
+	signers := selectSignerCombination(candidates, mat.DKG.Bks, t.cfg.Threshold)
+	if len(signers) == 0 {
+		return nil, fmt.Errorf("no valid signer combination for generation %d", generation)
+	}
+	return signers, nil
+}
+
+// generationSignerBks extracts the Birkhoff tables of every material used by a signing round.
+// Materials without Birkhoff parameters are rejected: a keyring-backed round must be able to
+// validate the signer set for every generation it touches.
+func generationSignerBks(mats []*generationKeyMaterial) ([]map[string]*tss.BK, error) {
+	out := make([]map[string]*tss.BK, 0, len(mats))
+	for _, m := range mats {
+		if m == nil || m.DKG == nil || len(m.DKG.Bks) == 0 {
+			return nil, fmt.Errorf("key material for generation %d has no birkhoff parameters",
+				generationOfMaterial(m))
+		}
+		out = append(out, m.DKG.Bks)
+	}
+	return out, nil
+}
+
+func generationOfMaterial(m *generationKeyMaterial) uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.Generation
+}
+
+// validateSignerCombinationForMaterials checks that one signer set is valid for every
+// generation involved in the round (CGGMP requires exactly threshold peers satisfying the
+// Birkhoff rank condition under each generation's key).
+func validateSignerCombinationForMaterials(signers []string, bksList []map[string]*tss.BK, threshold uint32) error {
+	if len(bksList) == 0 {
+		return fmt.Errorf("no generation birkhoff parameters to validate signers against")
+	}
+	for i, bks := range bksList {
+		if err := validateSignerCombination(signers, bks, threshold); err != nil {
+			return fmt.Errorf("generation #%d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// selectSignerCombinationForMaterials picks exactly threshold signers that are valid for every
+// generation's Birkhoff table. It returns nil when no such combination exists.
+func selectSignerCombinationForMaterials(candidates []string, bksList []map[string]*tss.BK,
+	threshold uint32) []string {
+	if threshold == 0 || len(bksList) == 0 || len(candidates) < int(threshold) {
+		return nil
+	}
+	seen := make(map[string]bool, len(candidates))
+	common := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if seen[c] {
+			continue
+		}
+		ok := true
+		for _, bks := range bksList {
+			if bk, exists := bks[c]; !exists || bk == nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			seen[c] = true
+			common = append(common, c)
+		}
+	}
+	if len(common) < int(threshold) {
+		return nil
+	}
+	sort.Slice(common, func(i, j int) bool {
+		for _, bks := range bksList {
+			ri, rj := bks[common[i]].GetRank(), bks[common[j]].GetRank()
+			if ri != rj {
+				return ri < rj
+			}
+		}
+		return common[i] < common[j]
+	})
+	pick := make([]string, 0, threshold)
+	var chosen []string
+	var dfs func(start int)
+	dfs = func(start int) {
+		if chosen != nil {
+			return
+		}
+		if len(pick) == int(threshold) {
+			if validateSignerCombinationForMaterials(pick, bksList, threshold) == nil {
+				chosen = append([]string(nil), pick...)
+			}
+			return
+		}
+		for i := start; i < len(common); i++ {
+			pick = append(pick, common[i])
+			dfs(i + 1)
+			if chosen != nil {
+				return
+			}
+			pick = pick[:len(pick)-1]
+		}
+	}
+	dfs(0)
+	return chosen
+}
+
 // waitForSufficientSignersForGeneration picks signers using the generation's Birkhoff table.
 func (t *tssService) waitForSufficientSignersForGeneration(generation uint64) []string {
 	if len(t.materialsByGen) == 0 {
 		return t.waitForSufficientSigners()
 	}
-	mat := t.materialForGeneration(generation)
-	if mat == nil || mat.DKG == nil {
+	if mat := t.materialForGeneration(generation); mat == nil || mat.DKG == nil {
 		return nil
 	}
 	var signers []string
@@ -314,14 +441,16 @@ func (t *tssService) waitForSufficientSignersForGeneration(generation uint64) []
 		if err != nil {
 			return false
 		}
-		candidates := make([]string, 0, len(connected))
+		names := make([]string, 0, len(connected))
 		for _, peer := range connected {
-			if bk, ok := mat.DKG.Bks[peer.Name]; ok && bk != nil {
-				candidates = append(candidates, peer.Name)
-			}
+			names = append(names, peer.Name)
 		}
-		signers = selectSignerCombination(candidates, mat.DKG.Bks, t.cfg.Threshold)
-		return len(signers) > 0
+		picked, perr := t.pickSignersForGeneration(generation, names)
+		if perr != nil {
+			return false
+		}
+		signers = picked
+		return true
 	}, time.Second*3)
 	return signers
 }
@@ -382,12 +511,14 @@ func (t *tssService) materialForGeneration(gen uint64) *generationKeyMaterial {
 	return nil
 }
 
-// pkScriptForGeneration returns the P2WPKH pool script of generation gen.
+// pkScriptForGeneration returns the P2WPKH pool script of generation gen. A keyring-backed
+// service fails closed (nil) for an unknown generation; only the legacy no-keyring path falls
+// back to the single cached script.
 func (t *tssService) pkScriptForGeneration(gen uint64) []byte {
 	if m := t.materialForGeneration(gen); m != nil && len(m.PkScript) > 0 {
 		return m.PkScript
 	}
-	if t != nil {
+	if t != nil && len(t.materialsByGen) == 0 {
 		return t.pkScript
 	}
 	return nil
@@ -495,7 +626,17 @@ func (t *tssService) resolveMaterialGenerations() {
 	if t == nil || t.client == nil {
 		return
 	}
-	items, err := t.client.queryChainGenerations(rtypes.BTCSymbol)
+	t.resolveMaterialGenerationsWith(t.client.queryChainGenerations)
+}
+
+// resolveMaterialGenerationsWith is resolveMaterialGenerations with the chain query injected
+// for tests.
+func (t *tssService) resolveMaterialGenerationsWith(
+	query func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error)) {
+	if t == nil || query == nil {
+		return
+	}
+	items, err := query(rtypes.BTCSymbol)
 	if err != nil {
 		log.Warn("resolveMaterialGenerations query chain generations failed, keep local annotations",
 			"err", err)
@@ -514,13 +655,19 @@ func (t *tssService) resolveMaterialGenerations() {
 			currentFound = true
 		}
 	}
-	t.ensureMaterialMaps()
-	var current *generationKeyMaterial
-	for _, m := range t.allGenerationMaterials() {
+	matList := t.allGenerationMaterials()
+	for _, m := range matList {
 		key := hex.EncodeToString(m.pubBytes())
 		if gen, ok := byPub[key]; ok {
 			m.Generation = gen
 		}
+	}
+	// Generations may have been renumbered above: rebuild both index maps from scratch so old
+	// generation numbers no longer point at remapped materials.
+	t.materialsByGen = make(map[uint64]*generationKeyMaterial, len(matList))
+	t.materialsByPub = make(map[string]*generationKeyMaterial, len(matList))
+	var current *generationKeyMaterial
+	for _, m := range matList {
 		t.registerMaterial(m)
 		if currentFound && m.Generation == currentGen {
 			current = m
@@ -576,16 +723,31 @@ func (t *tssService) rotationActivationHeight() int64 {
 // submitRotationApply submits thresholdRotationApply for every configured symbol using the
 // given generation's key material. Governance approval (autonomy) is performed separately.
 func (t *tssService) submitRotationApply(mat *generationKeyMaterial) {
-	if mat == nil || mat.PublicKey == nil || mat.Address == nil {
+	err := t.submitRotationApplyForSymbols(mat, t.client.shareCheckSymbols(), t.client.submitMainChainTx)
+	if errors.Is(err, errRotationActivationNotConfigured) {
+		log.Warn("rotation activation height not configured (tss.rotationActivationHeight); "+
+			"skipping thresholdRotationApply submission", "generation", generationOfMaterial(mat))
 		return
+	}
+	if err != nil {
+		log.Error("submitRotationApply failed", "generation", generationOfMaterial(mat), "err", err)
+	}
+}
+
+// submitRotationApplyForSymbols builds and submits thresholdRotationApply payloads for the
+// given symbols. It returns the first failure (or errRotationActivationNotConfigured when
+// automatic submission is disabled).
+func (t *tssService) submitRotationApplyForSymbols(mat *generationKeyMaterial, symbols []string,
+	submit func(exec, action string, payload types.Message) (string, error)) error {
+	if mat == nil || mat.PublicKey == nil || mat.Address == nil {
+		return fmt.Errorf("generation key material incomplete")
 	}
 	activation := t.rotationActivationHeight()
 	if activation <= 0 {
-		log.Warn("rotation activation height not configured (tss.rotationActivationHeight); "+
-			"skipping thresholdRotationApply submission", "generation", mat.Generation)
-		return
+		return errRotationActivationNotConfigured
 	}
-	for _, symbol := range t.client.shareCheckSymbols() {
+	var firstErr error
+	for _, symbol := range symbols {
 		payload := &rtypes.ThresholdRotationApply{
 			AssetSymbol:      symbol,
 			Generation:       mat.Generation,
@@ -594,14 +756,18 @@ func (t *tssService) submitRotationApply(mat *generationKeyMaterial) {
 			Pubkey:           append([]byte(nil), mat.pubBytes()...),
 			ActivationHeight: activation,
 		}
-		hash, err := t.client.submitMainChainTx(rtypes.RgbxX, rtypes.NameThresholdRotationApplyAction, payload)
+		hash, err := submit(rtypes.RgbxX, rtypes.NameThresholdRotationApplyAction, payload)
 		if err != nil {
 			log.Error("submitRotationApply failed", "symbol", symbol, "generation", mat.Generation, "err", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("symbol %s: %w", symbol, err)
+			}
 			continue
 		}
 		log.Info("submitRotationApply submitted", "symbol", symbol, "generation", mat.Generation,
 			"activationHeight", activation, "txHash", hash)
 	}
+	return firstErr
 }
 
 // import helpers used by client.go and tests.
@@ -698,68 +864,130 @@ func (t *tssService) runDKGForGeneration(gen uint64) {
 		panic(err)
 	}
 	t.resolveMaterialGenerations()
-	t.submitRotationApply(mat)
+	t.ensureLoadedGenerationsOnChain()
 	t.dkgCompleted.Store(true)
 	t.waitSelfPeerId()
 }
 
-// ensureLoadedGenerationsOnChain checks that at least one local key material is recorded on
-// chain for every symbol. When a newer generation is not on chain yet it submits the rotation
-// apply once (governance approval is an external step).
+// ensureLoadedGenerationsOnChain checks that the configured target generation's key material
+// is recorded on chain for every symbol. Missing target generations are re-submitted through
+// thresholdRotationApply (governance approval is an external step); failed submissions are
+// retried in the background until accepted.
 func (t *tssService) ensureLoadedGenerationsOnChain() {
-	sentFor := make(map[string]bool)
-	for _, symbol := range t.client.shareCheckSymbols() {
-		items, err := t.client.queryChainGenerations(symbol)
+	submitted := make(map[string]bool)
+	if err := t.ensureLoadedGenerationsOnChainWith(t.client.shareCheckSymbols(),
+		t.client.queryChainGenerations, t.client.submitMainChainTx, submitted); err != nil {
+		log.Error("ensureLoadedGenerationsOnChain incomplete, retrying periodically", "err", err)
+		go t.retryEnsureLoadedGenerationsOnChain(submitted)
+	}
+}
+
+func (t *tssService) retryEnsureLoadedGenerationsOnChain(submitted map[string]bool) {
+	ctx := context.Background()
+	if t.client != nil && t.client.ctx != nil {
+		ctx = t.client.ctx
+	}
+	ticker := time.NewTicker(rotationApplyRetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		err := t.ensureLoadedGenerationsOnChainWith(t.client.shareCheckSymbols(),
+			t.client.queryChainGenerations, t.client.submitMainChainTx, submitted)
 		if err == nil {
-			matched := false
-			local := make(map[string]bool)
-			for _, m := range t.allGenerationMaterials() {
-				local[hex.EncodeToString(m.pubBytes())] = true
-			}
-			for _, it := range items {
-				if local[hex.EncodeToString(it.GetPubkey())] {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				log.Info("ensureLoadedGenerationsOnChain local material matches chain",
+			log.Info("ensureLoadedGenerationsOnChain completed after retry")
+			return
+		}
+		log.Error("ensureLoadedGenerationsOnChain retry failed", "err", err)
+	}
+}
+
+// ensureLoadedGenerationsOnChainWith is ensureLoadedGenerationsOnChain with the chain query
+// and submission dependencies injected for tests. submitted tracks symbols whose apply was
+// already accepted in this process so a retry does not resubmit them before approval lands.
+func (t *tssService) ensureLoadedGenerationsOnChainWith(symbols []string,
+	query func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error),
+	submit func(exec, action string, payload types.Message) (string, error),
+	submitted map[string]bool) error {
+	if submitted == nil {
+		submitted = make(map[string]bool)
+	}
+	target := t.materialForGeneration(t.cfg.Generation)
+	if target == nil || target.PublicKey == nil {
+		log.Warn("ensureLoadedGenerationsOnChain no local material for configured generation",
+			"generation", t.cfg.Generation)
+		return nil
+	}
+	var failures []string
+	for _, symbol := range symbols {
+		items, err := query(symbol)
+		if err != nil {
+			if errors.Is(err, errCrossChainInfoNotOnChain) {
+				log.Warn("ensureLoadedGenerationsOnChain chain has no cross chain info yet",
 					"symbol", symbol)
 				continue
 			}
-		} else if errors.Is(err, errCrossChainInfoNotOnChain) {
-			log.Warn("ensureLoadedGenerationsOnChain chain has no cross chain info yet",
-				"symbol", symbol)
-			continue
-		} else {
-			log.Warn("ensureLoadedGenerationsOnChain query failed, skip", "symbol", symbol, "err", err)
+			log.Warn("ensureLoadedGenerationsOnChain query failed, will retry",
+				"symbol", symbol, "err", err)
+			failures = append(failures, fmt.Sprintf("%s: query: %v", symbol, err))
 			continue
 		}
-		target := t.materialForGeneration(t.cfg.Generation)
-		if target != nil && !sentFor[symbol] {
-			if t.rotationActivationHeight() > 0 {
-				payload := &rtypes.ThresholdRotationApply{
-					AssetSymbol:      symbol,
-					Generation:       target.Generation,
-					TssAddress:       target.Address.EncodeAddress(),
-					PkScript:         append([]byte(nil), target.PkScript...),
-					Pubkey:           append([]byte(nil), target.pubBytes()...),
-					ActivationHeight: t.rotationActivationHeight(),
-				}
-				hash, serr := t.client.submitMainChainTx(rtypes.RgbxX, rtypes.NameThresholdRotationApplyAction, payload)
-				if serr != nil {
-					log.Error("ensureLoadedGenerationsOnChain submit rotation apply failed",
-						"symbol", symbol, "generation", target.Generation, "err", serr)
-				} else {
-					log.Info("ensureLoadedGenerationsOnChain rotation apply submitted (awaiting governance approval)",
-						"symbol", symbol, "generation", target.Generation, "txHash", hash)
-					sentFor[symbol] = true
-				}
-			} else {
-				log.Warn("ensureLoadedGenerationsOnChain local generation is not on chain and "+
-					"rotationActivationHeight is unset; submit thresholdRotationApply manually",
-					"symbol", symbol, "generation", target.Generation)
-			}
+		if chainGenerationsContainTarget(items, target) {
+			log.Info("ensureLoadedGenerationsOnChain target generation matches chain",
+				"symbol", symbol, "generation", target.Generation)
+			delete(submitted, symbol)
+			continue
+		}
+		if submitted[symbol] {
+			log.Info("ensureLoadedGenerationsOnChain rotation apply awaiting governance approval",
+				"symbol", symbol, "generation", target.Generation)
+			continue
+		}
+		serr := t.submitRotationApplyForSymbols(target, []string{symbol}, submit)
+		if errors.Is(serr, errRotationActivationNotConfigured) {
+			log.Warn("ensureLoadedGenerationsOnChain target generation is not on chain and "+
+				"rotationActivationHeight is unset; submit thresholdRotationApply manually",
+				"symbol", symbol, "generation", target.Generation)
+			continue
+		}
+		if serr != nil {
+			log.Error("ensureLoadedGenerationsOnChain submit rotation apply failed, will retry",
+				"symbol", symbol, "generation", target.Generation, "err", serr)
+			failures = append(failures, fmt.Sprintf("%s: %v", symbol, serr))
+			continue
+		}
+		submitted[symbol] = true
+		log.Info("ensureLoadedGenerationsOnChain rotation apply submitted (awaiting governance approval)",
+			"symbol", symbol, "generation", target.Generation)
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("rotation apply incomplete: %v", failures)
+	}
+	return nil
+}
+
+// chainGenerationsContainTarget reports whether the target material's public key is already a
+// recorded generation on chain.
+func chainGenerationsContainTarget(items []*rtypes.CrossChainGenerationInfo,
+	target *generationKeyMaterial) bool {
+	if target == nil || target.PublicKey == nil {
+		return false
+	}
+	pub := target.pubBytes()
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if bytes.Equal(it.GetPubkey(), pub) {
+			return true
+		}
+		if len(it.GetPubkey()) == 0 && len(target.PkScript) > 0 &&
+			bytes.Equal(it.GetPkScript(), target.PkScript) {
+			return true
 		}
 	}
+	return false
 }

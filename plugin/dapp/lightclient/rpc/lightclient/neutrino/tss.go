@@ -278,7 +278,7 @@ func (t *tssService) handleSignTask() {
 		case <-t.client.ctx.Done():
 			return
 		case task := <-t.signTaskCh:
-			task.result <- t.signMsg(task.sigHash, task.sessionName, task.signers)
+			task.result <- t.signMsgForGeneration(task.generation, task.sigHash, task.sessionName, task.signers)
 		}
 	}
 }
@@ -938,7 +938,14 @@ type tssSignOptions struct {
 func (t *tssService) processSignBtcTx(tx *wire.MsgTx, txType string, inputAmounts []int64, payload []byte,
 	opts *tssSignOptions) error {
 
-	signers := t.waitForSufficientSigners()
+	generation := t.activeGeneration()
+	if opts != nil {
+		generation = opts.generation
+	}
+	signers := t.waitForSufficientSignersForGeneration(generation)
+	if len(signers) == 0 {
+		return fmt.Errorf("no tss signers available for generation %d", generation)
+	}
 	buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSizeStripped()))
 	err := tx.SerializeNoWitness(buf)
 	if err != nil {
@@ -953,12 +960,10 @@ func (t *tssService) processSignBtcTx(tx *wire.MsgTx, txType string, inputAmount
 		Signers:      signers,
 		SessionNonce: nextSignSessionNonce(),
 	}
-	generation := t.activeGeneration()
 	if opts != nil {
 		notify.PrevBtcTxData = opts.prevBtcTxData
 		notify.PrevInputAmounts = opts.prevInputAmounts
 		notify.BumpRequestTxHash = opts.bumpRequestTxHash
-		generation = opts.generation
 	}
 	// Publish notification to all TSS nodes
 	t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
@@ -1010,6 +1015,14 @@ func (t *tssService) signMsgForGeneration(generation uint64, msg []byte, session
 			"hasMaterial", mat != nil)
 		result.err = errTssKeyMaterialNotReady
 		return result
+	}
+	if len(mat.DKG.Bks) > 0 {
+		if err := validateSignerCombination(signers, mat.DKG.Bks, t.cfg.Threshold); err != nil {
+			log.Error("signMsg invalid signer combination for generation", "generation", generation,
+				"signers", signers, "err", err)
+			result.err = fmt.Errorf("invalid signers for generation %d: %w", generation, err)
+			return result
+		}
 	}
 	sigResult, err := cggmp.ProcessSign(signers, t.cfg.Threshold, msg, mat.DKG, mat.Refresh, sessionName)
 	if err != nil {
@@ -1145,7 +1158,14 @@ func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal withdraw sign payload: %w", err)
 	}
-	signers := t.waitForSufficientSigners()
+	mats, err := t.psbtSigningMaterials(p)
+	if err != nil {
+		return nil, fmt.Errorf("resolve psbt input generations: %w", err)
+	}
+	signers, err := t.waitForSufficientSignersForMaterials(mats)
+	if err != nil {
+		return nil, err
+	}
 	// 每轮签名换一个轮次标识：重试同一笔时不会与上一轮的会话名相撞（见 signSessionName）。
 	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
@@ -1185,7 +1205,14 @@ func (t *tssService) signPsbtTestOnly(psbtBytes []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode psbt: %w", err)
 	}
-	signers := t.waitForSufficientSigners()
+	mats, err := t.psbtSigningMaterials(p)
+	if err != nil {
+		return nil, fmt.Errorf("resolve psbt input generations: %w", err)
+	}
+	signers, err := t.waitForSufficientSignersForMaterials(mats)
+	if err != nil {
+		return nil, err
+	}
 	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		notify := &ltypes.TssSignNotify{
@@ -1241,7 +1268,14 @@ func (t *tssService) signSweepPsbt(psbtBytes []byte) ([]byte, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("validate btc sweep before signing: %w", err)
 	}
-	signers := t.waitForSufficientSigners()
+	mats, err := t.psbtSigningMaterials(p)
+	if err != nil {
+		return nil, fmt.Errorf("resolve psbt input generations: %w", err)
+	}
+	signers, err := t.waitForSufficientSignersForMaterials(mats)
+	if err != nil {
+		return nil, err
+	}
 	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		notify := &ltypes.TssSignNotify{
@@ -1344,7 +1378,14 @@ func (t *tssService) signConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("encode consolidation sign payload: %w", err)
 	}
-	signers := t.waitForSufficientSigners()
+	mats, err := t.psbtSigningMaterials(p)
+	if err != nil {
+		return nil, fmt.Errorf("resolve psbt input generations: %w", err)
+	}
+	signers, err := t.waitForSufficientSignersForMaterials(mats)
+	if err != nil {
+		return nil, err
+	}
 	sessionNonce := nextSignSessionNonce()
 	if len(signers) > 0 {
 		notify := &ltypes.TssSignNotify{
@@ -1519,8 +1560,8 @@ func (t *tssService) signPsbtInternal(psbtBytes []byte, signers []string, sessio
 //   - P2WSH inputs carry their witnessScript, whose frozen template embeds the group pubkey;
 //   - P2WPKH pool inputs match a generation's P2WPKH script exactly.
 //
-// With a single configured generation (legacy / tests) that generation is used as fallback;
-// with multiple generations an unmatched script fails closed.
+// A keyring-backed service fails closed when the script matches no local generation. Only the
+// explicit legacy no-keyring path (materialsByGen empty) falls back to the cached tssPub.
 func (t *tssService) materialForPsbtInput(witnessScript, prevOutScript []byte) (*generationKeyMaterial, error) {
 	mats := t.allGenerationMaterials()
 	if len(mats) == 0 {
@@ -1534,11 +1575,130 @@ func (t *tssService) materialForPsbtInput(witnessScript, prevOutScript []byte) (
 	if mat := t.materialForP2WPKHScript(prevOutScript); mat != nil {
 		return mat, nil
 	}
-	if len(mats) == 1 {
-		return mats[0], nil
+	if len(t.materialsByGen) == 0 {
+		if active := t.activeMaterial(); active != nil {
+			return active, nil
+		}
 	}
 	return nil, fmt.Errorf("no tss key generation matches input script %x (witnessScript %d bytes)",
 		prevOutScript, len(witnessScript))
+}
+
+// psbtSigningMaterials returns the distinct generation materials required by a PSBT's inputs.
+// Every input must match a local generation exactly (see materialForPsbtInput); a missing
+// generation fails before any signer notification is published.
+func (t *tssService) psbtSigningMaterials(p *psbt.Packet) ([]*generationKeyMaterial, error) {
+	if p == nil || p.UnsignedTx == nil {
+		return nil, fmt.Errorf("psbt invalid: missing unsigned tx")
+	}
+	if len(p.UnsignedTx.TxIn) != len(p.Inputs) {
+		return nil, fmt.Errorf("psbt invalid: tx=%d inputs=%d", len(p.UnsignedTx.TxIn), len(p.Inputs))
+	}
+	byGen := make(map[uint64]*generationKeyMaterial)
+	for i := range p.Inputs {
+		op := p.UnsignedTx.TxIn[i].PreviousOutPoint
+		var prevOut *wire.TxOut
+		if p.Inputs[i].WitnessUtxo != nil {
+			prevOut = p.Inputs[i].WitnessUtxo
+		} else if p.Inputs[i].NonWitnessUtxo != nil {
+			if int(op.Index) >= len(p.Inputs[i].NonWitnessUtxo.TxOut) {
+				return nil, fmt.Errorf("input %d non-witness utxo out of range", i)
+			}
+			prevOut = p.Inputs[i].NonWitnessUtxo.TxOut[op.Index]
+		} else {
+			return nil, fmt.Errorf("input %d missing witness/non-witness utxo", i)
+		}
+		_, witnessScript, err := resolvePsbtInputScriptCode(&p.Inputs[i], prevOut, i)
+		if err != nil {
+			return nil, err
+		}
+		mat, err := t.materialForPsbtInput(witnessScript, prevOut.PkScript)
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+		byGen[mat.Generation] = mat
+	}
+	out := make([]*generationKeyMaterial, 0, len(byGen))
+	for _, m := range byGen {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Generation < out[j].Generation })
+	return out, nil
+}
+
+// waitForSufficientSignersForMaterials selects signers valid for every generation touched by
+// the round. On a keyring-backed service all involved generations must share enough connected
+// peers to satisfy each Birkhoff table; otherwise it fails closed instead of falling back to
+// the active generation.
+func (t *tssService) waitForSufficientSignersForMaterials(mats []*generationKeyMaterial) ([]string, error) {
+	if len(t.materialsByGen) == 0 {
+		signers := t.waitForSufficientSigners()
+		if len(signers) == 0 {
+			return nil, fmt.Errorf("no tss signers available")
+		}
+		return signers, nil
+	}
+	if len(mats) == 0 {
+		return nil, fmt.Errorf("no key material for psbt inputs")
+	}
+	bksList, err := generationSignerBks(mats)
+	if err != nil {
+		return nil, err
+	}
+	gens := make([]uint64, 0, len(mats))
+	common := make(map[string]bool)
+	for i, m := range mats {
+		gens = append(gens, m.Generation)
+		for peer, bk := range m.DKG.Bks {
+			if bk == nil {
+				continue
+			}
+			if i == 0 {
+				common[peer] = true
+			}
+		}
+	}
+	// Intersect the first generation's peers with every other involved generation.
+	for i := 1; i < len(mats); i++ {
+		for peer := range common {
+			if bk, ok := mats[i].DKG.Bks[peer]; !ok || bk == nil {
+				delete(common, peer)
+			}
+		}
+	}
+	if len(common) < int(t.cfg.Threshold) {
+		return nil, fmt.Errorf("no signer set can satisfy generations %v: only %d common peers, need %d",
+			gens, len(common), t.cfg.Threshold)
+	}
+	commonPeers := make([]string, 0, len(common))
+	for peer := range common {
+		commonPeers = append(commonPeers, peer)
+	}
+	if len(selectSignerCombinationForMaterials(commonPeers, bksList, t.cfg.Threshold)) == 0 {
+		return nil, fmt.Errorf("no signer combination satisfies all Birkhoff tables for generations %v",
+			gens)
+	}
+	var signers []string
+	t.client.waitUntilDone("waitForSufficientSignersForMaterials", func() bool {
+		connected, err := tss.FetchConnectedPeers(t.client.qclient, 3*time.Second)
+		if err != nil {
+			return false
+		}
+		names := make([]string, 0, len(connected))
+		for _, peer := range connected {
+			names = append(names, peer.Name)
+		}
+		picked := selectSignerCombinationForMaterials(names, bksList, t.cfg.Threshold)
+		if len(picked) == 0 {
+			return false
+		}
+		signers = picked
+		return true
+	}, time.Second*3)
+	if len(signers) == 0 {
+		return nil, fmt.Errorf("no signer combination satisfies generations %v", gens)
+	}
+	return signers, nil
 }
 
 // signPsbtWithSigners 对 PSBT 逐输入签名并写 partial_sigs（signFn 可注入，便于单测）。
@@ -1812,6 +1972,9 @@ func (t *tssService) parseTxFromNotify(notify *ltypes.TssSignNotify) (*wire.MsgT
 func (t *tssService) validateWithdrawTx(tx *wire.MsgTx, inputAmounts []int64, req *withdrawRequest) error {
 
 	poolScript := t.pkScriptForGeneration(req.generation)
+	if len(poolScript) == 0 {
+		return fmt.Errorf("no main pool script for generation %d", req.generation)
+	}
 	btcAddr, err := btcutil.DecodeAddress(req.toAddress, &t.client.neutrinoCfg.ChainParams)
 	if err != nil {
 		log.Error("validateWithdrawTx decode address", "err", err, "address", req.toAddress,
@@ -1939,7 +2102,11 @@ func (t *tssService) validateWithdrawReplacement(tx *wire.MsgTx, inputAmounts []
 	for _, out := range tx.TxOut {
 		fee -= out.Value
 	}
-	baseSize, err := withdrawFeeBaseSize(tx, t.pkScriptForGeneration(req.generation))
+	poolScript := t.pkScriptForGeneration(req.generation)
+	if len(poolScript) == 0 {
+		return 0, fmt.Errorf("no main pool script for generation %d", req.generation)
+	}
+	baseSize, err := withdrawFeeBaseSize(tx, poolScript)
 	if err != nil {
 		return 0, err
 	}
