@@ -92,13 +92,69 @@ func TestValidateConsolidatePsbt_accepts_the_expected_shape(t *testing.T) {
 	}
 
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       f.psbt,
-		InputSeals: f.sealOuts,
-		Amount:     f.totalAsset,
-		FeeRate:    2,
-		MaxFeeRate: 50,
+		Psbt:        f.psbt,
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
 	})
 	require.NoError(t, err)
+}
+
+func TestValidateConsolidatePsbt_enforces_local_seal_asset_symbol(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
+	base := ValidateConsolidateRequest{
+		Psbt:        f.psbt,
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
+	}
+
+	t.Run("normalized symbol matches", func(t *testing.T) {
+		req := base
+		req.AssetSymbol = " rgb20_usdt "
+		require.NoError(t, adapter.ValidateConsolidatePsbt(&req))
+	})
+	t.Run("other asset symbol is rejected", func(t *testing.T) {
+		req := base
+		req.AssetSymbol = "RGB20_OTHER"
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&req), "does not match the local seal asset")
+	})
+	t.Run("empty asset symbol is rejected", func(t *testing.T) {
+		req := base
+		req.AssetSymbol = ""
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&req), "asset symbol is required")
+	})
+	t.Run("unknown seal input is rejected", func(t *testing.T) {
+		err := adapter.ValidateConsolidatePsbt(&base)
+		require.NoError(t, err)
+		adapter.seals = newSealIndex(newMemStore())
+		require.NoError(t, adapter.seals.Add(&Seal{Outpoint: f.sealOuts[0], AssetSymbol: "RGB20_USDT", Amount: 1_500}))
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&base), "not in the local seal index")
+	})
+	t.Run("mixed seal assets are rejected", func(t *testing.T) {
+		adapter.seals = newSealIndex(newMemStore())
+		require.NoError(t, adapter.seals.Add(&Seal{Outpoint: f.sealOuts[0], AssetSymbol: "RGB20_USDT", Amount: 1_500}))
+		require.NoError(t, adapter.seals.Add(&Seal{Outpoint: f.sealOuts[1], AssetSymbol: "RGB20_OTHER", Amount: 1_500}))
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&base), "different assets")
+	})
+	t.Run("seal without a local symbol is rejected", func(t *testing.T) {
+		adapter.seals = newSealIndex(newMemStore())
+		for _, op := range f.sealOuts {
+			require.NoError(t, adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "  ", Amount: 1_500}))
+		}
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&base), "no asset symbol")
+	})
 }
 
 func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
@@ -107,6 +163,9 @@ func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
 	// BTC deposit scripts carry no RGB state: spending one as a seal is refused even if declared.
 	btcDeposit := make([]byte, 34)
 	btcDeposit[0], btcDeposit[1] = 0x00, 0x20
@@ -114,11 +173,12 @@ func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
 
 	// The fixture's inputs are fine; declaring a *different* seal set must be rejected.
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       f.psbt,
-		InputSeals: []string{f.sealOuts[0]},
-		Amount:     f.totalAsset,
-		FeeRate:    2,
-		MaxFeeRate: 50,
+		Psbt:        f.psbt,
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  []string{f.sealOuts[0]},
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
 	})
 	require.ErrorContains(t, err, "do not match the declared set")
 
@@ -129,11 +189,12 @@ func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	err = adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       buf.Bytes(),
-		InputSeals: f.sealOuts,
-		Amount:     f.totalAsset,
-		FeeRate:    2,
-		MaxFeeRate: 50,
+		Psbt:        buf.Bytes(),
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
 	})
 	require.Error(t, err)
 }
@@ -144,6 +205,9 @@ func TestValidateConsolidatePsbt_rejects_a_non_pool_output(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
 
 	p, err := psbt.NewFromRawBytes(bytes.NewReader(f.psbt), false)
 	require.NoError(t, err)
@@ -151,11 +215,12 @@ func TestValidateConsolidatePsbt_rejects_a_non_pool_output(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	err = adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       buf.Bytes(),
-		InputSeals: f.sealOuts,
-		Amount:     f.totalAsset,
-		FeeRate:    2,
-		MaxFeeRate: 50,
+		Psbt:        buf.Bytes(),
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
 	})
 	require.ErrorContains(t, err, "neither the shared seal script nor the main pool")
 }
@@ -166,13 +231,17 @@ func TestValidateConsolidatePsbt_rejects_fee_above_the_cap(t *testing.T) {
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
 
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
-		Psbt:       f.psbt,
-		InputSeals: f.sealOuts,
-		Amount:     f.totalAsset,
-		FeeRate:    2,
-		MaxFeeRate: 1, // 5000 sat is far above (size+3*108)*1
+		Psbt:        f.psbt,
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  1, // 5000 sat is far above (size+3*108)*1
 	})
 	require.ErrorContains(t, err, "above governance cap")
 }
@@ -491,6 +560,60 @@ func (s *failingBucketStore) Put(bucket, key, value []byte) error {
 		return errors.New("disk full")
 	}
 	return s.KVStore.Put(bucket, key, value)
+}
+
+// TestConsolidate_recoveryReleasesFeeInputsWhenAbandonReleased: when orphan recovery abandons a
+// built consolidation (released=true), the main-pool fee input leased at build time must be
+// released too (only the seal inputs were released by the sidecar).
+func TestConsolidate_recoveryReleasesFeeInputsWhenAbandonReleased(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{} // this round is a no-op
+	require.NoError(t, adapter.store.Put(consolidationBuiltBucket, []byte("orphan-txid"), f.psbt))
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	released := bridge.releasedOutpoints()
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "03"), Index: 0}.String()
+	require.Contains(t, released, feeOut, "the abandoned consolidation's main-pool fee input must be released")
+	require.NotContains(t, released, f.sealOuts[0], "seal inputs are not fee-input leases")
+	require.NotContains(t, released, f.sealOuts[1], "seal inputs are not fee-input leases")
+	var fee *FeeInputCandidate
+	for _, call := range bridge.releaseCalls {
+		for _, c := range call {
+			if c.Outpoint == feeOut {
+				fee = c
+			}
+		}
+	}
+	require.NotNil(t, fee)
+	require.Equal(t, int64(100_000), fee.Amount)
+	require.Equal(t, f.tssScript, fee.PkScript)
+}
+
+// TestConsolidate_recoveryDoesNotReleaseFeeInputsWhenAlreadyFinalized: released=false means the
+// consolidation was already finalized; its outbox entry may still broadcast, so the fee inputs
+// must remain leased.
+func TestConsolidate_recoveryDoesNotReleaseFeeInputsWhenAlreadyFinalized(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{}
+	mock.AbandonReleases = []bool{false}
+	require.NoError(t, adapter.store.Put(consolidationBuiltBucket, []byte("orphan-txid"), f.psbt))
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "03"), Index: 0}.String()
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
+		"fee inputs of an already finalized consolidation must not be released")
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("orphan-txid"))
+	require.Error(t, err, "successful abandon deletes the orphan marker")
 }
 
 // TestConsolidate_builtPersistFailureAbandonsBeforeSigning: failing to persist the built marker

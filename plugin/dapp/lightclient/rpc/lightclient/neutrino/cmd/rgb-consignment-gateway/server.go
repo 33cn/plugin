@@ -63,6 +63,9 @@ type gateway struct {
 	limiter  *rateLimiter
 	logger   *log.Logger
 	started  time.Time
+
+	// beforeDispatch, when set (tests only), runs after request parsing and before dispatch.
+	beforeDispatch func()
 }
 
 func newGateway(cfg config, logger *log.Logger) (*gateway, error) {
@@ -154,63 +157,28 @@ func (g *gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Positive ACKs are terminal (consumed entries disappear from consignment.get). For a
-	// recipient_id that belongs to a bridge deposit invoice, only the bridge may ACK the
-	// user-posted deposit consignment; a withdrawal consignment the bridge itself posted to a
-	// shared recipient_id may still be ACKed anonymously by the payee.
-	if req.Method == "ack.post" && g.ackRequiresBridgeAuth(req.Params) {
-		if !g.bridgeAuthOK(w, r) {
+	bridgeAuthOK := g.hasValidBridgeAuth(r)
+	if g.beforeDispatch != nil {
+		g.beforeDispatch()
+	}
+	out, rerr := g.dispatch(req, file, bridgeAuthOK)
+	if rerr != nil {
+		if rerr.authRequired {
+			// The store rejected the ACK for missing bridge credentials; write the same
+			// status code bridgeAuthOK produces for every failure mode (401/403/503).
+			if !g.bridgeAuthOK(w, r) {
+				result = "unauthorized"
+				return
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			result = "unauthorized"
 			return
 		}
-	}
-	bridgePosted := g.hasValidBridgeAuth(r)
-	out, rerr := g.dispatch(req, file, bridgePosted)
-	if rerr != nil {
 		result = fmt.Sprintf("error %d", rerr.code)
 		writeRPCError(w, req.ID, rerr, paramsData(req.Params))
 		return
 	}
 	writeRPCResult(w, req.ID, out)
-}
-
-// ackRequiresBridgeAuth reports whether an ack.post must carry the bridge credential.
-//
-// F5 is preserved: for a recipient_id that belongs to a bridge deposit invoice, an anonymous
-// ACK must not consume a user-posted deposit consignment. The bridge's own withdrawal delivery
-// may share the same recipient_id (address-based invoices), so the decision is scoped to the
-// targeted consignment: if it was posted with valid bridge credentials (BridgePosted), the
-// payee may ACK it anonymously; otherwise (user-posted deposit consignment, or no matching
-// entry) the bridge credential is required.
-func (g *gateway) ackRequiresBridgeAuth(p *params) bool {
-	if g == nil || g.deposits == nil || g.store == nil || p == nil {
-		return false
-	}
-	raw, ok := p.lookup("recipient_id")
-	if !ok {
-		return false
-	}
-	var recipient string
-	if err := json.Unmarshal(raw, &recipient); err != nil || recipient == "" {
-		return false
-	}
-	if !g.deposits.isBridgeRecipient(recipient) {
-		return false
-	}
-	txid := ""
-	if rawTx, ok := p.lookup("txid"); ok {
-		var parsed string
-		if err := json.Unmarshal(rawTx, &parsed); err != nil || !validTxID(parsed) {
-			// Malformed requests are rejected by dispatch; requiring auth here is harmless.
-			return true
-		}
-		txid = strings.ToLower(parsed)
-	}
-	bridgePosted, found := g.store.ackTarget(recipient, txid)
-	if !found {
-		return true
-	}
-	return !bridgePosted
 }
 
 // hasValidBridgeAuth reports whether the request presents valid bridge credentials (bearer token
@@ -435,7 +403,7 @@ func parseIDField(s string) json.RawMessage {
 	return encoded
 }
 
-func (g *gateway) dispatch(req rpcRequest, file []byte, bridgePosted bool) (any, *rpcError) {
+func (g *gateway) dispatch(req rpcRequest, file []byte, bridgeAuthOK bool) (any, *rpcError) {
 	switch req.Method {
 	case "server.info":
 		return map[string]any{
@@ -447,11 +415,11 @@ func (g *gateway) dispatch(req rpcRequest, file []byte, bridgePosted bool) (any,
 			"chain_title": g.cfg.chainTitle,
 		}, nil
 	case "consignment.post":
-		return g.consignmentPost(req.Params, file, bridgePosted)
+		return g.consignmentPost(req.Params, file, bridgeAuthOK)
 	case "consignment.get":
 		return g.consignmentGet(req.Params)
 	case "ack.post":
-		return g.ackPost(req.Params)
+		return g.ackPost(req.Params, bridgeAuthOK)
 	case "ack.get":
 		return g.ackGet(req.Params)
 	case "media.post", "media.get":
@@ -518,7 +486,7 @@ func (g *gateway) consignmentGet(p *params) (any, *rpcError) {
 	}, nil
 }
 
-func (g *gateway) ackPost(p *params) (any, *rpcError) {
+func (g *gateway) ackPost(p *params, bridgeAuthOK bool) (any, *rpcError) {
 	recipient, rerr := recipientIDParam(p)
 	if rerr != nil {
 		return nil, rerr
@@ -527,12 +495,21 @@ func (g *gateway) ackPost(p *params) (any, *rpcError) {
 	if rerr != nil {
 		return nil, rerr
 	}
+	bridgeRecipient := g.deposits != nil && g.deposits.isBridgeRecipient(recipient)
 	txid, rerr := optionalTxIDParam(p)
 	if rerr != nil {
+		// A malformed txid on a bridge recipient used to be masked by the auth pre-check.
+		if bridgeRecipient && !bridgeAuthOK {
+			return nil, &rpcError{authRequired: true}
+		}
 		return nil, rerr
 	}
-	created, err := g.store.postAck(recipient, txid, ack)
+	// Target selection, bridge-auth decision and the write share one store critical section
+	// (see store.postAckAuthorized), so the checked consignment cannot change before it is ACKed.
+	created, err := g.store.postAckAuthorized(recipient, txid, ack, bridgeRecipient, bridgeAuthOK)
 	switch {
+	case errors.Is(err, errAckUnauthorized):
+		return nil, &rpcError{authRequired: true}
 	case errors.Is(err, errNotFound):
 		return nil, rpcErrorf(-300, "Missing ACK")
 	case errors.Is(err, errAckConflict):
@@ -705,6 +682,9 @@ type rpcError struct {
 	code     int
 	message  string
 	tooLarge bool
+	// authRequired marks an error that must be answered with the HTTP bridge-auth failure
+	// response (401/403/503) rather than a JSON-RPC error object.
+	authRequired bool
 }
 
 func (e *rpcError) Error() string {

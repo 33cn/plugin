@@ -738,3 +738,49 @@ func TestAckPostSharedRecipientBridgeDepositAndWithdrawal(t *testing.T) {
 	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
 	requireRPCError(t, resp, -400)
 }
+
+// TestAckPostTargetSwitchCannotConsumeUserDeposit deterministically reproduces the TOCTOU
+// window of a two-step auth-check/write implementation: the anonymous request is authorized
+// against the bridge-posted withdrawal W (the pending target), then the target changes to the
+// user-posted deposit D before the write. With one store critical section the ACK is either
+// performed against W or rejected for D, but never consumes D anonymously.
+func TestAckPostTargetSwitchCannotConsumeUserDeposit(t *testing.T) {
+	g, ts, _ := newTestServer(t, func(c *config) {
+		c.chainTitle = testChainTitle
+		c.bridgeToken = testBridgeTok
+	})
+	recipient := "shared-toctou"
+	_, err := g.deposits.put(&depositRequestRecord{RequestID: "req-toctou"})
+	require.NoError(t, err)
+	_, err = g.deposits.setInvoice("req-toctou", "rgb:invoice", "rcv-toctou", recipient)
+	require.NoError(t, err)
+
+	// Queue order: bridge-posted withdrawal W first, user-posted deposit D second.
+	_, resp := postMultipartHeader(t, ts, consignmentFields(recipient, testTxID2, nil),
+		[]byte("withdraw-consignment"), true, map[string]string{"Authorization": "Bearer " + testBridgeTok})
+	requireResult(t, resp, true)
+	_, resp = postMultipart(t, ts, consignmentFields(recipient, testTxID, nil),
+		[]byte("deposit-consignment"), true)
+	requireResult(t, resp, true)
+
+	// Simulate the target switch happening after the old pre-check would have passed: W gets
+	// accepted, so the pending target becomes D.
+	g.beforeDispatch = func() {
+		g.beforeDispatch = nil
+		created, err := g.store.postAck(recipient, testTxID2, true)
+		require.NoError(t, err)
+		require.True(t, created)
+	}
+
+	httpResp, _ := rpcCall(t, ts, "ack.post", map[string]any{"recipient_id": recipient, "ack": true})
+	require.Equal(t, http.StatusUnauthorized, httpResp.StatusCode,
+		"anonymous ACK landing on the user-posted deposit must be rejected")
+
+	// D must still be pending and unacknowledged.
+	ack, err := g.store.getAck(recipient, testTxID)
+	require.NoError(t, err)
+	require.Nil(t, ack)
+	_, resp = rpcCall(t, ts, "consignment.get", map[string]any{"recipient_id": recipient})
+	require.Nil(t, resp.Error)
+	require.Contains(t, string(resp.Result), testTxID)
+}

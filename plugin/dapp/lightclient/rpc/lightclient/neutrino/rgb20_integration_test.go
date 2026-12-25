@@ -528,12 +528,23 @@ func Test_SignRejectionRelay(t *testing.T) {
 
 // stubRgb20Bridge 只提供 TSS 脚本（交叉核对用），其余 Chain33Bridge 方法本用例不会调用。
 // 嵌入 nil 接口：一旦调用到未实现的方法会立刻 panic（而不是静默返回零值）。
-type stubRgb20Bridge struct{ rgb20.Chain33Bridge }
+type stubRgb20Bridge struct {
+	rgb20.Chain33Bridge
+	poolScript  []byte
+	userScripts [][]byte
+}
 
 func (s *stubRgb20Bridge) TSSPkScript() []byte { return testRgb20TssScript }
 
-// IsUserDepositScript 本用例没有登记任何用户充值脚本（C3 的输入归属核对只会认主池脚本）。
-func (s *stubRgb20Bridge) IsUserDepositScript([]byte) (string, bool) { return "", false }
+// IsUserDepositScript 默认没有登记任何用户充值脚本（C3 的输入归属核对只会认主池脚本）。
+func (s *stubRgb20Bridge) IsUserDepositScript(pkScript []byte) (string, bool) {
+	for i, script := range s.userScripts {
+		if bytes.Equal(script, pkScript) {
+			return fmt.Sprintf("user-%d", i), true
+		}
+	}
+	return "", false
+}
 
 // IsBtcDepositScript 扫集输入核对；本用例不跑扫集。
 func (s *stubRgb20Bridge) IsBtcDepositScript([]byte) (string, bool) { return "", false }
@@ -553,7 +564,7 @@ func (s *stubRgb20Bridge) BroadcastRawTx([]byte, string) error            { retu
 func (s *stubRgb20Bridge) SignConsolidatePsbt(*rgb20.ConsolidateSignRequest) ([]byte, error) {
 	return nil, fmt.Errorf("stubRgb20Bridge: SignConsolidatePsbt not implemented")
 }
-func (s *stubRgb20Bridge) RgbSealPoolPkScript() []byte { return nil }
+func (s *stubRgb20Bridge) RgbSealPoolPkScript() []byte { return s.poolScript }
 func (s *stubRgb20Bridge) ReserveConsolidationFeeInputs(string, int64, uint32) ([]*rgb20.FeeInputCandidate, error) {
 	return nil, nil
 }

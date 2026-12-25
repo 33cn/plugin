@@ -1196,23 +1196,29 @@ func (t *tssService) testSignEnabled() bool {
 }
 
 // consolidateValidateRequest 组装合并的签名核对输入。MaxFeeRate 由本节点自己的链上治理配置
-// 填充，不采信协调者的声称值。
-func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20.ConsolidateSignPayload) *rgb20.ValidateConsolidateRequest {
-	maxRate := int64(0)
-	if t != nil && t.client != nil {
-		symbol := ""
-		if payload != nil {
-			symbol = payload.AssetSymbol
-		}
-		maxRate = int64(t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(symbol))
+// 填充，且**按本地 SealIndex 从 PSBT 实际 seal 输入解析出的资产符号**查询——不拿协调者
+// 未验证的 payload.AssetSymbol 去抬高上限。协调者声称的符号只作为待 ValidateConsolidatePsbt
+// 与本地事实核对的值传入。
+func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20.ConsolidateSignPayload) (*rgb20.ValidateConsolidateRequest, error) {
+	if payload == nil {
+		return nil, fmt.Errorf("consolidation sign payload is required")
 	}
+	if t == nil || t.client == nil || t.client.rgb20 == nil {
+		return nil, fmt.Errorf("rgb20 adapter not configured")
+	}
+	actualSymbol, err := t.client.rgb20.ResolveConsolidateAssetSymbol(psbtBytes)
+	if err != nil {
+		return nil, fmt.Errorf("resolve consolidation asset: %w", err)
+	}
+	maxRate := int64(t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(actualSymbol))
 	return &rgb20.ValidateConsolidateRequest{
-		Psbt:       psbtBytes,
-		InputSeals: payload.InputSeals,
-		Amount:     payload.Amount,
-		FeeRate:    payload.FeeRate,
-		MaxFeeRate: maxRate,
-	}
+		Psbt:        psbtBytes,
+		AssetSymbol: payload.AssetSymbol,
+		InputSeals:  payload.InputSeals,
+		Amount:      payload.Amount,
+		FeeRate:     payload.FeeRate,
+		MaxFeeRate:  maxRate,
+	}, nil
 }
 
 // signConsolidatePsbt 协调者侧发起合并签名：先在本节点过一遍 ValidateConsolidatePsbt，再发布
@@ -1228,7 +1234,11 @@ func (t *tssService) signConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]b
 	if t.client.rgb20 == nil {
 		return nil, fmt.Errorf("rgb20 adapter not configured")
 	}
-	if err := t.client.rgb20.ValidateConsolidatePsbt(t.consolidateValidateRequest(req.Psbt, &req.ConsolidateSignPayload)); err != nil {
+	valReq, err := t.consolidateValidateRequest(req.Psbt, &req.ConsolidateSignPayload)
+	if err != nil {
+		return nil, fmt.Errorf("validate rgb seal consolidation before signing: %w", err)
+	}
+	if err := t.client.rgb20.ValidateConsolidatePsbt(valReq); err != nil {
 		return nil, fmt.Errorf("validate rgb seal consolidation before signing: %w", err)
 	}
 	body, err := json.Marshal(req.ConsolidateSignPayload)
@@ -1266,7 +1276,11 @@ func (t *tssService) handleRgb20ConsolidateSign(notify *ltypes.TssSignNotify) er
 	if err := json.Unmarshal(notify.Payload, payload); err != nil {
 		return fmt.Errorf("decode consolidation sign payload: %w", err)
 	}
-	if err := t.client.rgb20.ValidateConsolidatePsbt(t.consolidateValidateRequest(notify.Psbt, payload)); err != nil {
+	valReq, err := t.consolidateValidateRequest(notify.Psbt, payload)
+	if err != nil {
+		return fmt.Errorf("validate rgb20 consolidation: %w", err)
+	}
+	if err := t.client.rgb20.ValidateConsolidatePsbt(valReq); err != nil {
 		return fmt.Errorf("validate rgb20 consolidation: %w", err)
 	}
 	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {

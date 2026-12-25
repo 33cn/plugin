@@ -47,8 +47,8 @@ type MockSidecar struct {
 	validateReqs []*pb.ValidateConsignmentRequest
 	// AbandonErr 非空则 AbandonWithdrawal 返回该错误（驱动释放失败保留记录重试路径）。
 	AbandonErr error
-	// AbandonReleases 依次作为 AbandonWithdrawal 的 released 返回值；耗尽后返回 true。
-	// 设为 []bool{false} 可模拟幂等重放（侧车已无占用）。
+	// AbandonReleases 依次作为 AbandonWithdrawal / AbandonConsolidation 的 released 返回值；
+	// 耗尽后返回 true。设为 []bool{false} 可模拟幂等重放或已定稿的合并。
 	AbandonReleases []bool
 	// abandonReqs 记录 AbandonWithdrawal 收到的 PSBT（断言传入的是构建 PSBT）。
 	abandonReqs [][]byte
@@ -306,7 +306,12 @@ func (m *MockSidecar) AbandonConsolidation(_ context.Context, req *pb.AbandonWit
 	if m.AbandonErr != nil {
 		return nil, m.AbandonErr
 	}
-	return &pb.AbandonWithdrawalResponse{Released: true}, nil
+	released := true
+	if len(m.AbandonReleases) > 0 {
+		released = m.AbandonReleases[0]
+		m.AbandonReleases = m.AbandonReleases[1:]
+	}
+	return &pb.AbandonWithdrawalResponse{Released: released}, nil
 }
 
 func (m *MockSidecar) consolidationAbandonRequests() [][]byte {
