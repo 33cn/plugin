@@ -58,6 +58,18 @@ GOV_OVER_LIMIT_WITHDRAW_UNITS="${GOV_OVER_LIMIT_WITHDRAW_UNITS:-600000}"
 GOV_HEIGHT_OFFSET="${GOV_HEIGHT_OFFSET:-20}"
 GOV_HEIGHT_WINDOW="${GOV_HEIGHT_WINDOW:-30}"
 
+# 门限换代（threshold rotation）场景参数：确定性测试密钥派生出的新代材料（regtest P2WPKH）。
+# 公钥 = 冻结向量 v2 的压缩群公钥；tssAddress = bech32(bcrt, hash160(pubkey))；pkScript = 0014 || hash160。
+# 新代只登记为 pending（激活高度远高于 CI 可到达的高度），当前生效代仍是第 0 代，后续场景不受影响。
+ROTATION_SYMBOL="${ROTATION_SYMBOL:-${GOV_BTC_SYMBOL}}"
+ROTATION_GENERATION="${ROTATION_GENERATION:-1}"
+ROTATION_NEW_PUBKEY="${ROTATION_NEW_PUBKEY:-03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2}"
+ROTATION_NEW_PK_SCRIPT="${ROTATION_NEW_PK_SCRIPT:-0014d8dfcdc1aeeada6996aa9be1ccfcfc5c3f3a413d}"
+ROTATION_NEW_TSS_ADDRESS="${ROTATION_NEW_TSS_ADDRESS:-bcrt1qmr0umsdwatdxn942n0suel8utsln5sfa29wkw0}"
+# 激活高度 = 当前高度 + 时间锁(14400) + 大余量：确保整个 CI 期间新代保持 pending、不改变当前生效代。
+ROTATION_ACTIVATION_OFFSET="${ROTATION_ACTIVATION_OFFSET:-1000000}"
+ROTATION_ACTIVATION_MARGIN="${ROTATION_ACTIVATION_MARGIN:-1000}"
+
 # 资金：total 20000 coin -> 2 票（ticketPrice=10000）；ticket 账户 10100 coin -> 开 1 张票
 # （冻结 10000）；autonomy 100 coin -> 提案金（每个提案冻结 1 coin 并在投票后转入合约）。
 GOV_TOTAL_FUND_COINS="${GOV_TOTAL_FUND_COINS:-20000}"
@@ -298,6 +310,180 @@ function gov_set_config() {
     log_step "governance: ${desc}: approved and applied"
 }
 
+# 归一化十六进制字段（去掉可选 0x 前缀、统一小写），用于 JSON 输出与常量比较。
+function gov_rot_norm_hex() {
+    printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/^0x//'
+}
+
+# 门槛换代场景：guardian 全体提交 thresholdRotationApply（同一确定性载荷）→ autonomy 提案/表决 →
+# thresholdRotationApprove → 断言新代为 pending 且当前生效代仍是旧代；同时覆盖非 guardian / 跳代 /
+# 重复 apply 负例。rerun 时若新代已登记则只校验状态、不重复提交（避免污染/重复治理）。
+function gov_test_threshold_rotation() {
+    local symbol generation apply_args skip_args reapply_args
+    local h activation old_info old_pub old_tss existing_gens existing_status expected_activation
+    local apply_id item_hash item_id item_status item_pass start end
+    local gens_json gen1_json gen0_json gen1_single gen0_single info_json
+    local guardian_keys idx key
+
+    symbol="${ROTATION_SYMBOL}"
+    generation="${ROTATION_GENERATION}"
+    assert_non_empty "${symbol}" "threshold rotation: rotation symbol empty"
+    assert_non_empty "${ROTATION_NEW_PUBKEY}" "threshold rotation: new pubkey empty"
+    assert_non_empty "${ROTATION_NEW_TSS_ADDRESS}" "threshold rotation: new tss address empty"
+    assert_non_empty "${ROTATION_NEW_PK_SCRIPT}" "threshold rotation: new pkScript empty"
+
+    log_step "governance: threshold rotation (generation ${generation}, symbol ${symbol})"
+
+    old_info=$(${MAIN_CLI} rgbx getCrossChainInfo -s "${symbol}" 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainInfo ${symbol} failed"
+    old_pub=$(printf '%s' "${old_info}" | jq -r '.pubkey // empty')
+    old_tss=$(printf '%s' "${old_info}" | jq -r '.tssAddress // empty')
+    assert_non_empty "${old_pub}" "threshold rotation: current generation pubkey empty"
+    assert_non_empty "${old_tss}" "threshold rotation: current generation tssAddress empty"
+
+    existing_gens=$(${MAIN_CLI} rgbx getCrossChainGenerations -s "${symbol}" 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainGenerations ${symbol} failed"
+    existing_status=$(printf '%s' "${existing_gens}" | jq -r --argjson g "${generation}"         '.items[]? | select(.generation == $g) | .status // empty' 2>/dev/null | head -1)
+
+    if [ -n "${existing_status}" ]; then
+        # rerun：新代已上链，跳过提交与提案；继续做状态断言（并覆盖重复 apply 负例）。
+        log_step "  generation ${generation} already present (status=${existing_status}); verifying without resubmitting"
+        expected_activation=$(printf '%s' "${existing_gens}" | jq -r --argjson g "${generation}"             '.items[]? | select(.generation == $g) | .activationHeight // 0' 2>/dev/null | head -1)
+    else
+        h=$(gov_main_height)
+        activation=$((h + ROTATION_ACTIVATION_OFFSET + ROTATION_ACTIVATION_MARGIN))
+        apply_args=(
+            --asset-symbol "${symbol}"
+            --generation "${generation}"
+            --tss-address "${ROTATION_NEW_TSS_ADDRESS}"
+            --pk-script "${ROTATION_NEW_PK_SCRIPT}"
+            --pubkey "${ROTATION_NEW_PUBKEY}"
+            --activation-height "${activation}"
+        )
+        skip_args=(
+            --asset-symbol "${symbol}"
+            --generation 99
+            --tss-address "${ROTATION_NEW_TSS_ADDRESS}"
+            --pk-script "${ROTATION_NEW_PK_SCRIPT}"
+            --pubkey "${ROTATION_NEW_PUBKEY}"
+            --activation-height "${activation}"
+        )
+
+        # ---- 负例 1：非 guardian 提交必须被拒 ----
+        gov_require_rejected "threshold rotation apply by non-guardian" "invalid guardian committer" \
+            ${MAIN_CLI} send rgbx threshold-rotation-apply "${apply_args[@]}" -k "${USER_MAIN_KEY}"
+
+        # ---- 负例 2：跳代（generation != next）必须被拒 ----
+        gov_require_rejected "threshold rotation apply skips generation" "threshold rotation generation invalid" \
+            ${MAIN_CLI} send rgbx threshold-rotation-apply "${skip_args[@]}" -k "${AUTH_KEY1}"
+
+        # 确定性 applyId（与执行器阈值换代记录同口径）；autonomy item 引用它。
+        apply_id=$(${MAIN_CLI} rgbx threshold-rotation-apply-id "${apply_args[@]}" 2>/dev/null | tail -1 | tr -d '\r')
+        if ! printf '%s' "${apply_id}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            gov_fail "threshold rotation: invalid apply id '${apply_id}'"
+        fi
+        apply_id=$(gov_bare_hash "${apply_id}")
+        log_step "  threshold rotation apply id=${apply_id} activation=${activation}"
+
+        # 全体 guardian 提交完全相同的载荷（沿用 CommitDKG 的 guardian 确认语义：凑齐 4 个才生成 pending）。
+        guardian_keys=("${AUTH_KEY1}" "${AUTH_KEY2}" "${AUTH_KEY3}" "${AUTH_KEY4}")
+        for idx in 0 1 2 3; do
+            key="${guardian_keys[${idx}]}"
+            gov_require_ok "threshold rotation apply guardian $((idx + 1))" \
+                ${MAIN_CLI} send rgbx threshold-rotation-apply "${apply_args[@]}" -k "${key}" >/dev/null
+        done
+        expected_activation="${activation}"
+
+        # autonomy 提案 + 表决（与 bridge-config 同一套董事会流程）。
+        h=$(gov_main_height)
+        start=$((h + GOV_HEIGHT_OFFSET))
+        end=$((start + GOV_HEIGHT_WINDOW))
+        item_hash=$(gov_require_ok "threshold rotation: autonomy proposalItem" \
+            ${MAIN_CLI} send autonomy proposalItem -i "${apply_id}" \
+            -p "CI governance: threshold rotation generation ${generation}" \
+            -s "${start}" -e "${end}" -k "${GOV_BOARD_KEY}")
+        item_id="0x$(gov_bare_hash "${item_hash}")"
+        log_step "  threshold rotation autonomy item ${item_id} (start=${start}, end=${end}); waiting to vote"
+        gov_advance_height_to $((start + 1))
+        gov_require_ok "threshold rotation: autonomy voteItem" \
+            ${MAIN_CLI} send autonomy voteItem -r 1 -p "${item_id}" -k "${GOV_BOARD_KEY}" >/dev/null
+        item_status=$(${MAIN_CLI} autonomy showItem -p "${item_id}" -y 0 2>/dev/null | jq -r '.propItems[0].status // empty' || true)
+        assert_eq "${item_status}" "4" "threshold rotation: autonomy item is not terminated (status=${item_status})"
+        item_pass=$(${MAIN_CLI} autonomy showItem -p "${item_id}" -y 0 2>/dev/null | jq -r '.propItems[0].boardVoteRes.pass // false' || true)
+        assert_eq "${item_pass}" "true" "threshold rotation: autonomy item board vote did not pass"
+
+        gov_require_ok "threshold rotation: threshold-rotation-approve" \
+            ${MAIN_CLI} send rgbx threshold-rotation-approve --apply-id "${apply_id}" --item-id "${item_id}" \
+            -k "${GOV_BOARD_KEY}" >/dev/null
+        log_step "  threshold rotation approved (generation ${generation}, activation=${expected_activation})"
+    fi
+
+    # ---- 状态断言：新代 pending、当前代仍是旧代 ----
+    gens_json=$(${MAIN_CLI} rgbx getCrossChainGenerations -s "${symbol}" 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainGenerations after approval failed"
+    gen1_json=$(printf '%s' "${gens_json}" | jq -c --arg g "${generation}" \
+        '.items[]? | select((.generation | tostring) == $g)' 2>/dev/null | head -1)
+    gen0_json=$(printf '%s' "${gens_json}" | jq -c '.items[]? | select((.generation | tostring) == "0")' 2>/dev/null | head -1)
+    assert_non_empty "${gen1_json}" "threshold rotation: generation ${generation} missing from getCrossChainGenerations"
+    assert_non_empty "${gen0_json}" "threshold rotation: generation 0 missing from getCrossChainGenerations"
+    assert_eq "$(printf '%s' "${gen1_json}" | jq -r '.status // empty')" "pending" \
+        "threshold rotation: new generation is not pending before activation"
+    assert_eq "$(printf '%s' "${gen1_json}" | jq -r '.activationHeight // 0')" "${expected_activation}" \
+        "threshold rotation: new generation activationHeight mismatch"
+    assert_eq "$(printf '%s' "${gen1_json}" | jq -r '.retireHeight // 0')" "0" \
+        "threshold rotation: latest generation must have no retireHeight"
+    assert_eq "$(gov_rot_norm_hex "$(printf '%s' "${gen1_json}" | jq -r '.pubkey // empty')")" \
+        "$(gov_rot_norm_hex "${ROTATION_NEW_PUBKEY}")" "threshold rotation: new generation pubkey mismatch"
+    assert_eq "$(gov_rot_norm_hex "$(printf '%s' "${gen1_json}" | jq -r '.pkScript // empty')")" \
+        "$(gov_rot_norm_hex "${ROTATION_NEW_PK_SCRIPT}")" "threshold rotation: new generation pkScript mismatch"
+    assert_eq "$(printf '%s' "${gen1_json}" | jq -r '.tssAddress // empty')" "${ROTATION_NEW_TSS_ADDRESS}" \
+        "threshold rotation: new generation tssAddress mismatch"
+    assert_eq "$(printf '%s' "${gen0_json}" | jq -r '.status // empty')" "active" \
+        "threshold rotation: generation 0 must remain active before activation"
+    assert_eq "$(printf '%s' "${gens_json}" | jq -r '.currentGeneration // 0')" "0" \
+        "threshold rotation: currentGeneration must stay 0 before activation"
+
+    # 指定代查询：新代 pending、旧代 active。
+    gen1_single=$(${MAIN_CLI} rgbx getCrossChainGeneration -s "${symbol}" --generation "${generation}" 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainGeneration ${generation} failed"
+    assert_eq "$(printf '%s' "${gen1_single}" | jq -r '.generation // 0')" "${generation}" \
+        "threshold rotation: getCrossChainGeneration generation mismatch"
+    assert_eq "$(printf '%s' "${gen1_single}" | jq -r '.status // empty')" "pending" \
+        "threshold rotation: getCrossChainGeneration status must be pending"
+    assert_eq "$(printf '%s' "${gen1_single}" | jq -r '.activationHeight // 0')" "${expected_activation}" \
+        "threshold rotation: getCrossChainGeneration activationHeight mismatch"
+    gen0_single=$(${MAIN_CLI} rgbx getCrossChainGeneration -s "${symbol}" --generation 0 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainGeneration 0 failed"
+    assert_eq "$(printf '%s' "${gen0_single}" | jq -r '.status // empty')" "active" \
+        "threshold rotation: generation 0 status must be active"
+    assert_eq "$(gov_rot_norm_hex "$(printf '%s' "${gen0_single}" | jq -r '.pubkey // empty')")" \
+        "$(gov_rot_norm_hex "${old_pub}")" "threshold rotation: generation 0 pubkey must equal the pre-rotation key"
+
+    # GetCrossChainInfo 兼容口径：激活前仍返回当前生效的旧代。
+    info_json=$(${MAIN_CLI} rgbx getCrossChainInfo -s "${symbol}" 2>/dev/null) ||
+        gov_fail "threshold rotation: getCrossChainInfo after approval failed"
+    assert_eq "$(gov_rot_norm_hex "$(printf '%s' "${info_json}" | jq -r '.pubkey // empty')")" \
+        "$(gov_rot_norm_hex "${old_pub}")" "threshold rotation: effective pubkey must remain the old generation before activation"
+    assert_eq "$(printf '%s' "${info_json}" | jq -r '.tssAddress // empty')" "${old_tss}" \
+        "threshold rotation: effective tssAddress must remain the old generation before activation"
+    assert_eq "$(printf '%s' "${info_json}" | jq -r '.generation // 0')" "0" \
+        "threshold rotation: effective generation must remain 0 before activation"
+
+    # ---- 负例 3：已存在代不可被重复申请/覆盖（generation != next） ----
+    reapply_args=(
+        --asset-symbol "${symbol}"
+        --generation "${generation}"
+        --tss-address "${ROTATION_NEW_TSS_ADDRESS}"
+        --pk-script "${ROTATION_NEW_PK_SCRIPT}"
+        --pubkey "${ROTATION_NEW_PUBKEY}"
+        --activation-height "${expected_activation}"
+    )
+    gov_require_rejected "threshold rotation re-apply existing generation" "threshold rotation generation invalid" \
+        ${MAIN_CLI} send rgbx threshold-rotation-apply "${reapply_args[@]}" -k "${AUTH_KEY1}"
+
+    log_step "governance: threshold rotation PASS (gen ${generation} pending at height ${expected_activation}; current gen stays 0)"
+}
+
 function gov_effective_json() {
     ${MAIN_CLI} rgbx get-effective-bridge-config --asset-symbol "$1" 2>/dev/null || true
 }
@@ -482,5 +668,8 @@ function run_governance_all() {
     gov_expect_field "" '.config.pauseWithdraw // false' "false" "final: global withdrawals not paused"
     gov_expect_field "" '.config.pauseDeposit // false' "false" "final: global deposits not paused"
 
-    log_step "governance: PASS (BTC withdraw brake is engaged with an unpause scheduled for +14400 blocks; no later scenario withdraws BTC)"
+    # ---- 7. 门限多代（threshold rotation）：guardian 确认 + autonomy 审批 + pending/当前代断言 ----
+    gov_test_threshold_rotation
+
+    log_step "governance: PASS (BTC withdraw brake is engaged with an unpause scheduled for +14400 blocks; no later scenario withdraws BTC; threshold rotation generation pending)"
 }

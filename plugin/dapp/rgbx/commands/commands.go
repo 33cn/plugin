@@ -49,6 +49,7 @@ func Cmd() *cobra.Command {
 		bridgeConfigApplyCMD(),
 		bridgeConfigApproveCMD(),
 		thresholdRotationApplyCMD(),
+		thresholdRotationApplyIDCMD(),
 		thresholdRotationApproveCMD(),
 		abandonWithdrawCMD(),
 		bumpWithdrawFeeCMD(),

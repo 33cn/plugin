@@ -32,6 +32,24 @@ func Test_buildThresholdRotationApply(t *testing.T) {
 	require.Error(t, err)
 }
 
+func Test_thresholdRotationApplyID_matches_executor_formula(t *testing.T) {
+	apply := &rtypes.ThresholdRotationApply{
+		AssetSymbol:      "BTC",
+		Generation:       1,
+		TssAddress:       "bcrt1qexample",
+		PkScript:         []byte{0x00, 0x14, 0xab, 0xcd},
+		Pubkey:           []byte{0x02, 0x01},
+		ActivationHeight: 15400,
+	}
+	id := thresholdRotationApplyID(apply)
+	require.Len(t, id, 64)
+	cloned := *apply
+	cloned.AssetSymbol = "BTC"
+	require.Equal(t, id, thresholdRotationApplyID(&cloned))
+	cloned.ActivationHeight++
+	require.NotEqual(t, id, thresholdRotationApplyID(&cloned))
+}
+
 func Test_buildThresholdRotationApprove(t *testing.T) {
 	cmd := thresholdRotationApproveCMD()
 	require.NoError(t, cmd.Flags().Set("apply-id", "0xABCD"))

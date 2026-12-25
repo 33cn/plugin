@@ -952,7 +952,7 @@ mod tests {
         assert_eq!(w.btc_deposit_witness_script_for(&old_pk), Some(old_ws));
 
         // New-generation RGB seal script registers too.
-        let new_pub = w.tss_pubkey().clone();
+        let new_pub = *w.tss_pubkey();
         let new_ws =
             rgb_seal_witness_script("1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", &new_pub).unwrap();
         let new_pk = ScriptBuf::new_p2wsh(&new_ws.wscript_hash());

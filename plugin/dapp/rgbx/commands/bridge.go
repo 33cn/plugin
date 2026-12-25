@@ -1,11 +1,14 @@
 package commands
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/spf13/cobra"
 )
@@ -290,14 +293,7 @@ func thresholdRotationApplyCMD() *cobra.Command {
 		Example: "threshold-rotation-apply --asset-symbol BTC --generation 1 " +
 			"--tss-address <btcAddr> --pk-script <hex> --pubkey <hex> --activation-height 200000",
 	}
-	flags := cmd.Flags()
-	flags.String("asset-symbol", "", "cross-chain asset symbol")
-	flags.Uint64("generation", 0, "next generation number (must be the current count)")
-	flags.String("tss-address", "", "TSS address of the new group key (P2WPKH)")
-	flags.String("pk-script", "", "hex of the new TSS address pkScript (OP_0 <hash160(pubkey)>)")
-	flags.String("pubkey", "", "hex of the new 33-byte compressed TSS group pubkey")
-	flags.Int64("activation-height", 0, "block height at which the new generation activates (must clear the timelock)")
-	markRequired(cmd, "asset-symbol", "generation", "tss-address", "pk-script", "pubkey", "activation-height")
+	thresholdRotationApplyFlags(cmd)
 	return cmd
 }
 
@@ -343,6 +339,45 @@ func thresholdRotationApply(cmd *cobra.Command, _ []string) {
 		return
 	}
 	createTxRPC(cmd, rtypes.NameThresholdRotationApplyAction, apply)
+}
+
+// thresholdRotationApplyID is the deterministic identifier of a rotation payload (sha256 of
+// its protobuf encoding). It is the id every guardian confirms and the one autonomy must
+// approve; kept in sync with the executor's thresholdRotationApplyID.
+func thresholdRotationApplyID(apply *rtypes.ThresholdRotationApply) string {
+	sum := sha256.Sum256(types.Encode(apply))
+	return hex.EncodeToString(sum[:])
+}
+
+func thresholdRotationApplyIDCMD() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "threshold-rotation-apply-id",
+		Short:   "compute the deterministic apply id of a threshold rotation payload (no transaction)",
+		Run:     thresholdRotationApplyIDRun,
+		Example: "threshold-rotation-apply-id --asset-symbol BTC --generation 1 --tss-address <addr> --pk-script <hex> --pubkey <hex> --activation-height 200000",
+	}
+	thresholdRotationApplyFlags(cmd)
+	return cmd
+}
+
+func thresholdRotationApplyFlags(cmd *cobra.Command) {
+	flags := cmd.Flags()
+	flags.String("asset-symbol", "", "cross-chain asset symbol")
+	flags.Uint64("generation", 0, "next generation number (must be the current count)")
+	flags.String("tss-address", "", "TSS address of the new group key (P2WPKH)")
+	flags.String("pk-script", "", "hex of the new TSS address pkScript (OP_0 <hash160(pubkey)>)")
+	flags.String("pubkey", "", "hex of the new 33-byte compressed TSS group pubkey")
+	flags.Int64("activation-height", 0, "block height at which the new generation activates (must clear the timelock)")
+	markRequired(cmd, "asset-symbol", "generation", "tss-address", "pk-script", "pubkey", "activation-height")
+}
+
+func thresholdRotationApplyIDRun(cmd *cobra.Command, _ []string) {
+	apply, err := buildThresholdRotationApply(cmd)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
+		return
+	}
+	fmt.Println(thresholdRotationApplyID(apply))
 }
 
 func thresholdRotationApproveCMD() *cobra.Command {
