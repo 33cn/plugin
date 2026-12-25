@@ -1784,6 +1784,11 @@ func (b *btcWallet) selectableUnspent(allowLeased map[wire.OutPoint]struct{}) ([
 }
 
 func (b *btcWallet) selectableUnspentForPool(allowLeased map[wire.OutPoint]struct{}, poolScript []byte) ([]*UTXO, error) {
+	if len(poolScript) == 0 {
+		// Callers that do not target a specific generation (fee-input reservation) use the
+		// active main pool script; a nil script must never compare equal to no UTXO.
+		poolScript = b.tssPkScript
+	}
 	var utxos []*UTXO
 	var err error
 	if b.listUnspentFn != nil {
