@@ -165,9 +165,11 @@ type btcWallet struct {
 	//
 	// Key 由 (txHash, depositAddress) 组成：同一笔 BTC 充值交易可能同时付给多个已登记用户，
 	// 每个用户各有一条 pending；提现没有 depositAddress（空串），仍按 txHash 唯一。
+	// pendingMu 保护 pendingTxs：monitor goroutine 写/遍历/删除，RPC 侧也会读取（pendingTxByHash）。
+	// 持锁期间不得做阻塞 RPC 或 channel send。
+	pendingMu  sync.RWMutex
 	pendingTxs map[btcPendingKey]*btcPendingTx
 	rescanDone bool
-	// txLock     sync.RWMutex
 
 	// blockCache 按 blockHash 缓存证明所需的块内 txid/时间/高度（见 block_cache.go）。
 	// nil 表示不缓存（手工构造的 btcWallet / 测试）；newBtcWallet 会装上默认缓存。
@@ -556,17 +558,20 @@ func (b *btcWallet) saveMinPendingHeight(height int32) {
 
 func (b *btcWallet) updateMinPendingHeight() {
 	minHeight := int32(0)
+	b.pendingMu.RLock()
+	pendingCount := len(b.pendingTxs)
 	for _, pending := range b.pendingTxs {
-		if pending.blockHeight <= 0 {
+		if pending == nil || pending.blockHeight <= 0 {
 			continue
 		}
 		if minHeight == 0 || pending.blockHeight < minHeight {
 			minHeight = pending.blockHeight
 		}
 	}
+	b.pendingMu.RUnlock()
 	log.Debug("updateMinPendingHeight", "minHeight", minHeight,
 		"processedHeight", b.processedHeight, "bestHeight", b.client.getBestBlockHeight(),
-		"b.minPendingHeight", b.minPendingHeight, "pendingTxs", len(b.pendingTxs))
+		"b.minPendingHeight", b.minPendingHeight, "pendingTxs", pendingCount)
 	if minHeight > 0 && minHeight != b.minPendingHeight {
 		b.minPendingHeight = minHeight
 		b.saveMinPendingHeight(minHeight)
@@ -783,7 +788,7 @@ func (b *btcWallet) monitorTransactions() {
 	ticker := time.NewTicker(time.Second * time.Duration(interval))
 	defer ticker.Stop()
 	// Replay signed-but-unconfirmed withdrawals. It runs in this goroutine because it reads
-	// b.pendingTxs, which is owned here (no lock), and is driven by persisted records so a
+	// b.pendingTxs (protected by pendingMu), and is driven by persisted records so a
 	// restarted process still replays.
 	replayTicker := time.NewTicker(signedTxReplayInterval)
 	defer replayTicker.Stop()
@@ -820,11 +825,14 @@ func (b *btcWallet) monitorTransactions() {
 			b.handleNotify(ntfn.AttachedBlocks, ntfn.UnminedTransactions)
 
 		case pending := <-b.addPendingChan:
+			b.pendingMu.Lock()
 			b.pendingTxs[pendingKeyOf(pending)] = pending
+			b.pendingMu.Unlock()
 			log.Debug("addPendingTx", "txHash", pending.txHash.String(), "txType", pending.txType)
 		case pending := <-b.replacePendingChan:
 			// 一笔 burn 的任何时刻只能有一版交易可能在链上确认：先移除同一 burn 的旧版本，
 			// 再放入替换版本（两个动作在同一事件里完成，replay 不会看到中间态）。
+			b.pendingMu.Lock()
 			for key, existing := range b.pendingTxs {
 				if existing != nil && existing.txType == transactionTypeWithdraw &&
 					bytes.Equal(existing.chain33WithdrawTxHash, pending.chain33WithdrawTxHash) {
@@ -832,17 +840,24 @@ func (b *btcWallet) monitorTransactions() {
 				}
 			}
 			b.pendingTxs[pendingKeyOf(pending)] = pending
+			b.pendingMu.Unlock()
 			log.Debug("replacePendingTx", "txHash", pending.txHash.String(),
 				"burnTxHash", hex.EncodeToString(pending.chain33WithdrawTxHash))
 		case key := <-b.removePendingChan:
+			b.pendingMu.Lock()
 			delete(b.pendingTxs, key)
+			pendingCount := len(b.pendingTxs)
+			b.pendingMu.Unlock()
 			log.Debug("removePendingTx", "txHash", key.txHash.String(), "depositAddress", key.depositAddress,
-				"txLen", len(b.pendingTxs), "processedHeight", b.processedHeight, "minPendingHeight", b.minPendingHeight)
-			if len(b.pendingTxs) > 0 {
+				"txLen", pendingCount, "processedHeight", b.processedHeight, "minPendingHeight", b.minPendingHeight)
+			if pendingCount > 0 {
 				b.updateMinPendingHeight()
 			}
 		case <-ticker.C:
-			if b.rescanDone && len(b.pendingTxs) == 0 && b.processedHeight > b.minPendingHeight {
+			b.pendingMu.RLock()
+			pendingCount := len(b.pendingTxs)
+			b.pendingMu.RUnlock()
+			if b.rescanDone && pendingCount == 0 && b.processedHeight > b.minPendingHeight {
 				b.minPendingHeight = b.processedHeight
 				b.saveMinPendingHeight(b.minPendingHeight)
 				log.Debug("monitorTransactions update minPendingHeight",
@@ -865,13 +880,19 @@ func (b *btcWallet) handleTransaction(tx *wallet.TransactionSummary, blockHeight
 	log.Debug("handleTransaction processing", "txHash", txHash.String(), "blockHeight", blockHeight,
 		"inputs", len(tx.Tx.TxIn), "outputs", len(tx.Tx.TxOut))
 
+	// 先更新已登记的 pending：提现/充值可能在 Finalize 阶段就已写入，而已知 RGB 交易会被
+	// analyzeTransaction 跳过，若不在这里补上 blockHeight/blockHash 就永远不会确认。
+	b.updatePendingBlock(txHash, blockHeight, blockHash)
+
 	// 分析交易类型和相关信息。一笔 BTC tx 可能同时给多个已登记用户充值，因此可能产出多条
 	// pending；每条按 (txHash, depositAddress) 单独缓存，互不覆盖。
 	pendings := b.analyzeTransaction(tx.Hash, tx.Tx)
 	if len(pendings) == 0 {
-		log.Debug("handleTransaction not deposit/withdraw", "txHash", txHash.String())
+		log.Debug("handleTransaction no new pending from analysis", "txHash", txHash.String())
 		return
 	}
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
 	for _, pending := range pendings {
 		if pending == nil {
 			continue
@@ -898,8 +919,29 @@ func (b *btcWallet) handleTransaction(tx *wallet.TransactionSummary, blockHeight
 	}
 }
 
+// updatePendingBlock 把已存在 pending 的确认高度/区块哈希更新为钱包通知的值。
+func (b *btcWallet) updatePendingBlock(txHash chainhash.Hash, blockHeight int32, blockHash chainhash.Hash) {
+	updated := 0
+	b.pendingMu.Lock()
+	for key, pending := range b.pendingTxs {
+		if key.txHash != txHash || pending == nil {
+			continue
+		}
+		pending.blockHeight = blockHeight
+		pending.blockHash = blockHash
+		updated++
+	}
+	b.pendingMu.Unlock()
+	if updated > 0 {
+		log.Debug("handleTransaction updated existing pending block", "txHash", txHash.String(),
+			"blockHeight", blockHeight, "count", updated)
+	}
+}
+
 // handleUnminedTransaction 处理未确认交易（重置确认数）
 func (b *btcWallet) handleUnminedTransaction(txHash chainhash.Hash) {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
 	for key, pending := range b.pendingTxs {
 		if key.txHash != txHash || pending == nil || pending.blockHeight <= 0 {
 			continue
@@ -921,8 +963,21 @@ func (b *btcWallet) handleUnminedTransaction(txHash chainhash.Hash) {
 // updateTransactionConfirmations 更新已存在交易的确认数
 func (b *btcWallet) updateTransactionConfirmations() {
 	bestHeight := b.client.getBestBlockHeight()
-	log.Debug("updateTransactionConfirmations", "bestBlock", bestHeight, "pendingTxs", len(b.pendingTxs))
+	// 先快照条目再释放锁：resolvePendingBlockFromChain 可能走阻塞 RPC，
+	// sendTransactionNotification 可能阻塞在 channel 上，都不能在持锁期间做。
+	type pendingEntry struct {
+		key     btcPendingKey
+		pending *btcPendingTx
+	}
+	b.pendingMu.RLock()
+	entries := make([]pendingEntry, 0, len(b.pendingTxs))
 	for key, pending := range b.pendingTxs {
+		entries = append(entries, pendingEntry{key: key, pending: pending})
+	}
+	b.pendingMu.RUnlock()
+	log.Debug("updateTransactionConfirmations", "bestBlock", bestHeight, "pendingTxs", len(entries))
+	for _, entry := range entries {
+		key, pending := entry.key, entry.pending
 		if pending == nil {
 			continue
 		}
@@ -1014,7 +1069,10 @@ const (
 // that the notify path stopped while blocks keep arriving; without it a stalled stream looks
 // exactly like "nothing happened yet".
 func (b *btcWallet) warnIfNotifyStreamStalled() {
-	if len(b.pendingTxs) == 0 || b.processedHeight <= 0 || b.client == nil {
+	b.pendingMu.RLock()
+	pendingCount := len(b.pendingTxs)
+	b.pendingMu.RUnlock()
+	if pendingCount == 0 || b.processedHeight <= 0 || b.client == nil {
 		return
 	}
 	bestHeight := b.client.getBestBlockHeight()
@@ -1027,7 +1085,7 @@ func (b *btcWallet) warnIfNotifyStreamStalled() {
 	}
 	b.notifyStalledLoggedAt = now
 	log.Error("wallet notify stream looks stalled: pending txs exist while the chain tip moves on",
-		"chainTip", bestHeight, "walletProcessed", b.processedHeight, "pendingTxs", len(b.pendingTxs))
+		"chainTip", bestHeight, "walletProcessed", b.processedHeight, "pendingTxs", pendingCount)
 }
 
 func (b *btcWallet) addPendingTx(pending *btcPendingTx) {
@@ -1048,6 +1106,8 @@ func (b *btcWallet) removePendingTx(txHash chainhash.Hash, depositAddress ...str
 // pendingTxByHash returns any pending entry for txHash (deposits can have several, one per
 // deposit address). Used by callers that only need the transaction bytes.
 func (b *btcWallet) pendingTxByHash(txHash chainhash.Hash) *btcPendingTx {
+	b.pendingMu.RLock()
+	defer b.pendingMu.RUnlock()
 	for key, pending := range b.pendingTxs {
 		if key.txHash == txHash && pending != nil {
 			return pending
@@ -1102,7 +1162,7 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 	// - 是已知 RGB 充值 receive 交易 → 跳过 BTC 充值路径（RGB 铸币走侧车路径，避免双入账）；
 	// - 是已知 RGB20 提现交易 → 跳过 BTC 提现路径（否则 getPendingTxBlockIndex("") 死循环）。
 	if b.client != nil && b.client.rgb20 != nil && hash != nil && b.client.rgb20.IsKnownRgbTxid(hash.String()) {
-		log.Debug("analyzeTransaction skip known rgb tx", "txHash", hash.String())
+		log.Debug("analyzeTransaction skip known rgb tx", "txHash", txHash.String())
 		return nil
 	}
 

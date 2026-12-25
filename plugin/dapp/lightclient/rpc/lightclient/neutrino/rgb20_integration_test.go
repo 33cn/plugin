@@ -22,6 +22,8 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +84,35 @@ func Test_analyzeTransaction_skipsKnownRgbTx(t *testing.T) {
 
 	pendings := b.analyzeTransaction(knownHash, tx)
 	require.Empty(t, pendings, "known rgb tx must be skipped from BTC deposit path")
+}
+
+// Test_handleTransaction_updatesKnownRgbWithdrawPending 已知 RGB 提现交易会被 analyzeTransaction
+// 跳过，但已登记的 pending 仍必须由 handleTransaction 写入确认高度与区块哈希。
+func Test_handleTransaction_updatesKnownRgbWithdrawPending(t *testing.T) {
+	adapter := newTestRgb20Adapter(t)
+	rec := &rgb20.ReceiveRecord{ReceiveID: "recv-wu", AssetSymbol: rtypes.RGB20USDTSymbol}
+	require.NoError(t, adapter.ReceiveStore().Put(rec))
+	require.NoError(t, adapter.ReceiveStore().Settle("recv-wu", testKnownRgbTxid, 0, testKnownRgbTxid+":0"))
+
+	knownHash, err := chainhash.NewHashFromStr(testKnownRgbTxid)
+	require.NoError(t, err)
+	pending := &btcPendingTx{
+		txHash:      *knownHash,
+		txType:      transactionTypeWithdraw,
+		blockHeight: -1,
+	}
+	b := testBtcWalletWithRgb20(adapter)
+	b.pendingTxs = map[btcPendingKey]*btcPendingTx{
+		withdrawPendingKey(*knownHash): pending,
+	}
+	blockHash := chainhash.Hash{0xcc}
+	summary := &wallet.TransactionSummary{Hash: knownHash, Tx: wire.NewMsgTx(wire.TxVersion)}
+
+	b.handleTransaction(summary, 321, blockHash)
+
+	require.Len(t, b.pendingTxs, 1, "known rgb tx must not add a new pending")
+	assert.Equal(t, int32(321), pending.blockHeight)
+	assert.Equal(t, blockHash, pending.blockHash)
 }
 
 // Test_analyzeTransaction_normalDepositUsesDerivedScript 非 RGB 的普通充值走 BTC 路径，
