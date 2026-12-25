@@ -37,10 +37,11 @@ import (
  */
 
 const (
-	thresholdRotationApplyKeyPrefix   = KeyPrefixStateDB + "threshold-rotation-apply-"
-	thresholdRotationConfirmKeyPrefix = KeyPrefixStateDB + "threshold-rotation-confirm-"
-	thresholdRotationStatusPending    = int32(1)
-	thresholdRotationStatusApproved   = int32(2)
+	thresholdRotationApplyKeyPrefix        = KeyPrefixStateDB + "threshold-rotation-apply-"
+	thresholdRotationConfirmKeyPrefix      = KeyPrefixStateDB + "threshold-rotation-confirm-"
+	thresholdRotationPendingIndexKeyPrefix = KeyPrefixStateDB + "threshold-rotation-pending-"
+	thresholdRotationStatusPending         = int32(1)
+	thresholdRotationStatusApproved        = int32(2)
 )
 
 // thresholdRotationConfirmations is the per-apply guardian confirmation record (JSON, same
@@ -69,6 +70,61 @@ func formatThresholdRotationApplyKey(id string) []byte {
 
 func formatThresholdRotationConfirmKey(id string) []byte {
 	return []byte(thresholdRotationConfirmKeyPrefix + strings.ToLower(id))
+}
+
+func formatThresholdRotationPendingIndexKey(symbol string) []byte {
+	return []byte(thresholdRotationPendingIndexKeyPrefix + formatSymbol(symbol))
+}
+
+// thresholdRotationPendingIndex lists the apply ids that have reached guardian quorum and are
+// waiting for governance approval, per asset symbol. It lets the withdraw self-deposit guard
+// see the next generation's pubkey before the apply is approved (and before the generation is
+// appended to CrossChainInfo), without scanning state. The index is maintained through receipt
+// KV on both the apply-quorum write and the approval removal, so it commits and rolls back
+// together with the pending record.
+type thresholdRotationPendingIndex struct {
+	ApplyIDs []string `json:"applyIds"`
+}
+
+func (idx *thresholdRotationPendingIndex) add(id string) {
+	for _, existing := range idx.ApplyIDs {
+		if existing == id {
+			return
+		}
+	}
+	idx.ApplyIDs = append(idx.ApplyIDs, id)
+}
+
+func (idx *thresholdRotationPendingIndex) remove(id string) bool {
+	kept := idx.ApplyIDs[:0]
+	removed := false
+	for _, existing := range idx.ApplyIDs {
+		if existing == id {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	idx.ApplyIDs = kept
+	return removed
+}
+
+func readThresholdRotationPendingIndex(kdb db.KV, symbol string) (*thresholdRotationPendingIndex, error) {
+	idx := &thresholdRotationPendingIndex{}
+	if kdb == nil {
+		return idx, nil
+	}
+	val, err := kdb.Get(formatThresholdRotationPendingIndexKey(symbol))
+	if errors.Is(err, types.ErrNotFound) {
+		return idx, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(val, idx); err != nil {
+		return nil, err
+	}
+	return idx, nil
 }
 
 // thresholdRotationApplyID is the deterministic identifier of a rotation payload. Every
@@ -296,10 +352,34 @@ func (r *rgbx) Exec_ThresholdRotationApply(apply *rtypes.ThresholdRotationApply,
 			Height:           r.GetHeight(),
 			ActivationHeight: apply.GetActivationHeight(),
 		}
-		receipt.KV = append(receipt.KV, &types.KeyValue{
-			Key:   formatThresholdRotationApplyKey(id),
-			Value: types.Encode(record),
-		})
+		// Key the pending index by the canonical registered symbol so the guard reads the same
+		// entry regardless of which accepted symbol spelling the apply payload used.
+		canonical, cerr := r.canonicalCrossChainSymbol(apply.GetAssetSymbol())
+		if cerr != nil {
+			elog.Error("Exec_ThresholdRotationApply canonical symbol", "txHash", txHash,
+				"applyId", id, "symbol", apply.GetAssetSymbol(), "err", cerr)
+			return nil, cerr
+		}
+		pendingIndex, ierr := readThresholdRotationPendingIndex(r.GetStateDB(), canonical)
+		if ierr != nil {
+			elog.Error("Exec_ThresholdRotationApply read pending index", "txHash", txHash, "applyId", id, "err", ierr)
+			return nil, ErrInvalidThresholdRotation
+		}
+		pendingIndex.add(id)
+		encodedIndex, merr := json.Marshal(pendingIndex)
+		if merr != nil {
+			return nil, ErrInvalidThresholdRotation
+		}
+		receipt.KV = append(receipt.KV,
+			&types.KeyValue{
+				Key:   formatThresholdRotationApplyKey(id),
+				Value: types.Encode(record),
+			},
+			&types.KeyValue{
+				Key:   formatThresholdRotationPendingIndexKey(canonical),
+				Value: encodedIndex,
+			},
+		)
 		// TyThresholdRotationLog is emitted only by Exec_ThresholdRotationApprove: a pending
 		// apply has not taken effect and must not look like an activated generation to
 		// downstream log consumers.
@@ -364,10 +444,27 @@ func (r *rgbx) Exec_ThresholdRotationApprove(approve *rtypes.ThresholdRotationAp
 		RgbSealScriptVersion:    raw.GetRgbSealScriptVersion(),
 	})
 	record.Status = thresholdRotationStatusApproved
+	pendingIndex, ierr := readThresholdRotationPendingIndex(r.GetStateDB(), raw.GetAssetSymbol())
+	if ierr != nil {
+		elog.Error("Exec_ThresholdRotationApprove read pending index", "applyId", id, "err", ierr)
+		return nil, ErrInvalidThresholdRotation
+	}
+	if !pendingIndex.remove(id) {
+		// Every pending record must be indexed; a missing entry means the rotation state is
+		// inconsistent and approving would leave a stale pending pubkey in the guard.
+		elog.Error("Exec_ThresholdRotationApprove apply not indexed", "applyId", id,
+			"symbol", raw.GetAssetSymbol())
+		return nil, ErrInvalidThresholdRotation
+	}
+	encodedIndex, merr := json.Marshal(pendingIndex)
+	if merr != nil {
+		return nil, ErrInvalidThresholdRotation
+	}
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	receipt.KV = append(receipt.KV,
 		&types.KeyValue{Key: formatThresholdRotationApplyKey(id), Value: types.Encode(record)},
 		&types.KeyValue{Key: formatCrossChainInfoKey(raw.GetAssetSymbol()), Value: types.Encode(raw)},
+		&types.KeyValue{Key: formatThresholdRotationPendingIndexKey(raw.GetAssetSymbol()), Value: encodedIndex},
 	)
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
 		Ty:  rtypes.TyThresholdRotationLog,

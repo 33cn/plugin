@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -8,11 +9,13 @@ import (
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/db"
+	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -85,7 +88,7 @@ func (f *rotationFixture) rotate(t *testing.T, activation int64) *rtypes.Thresho
 	require.Len(t, recA.KV, 1, "first guardian confirmation only records the confirmation")
 	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "rot-b")
 	require.NoError(t, err)
-	require.Len(t, recB.KV, 2, "second guardian completes the quorum and stores the pending apply")
+	require.Len(t, recB.KV, 3, "second guardian completes the quorum, stores the pending apply and indexes it")
 	applyStateKV(t, f.state, recB.KV)
 	f.applyKey = thresholdRotationApplyID(apply)
 	approveTx := &types.Transaction{Payload: []byte("approve")}
@@ -386,6 +389,127 @@ func Test_DepositScript_GenerationRotation_OldAddressClaimAndRetire(t *testing.T
 	gen, err = f.r.selectDepositGenerationForPayment("tx-active-gen1", dep700, gens, txBoth)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), gen.GetGeneration())
+}
+
+// Test_Deposit_DedupKeyIncludesAmountAcrossGenerations drives checkDeposit and Exec_Deposit
+// end to end for one BTC transaction that pays the same user's generation-0 and generation-1
+// deposit scripts different amounts. Both claims must pass and write distinct dedup keys; a
+// replay of the same (txid, address, amount) is rejected. Removing the amount from the dedup
+// key makes the second claim collide with the first and fail this test.
+func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
+	f := newRotationFixture(t)
+	f.r.SetEnv(10, 0, 0)
+	userAddr, userPriv := util.Genaddress()
+	rec0, err := f.r.Exec_RegisterDepositScript(&rtypes.RegisterDepositScript{},
+		signedTxBy(t, userPriv, "dedup-gen0-register"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, f.state, rec0.GetKV())
+	item0 := &rtypes.DepositScriptItem{}
+	require.NoError(t, types.Decode(rec0.GetLogs()[0].GetLog(), item0))
+
+	f.r.SetEnv(100, 0, 0)
+	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	f.rotate(t, activation)
+
+	f.r.SetEnv(activation, 0, 0)
+	rec1, err := f.r.Exec_RegisterDepositScript(&rtypes.RegisterDepositScript{},
+		signedTxBy(t, userPriv, "dedup-gen1-register"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, f.state, rec1.GetKV())
+	item1 := &rtypes.DepositScriptItem{}
+	require.NoError(t, types.Decode(rec1.GetLogs()[0].GetLog(), item1))
+	require.Equal(t, uint64(1), item1.GetGeneration())
+
+	pkOld, err := hex.DecodeString(item0.GetPkScript())
+	require.NoError(t, err)
+	pkNew, err := hex.DecodeString(item1.GetPkScript())
+	require.NoError(t, err)
+
+	btcTx := &wire.MsgTx{Version: wire.TxVersion}
+	btcTx.TxIn = append(btcTx.TxIn, wire.NewTxIn(
+		&wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("dedup-multigen-prevout")), Index: 0}, nil, nil))
+	btcTx.TxOut = append(btcTx.TxOut,
+		wire.NewTxOut(600, pkOld),
+		wire.NewTxOut(700, pkNew))
+	var raw bytes.Buffer
+	require.NoError(t, btcTx.SerializeNoWitness(&raw))
+	txID := btcTx.TxHash()
+	leaves := [][]byte{txID.CloneBytes()}
+	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
+	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
+	require.NoError(t, err)
+
+	// Equal amounts paid to both scripts remain ambiguous and are rejected at selection.
+	txEqual := &wire.MsgTx{Version: wire.TxVersion}
+	txEqual.TxIn = append(txEqual.TxIn, wire.NewTxIn(
+		&wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("dedup-multigen-equal-prevout")), Index: 0}, nil, nil))
+	txEqual.TxOut = append(txEqual.TxOut,
+		wire.NewTxOut(600, pkOld),
+		wire.NewTxOut(600, pkNew))
+	var rawEqual bytes.Buffer
+	require.NoError(t, txEqual.SerializeNoWitness(&rawEqual))
+	equalTxID := txEqual.TxHash()
+	equalLeaves := [][]byte{equalTxID.CloneBytes()}
+	_, equalBranch := merkle.GetMerkleRootAndBranch(equalLeaves, 0)
+	equalRoot, err := chainhash.NewHash(merkle.GetMerkleRoot(equalLeaves))
+	require.NoError(t, err)
+
+	f.api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(msg types.Message) bool {
+		req, ok := msg.(*ltypes.ReqGetBtcHeader)
+		return ok && req.GetHeight() == 100
+	})).Return(&ltypes.BtcHeader{
+		Hash: "dedup-multigen-block", Height: 100, MerkleRoot: rootHash.String(),
+	}, nil)
+	f.api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(msg types.Message) bool {
+		req, ok := msg.(*ltypes.ReqGetBtcHeader)
+		return ok && req.GetHeight() == 101
+	})).Return(&ltypes.BtcHeader{
+		Hash: "dedup-multigen-equal-block", Height: 101, MerkleRoot: equalRoot.String(),
+	}, nil)
+	f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{
+		Hash: "dedup-multigen-tip", Height: 101 + uint64(defaultMinBtcConfirmations) - 1,
+	}, nil)
+
+	proof := func() *rtypes.BtcTxProof {
+		return &rtypes.BtcTxProof{
+			TxData:      raw.Bytes(),
+			BlockHeight: 100,
+			BlockHash:   "dedup-multigen-block",
+			TxIndex:     0,
+			MerkleProof: branch,
+		}
+	}
+	depOld := &rtypes.DepositAsset{Amount: 600, DepositAddress: userAddr,
+		AssetSymbol: "btc", TxProof: proof()}
+	depNew := &rtypes.DepositAsset{Amount: 700, DepositAddress: userAddr,
+		AssetSymbol: "btc", TxProof: proof()}
+
+	// The first generation claim passes CheckTx and Exec and writes its dedup key; the second
+	// claim of the same BTC tx and user (different generation script, different amount) must
+	// still pass both gates and write its own key.
+	require.NoError(t, f.r.checkDeposit("tx-multigen-old", depOld))
+	recOld := testExec(t, f.r, rtypes.NameDepositAssetAction, depOld, nil, 0)
+	applyStateKV(t, f.state, recOld.KV)
+
+	require.NoError(t, f.r.checkDeposit("tx-multigen-new", depNew))
+	recNew := testExec(t, f.r, rtypes.NameDepositAssetAction, depNew, nil, 0)
+	applyStateKV(t, f.state, recNew.KV)
+
+	_, err = f.state.Get(formatDepositUsedTxIDKey(txID.CloneBytes(), userAddr, 600))
+	require.NoError(t, err)
+	_, err = f.state.Get(formatDepositUsedTxIDKey(txID.CloneBytes(), userAddr, 700))
+	require.NoError(t, err)
+	// Replaying the same (txid, address, amount) is a duplicate; the sibling generation's
+	// amount is not.
+	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-multigen-old-replay", depOld))
+	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-multigen-new-replay", depNew))
+
+	depEqual := &rtypes.DepositAsset{Amount: 600, DepositAddress: userAddr, AssetSymbol: "btc",
+		TxProof: &rtypes.BtcTxProof{
+			TxData: rawEqual.Bytes(), BlockHeight: 101, BlockHash: "dedup-multigen-equal-block",
+			TxIndex: 0, MerkleProof: equalBranch,
+		}}
+	require.Equal(t, ErrDepositGenerationAmbiguous, f.r.checkDeposit("tx-multigen-equal", depEqual))
 }
 
 // Test_ThresholdRotation_Rgb20MetaBackfilledAfterApproval covers the ordering where a rotation

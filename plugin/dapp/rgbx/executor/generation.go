@@ -288,6 +288,10 @@ func (r *rgbx) unlockPubkeyForWithdraw(withdraw *rtypes.WithdrawAsset) ([]byte, 
 // target would let the attacker register that address after activation and claim the very same
 // BTC payment back into the bridge (self-deposit loop). Retired generations are checked for the
 // same reason (an accepted withdrawal could still be in flight during the transition window).
+//
+// Quorum-confirmed rotation applies that have not been approved yet are checked too: their
+// payload (including the next generation's pubkey) is public, so the future deposit address can
+// already be derived and targeted before the generation appears in CrossChainInfo.
 func (r *rgbx) isOwnDepositScriptForAnyGeneration(symbol, fromAddr string, destScript []byte) (bool, error) {
 	raw, err := r.readCrossChainInfoRaw(symbol)
 	if err != nil {
@@ -298,6 +302,43 @@ func (r *rgbx) isOwnDepositScriptForAnyGeneration(symbol, fromAddr string, destS
 		if perr != nil {
 			elog.Error("isOwnDepositScriptForAnyGeneration invalid pubkey", "symbol", symbol,
 				"generation", gen.GetGeneration(), "err", perr)
+			return false, ErrInvalidCrossChainInfo
+		}
+		if rtypes.IsDepositPkScript(destScript, fromAddr, pub) {
+			return true, nil
+		}
+	}
+	pendingIndex, err := readThresholdRotationPendingIndex(r.GetStateDB(), symbol)
+	if err != nil {
+		elog.Error("isOwnDepositScriptForAnyGeneration pending index", "symbol", symbol, "err", err)
+		return false, ErrInvalidCrossChainInfo
+	}
+	for _, id := range pendingIndex.ApplyIDs {
+		record, rerr := r.loadThresholdRotationRecord(id)
+		if rerr != nil {
+			elog.Error("isOwnDepositScriptForAnyGeneration pending apply", "symbol", symbol,
+				"applyId", id, "err", rerr)
+			return false, ErrInvalidCrossChainInfo
+		}
+		if record.Status != thresholdRotationStatusPending {
+			continue
+		}
+		apply := &rtypes.ThresholdRotationApply{}
+		if derr := types.Decode(record.Snapshot, apply); derr != nil {
+			elog.Error("isOwnDepositScriptForAnyGeneration decode pending apply", "symbol", symbol,
+				"applyId", id, "err", derr)
+			return false, ErrInvalidCrossChainInfo
+		}
+		applySymbol, cerr := r.canonicalCrossChainSymbol(apply.GetAssetSymbol())
+		if cerr != nil || formatSymbol(applySymbol) != formatSymbol(symbol) {
+			elog.Error("isOwnDepositScriptForAnyGeneration pending apply symbol mismatch", "symbol", symbol,
+				"applyId", id, "applySymbol", apply.GetAssetSymbol(), "err", cerr)
+			return false, ErrInvalidCrossChainInfo
+		}
+		pub, perr := rtypes.ParseDepositTssPubKey(apply.GetPubkey())
+		if perr != nil {
+			elog.Error("isOwnDepositScriptForAnyGeneration invalid pending pubkey", "symbol", symbol,
+				"applyId", id, "err", perr)
 			return false, ErrInvalidCrossChainInfo
 		}
 		if rtypes.IsDepositPkScript(destScript, fromAddr, pub) {
