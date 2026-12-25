@@ -104,7 +104,7 @@ func TestCommitDepositTx_multiUserSameTxTracksPerUserState(t *testing.T) {
 	for _, p := range pendings {
 		require.NoError(t, n.commitDepositTx(p))
 		require.Equal(t, depositStatusProcessed,
-			n.getDepositState(depositStateKey(p.txHash, p.chain33DepositAddress)))
+			n.getDepositState(depositStateKey(p.txHash, p.chain33DepositAddress, p.depositAmount)))
 	}
 	// The other user's key is tracked independently; a raw txid-only key must not be what was written.
 	require.NotEqual(t, depositStatusProcessed, n.getDepositState([]byte(hash.String())))
@@ -124,8 +124,8 @@ func TestCommitDepositTx_multiUserSameTxTracksPerUserState(t *testing.T) {
 		removed[<-b.removePendingChan]++
 	}
 	require.Equal(t, map[btcPendingKey]int{
-		depositPendingKey(hash, user1): 1,
-		depositPendingKey(hash, user2): 1,
+		pendingKeyOf(pendings[0]): 1,
+		pendingKeyOf(pendings[1]): 1,
 	}, removed)
 
 	// Replay must not submit again; each already-processed user just triggers its own removal.

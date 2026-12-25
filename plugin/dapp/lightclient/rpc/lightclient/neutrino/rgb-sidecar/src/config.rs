@@ -306,7 +306,9 @@ pub fn resolve_startup_settings(
         if !parsed.compressed {
             bail!("{source} must be a 33-byte compressed pubkey");
         }
-        Ok(stripped)
+        // Normalize to lowercase so hex pubkeys compare case-insensitively across
+        // RGB_SIDECAR_TSS_PUBKEY and RGB_SIDECAR_TSS_GENERATIONS.
+        Ok(stripped.to_ascii_lowercase())
     };
 
     let (tss_pubkey_hex, tss_generations, current_generation) = if let Some(raw_gens) =
@@ -318,6 +320,7 @@ pub fn resolve_startup_settings(
             bail!("RGB_SIDECAR_TSS_GENERATIONS must contain at least one generation");
         }
         let mut seen = std::collections::HashSet::new();
+        let mut seen_pubkeys = std::collections::HashSet::new();
         for g in &mut gens {
             if !seen.insert(g.generation) {
                 bail!(
@@ -326,6 +329,12 @@ pub fn resolve_startup_settings(
                 );
             }
             g.pubkey = normalize_pubkey(&g.pubkey, "RGB_SIDECAR_TSS_GENERATIONS pubkey")?;
+            if !seen_pubkeys.insert(g.pubkey.clone()) {
+                bail!(
+                    "RGB_SIDECAR_TSS_GENERATIONS has duplicate pubkey {}",
+                    g.pubkey
+                );
+            }
         }
         gens.sort_by_key(|g| g.generation);
         let current = match get("RGB_SIDECAR_CURRENT_GENERATION") {
@@ -689,6 +698,51 @@ mod startup_settings_tests {
         ]))
         .unwrap_err();
         assert!(format!("{err:#}").contains("not listed"));
+    }
+
+    #[test]
+    fn pubkey_hex_comparison_is_case_insensitive_and_duplicates_are_rejected() {
+        const PUB0: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const PUB1: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
+        // Mixed-case pubkeys in the generations list and an upper-case legacy pubkey must agree.
+        let gens = format!(
+            r#"[{{"generation":0,"pubkey":"{}"}},{{"generation":1,"pubkey":"{}"}}]"#,
+            PUB0.to_uppercase(),
+            PUB1.to_uppercase()
+        );
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
+            ("RGB_SIDECAR_TSS_PUBKEY", &format!("0X{}", PUB1.to_uppercase())),
+        ]))
+        .expect("case-insensitive pubkey match");
+        assert_eq!(ok.tss_pubkey_hex, PUB1);
+        assert_eq!(ok.tss_generations[0].pubkey, PUB0);
+        assert_eq!(ok.tss_generations[1].pubkey, PUB1);
+
+        // Legacy explicit pubkey that differs only by case must still match.
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
+            ("RGB_SIDECAR_TSS_PUBKEY", PUB1),
+        ]))
+        .expect("lower-case explicit pubkey matches upper-case generation");
+        assert_eq!(ok.tss_pubkey_hex, PUB1);
+
+        // Duplicate pubkeys across generations are rejected even when their hex case differs.
+        let dup = format!(
+            r#"[{{"generation":0,"pubkey":"{}"}},{{"generation":1,"pubkey":"{}"}}]"#,
+            PUB0,
+            PUB0.to_uppercase()
+        );
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &dup),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate pubkey"));
     }
 
     #[test]

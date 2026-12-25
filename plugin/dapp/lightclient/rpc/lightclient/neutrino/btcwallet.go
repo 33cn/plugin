@@ -251,29 +251,43 @@ func (w *rescanWatchdog) observe(synced, best int32, now time.Time) bool {
 }
 
 // btcPendingKey identifies one pending transaction entry. A BTC deposit transaction can pay
-// several registered users in one tx; each user gets its own entry keyed by
-// (txHash, depositAddress). Withdrawals have no depositAddress (empty), so they stay unique per
-// txHash.
+// several deposit scripts in one tx — different users, or the same user's scripts from different
+// key generations. Each script's outputs are one claim keyed by
+// (txHash, depositAddress, depositAmount, depositScript), so one generation's outputs are never
+// merged into another's and neither is mistaken for the other. Withdrawals have no deposit
+// fields (empty/zero), so they stay unique per txHash.
 type btcPendingKey struct {
 	txHash         chainhash.Hash
 	depositAddress string
+	depositAmount  btcutil.Amount
+	depositScript  string // hex pkScript; distinguishes same-user multi-generation claims
 }
 
 func withdrawPendingKey(txHash chainhash.Hash) btcPendingKey {
 	return btcPendingKey{txHash: txHash}
 }
 
-func depositPendingKey(txHash chainhash.Hash, depositAddress string) btcPendingKey {
-	return btcPendingKey{txHash: txHash, depositAddress: depositAddress}
+func depositPendingKey(txHash chainhash.Hash, depositAddress string, amount btcutil.Amount, pkScript []byte) btcPendingKey {
+	return btcPendingKey{
+		txHash:         txHash,
+		depositAddress: depositAddress,
+		depositAmount:  amount,
+		depositScript:  hex.EncodeToString(pkScript),
+	}
 }
 
-// pendingKeyOf returns the pending-map key for a pending transaction. Withdraw entries carry an
-// empty chain33DepositAddress, so their key is just the txHash.
+// pendingKeyOf returns the pending-map key for a pending transaction. Withdraw entries carry
+// empty/zero deposit fields, so their key is just the txHash.
 func pendingKeyOf(p *btcPendingTx) btcPendingKey {
 	if p == nil {
 		return btcPendingKey{}
 	}
-	return btcPendingKey{txHash: p.txHash, depositAddress: p.chain33DepositAddress}
+	return btcPendingKey{
+		txHash:         p.txHash,
+		depositAddress: p.chain33DepositAddress,
+		depositAmount:  p.depositAmount,
+		depositScript:  hex.EncodeToString(p.depositPkScript),
+	}
 }
 
 type btcPendingTx struct {
@@ -288,6 +302,8 @@ type btcPendingTx struct {
 	depositAmount         btcutil.Amount
 	withdrawAmount        btcutil.Amount
 	chain33DepositAddress string // Chain33充值地址（= P2WSH 派生里的 userID，由充值脚本反解得到）
+	depositPkScript       []byte // 该笔 claim 命中的 P2WSH program（同用户多代脚本各成一条 pending）
+	depositGeneration     uint64 // program 所属的代次（仅日志/核对用，链上按金额+脚本选代）
 	withdrawAddress       string
 	chain33WithdrawTxHash []byte // Chain33提现交易哈希
 	// nextResolveAt 限流：链上兜底查询每个 pending 最多每 pendingResolveInterval 一次。
@@ -953,8 +969,9 @@ func (b *btcWallet) handleTransaction(tx *wallet.TransactionSummary, blockHeight
 	// analyzeTransaction 跳过，若不在这里补上 blockHeight/blockHash 就永远不会确认。
 	b.updatePendingBlock(txHash, blockHeight, blockHash)
 
-	// 分析交易类型和相关信息。一笔 BTC tx 可能同时给多个已登记用户充值，因此可能产出多条
-	// pending；每条按 (txHash, depositAddress) 单独缓存，互不覆盖。
+	// 分析交易类型和相关信息。一笔 BTC tx 可能同时给多个充值脚本（多个用户，或同一用户的
+	// 多代脚本）付款，因此可能产出多条 pending；每条按 (txHash, depositAddress, amount, script)
+	// 单独缓存，互不覆盖。
 	pendings := b.analyzeTransaction(tx.Hash, tx.Tx)
 	if len(pendings) == 0 {
 		log.Debug("handleTransaction no new pending from analysis", "txHash", txHash.String())
@@ -975,7 +992,8 @@ func (b *btcWallet) handleTransaction(tx *wallet.TransactionSummary, blockHeight
 			existing.blockHeight = blockHeight
 			existing.blockHash = blockHash
 			log.Debug("handleTransaction already in pending", "txHash", txHash.String(),
-				"depositAddress", key.depositAddress)
+				"depositAddress", key.depositAddress, "depositAmount", key.depositAmount,
+				"depositScript", key.depositScript)
 			continue
 		}
 		// 记录关键交易信息
@@ -1161,14 +1179,9 @@ func (b *btcWallet) addPendingTx(pending *btcPendingTx) {
 	b.addPendingChan <- pending
 }
 
-// removePendingTx removes one pending entry. Without depositAddress it targets the withdrawal
-// entry for txHash; with depositAddress it targets that user's deposit claim (several users may
-// be paid by the same BTC transaction).
-func (b *btcWallet) removePendingTx(txHash chainhash.Hash, depositAddress ...string) {
-	key := withdrawPendingKey(txHash)
-	if len(depositAddress) > 0 {
-		key = depositPendingKey(txHash, depositAddress[0])
-	}
+// removePendingTx removes one pending entry by its exact key (withdrawals are keyed by txHash
+// alone; deposits also carry depositAddress, amount and script).
+func (b *btcWallet) removePendingTx(key btcPendingKey) {
 	b.removePendingChan <- key
 }
 
@@ -1212,6 +1225,14 @@ func parseWithdrawCommitment(pkScript []byte) ([]byte, bool) {
 	return payload[len(withdrawOpReturnPrefix):], true
 }
 
+// depositOutputGroup aggregates the outputs paying one registered P2WSH script.
+type depositOutputGroup struct {
+	userID     string
+	pkScript   []byte
+	generation uint64
+	amount     btcutil.Amount
+}
+
 // analyzeTransaction 分析交易类型，返回该交易产生的全部 pending：
 //   - 充值：一笔 BTC tx 可以同时付给多个已登记用户的 P2WSH 充值脚本，每个命中用户各产出
 //     一条 pending（金额为该用户脚本收到金额之和），并按 userID 升序排列；
@@ -1242,8 +1263,9 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 	var withdrawAmount btcutil.Amount
 	var firstNonTssOutputAddress string
 	var withdrawTxHash []byte
-	// deposits 一笔 tx 里各用户的充值额（一笔 tx 可以给多个用户的 P2WSH 付款）。
-	deposits := make(map[string]btcutil.Amount)
+	// 充值按 **脚本** 分组而不是按 userID 汇总：同一用户换代后用两代脚本收款时，两代脚本各自
+	// 是一条独立的链上认领（链上按 (脚本, 输出金额) 选代），合并成总额会让链上匹配失败。
+	deposits := make(map[string]*depositOutputGroup)
 
 	for i, output := range tx.TxOut {
 		if payload, ok := parseWithdrawCommitment(output.PkScript); ok {
@@ -1255,10 +1277,21 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 
 		// 充值归因：**只看脚本**。program 是按 (userID, tssPub) 派生的，链上执行器用同一份派生
 		// 认定归属，所以"能反解出 userID"就等于"链上会把这笔算给该 userID"。
-		if userID, ok := b.client.deposits.lookupUser(output.PkScript); ok {
-			deposits[userID] += btcutil.Amount(output.Value)
+		if entry, ok := b.client.deposits.lookupDepositEntry(output.PkScript); ok {
+			scriptKey := hex.EncodeToString(output.PkScript)
+			group := deposits[scriptKey]
+			if group == nil {
+				group = &depositOutputGroup{
+					userID:     entry.userID,
+					pkScript:   append([]byte(nil), output.PkScript...),
+					generation: entry.generation,
+				}
+				deposits[scriptKey] = group
+			}
+			group.amount += btcutil.Amount(output.Value)
 			log.Debug("analyzeTransaction user deposit script found", "txHash", txHash.String(),
-				"outputIndex", i, "userID", userID, "amount", btcutil.Amount(output.Value))
+				"outputIndex", i, "userID", entry.userID, "generation", entry.generation,
+				"amount", btcutil.Amount(output.Value))
 			continue
 		}
 
@@ -1304,27 +1337,38 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 	}
 
 	// 充值交易特征：无TSS输入，且付给了用户 P2WSH 充值脚本（不看 OP_RETURN）。
-	// 链上按 (btc txid, depositAddress) 去重，同一笔 tx 付给多个已登记用户时每个用户都可认领：
-	// 这里为每个命中用户各生成一条 pending，金额是该用户脚本收到的金额之和。
+	// 链上去重键是 (btc txid, depositAddress, amount)，同用户多代脚本按 (脚本, 输出金额) 匹配：
+	// 这里按脚本分组，每个命中脚本各生成一条 pending（金额为该脚本收到的金额之和），
+	// 同用户的不同代脚本绝不合并成一条。
 	if len(deposits) > 0 && !hasTssInput {
-		users := make([]string, 0, len(deposits))
-		for userID := range deposits {
-			users = append(users, userID)
+		scriptKeys := make([]string, 0, len(deposits))
+		for scriptKey := range deposits {
+			scriptKeys = append(scriptKeys, scriptKey)
 		}
-		sort.Strings(users)
-		out := make([]*btcPendingTx, 0, len(users))
-		for _, userID := range users {
+		// Deterministic order: userID, then script key (same user may have several generations).
+		sort.Slice(scriptKeys, func(i, j int) bool {
+			a, b := deposits[scriptKeys[i]], deposits[scriptKeys[j]]
+			if a.userID != b.userID {
+				return a.userID < b.userID
+			}
+			return scriptKeys[i] < scriptKeys[j]
+		})
+		out := make([]*btcPendingTx, 0, len(scriptKeys))
+		for _, scriptKey := range scriptKeys {
+			group := deposits[scriptKey]
 			out = append(out, &btcPendingTx{
 				tx:                    tx,
 				txHash:                txHash,
 				txType:                transactionTypeDeposit,
-				depositAmount:         deposits[userID],
-				chain33DepositAddress: userID,
+				depositAmount:         group.amount,
+				chain33DepositAddress: group.userID,
+				depositPkScript:       group.pkScript,
+				depositGeneration:     group.generation,
 			})
 		}
-		if len(users) > 1 {
-			log.Info("analyzeTransaction one btc tx pays several deposit scripts; each user gets its own pending",
-				"txHash", txHash.String(), "users", len(users))
+		if len(scriptKeys) > 1 {
+			log.Info("analyzeTransaction one btc tx pays several deposit scripts; each script gets its own pending",
+				"txHash", txHash.String(), "claims", len(scriptKeys))
 		}
 		return out
 	}

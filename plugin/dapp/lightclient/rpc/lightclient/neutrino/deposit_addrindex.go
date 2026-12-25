@@ -63,8 +63,15 @@ const (
 	depositAddrIndexHeaderCacheLimit = 4096
 )
 
-// depositAddrIndexWatermarkBucket persists userID -> last fully scanned height (decimal string).
+// depositAddrIndexWatermarkBucket persists per-script scan watermarks:
+// key = pkScript hex (a user's scripts across generations are distinct keys),
+// value = last fully scanned height (decimal string).
 var depositAddrIndexWatermarkBucket = []byte("rgbx-deposit-addrindex-watermark")
+
+// depositScriptWatermarkKey is the per-script watermark key (pkScript hex).
+func depositScriptWatermarkKey(pkScript []byte) string {
+	return hex.EncodeToString(pkScript)
+}
 
 // depositAddrIndexRPC is the subset of the btcd JSON-RPC client used by the address-index source.
 // It is an interface so tests can inject a fake (see deposit_addrindex_test.go).
@@ -89,18 +96,20 @@ type depositAddrIndexScanner struct {
 
 	// scripts returns a snapshot of the registered userID -> P2WSH pkScript mappings.
 	scripts func() []depositScriptEntry
-	// processed reports whether a deposit claim for (txid, userID) was already committed to chain33.
-	processed func(txid chainhash.Hash, userID string) bool
+	// processed reports whether a deposit claim for (txid, userID, amount) was already committed
+	// to chain33. The chain dedups by the same triple, so same-user multi-generation claims with
+	// different amounts stay independent.
+	processed func(txid chainhash.Hash, userID string, amount btcutil.Amount) bool
 	// knownRgbTxid reports whether the txid belongs to a known RGB transfer. Such transactions are
 	// minted through the RGB20 path and must never be minted again as BTC deposits.
 	knownRgbTxid func(txid string) bool
 	// validate and commit are the same checks the wallet-notification path (depositWatcher) runs.
 	validate func(*btcPendingTx) error
 	commit   func(*btcPendingTx) error
-	// loadWatermarks reads the last fully scanned height for every userID in one store transaction.
-	// saveWatermarks applies a whole round's updates as one atomic batch (production uses a single
-	// walletdb.Update).
-	loadWatermarks func(userIDs []string) map[string]int64
+	// loadWatermarks reads the last fully scanned height for every script key in one store
+	// transaction. saveWatermarks applies a whole round's updates as one atomic batch (production
+	// uses a single walletdb.Update).
+	loadWatermarks func(scriptKeys []string) map[string]int64
 	saveWatermarks func(updates map[string]int64) error
 
 	// Cross-round state. lastBestHash is the tip of the last fully successful round; a round whose
@@ -108,8 +117,9 @@ type depositAddrIndexScanner struct {
 	lastBestHash  *chainhash.Hash
 	headerHeights map[chainhash.Hash]int32
 
-	// Per-round state, reset by scanOnce. Keyed by (txid, depositAddress): one BTC transaction
-	// can pay several registered users and each claim is handled independently.
+	// Per-round state, reset by scanOnce. Keyed by (txid, depositAddress, amount, script): one BTC
+	// transaction can pay several registered scripts — different users or the same user's
+	// different-generation scripts — and each script claim is handled independently.
 	seen map[btcPendingKey]struct{}
 }
 
@@ -143,9 +153,9 @@ func (s *depositAddrIndexScanner) scanOnce(ctx context.Context) {
 	if ceiling <= 0 {
 		return
 	}
-	owners := make(map[string]string, len(entries))
+	owners := make(map[string]depositScriptEntry, len(entries))
 	for _, e := range entries {
-		owners[hex.EncodeToString(e.pkScript)] = e.userID
+		owners[hex.EncodeToString(e.pkScript)] = e
 	}
 	s.seen = make(map[btcPendingKey]struct{}, len(entries))
 
@@ -206,7 +216,7 @@ outer:
 				first = nil
 			}
 			if !s.scanScript(ctx, task, owners, bestHeight, ceiling,
-				watermarks[task.entry.userID], pendingWatermarks, first, &stats) {
+				watermarks[depositScriptWatermarkKey(task.entry.pkScript)], pendingWatermarks, first, &stats) {
 				roundOK = false
 				stats.failedScripts++
 			}
@@ -266,11 +276,11 @@ func (s *depositAddrIndexScanner) watermarkSnapshot(entries []depositScriptEntry
 	if s.loadWatermarks == nil {
 		return make(map[string]int64, len(entries))
 	}
-	userIDs := make([]string, 0, len(entries))
+	keys := make([]string, 0, len(entries))
 	for _, e := range entries {
-		userIDs = append(userIDs, e.userID)
+		keys = append(keys, depositScriptWatermarkKey(e.pkScript))
 	}
-	return s.loadWatermarks(userIDs)
+	return s.loadWatermarks(keys)
 }
 
 // planBatches derives each script's address up front and groups the registry snapshot into batches.
@@ -356,7 +366,7 @@ func (s *depositAddrIndexScanner) queryFirstPages(ctx context.Context,
 // advance is staged in pending; on false (a transient RPC or handling failure) nothing is staged
 // and the same range is retried next round.
 func (s *depositAddrIndexScanner) scanScript(ctx context.Context, task depositAddrIndexTask,
-	owners map[string]string, bestHeight, ceiling, watermark int64, pending map[string]int64,
+	owners map[string]depositScriptEntry, bestHeight, ceiling, watermark int64, pending map[string]int64,
 	first *depositAddrIndexBatchItem, stats *depositAddrIndexRoundStats) bool {
 	e := task.entry
 	lowerBound := watermark - depositAddrIndexReorgDepth
@@ -417,7 +427,7 @@ func (s *depositAddrIndexScanner) scanScript(ctx context.Context, task depositAd
 		return false
 	}
 	if ceiling > watermark {
-		pending[e.userID] = ceiling
+		pending[depositScriptWatermarkKey(e.pkScript)] = ceiling
 	}
 	return true
 }
@@ -431,12 +441,13 @@ func isNoHistoryError(err error) bool {
 }
 
 // handleResult turns one searchrawtransactions result into deposit notifications when it pays
-// registered scripts. It follows analyzeTransaction's attribution semantics: outputs paying
-// registered scripts are summed per userID, and each paying user gets its own pending claim
-// (the chain dedups deposits by (btc txid, depositAddress), so a transaction paying several
-// users can be claimed by all of them). Users are processed in sorted order.
+// registered scripts. It follows analyzeTransaction's attribution semantics: outputs paying the
+// same registered script are summed into one claim, and each paying script gets its own pending
+// claim. The chain dedups deposits by (btc txid, depositAddress, amount) and matches a claim's
+// generation by its script, so the same user's different-generation scripts must stay separate
+// (never summed into one claim). Claims are processed in sorted script order.
 func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransactionsResult,
-	owners map[string]string, bestHeight, ceiling, lowerBound int64) error {
+	owners map[string]depositScriptEntry, bestHeight, ceiling, lowerBound int64) error {
 	if result == nil || result.Hex == "" {
 		return nil
 	}
@@ -446,26 +457,49 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 	}
 	txid := tx.TxHash()
 
-	deposits := make(map[string]btcutil.Amount)
-	for _, out := range tx.TxOut {
-		if userID, ok := owners[hex.EncodeToString(out.PkScript)]; ok {
-			deposits[userID] += btcutil.Amount(out.Value)
-		}
+	// Group by script key (not userID): the same user's scripts from different generations are
+	// distinct claims on chain.
+	type claim struct {
+		entry  depositScriptEntry
+		amount btcutil.Amount
 	}
-	if len(deposits) == 0 {
+	claims := make(map[string]*claim)
+	for _, out := range tx.TxOut {
+		key := hex.EncodeToString(out.PkScript)
+		entry, ok := owners[key]
+		if !ok {
+			continue
+		}
+		c := claims[key]
+		if c == nil {
+			c = &claim{entry: entry}
+			claims[key] = c
+		}
+		c.amount += btcutil.Amount(out.Value)
+	}
+	if len(claims) == 0 {
 		return nil
 	}
-	users := make([]string, 0, len(deposits))
-	for userID := range deposits {
-		users = append(users, userID)
+	scriptKeys := make([]string, 0, len(claims))
+	for key := range claims {
+		scriptKeys = append(scriptKeys, key)
 	}
-	sort.Strings(users)
+	sort.Slice(scriptKeys, func(i, j int) bool {
+		a, b := claims[scriptKeys[i]], claims[scriptKeys[j]]
+		if a.entry.userID != b.entry.userID {
+			return a.entry.userID < b.entry.userID
+		}
+		return scriptKeys[i] < scriptKeys[j]
+	})
 
+	pendingKeys := make([]btcPendingKey, len(scriptKeys))
 	allSeen := true
-	for _, userID := range users {
-		if _, ok := s.seen[depositPendingKey(txid, userID)]; !ok {
+	for i, key := range scriptKeys {
+		c := claims[key]
+		pk := depositPendingKey(txid, c.entry.userID, c.amount, c.entry.pkScript)
+		pendingKeys[i] = pk
+		if _, ok := s.seen[pk]; !ok {
 			allSeen = false
-			break
 		}
 	}
 	if allSeen {
@@ -502,15 +536,16 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 		return nil
 	}
 
-	for _, userID := range users {
-		key := depositPendingKey(txid, userID)
-		if _, ok := s.seen[key]; ok {
+	for i, key := range scriptKeys {
+		c := claims[key]
+		pk := pendingKeys[i]
+		if _, ok := s.seen[pk]; ok {
 			continue
 		}
 		// Mark before handling: the same tx can be returned for several registered scripts, and
-		// each (txid,userID) claim must be attempted at most once per round.
-		s.seen[key] = struct{}{}
-		if s.processed != nil && s.processed(txid, userID) {
+		// each (txid,userID,amount,script) claim must be attempted at most once per round.
+		s.seen[pk] = struct{}{}
+		if s.processed != nil && s.processed(txid, c.entry.userID, c.amount) {
 			continue
 		}
 		pending := &btcPendingTx{
@@ -518,8 +553,10 @@ func (s *depositAddrIndexScanner) handleResult(result *btcjson.SearchRawTransact
 			txHash:                txid,
 			blockHash:             *blockHash,
 			blockHeight:           int32(height),
-			depositAmount:         deposits[userID],
-			chain33DepositAddress: userID,
+			depositAmount:         c.amount,
+			chain33DepositAddress: c.entry.userID,
+			depositPkScript:       c.entry.pkScript,
+			depositGeneration:     c.entry.generation,
 			txType:                transactionTypeDeposit,
 			confirmations:         int32(confirmations),
 		}
@@ -614,26 +651,19 @@ func decodeBtcTx(rawHex string) (*wire.MsgTx, error) {
 // The wallet watch-list bound (maxWatchedDepositScripts) does not apply: nothing is imported into
 // the wallet, and bounding the registry here would reintroduce the limit this source exists to
 // remove.
-func (n *neutrinoClient) registerDepositScript(userID string) error {
-	if err := validateDepositUserID(userID); err != nil {
-		return err
-	}
+func (n *neutrinoClient) registerDepositScript(reg depositRegistration) error {
 	if n.deposits == nil {
 		return fmt.Errorf("deposit script registry is not initialized")
 	}
-	pub := n.depositTssPubKey()
-	if len(pub) == 0 {
-		return fmt.Errorf("local tss group pubkey is not ready (dkg not completed)")
-	}
-	btcEntry, rgbEntry, err := deriveUserDepositScripts(userID, pub)
+	btcEntry, rgbEntry, err := n.deriveRegistrationEntries(reg)
 	if err != nil {
 		return err
 	}
 	var adds []depositScriptEntry
-	if !n.deposits.watchedKind(userID, depositScriptKindBtc) {
+	if !n.deposits.watchedScript(btcEntry.pkScript) {
 		adds = append(adds, btcEntry)
 	}
-	if !n.deposits.watchedKind(userID, depositScriptKindRgbSeal) {
+	if !n.deposits.watchedScript(rgbEntry.pkScript) {
 		adds = append(adds, rgbEntry)
 	}
 	if len(adds) == 0 {
@@ -645,16 +675,16 @@ func (n *neutrinoClient) registerDepositScript(userID string) error {
 	for _, entry := range adds {
 		n.deposits.addEntry(entry)
 	}
-	log.Info("registerDepositScript registered", "userID", userID,
-		"registeredScripts", n.deposits.totalSize())
+	log.Info("registerDepositScript registered", "userID", reg.userID,
+		"generation", reg.generation, "registeredScripts", n.deposits.totalSize())
 	return nil
 }
 
-// loadDepositAddrIndexWatermarks reads the last fully scanned height for every userID in one store
-// transaction. A missing entry reads as 0 (rescan from the start). A malformed entry is logged and
-// also reads as 0, so that script rescans instead of being skipped.
-func (n *neutrinoClient) loadDepositAddrIndexWatermarks(userIDs []string) map[string]int64 {
-	watermarks := make(map[string]int64, len(userIDs))
+// loadDepositAddrIndexWatermarks reads the last fully scanned height for every script key in one
+// store transaction. A missing entry reads as 0 (rescan from the start). A malformed entry is
+// logged and also reads as 0, so that script rescans instead of being skipped.
+func (n *neutrinoClient) loadDepositAddrIndexWatermarks(scriptKeys []string) map[string]int64 {
+	watermarks := make(map[string]int64, len(scriptKeys))
 	if n == nil || n.neutrinoCfg.Database == nil {
 		return watermarks
 	}
@@ -663,27 +693,27 @@ func (n *neutrinoClient) loadDepositAddrIndexWatermarks(userIDs []string) map[st
 		if bucket == nil {
 			return nil
 		}
-		for _, userID := range userIDs {
-			value := bucket.Get([]byte(userID))
+		for _, key := range scriptKeys {
+			value := bucket.Get([]byte(key))
 			if len(value) == 0 {
 				continue
 			}
 			parsed, perr := strconv.ParseInt(string(value), 10, 64)
 			if perr != nil {
 				log.Warn("depositAddrIndex read watermark failed, rescanning from 0",
-					"userID", userID, "err", perr)
+					"scriptKey", key, "err", perr)
 				continue
 			}
 			if parsed < 0 {
 				parsed = 0
 			}
-			watermarks[userID] = parsed
+			watermarks[key] = parsed
 		}
 		return nil
 	})
 	if err != nil {
 		log.Warn("depositAddrIndex read watermarks failed, rescanning all from 0", "err", err)
-		return make(map[string]int64, len(userIDs))
+		return make(map[string]int64, len(scriptKeys))
 	}
 	return watermarks
 }
@@ -699,8 +729,8 @@ func (n *neutrinoClient) saveDepositAddrIndexWatermarks(updates map[string]int64
 		if err != nil {
 			return err
 		}
-		for userID, height := range updates {
-			if err := bucket.Put([]byte(userID), []byte(strconv.FormatInt(height, 10))); err != nil {
+		for key, height := range updates {
+			if err := bucket.Put([]byte(key), []byte(strconv.FormatInt(height, 10))); err != nil {
 				return err
 			}
 		}
@@ -721,8 +751,8 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 			// state; treating their BTC output as a deposit would double-mint it.
 			return n.deposits.btcEntries()
 		},
-		processed: func(txid chainhash.Hash, userID string) bool {
-			return bytes.Equal(n.getDepositState(depositStateKey(txid, userID)), depositStatusProcessed)
+		processed: func(txid chainhash.Hash, userID string, amount btcutil.Amount) bool {
+			return bytes.Equal(n.getDepositState(depositStateKey(txid, userID, amount)), depositStatusProcessed)
 		},
 		knownRgbTxid: func(txid string) bool {
 			return n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(txid)

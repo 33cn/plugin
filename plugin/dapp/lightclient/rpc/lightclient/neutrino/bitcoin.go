@@ -287,11 +287,11 @@ func validatePendingDeposit(p *btcPendingTx) error {
 }
 
 func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
-	stateKey := depositStateKey(pendingTx.txHash, pendingTx.chain33DepositAddress)
+	stateKey := depositStateKey(pendingTx.txHash, pendingTx.chain33DepositAddress, pendingTx.depositAmount)
 	if state := n.getDepositState(stateKey); bytes.Equal(state, depositStatusProcessed) {
 		log.Debug("commitDepositTx already processed", "txHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress)
-		n.bw.removePendingTx(pendingTx.txHash, pendingTx.chain33DepositAddress)
+			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount)
+		n.bw.removePendingTx(pendingKeyOf(pendingTx))
 		return nil
 	}
 	// 分类排除防御（BL-5）：已知 RGB 交易由 RGB20 路径铸造，跳过 BTC 铸造。
@@ -324,9 +324,9 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 	n.submitMainChainTxUntilSuccess(rtypes.RgbxX, rtypes.NameDepositAssetAction, deposit)
 	if err = n.setDepositState(stateKey, depositStatusProcessed); err != nil {
 		log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress, "err", err)
+			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", err)
 	}
-	n.bw.removePendingTx(pendingTx.txHash, pendingTx.chain33DepositAddress)
+	n.bw.removePendingTx(pendingKeyOf(pendingTx))
 	log.Debug("commitDepositTx submit deposit success", "btxHash", pendingTx.txHash.String(),
 		"depositAddr", deposit.GetDepositAddress(), "amount", deposit.GetAmount())
 	return nil
@@ -653,10 +653,11 @@ func (n *neutrinoClient) clearWithdrawStickyUTXO(chain33TxHash []byte) error {
 }
 
 // depositStateKey builds the composite processed-state key for one deposit claim:
-// (btc txid, depositAddress). The chain dedups deposit proofs by the same pair, so each user
-// paid by the same BTC transaction is tracked independently.
-func depositStateKey(txHash chainhash.Hash, depositAddress string) []byte {
-	return []byte(txHash.String() + ":" + depositAddress)
+// (btc txid, depositAddress, amount). The chain dedups deposit proofs by the same triple, so each
+// script claim paid by the same BTC transaction is tracked independently — including the same
+// user's scripts from different key generations, whose output amounts differ.
+func depositStateKey(txHash chainhash.Hash, depositAddress string, amount btcutil.Amount) []byte {
+	return []byte(fmt.Sprintf("%s:%s:%d", txHash.String(), depositAddress, int64(amount)))
 }
 
 func (n *neutrinoClient) getDepositState(key []byte) []byte {
@@ -960,7 +961,7 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 		len(confirm.btcPending.chain33WithdrawTxHash) == 0 {
 		log.Error("processWithdrawConfirm rgb20 withdraw missing chain33 mapping",
 			"btcTxid", confirm.btcPending.txHash.String())
-		n.bw.removePendingTx(confirm.btcPending.txHash)
+		n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
 		return true
 	}
 
@@ -977,7 +978,7 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 	confirmHash := hex.EncodeToString(confirm.confirmTx.TxHash)
 	if state := n.getWithdrawState(confirm.confirmTx.GetTxHash()); bytes.Equal(state, withdrawStatusConfirmed) {
 		n.rgbx.pendingCache.removeTx(confirmHash)
-		n.bw.removePendingTx(confirm.btcPending.txHash)
+		n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
 		if err := n.clearWithdrawStickyUTXO(confirm.confirmTx.GetTxHash()); err != nil {
 			log.Error("processWithdrawConfirm clearWithdrawFirstInput", "confirmHash", confirmHash, "err", err)
 		}
@@ -991,7 +992,7 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 		log.Error("processWithdrawConfirm commitWithdrawConfirm", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return false
 	}
-	n.bw.removePendingTx(confirm.btcPending.txHash)
+	n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
 	if err := n.clearWithdrawStickyUTXO(confirm.confirmTx.GetTxHash()); err != nil {
 		log.Error("processWithdrawConfirm clearWithdrawFirstInput", "confirmHash", confirmHash, "err", err)
 	}

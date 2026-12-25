@@ -180,17 +180,12 @@ struct UserScriptRec {
     witness_script: String,
 }
 
-/// Name of the per-user registry file. `sha256(userID)` keeps the name fixed-size and independent
-/// of the user ID's length / characters; the user ID itself is stored in the file body.
-#[cfg(test)]
-fn user_script_file_name(user_id: &str) -> String {
-    user_script_file_name_for(user_id, DEPOSIT_SCRIPT_KIND_BTC)
-}
-
-/// Per-(kind, userID) registry file name. The kind is part of the hash so a user's BTC and
-/// RGB seal scripts (two independent programs) never overwrite each other.
-fn user_script_file_name_for(user_id: &str, kind: u32) -> String {
-    let digest = sha256::Hash::hash(format!("{kind}:{user_id}").as_bytes());
+/// Per-(kind, userID, pkScript) registry file name. The pkScript is part of the hash so a user's
+/// BTC and RGB seal scripts and the scripts of different key generations never overwrite each
+/// other. `sha256` keeps the name fixed-size and independent of the user ID's length.
+fn user_script_file_name_for(user_id: &str, kind: u32, pk_script_hex: &str) -> String {
+    let normalized_pk = pk_script_hex.to_ascii_lowercase();
+    let digest = sha256::Hash::hash(format!("{kind}:{user_id}:{normalized_pk}").as_bytes());
     format!("{}.json", hex_of(&digest.to_byte_array()))
 }
 
@@ -663,14 +658,20 @@ impl BtcWallet {
         }
 
         // Migrate the legacy file: write one file per entry, then retire it. A failed write keeps
-        // the legacy file, and the next start retries the (idempotent) migration. A user that
-        // already has a per-user file keeps it: that file is the newer source (the legacy file
+        // the legacy file, and the next start retries the (idempotent) migration. A script that
+        // already has a per-script file keeps it: that file is the newer source (the legacy file
         // may be a leftover from a migration that crashed before the rename).
         if legacy_exists {
-            let per_user: std::collections::HashSet<(u32, &str)> =
-                recs.iter().map(|r| (r.kind, r.user_id.as_str())).collect();
+            let per_script: std::collections::HashSet<(u32, String, String)> = recs
+                .iter()
+                .map(|r| (r.kind, r.user_id.clone(), r.pk_script.to_ascii_lowercase()))
+                .collect();
             for rec in &legacy_recs {
-                if per_user.contains(&(rec.kind, rec.user_id.as_str())) {
+                if per_script.contains(&(
+                    rec.kind,
+                    rec.user_id.clone(),
+                    rec.pk_script.to_ascii_lowercase(),
+                )) {
                     continue;
                 }
                 self.write_user_script_rec(rec)?;
@@ -691,7 +692,8 @@ impl BtcWallet {
         Ok(())
     }
 
-    /// Persist one entry as `user_scripts/<sha256(userID)>.json`, next to the legacy file path.
+    /// Persist one entry as `user_scripts/<sha256(kind:userID:pkScript)>.json`, next to the legacy
+    /// file path.
     fn save_user_script(&self, pk_script: &ScriptBuf, entry: &UserDepositScript) -> Result<()> {
         self.write_user_script_rec(&UserScriptRec {
             user_id: entry.user_id.clone(),
@@ -705,8 +707,11 @@ impl BtcWallet {
         let Some(path) = self.user_scripts_path.as_ref() else {
             return Ok(());
         };
-        let file =
-            user_scripts_dir_for(path).join(user_script_file_name_for(&rec.user_id, rec.kind));
+        let file = user_scripts_dir_for(path).join(user_script_file_name_for(
+            &rec.user_id,
+            rec.kind,
+            &rec.pk_script,
+        ));
         // Atomic like the rest of the sidecar's state (tmp → fsync → rename): losing this registry
         // to a torn write means losing the `witnessScript` of every address already handed out,
         // i.e. BTC that can never be spent again.
@@ -919,10 +924,19 @@ mod tests {
     }
 
     fn test_wallet_multi() -> BtcWallet {
+        test_wallet_multi_with(Option::None)
+    }
+
+    fn test_wallet_multi_with(user_scripts_path: Option<PathBuf>) -> BtcWallet {
         const PUB1: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
         let rpc =
             Arc::new(BtcdRpc::connect("127.0.0.1:1", "", "", None, Network::Regtest).unwrap());
-        BtcWallet::new_multi(rpc, &[(0, VECTOR_TSS_PUB), (1, PUB1)], 1, Network::Regtest).unwrap()
+        let w = BtcWallet::new_multi(rpc, &[(0, VECTOR_TSS_PUB), (1, PUB1)], 1, Network::Regtest)
+            .unwrap();
+        match user_scripts_path {
+            Some(p) => w.with_user_scripts_path(p),
+            None => w,
+        }
     }
 
     #[test]
@@ -1247,6 +1261,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two generations registered for the same user must write distinct files and both reload.
+    #[test]
+    fn same_user_multiple_generations_persist_and_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgb-sidecar-wallet-multigen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("user_scripts.json");
+
+        let old_pub = vector_pubkey();
+        let old_ws = deposit_witness_script(VECTOR_USER_ID, &old_pub).unwrap();
+        let old_pk = ScriptBuf::new_p2wsh(&old_ws.wscript_hash());
+        let new_ws_expected;
+        let new_pk;
+        {
+            let mut w = test_wallet_multi_with(Some(path.clone()));
+            let new_pub = *w.tss_pubkey();
+            assert_ne!(old_pub, new_pub);
+            let new_ws = deposit_witness_script(VECTOR_USER_ID, &new_pub).unwrap();
+            let new_pk_local = ScriptBuf::new_p2wsh(&new_ws.wscript_hash());
+            assert_ne!(old_pk, new_pk_local);
+
+            assert!(w
+                .register_deposit_script_kind(
+                    VECTOR_USER_ID,
+                    DEPOSIT_SCRIPT_KIND_BTC,
+                    &old_pk,
+                    Some(old_ws.as_bytes()),
+                )
+                .unwrap());
+            assert!(w
+                .register_deposit_script_kind(
+                    VECTOR_USER_ID,
+                    DEPOSIT_SCRIPT_KIND_BTC,
+                    &new_pk_local,
+                    Some(new_ws.as_bytes()),
+                )
+                .unwrap());
+            assert_eq!(w.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC).len(), 2);
+            assert_eq!(w.witness_script_for(&old_pk), Some(old_ws.clone()));
+            assert_eq!(w.witness_script_for(&new_pk_local), Some(new_ws.clone()));
+            new_ws_expected = new_ws;
+            new_pk = new_pk_local;
+        }
+
+        // Restart: both generations' files load back and stay independently resolvable.
+        let mut reloaded = test_wallet_multi_with(Some(path));
+        reloaded.load_user_scripts().unwrap();
+        assert_eq!(reloaded.user_scripts().len(), 2);
+        assert_eq!(
+            reloaded.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC).len(),
+            2,
+            "both generations must remain in the BTC script registry"
+        );
+        assert_eq!(reloaded.witness_script_for(&old_pk), Some(old_ws));
+        assert_eq!(reloaded.witness_script_for(&new_pk), Some(new_ws_expected));
+        assert_eq!(
+            reloaded.user_id_for(&old_pk).as_deref(),
+            Some(VECTOR_USER_ID)
+        );
+        assert_eq!(
+            reloaded.user_id_for(&new_pk).as_deref(),
+            Some(VECTOR_USER_ID)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn load_fails_closed_on_a_corrupted_entry() {
         let dir =
@@ -1318,10 +1401,14 @@ mod tests {
             dir.join("user_scripts.json.migrated").exists(),
             "the legacy file is kept as a backup, not deleted"
         );
-        for user in ["user-a", "user-b"] {
+        for (user, pk) in [("user-a", &pk_a), ("user-b", &pk_b)] {
             assert!(
                 dir.join("user_scripts")
-                    .join(user_script_file_name(user))
+                    .join(user_script_file_name_for(
+                        user,
+                        DEPOSIT_SCRIPT_KIND_BTC,
+                        &hex_of(pk.as_bytes())
+                    ))
                     .exists(),
                 "each migrated entry needs its own file"
             );
