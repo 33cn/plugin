@@ -286,11 +286,56 @@ func validatePendingDeposit(p *btcPendingTx) error {
 	return validateDepositUserID(p.chain33DepositAddress)
 }
 
+// depositSubmitResult 一次充值提交（单次 submitMainChainTx）的结果分类。
+type depositSubmitResult int
+
+const (
+	depositSubmitAccepted depositSubmitResult = iota
+	depositSubmitDuplicateAccepted
+	depositSubmitRejected
+	depositSubmitTransient
+)
+
+// depositDeterministicRejectMarkers 执行器对充值证明的确定性拒绝文案（errors.Is 无法跨进程传递，
+// 链上错误回包只保留文本）。这些拒绝对同一 payload 重试永远不会成功；其余错误（网络/RPC/费用、
+// 确认数不足等）仍交给重试路径。
+var depositDeterministicRejectMarkers = []string{
+	"deposit script generation ambiguous",
+	"deposit script generation retired",
+	"deposit script generation not active",
+	"deposit script not registered",
+	"deposit script registration mismatch",
+	"invalid deposit amount",
+	"invalid deposit address",
+	"invalid deposit p2wsh script",
+	"invalid deposit script registration",
+	"invalid rgb deposit seal script",
+}
+
+// classifyDepositSubmitErr 判定一次充值提交的结果：成功 / duplicate（幂等已受理）/
+// 确定性拒绝（记 rejected、不重试）/ 临时失败（返回 error 交给上层重试）。
+func classifyDepositSubmitErr(err error) depositSubmitResult {
+	if err == nil {
+		return depositSubmitAccepted
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "duplicate") {
+		return depositSubmitDuplicateAccepted
+	}
+	for _, marker := range depositDeterministicRejectMarkers {
+		if strings.Contains(msg, marker) {
+			return depositSubmitRejected
+		}
+	}
+	return depositSubmitTransient
+}
+
 func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 	stateKey := depositStateKey(pendingTx.txHash, pendingTx.chain33DepositAddress, pendingTx.depositAmount)
-	if state := n.getDepositState(stateKey); bytes.Equal(state, depositStatusProcessed) {
-		log.Debug("commitDepositTx already processed", "txHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount)
+	if state := n.getDepositState(stateKey); bytes.Equal(state, depositStatusProcessed) || bytes.Equal(state, depositStatusRejected) {
+		log.Debug("commitDepositTx already settled", "txHash", pendingTx.txHash.String(),
+			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount,
+			"state", string(state))
 		n.bw.removePendingTx(pendingKeyOf(pendingTx))
 		return nil
 	}
@@ -321,15 +366,41 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 			MerkleProof: spv.GetBranchProof(),
 		},
 	}
-	n.submitMainChainTxUntilSuccess(rtypes.RgbxX, rtypes.NameDepositAssetAction, deposit)
-	if err = n.setDepositState(stateKey, depositStatusProcessed); err != nil {
-		log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", err)
+	mainChainTxHash, submitErr := n.submitMainChainTx(rtypes.RgbxX, rtypes.NameDepositAssetAction, deposit)
+	switch classifyDepositSubmitErr(submitErr) {
+	case depositSubmitAccepted, depositSubmitDuplicateAccepted:
+		if submitErr != nil {
+			log.Info("commitDepositTx deposit already on chain, treat as accepted",
+				"btxHash", pendingTx.txHash.String(), "mainChainTxHash", mainChainTxHash,
+				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", submitErr)
+		}
+		if err = n.setDepositState(stateKey, depositStatusProcessed); err != nil {
+			log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(),
+				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", err)
+		}
+		n.bw.removePendingTx(pendingKeyOf(pendingTx))
+		log.Debug("commitDepositTx submit deposit success", "btxHash", pendingTx.txHash.String(),
+			"depositAddr", deposit.GetDepositAddress(), "amount", deposit.GetAmount(),
+			"mainChainTxHash", mainChainTxHash)
+		return nil
+	case depositSubmitRejected:
+		// 确定性拒绝：不重试、不阻塞后续充值。记录终态并移除 pending，重启/重放时直接跳过。
+		log.Error("ALERT commitDepositTx deposit claim rejected by chain33, not retried; manual action required: "+
+			"verify whether this deposit needs a refund or manual recovery",
+			"btxTxHash", pendingTx.txHash.String(), "depositAddress", pendingTx.chain33DepositAddress,
+			"amount", pendingTx.depositAmount, "generation", pendingTx.depositGeneration,
+			"mainChainTxHash", mainChainTxHash, "err", submitErr)
+		if stateErr := n.setDepositState(stateKey, depositStatusRejected); stateErr != nil {
+			log.Error("commitDepositTx setDepositState rejected", "txHash", pendingTx.txHash.String(),
+				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", stateErr)
+		}
+		n.bw.removePendingTx(pendingKeyOf(pendingTx))
+		return nil
+	default:
+		log.Warn("commitDepositTx transient submit failure, retry later", "btxTxHash", pendingTx.txHash.String(),
+			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", submitErr)
+		return submitErr
 	}
-	n.bw.removePendingTx(pendingKeyOf(pendingTx))
-	log.Debug("commitDepositTx submit deposit success", "btxHash", pendingTx.txHash.String(),
-		"depositAddr", deposit.GetDepositAddress(), "amount", deposit.GetAmount())
-	return nil
 }
 
 func pending2WithdrawRequest(chain33Pending *rtypes.PendingTx) *withdrawRequest {
@@ -531,6 +602,10 @@ var (
 
 	depositStateBucket     = []byte("rgbx-deposit-state")
 	depositStatusProcessed = []byte("processed")
+	// depositStatusRejected 链上执行器对该充值证明给出了确定性拒绝（充值脚本多代歧义、已退役、
+	// 未激活、未登记、登记不符、金额/地址/脚本非法等）。重试同一 payload 永远不会成功，
+	// 保留终态是为了重启/重放时直接跳过这笔 claim，不再重复提交。
+	depositStatusRejected = []byte("rejected")
 )
 
 func (n *neutrinoClient) getWithdrawState(chain33TxHash []byte) []byte {

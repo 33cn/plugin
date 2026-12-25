@@ -752,7 +752,8 @@ func (n *neutrinoClient) newDepositAddrIndexScanner(rpc depositAddrIndexRPC) *de
 			return n.deposits.btcEntries()
 		},
 		processed: func(txid chainhash.Hash, userID string, amount btcutil.Amount) bool {
-			return bytes.Equal(n.getDepositState(depositStateKey(txid, userID, amount)), depositStatusProcessed)
+			state := n.getDepositState(depositStateKey(txid, userID, amount))
+			return bytes.Equal(state, depositStatusProcessed) || bytes.Equal(state, depositStatusRejected)
 		},
 		knownRgbTxid: func(txid string) bool {
 			return n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(txid)
