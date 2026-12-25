@@ -191,6 +191,7 @@ var errChainGroupKeyMismatch = fmt.Errorf("the on-chain cross chain info carries
 
 type signTask struct {
 	idx         int
+	generation  uint64
 	sigHash     []byte
 	sessionName string
 	signers     []string
@@ -217,6 +218,11 @@ type tssService struct {
 	tssAddress    btcutil.Address
 	pkScript      []byte
 	dkgCompleted  atomic.Bool
+	// Multi-generation keyring (see tss_generations.go). Keyed by generation number and by
+	// compressed pubkey hex respectively.
+	currentGen     uint64
+	materialsByGen map[uint64]*generationKeyMaterial
+	materialsByPub map[string]*generationKeyMaterial
 
 	// P2P channels
 	subChan    chan *types.TopicData
@@ -241,6 +247,8 @@ func newTssService(n *neutrinoClient) *tssService {
 		signTaskCh:       make(chan *signTask, 1024),
 		signRoundSigners: make(map[string][]string),
 		signRejections:   make(map[string]rgb20.WithdrawSignReject),
+		materialsByGen:   make(map[uint64]*generationKeyMaterial),
+		materialsByPub:   make(map[string]*generationKeyMaterial),
 	}
 	t.cfg = n.cfg.Tss
 	return t
@@ -297,18 +305,36 @@ func (t *tssService) init() {
 	// DB 优先（而不是先查主链）是因为主链 grpc 的 QueryChain 在并发/时序下可能永久 hang，
 	// 卡在 tss init 第一步会拖住 dkgCompleted → client.Start → rgb20.Start/serveHTTP(17000)。
 	if err := t.loadDKGFromDB(); err == nil {
-		log.Info("ensureDKG load from local db")
-		t.ensureDKGOnChain()
-		if err := t.ensureRefreshResult(); err != nil {
-			// 不可恢复的材料缺失（根 share 已抹掉且 refresh 记录不可用）：拒绝启动，
-			// 不能"看起来起来了"却签不了名，也不能进入注定失败的 refresh 重试循环。
-			log.Error("init tssService unrecoverable tss key material, refuse to start", "err", err)
-			panic(err)
+		log.Info("ensureDKG load from local db", "currentGeneration", t.currentGen,
+			"targetGeneration", t.cfg.Generation, "materials", len(t.allGenerationMaterials()))
+		t.resolveMaterialGenerations()
+		targetMissing := t.cfg.Generation > 0 && t.materialForGeneration(t.cfg.Generation) == nil
+		if !targetMissing {
+			if t.cfg.Generation > 0 {
+				t.ensureLoadedGenerationsOnChain()
+			} else {
+				t.ensureDKGOnChain()
+			}
+			if err := t.ensureRefreshResult(); err != nil {
+				// 不可恢复的材料缺失（根 share 已抹掉且 refresh 记录不可用）：拒绝启动，
+				// 不能"看起来起来了"却签不了名，也不能进入注定失败的 refresh 重试循环。
+				log.Error("init tssService unrecoverable tss key material, refuse to start", "err", err)
+				panic(err)
+			}
+			t.dkgCompleted.Store(true)
+			// Phase 5 修复：loadDKGFromDB 分支也必须设置 selfPeerId，否则 handleSignNotify 的
+			// isSigner 检查永远失败（selfPeerId 空），该节点不参与组签名（sign-psbt 超时）。
+			t.waitSelfPeerId()
+			return
 		}
-		t.dkgCompleted.Store(true)
-		// Phase 5 修复：loadDKGFromDB 分支也必须设置 selfPeerId，否则 handleSignNotify 的
-		// isSigner 检查永远失败（selfPeerId 空），该节点不参与组签名（sign-psbt 超时）。
-		t.waitSelfPeerId()
+		log.Info("init tssService target generation material missing in local keyring; running DKG",
+			"generation", t.cfg.Generation)
+	}
+	// A node configured for a newer generation runs a generation-specific DKG even when the
+	// chain already holds earlier generations. Initial generation (0) keeps the strict
+	// "chain already has a record and no local share ⇒ refuse to re-DKG" gate below.
+	if t.cfg.Generation > 0 {
+		t.runDKGForGeneration(t.cfg.Generation)
 		return
 	}
 
@@ -372,6 +398,14 @@ func (t *tssService) init() {
 	// Paillier/Pedersen 材料 provision 出来，丢了可以重跑；share 丢了就只能从备份还原。
 	// 两者都落盘之后才置 dkgCompleted（签名需要两份材料齐备）。
 	t.saveDKGToDB()
+	if mat, merr := t.buildGenerationMaterial(0, t.dkgResult, nil); merr == nil {
+		t.ensureMaterialMaps()
+		t.registerMaterial(mat)
+		t.currentGen = 0
+		if perr := t.persistGenerationMaterial(mat); perr != nil {
+			log.Error("init tssService persist generation 0 material", "err", perr)
+		}
+	}
 
 	t.ensureDKGOnChain()
 
@@ -511,25 +545,39 @@ func (t *tssService) writeTssRecord(key string, data []byte) error {
 // 记录里的 Share 可能为空：首次 refresh 成功后它会被刻意抹掉（见 stripDKGShare），
 // 只剩签名与链上核对需要的公开参数。
 func (t *tssService) loadDKGFromDB() error {
-	dkgData, err := t.readTssRecord(dkgResultKey)
+	mats, err := t.loadStoredMaterials()
 	if err != nil {
 		return err
 	}
-
-	var dkgResult cggmp.DKGResult
-	if err := json.Unmarshal(dkgData, &dkgResult); err != nil {
-		return fmt.Errorf("decode local cggmp dkg result: %w", err)
+	if len(mats) == 0 {
+		return fmt.Errorf("no local cggmp key material")
 	}
-	t.dkgResult = &dkgResult
-
+	t.ensureMaterialMaps()
+	for _, m := range mats {
+		t.registerMaterial(m)
+	}
+	// Prefer the configured target generation, then the base generation, then the lowest
+	// stored one. resolveMaterialGenerations later re-selects the chain-current generation.
+	var chosen *generationKeyMaterial
+	for _, m := range mats {
+		if m.Generation == t.cfg.Generation {
+			chosen = m
+			break
+		}
+	}
+	if chosen == nil {
+		chosen = mats[0]
+	}
+	t.setActiveMaterial(chosen)
 	// Extract public key from DKG result coordinates
-	pubKey, err := groupPubKeyFromDKG(&dkgResult)
-	if err != nil {
-		log.Error("loadDKGFromDB groupPubKeyFromDKG error", "err", err)
-		return err
+	if t.tssPublicKey == nil {
+		pubKey, perr := groupPubKeyFromDKG(t.dkgResult)
+		if perr != nil {
+			log.Error("loadDKGFromDB groupPubKeyFromDKG error", "err", perr)
+			return perr
+		}
+		t.tssPublicKey = pubKey
 	}
-	t.tssPublicKey = pubKey
-
 	// Generate Bitcoin address
 	return t.generateTssAddress()
 }
@@ -555,6 +603,11 @@ func (t *tssService) saveDKGToDB() {
 func (t *tssService) loadRefreshFromDB() error {
 	if t.dkgResult == nil {
 		return errTssKeyMaterialNotReady
+	}
+	if m := t.activeMaterial(); m != nil && m.Refresh != nil && m.DKG != nil &&
+		len(t.materialsByGen) > 0 {
+		t.refreshResult = m.Refresh
+		return nil
 	}
 	data, err := t.readTssRecord(refreshResultKey)
 	if err != nil {
@@ -587,7 +640,17 @@ func (t *tssService) saveRefreshToDB() error {
 		log.Error("saveRefreshToDB marshal", "err", err)
 		return err
 	}
-	return t.writeTssRecord(refreshResultKey, data)
+	if err = t.writeTssRecord(refreshResultKey, data); err != nil {
+		return err
+	}
+	if m := t.activeMaterial(); m != nil && m.DKG != nil && len(t.materialsByGen) > 0 {
+		m.Refresh = t.refreshResult
+		if perr := t.persistGenerationMaterial(m); perr != nil {
+			log.Error("saveRefreshToDB persist generation material", "generation", m.Generation, "err", perr)
+			return perr
+		}
+	}
+	return nil
 }
 
 // refreshSessionName refresh 轮的会话名：由 DKG 的 rid 派生，同一个 key 的所有节点一致。
@@ -629,6 +692,14 @@ func (t *tssService) stripDKGShare() {
 		log.Error("stripDKGShare persist stripped dkg record failed, will retry on next startup",
 			"err", err, "dkgRid", hexOrEmpty(t.dkgResult.Rid))
 		return
+	}
+	if m := t.activeMaterial(); m != nil && m.DKG != nil && len(t.materialsByGen) > 0 {
+		m.DKG.Share = nil
+		if perr := t.persistGenerationMaterial(m); perr != nil {
+			log.Error("stripDKGShare persist stripped generation material failed",
+				"generation", m.Generation, "err", perr)
+			return
+		}
 	}
 	log.Info("stripDKGShare removed the dkg root share after refresh material was persisted",
 		"dkgRid", hexOrEmpty(t.dkgResult.Rid))
@@ -854,6 +925,9 @@ func validateSignerCombination(signers []string, bks map[string]*tss.BK, thresho
 // tssSignOptions 携带 BTC 提现加价替换的额外上下文（首次提现为 nil）。
 // 这些字段会随签名通知下发；签名节点只把它们当作"待验证的声称"，链上请求与交易本身才是真值。
 type tssSignOptions struct {
+	// generation picks the key material used to sign this BTC transaction (the generation
+	// recorded on the withdrawal's chain33 PendingTx).
+	generation        uint64
 	prevBtcTxData     []byte
 	prevInputAmounts  []int64
 	bumpRequestTxHash []byte
@@ -879,15 +953,18 @@ func (t *tssService) processSignBtcTx(tx *wire.MsgTx, txType string, inputAmount
 		Signers:      signers,
 		SessionNonce: nextSignSessionNonce(),
 	}
+	generation := t.activeGeneration()
 	if opts != nil {
 		notify.PrevBtcTxData = opts.prevBtcTxData
 		notify.PrevInputAmounts = opts.prevInputAmounts
 		notify.BumpRequestTxHash = opts.bumpRequestTxHash
+		generation = opts.generation
 	}
 	// Publish notification to all TSS nodes
 	t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
-	log.Debug("signMsg published notification", "txType", txType, "payload", hex.EncodeToString(payload), "signers", signers)
-	return t.signBtcTx(tx, inputAmounts, signers, notify.SessionNonce)
+	log.Debug("signMsg published notification", "txType", txType, "payload", hex.EncodeToString(payload),
+		"signers", signers, "generation", generation)
+	return t.signBtcTxForGeneration(tx, inputAmounts, signers, notify.SessionNonce, generation)
 }
 
 // signSessionNonceSeed 是签名轮次标识的进程内种子。会话名带上轮次标识后，同一笔内容的
@@ -921,16 +998,22 @@ func validateSignSessionNonce(nonce uint64) error {
 // provision 好，签名时复用，不在每轮现生成），且 signers 必须**恰好** threshold 个
 // （见 waitForSufficientSigners）。产物用 cggmp.ToBtcecSignature 转成与 GG18 同形的 btcec 签名。
 func (t *tssService) signMsg(msg []byte, sessionName string, signers []string) *signResult {
+	return t.signMsgForGeneration(t.activeGeneration(), msg, sessionName, signers)
+}
+
+// signMsgForGeneration runs one CGGMP signing round with the key material of generation gen.
+func (t *tssService) signMsgForGeneration(generation uint64, msg []byte, sessionName string, signers []string) *signResult {
 	result := &signResult{}
-	if t.dkgResult == nil || t.refreshResult == nil {
-		log.Error("signMsg key material not ready", "hasDkg", t.dkgResult != nil,
-			"hasRefresh", t.refreshResult != nil)
+	mat := t.materialForGeneration(generation)
+	if mat == nil || mat.DKG == nil || mat.Refresh == nil {
+		log.Error("signMsg key material not ready", "generation", generation,
+			"hasMaterial", mat != nil)
 		result.err = errTssKeyMaterialNotReady
 		return result
 	}
-	sigResult, err := cggmp.ProcessSign(signers, t.cfg.Threshold, msg, t.dkgResult, t.refreshResult, sessionName)
+	sigResult, err := cggmp.ProcessSign(signers, t.cfg.Threshold, msg, mat.DKG, mat.Refresh, sessionName)
 	if err != nil {
-		log.Error("signMsg ProcessSign", "err", err)
+		log.Error("signMsg ProcessSign", "generation", generation, "err", err)
 		result.err = err
 		return result
 	}
@@ -942,36 +1025,52 @@ func (t *tssService) signMsg(msg []byte, sessionName string, signers []string) *
 		return result
 	}
 	signatureBytes := signature.Serialize()
-	log.Debug("signMsg success", "signature", hex.EncodeToString(signatureBytes))
+	log.Debug("signMsg success", "generation", generation, "signature", hex.EncodeToString(signatureBytes))
 	result.sig = signatureBytes
 	return result
 }
 
 func (t *tssService) signBtcTx(tx *wire.MsgTx, inputAmounts []int64, signers []string, sessionNonce uint64) error {
+	return t.signBtcTxForGeneration(tx, inputAmounts, signers, sessionNonce, t.activeGeneration())
+}
+
+func (t *tssService) signBtcTxForGeneration(tx *wire.MsgTx, inputAmounts []int64, signers []string,
+	sessionNonce uint64, generation uint64) error {
 	if len(tx.TxIn) != len(inputAmounts) {
 		return fmt.Errorf("input count mismatch: tx=%d inputAmounts=%d", len(tx.TxIn), len(inputAmounts))
 	}
+	mat := t.materialForGeneration(generation)
+	if mat == nil || mat.PublicKey == nil || len(mat.PkScript) == 0 {
+		return fmt.Errorf("no tss key material for generation %d", generation)
+	}
+	if mat.DKG != nil && len(mat.DKG.Bks) > 0 {
+		if err := validateSignerCombination(signers, mat.DKG.Bks, t.cfg.Threshold); err != nil {
+			return fmt.Errorf("invalid signers for generation %d: %w", generation, err)
+		}
+	}
+	poolScript := mat.PkScript
 	prevOutFetcher := txscript.NewMultiPrevOutFetcher(make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn)))
 	for idx, txIn := range tx.TxIn {
 		prevOutFetcher.AddPrevOut(txIn.PreviousOutPoint, &wire.TxOut{
 			Value:    inputAmounts[idx],
-			PkScript: t.pkScript,
+			PkScript: poolScript,
 		})
 	}
 
 	txSigHashes := txscript.NewTxSigHashes(tx, prevOutFetcher)
 	txHash := tx.TxID()
-	pubKeyBytes := t.tssPublicKey.SerializeCompressed()
+	pubKeyBytes := mat.PublicKey.SerializeCompressed()
 	sigTasks := make([]*signTask, 0, len(tx.TxIn))
 	for idx := range tx.TxIn {
 		// 计算签名哈希（使用预计算的脚本）
-		sigHash, err := txscript.CalcWitnessSigHash(t.pkScript, txSigHashes, txscript.SigHashAll, tx, idx, inputAmounts[idx])
+		sigHash, err := txscript.CalcWitnessSigHash(poolScript, txSigHashes, txscript.SigHashAll, tx, idx, inputAmounts[idx])
 		if err != nil {
 			return fmt.Errorf("calc sig hash failed for input %d: %w", idx, err)
 		}
 
 		sigTask := &signTask{
 			idx:         idx,
+			generation:  generation,
 			sigHash:     sigHash,
 			sessionName: signSessionName(fmt.Sprintf("btctx-%s-%d", txHash, idx), sessionNonce),
 			signers:     signers,
@@ -1021,7 +1120,7 @@ func computeRgb20DepositMsg(dep *rtypes.DepositAsset) []byte {
 // signPsbt 解析 PSBT，逐输入签名（CGGMP），写 partial_sigs，广播前 low-S 归一化。
 // 侧车 BuildWithdrawal 产出的 PSBT 已固定输入/输出与 RGB 承诺锚点，TSS 只签 witness（Spike 2 §5 结论）。
 // psbtSignFunc 对单个输入的 sigHash 进行签名，返回 CGGMP 阈值签名（DER）。
-type psbtSignFunc func(sigHash []byte, sessionName string) *signResult
+type psbtSignFunc func(generation uint64, sigHash []byte, sessionName string) *signResult
 
 // signPsbt 协调者侧发起 RGB20 提现签名：发布 rgb20-withdraw 签名通知（**带完整提现上下文**，
 // E11）让其它签名节点独立核对后入场，再本地参与 CGGMP 组签名。
@@ -1061,8 +1160,8 @@ func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
 		}
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
-	signed, err := t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
-		return t.signMsg(sigHash, sessionName, signers)
+	signed, err := t.signPsbtWithSigners(p, signers, sessionNonce, func(generation uint64, sigHash []byte, sessionName string) *signResult {
+		return t.signMsgForGeneration(generation, sigHash, sessionName, signers)
 	})
 	if err != nil {
 		// 组签名失败：若期间收到了确定性拒签回执，按拒签原因归类（不可恢复），而不是把
@@ -1098,8 +1197,8 @@ func (t *tssService) signPsbtTestOnly(psbtBytes []byte) ([]byte, error) {
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
 	log.Warn("signPsbtTestOnly signing psbt WITHOUT any withdrawal validation (test-only)", "psbtLen", len(psbtBytes))
-	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
-		return t.signMsg(sigHash, sessionName, signers)
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(generation uint64, sigHash []byte, sessionName string) *signResult {
+		return t.signMsgForGeneration(generation, sigHash, sessionName, signers)
 	})
 }
 
@@ -1154,8 +1253,8 @@ func (t *tssService) signSweepPsbt(psbtBytes []byte) ([]byte, error) {
 		t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	}
 	log.Info("signSweepPsbt signing sweep psbt", "psbtLen", len(psbtBytes), "signers", len(signers))
-	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
-		return t.signMsg(sigHash, sessionName, signers)
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(generation uint64, sigHash []byte, sessionName string) *signResult {
+		return t.signMsgForGeneration(generation, sigHash, sessionName, signers)
 	})
 }
 
@@ -1259,8 +1358,8 @@ func (t *tssService) signConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]b
 	}
 	log.Info("signConsolidatePsbt signing consolidation psbt", "psbtLen", len(req.Psbt),
 		"seals", len(req.InputSeals), "signers", len(signers))
-	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
-		return t.signMsg(sigHash, sessionName, signers)
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(generation uint64, sigHash []byte, sessionName string) *signResult {
+		return t.signMsgForGeneration(generation, sigHash, sessionName, signers)
 	})
 }
 
@@ -1411,9 +1510,35 @@ func (t *tssService) signPsbtInternal(psbtBytes []byte, signers []string, sessio
 	if err != nil {
 		return nil, fmt.Errorf("decode psbt: %w", err)
 	}
-	return t.signPsbtWithSigners(p, signers, sessionNonce, func(sigHash []byte, sessionName string) *signResult {
-		return t.signMsg(sigHash, sessionName, signers)
+	return t.signPsbtWithSigners(p, signers, sessionNonce, func(generation uint64, sigHash []byte, sessionName string) *signResult {
+		return t.signMsgForGeneration(generation, sigHash, sessionName, signers)
 	})
+}
+
+// materialForPsbtInput picks the key generation for one PSBT input from its script:
+//   - P2WSH inputs carry their witnessScript, whose frozen template embeds the group pubkey;
+//   - P2WPKH pool inputs match a generation's P2WPKH script exactly.
+//
+// With a single configured generation (legacy / tests) that generation is used as fallback;
+// with multiple generations an unmatched script fails closed.
+func (t *tssService) materialForPsbtInput(witnessScript, prevOutScript []byte) (*generationKeyMaterial, error) {
+	mats := t.allGenerationMaterials()
+	if len(mats) == 0 {
+		return nil, errTssKeyMaterialNotReady
+	}
+	if len(witnessScript) > 0 {
+		if mat := t.materialForWitnessScript(witnessScript); mat != nil {
+			return mat, nil
+		}
+	}
+	if mat := t.materialForP2WPKHScript(prevOutScript); mat != nil {
+		return mat, nil
+	}
+	if len(mats) == 1 {
+		return mats[0], nil
+	}
+	return nil, fmt.Errorf("no tss key generation matches input script %x (witnessScript %d bytes)",
+		prevOutScript, len(witnessScript))
 }
 
 // signPsbtWithSigners 对 PSBT 逐输入签名并写 partial_sigs（signFn 可注入，便于单测）。
@@ -1440,10 +1565,10 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 		}
 	}
 	txSigHashes := txscript.NewTxSigHashes(p.UnsignedTx, prevOutFetcher)
-	pubKeyBytes := t.tssPublicKey.SerializeCompressed()
 	txHash := p.UnsignedTx.TxHash()
 	sessions := make([]string, len(p.Inputs))
 	sigHashes := make([][]byte, len(p.Inputs))
+	inputMaterials := make([]*generationKeyMaterial, len(p.Inputs))
 	// p2wshScripts[i] 非空 = 第 i 个输入是原生 P2WSH，值是该输入的 witnessScript（= scriptCode）。
 	// **逐输入承载**：同一笔 tx 的不同输入可以属于不同 witnessScript（扫集/提现会把多个用户的
 	// 充值 UTXO 与主池 UTXO 拼在一起），绝不能假设"整笔只有一个脚本"。每个输入的 sighash
@@ -1472,9 +1597,26 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 		// 因此同一轮各节点同名、而同一笔内容的重试会换一个新名 —— 上一轮迟到/残留的消息按旧名
 		// 缓存，不会在注册新会话时被灌进新一轮（见 chain33 cggmp/session.go 的会话注册表）。
 		sessions[i] = signSessionName(fmt.Sprintf("psbt-%s-%d", txHash, i), sessionNonce)
+		mat, merr := t.materialForPsbtInput(witnessScript, prevOut.PkScript)
+		if merr != nil {
+			return nil, fmt.Errorf("input %d: %w", i, merr)
+		}
+		inputMaterials[i] = mat
 	}
 	for i := range p.Inputs {
-		result := signFn(sigHashes[i], sessions[i])
+		mat := inputMaterials[i]
+		if mat != nil && mat.DKG != nil && len(mat.DKG.Bks) > 0 {
+			if verr := validateSignerCombination(signers, mat.DKG.Bks, t.cfg.Threshold); verr != nil {
+				return nil, fmt.Errorf("invalid signers for input %d generation %d: %w", i, mat.Generation, verr)
+			}
+		}
+		generation := uint64(0)
+		var pubKeyBytes []byte
+		if mat != nil {
+			generation = mat.Generation
+			pubKeyBytes = mat.pubBytes()
+		}
+		result := signFn(generation, sigHashes[i], sessions[i])
 		if result == nil || result.err != nil {
 			if result == nil {
 				return nil, fmt.Errorf("sign psbt input %d: nil result", i)
@@ -1496,7 +1638,8 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 			PubKey:    pubKeyBytes,
 			Signature: sigWithHash,
 		})
-		log.Debug("signPsbt applied partial sig", "input", i, "p2wsh", len(p2wshScripts[i]) > 0)
+		log.Debug("signPsbt applied partial sig", "input", i, "generation", generation,
+			"p2wsh", len(p2wshScripts[i]) > 0)
 	}
 	// Phase 5 修复：签完所有输入后 finalize（partial sig → final witness）。
 	// 根因：sign-psbt 之前返回只含 partial_sigs 的未 finalize PSBT，侧车 extract_tx()
@@ -1668,6 +1811,7 @@ func (t *tssService) parseTxFromNotify(notify *ltypes.TssSignNotify) (*wire.MsgT
 
 func (t *tssService) validateWithdrawTx(tx *wire.MsgTx, inputAmounts []int64, req *withdrawRequest) error {
 
+	poolScript := t.pkScriptForGeneration(req.generation)
 	btcAddr, err := btcutil.DecodeAddress(req.toAddress, &t.client.neutrinoCfg.ChainParams)
 	if err != nil {
 		log.Error("validateWithdrawTx decode address", "err", err, "address", req.toAddress,
@@ -1685,7 +1829,7 @@ func (t *tssService) validateWithdrawTx(tx *wire.MsgTx, inputAmounts []int64, re
 		if len(output.PkScript) > 0 && output.PkScript[0] == txscript.OP_RETURN {
 			continue
 		}
-		if len(t.pkScript) > 0 && bytes.Equal(output.PkScript, t.pkScript) {
+		if len(poolScript) > 0 && bytes.Equal(output.PkScript, poolScript) {
 			changeAmount += output.Value
 			continue
 		}
@@ -1795,7 +1939,7 @@ func (t *tssService) validateWithdrawReplacement(tx *wire.MsgTx, inputAmounts []
 	for _, out := range tx.TxOut {
 		fee -= out.Value
 	}
-	baseSize, err := withdrawFeeBaseSize(tx, t.pkScript)
+	baseSize, err := withdrawFeeBaseSize(tx, t.pkScriptForGeneration(req.generation))
 	if err != nil {
 		return 0, err
 	}
@@ -1978,7 +2122,7 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 	// 名单本身要先合规：CGGMP 要求恰好 threshold 个签名者、且 Birkhoff rank 升序后 rank_i <= i。
 	// 不合规的名单（数量不对 / 缺 rank0 / 混入非本轮参与者）组签名必然失败，与其等超时，
 	// 不如在这里用**本节点自己的判据**直接拒（名单是协调者给的，不能因为"它这么说"就照单全收）。
-	if err := validateSignerCombination(notify.Signers, t.dkgBks(), t.cfg.Threshold); err != nil {
+	if err := t.validateSignersAnyGeneration(notify.Signers); err != nil {
 		log.Error("handleSignNotify invalid signer combination", "err", err,
 			"signers", notify.Signers, "type", notify.TxType)
 		return
@@ -2039,6 +2183,7 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 		return
 	}
 
+	withdrawGeneration := t.activeGeneration()
 	if notify.TxType == transactionTypeWithdraw {
 		chain33WithdrawHash := notify.Payload
 		if err = t.checkStickyInput(chain33WithdrawHash, tx); err != nil {
@@ -2053,6 +2198,7 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 			return
 		}
 		req := pending2WithdrawRequest(pendingTx)
+		withdrawGeneration = req.generation
 		if isWithdrawBumpNotify(notify) {
 			// 加价替换：先在链上加价请求/上一版交易的约束下核对交易本身的费率，
 			// 再用同一套提现校验（目标地址、金额、dust、费用区间）复核一遍。
@@ -2083,10 +2229,10 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 		// its signing round succeeds and before the handler reports success. The record is what
 		// makes this node refuse a later Unlock for the same burn (threshold-intersection safety).
 		err = t.signAndRecordOnParticipant(notify.Payload, func() error {
-			return t.signBtcTx(tx, inputAmounts, notify.Signers, notify.SessionNonce)
+			return t.signBtcTxForGeneration(tx, inputAmounts, notify.Signers, notify.SessionNonce, withdrawGeneration)
 		})
 	} else {
-		err = t.signBtcTx(tx, inputAmounts, notify.Signers, notify.SessionNonce)
+		err = t.signBtcTxForGeneration(tx, inputAmounts, notify.Signers, notify.SessionNonce, t.activeGeneration())
 	}
 	if err != nil {
 		log.Error("handleSignNotify signBtcTx", "type", notify.TxType, "err", err)

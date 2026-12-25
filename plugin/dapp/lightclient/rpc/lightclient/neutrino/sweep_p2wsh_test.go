@@ -145,7 +145,7 @@ func signedFor(t *testing.T, f *p2wshSignFixture, p *psbt.Packet) *psbt.Packet {
 		hash, err := txscript.CalcWitnessSigHash(ws, sigHashes, txscript.SigHashAll,
 			out.UnsignedTx, i, out.Inputs[i].WitnessUtxo.Value)
 		require.NoError(t, err)
-		res := f.signFn()(hash, "")
+		res := f.signFn()(0, hash, "")
 		require.NoError(t, res.err)
 		withType := append(append([]byte{}, res.sig...), byte(txscript.SigHashAll))
 		var buf bytes.Buffer

@@ -323,6 +323,8 @@ pub fn engine_config(data_dir: &std::path::Path, rpc: &str, tss_pubkey: &str) ->
         btc_rpc_cert: None, // plain HTTP against the mock
         network: Network::Regtest,
         tss_pubkey_hex: tss_pubkey.to_string(),
+        tss_generations: Vec::new(),
+        current_generation: 0,
         grpc_listen: "127.0.0.1:0".into(),
         contracts: Vec::new(),
     }

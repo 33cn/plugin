@@ -51,6 +51,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let btc_rpc_cert = settings.btc_rpc_cert;
     let network = settings.network;
     let tss_pubkey_hex = settings.tss_pubkey_hex;
+    let tss_generations = settings.tss_generations;
+    let current_generation = settings.current_generation;
     let grpc_listen = settings.grpc_listen;
     let allow_insecure = parse_allow_insecure(std::env::var(ALLOW_INSECURE_ENV).ok().as_deref());
     let auth_token = resolve_auth_token(std::env::var(AUTH_TOKEN_ENV).ok(), allow_insecure)
@@ -85,6 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         btc_rpc_cert,
         network,
         tss_pubkey_hex,
+        tss_generations,
+        current_generation,
         grpc_listen: grpc_listen.clone(),
         contracts,
     };

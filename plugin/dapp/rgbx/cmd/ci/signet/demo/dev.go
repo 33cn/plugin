@@ -82,6 +82,8 @@ func (a *app) devQuery(r *http.Request, target, name string, params map[string]a
 		switch name {
 		case "GetCrossChainInfo":
 			return a.chain.queryRaw(name, &types.ReqString{Data: paramString(params, "symbol")})
+		case "GetCrossChainGenerations":
+			return a.chain.queryRaw(name, &rtypes.ReqCrossChainGenerations{AssetSymbol: paramString(params, "symbol")})
 		case "GetEffectiveBridgeConfig":
 			return a.chain.queryRaw(name, &types.ReqString{Data: paramString(params, "symbol")})
 		case "GetBridgeConfig":

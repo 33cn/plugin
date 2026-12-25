@@ -44,12 +44,12 @@ func (a *app) handleGovOverview(w http.ResponseWriter, r *http.Request) {
 	if info, err := a.chain.crossChainInfo(a.cfg.Assets.BTC.SourceSymbol); err != nil {
 		cross["btc"] = map[string]any{"error": err.Error()}
 	} else {
-		cross["btc"] = sealInfo(info)
+		cross["btc"] = a.sealInfoWithGenerations(a.cfg.Assets.BTC.SourceSymbol, info)
 	}
 	if info, err := a.chain.crossChainInfo(a.cfg.Assets.RGB20.SourceSymbol); err != nil {
 		cross["rgb20"] = map[string]any{"error": err.Error()}
 	} else {
-		cross["rgb20"] = sealInfo(info)
+		cross["rgb20"] = a.sealInfoWithGenerations(a.cfg.Assets.RGB20.SourceSymbol, info)
 	}
 	out["crossChain"] = cross
 	writeJSON(w, http.StatusOK, out)
@@ -64,14 +64,40 @@ func queryOrError(v any, err error) any {
 
 func sealInfo(info *rtypes.CrossChainInfo) map[string]any {
 	return map[string]any{
-		"assetSymbol":   info.GetAssetSymbol(),
-		"wrappedSymbol": info.GetWrappedSymbol(),
-		"tssAddress":    info.GetTssAddress(),
-		"pubkeyHex":     hex.EncodeToString(info.GetPubkey()),
-		"pkScriptHex":   hex.EncodeToString(info.GetPkScript()),
-		"assetKind":     info.GetAssetKind(),
-		"precision":     info.GetPrecision(),
+		"assetSymbol":      info.GetAssetSymbol(),
+		"wrappedSymbol":    info.GetWrappedSymbol(),
+		"tssAddress":       info.GetTssAddress(),
+		"pubkeyHex":        hex.EncodeToString(info.GetPubkey()),
+		"pkScriptHex":      hex.EncodeToString(info.GetPkScript()),
+		"assetKind":        info.GetAssetKind(),
+		"precision":        info.GetPrecision(),
+		"generation":       info.GetGeneration(),
+		"activationHeight": info.GetActivationHeight(),
 	}
+}
+
+// sealInfoWithGenerations augments sealInfo with the full generation list (current generation
+// first) so the Governance tab can show pending/retired history after a rotation.
+func (a *app) sealInfoWithGenerations(symbol string, info *rtypes.CrossChainInfo) map[string]any {
+	out := sealInfo(info)
+	if gens, err := a.chain.crossChainGenerations(symbol); err == nil {
+		items := make([]map[string]any, 0, len(gens.GetItems()))
+		for _, gen := range gens.GetItems() {
+			items = append(items, map[string]any{
+				"generation":       gen.GetGeneration(),
+				"tssAddress":       gen.GetTssAddress(),
+				"pubkeyHex":        hex.EncodeToString(gen.GetPubkey()),
+				"pkScriptHex":      hex.EncodeToString(gen.GetPkScript()),
+				"activationHeight": gen.GetActivationHeight(),
+				"retireHeight":     gen.GetRetireHeight(),
+				"status":           gen.GetStatus(),
+			})
+		}
+		out["currentGeneration"] = gens.GetCurrentGeneration()
+		out["currentHeight"] = gens.GetCurrentHeight()
+		out["generations"] = items
+	}
+	return out
 }
 
 func (a *app) handleGovSeal(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +111,7 @@ func (a *app) handleGovSeal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	out := sealInfo(info)
+	out := a.sealInfoWithGenerations(symbol, info)
 	if userID != "" {
 		params, err := btcNetParams(a.cfg.BTC.Network)
 		if err != nil {

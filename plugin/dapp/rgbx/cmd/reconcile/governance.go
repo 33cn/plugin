@@ -29,10 +29,11 @@ type GovernanceConfig struct {
 
 // GovernanceCrossChain is one asset's cross-chain record.
 type GovernanceCrossChain struct {
-	Asset     string                 `json:"asset"`
-	Available bool                   `json:"available"`
-	Info      *rtypes.CrossChainInfo `json:"info,omitempty"`
-	Error     string                 `json:"error,omitempty"`
+	Asset       string                        `json:"asset"`
+	Available   bool                          `json:"available"`
+	Info        *rtypes.CrossChainInfo        `json:"info,omitempty"`
+	Generations *rtypes.CrossChainGenerations `json:"generations,omitempty"`
+	Error       string                        `json:"error,omitempty"`
 }
 
 // GovernanceView is the read-only Governance tab in metric form.
@@ -96,6 +97,9 @@ func fetchGovernanceView(ctx context.Context, chain *chain33Client, assets asset
 		} else {
 			entry.Available = true
 			entry.Info = info
+			if gens, gerr := chain.crossChainGenerations(ctx, symbol); gerr == nil {
+				entry.Generations = gens
+			}
 		}
 		view.CrossChain = append(view.CrossChain, entry)
 	}

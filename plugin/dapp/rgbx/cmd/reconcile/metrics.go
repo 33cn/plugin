@@ -300,6 +300,21 @@ func renderGovernanceMetrics(b *strings.Builder, g *GovernanceView) {
 			labels := []label{{"asset", record.Asset}}
 			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "asset_kind"}), float64(record.Info.GetAssetKind()))
 			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "precision"}), float64(record.Info.GetPrecision()))
+			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "generation"}), float64(record.Info.GetGeneration()))
+			writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "activation_height"}), float64(record.Info.GetActivationHeight()))
+			if record.Generations != nil {
+				writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "generation_count"}),
+					float64(len(record.Generations.GetItems())))
+				writeSample(b, "rgbx_governance_crosschain", append(labels, label{"field", "current_generation"}),
+					float64(record.Generations.GetCurrentGeneration()))
+				for _, gen := range record.Generations.GetItems() {
+					writeSample(b, "rgbx_governance_crosschain_generation", []label{
+						{"asset", record.Asset},
+						{"generation", fmt.Sprintf("%d", gen.GetGeneration())},
+						{"status", gen.GetStatus()},
+					}, 1)
+				}
+			}
 			writeSample(b, "rgbx_governance_crosschain_info", []label{
 				{"asset", record.Asset},
 				{"asset_symbol", record.Info.GetAssetSymbol()},

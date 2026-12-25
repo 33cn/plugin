@@ -135,7 +135,7 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 				errCrossChainInfoNotOnChain, symbol)
 		}
 		switch {
-		case err == nil && bytes.Equal(info.GetPubkey(), localPub):
+		case err == nil && (bytes.Equal(info.GetPubkey(), localPub) || t.chainInfoMatchesLocal(info)):
 			log.Info("commitDKG confirmed on chain", "symbol", symbol, "attempt", attempt,
 				"elapsed", time.Since(start).String(), "tssAddress", info.GetTssAddress())
 			return nil

@@ -232,6 +232,14 @@ func (c *Chain33) crossChainInfo(symbol string) (*rtypes.CrossChainInfo, error) 
 	return out, nil
 }
 
+func (c *Chain33) crossChainGenerations(symbol string) (*rtypes.CrossChainGenerations, error) {
+	out := &rtypes.CrossChainGenerations{}
+	if err := c.query("GetCrossChainGenerations", &rtypes.ReqCrossChainGenerations{AssetSymbol: symbol}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *Chain33) effectiveBridgeConfig(symbol string) (*rtypes.EffectiveBridgeConfig, error) {
 	out := &rtypes.EffectiveBridgeConfig{}
 	if err := c.query("GetEffectiveBridgeConfig", &types.ReqString{Data: symbol}, out); err != nil {

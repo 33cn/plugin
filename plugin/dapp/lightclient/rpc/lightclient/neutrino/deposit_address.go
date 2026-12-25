@@ -257,10 +257,66 @@ func parseDepositScriptStorageKey(key []byte) (userID string, kind uint32, ok bo
 // dkgCompleted 置位之前，而发放地址/监听交易都发生在 dkgCompleted 之后（client.Start 里
 // waitDKGCompleted → bw.start → HTTP/通知循环）。
 func (n *neutrinoClient) depositTssPubKey() []byte {
-	if n == nil || n.tss == nil || n.tss.tssPublicKey == nil {
+	if n == nil || n.tss == nil {
+		return nil
+	}
+	if active := n.tss.activeMaterial(); active != nil && active.PublicKey != nil {
+		return active.PublicKey.SerializeCompressed()
+	}
+	if n.tss.tssPublicKey == nil {
 		return nil
 	}
 	return n.tss.tssPublicKey.SerializeCompressed()
+}
+
+// depositTssPubKeys returns every locally held generation's group pubkey (current and
+// historical). Loading/merging deposit scripts tries each one so old-generation user scripts
+// remain recognised inside the transition window.
+func (n *neutrinoClient) depositTssPubKeys() [][]byte {
+	if n == nil || n.tss == nil {
+		return nil
+	}
+	var out [][]byte
+	seen := make(map[string]bool)
+	for _, m := range n.tss.allGenerationMaterials() {
+		pub := m.pubBytes()
+		if len(pub) == 0 {
+			continue
+		}
+		key := hex.EncodeToString(pub)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, pub)
+	}
+	if len(out) == 0 {
+		if pub := n.depositTssPubKey(); len(pub) > 0 {
+			out = append(out, pub)
+		}
+	}
+	return out
+}
+
+// deriveMatchingDepositEntry finds the generation pubkey whose derivation matches the stored
+// or remote pkScript. Returns the derived entry (with witnessScript) and the matching pubkey.
+func (n *neutrinoClient) deriveMatchingDepositEntry(userID string, kind uint32, pkScript []byte) (depositScriptEntry, []byte, error) {
+	var lastErr error
+	for _, pub := range n.depositTssPubKeys() {
+		derived, err := deriveDepositEntry(userID, kind, pub)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if bytes.Equal(derived.pkScript, pkScript) {
+			return derived, pub, nil
+		}
+		lastErr = fmt.Errorf("derivation does not match stored pkScript")
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no local tss pubkey available")
+	}
+	return depositScriptEntry{}, nil, lastErr
 }
 
 // maxWatchedDepositScripts watch 集上限（配置未设则用默认值）。
@@ -564,8 +620,7 @@ func (b *btcWallet) notifyAddrs(addrs []btcutil.Address) error {
 // 钱包可能不同步（钱包恢复/重建），重新导入让"记在集合里的脚本一定真的被 watch"这条不变式自愈，
 // 代价只是启动时一次 AddAddrs（rescan 已在跑时）或一次 rescan。
 func (n *neutrinoClient) loadDepositScripts() {
-	pub := n.depositTssPubKey()
-	if len(pub) == 0 || n.deposits == nil {
+	if len(n.depositTssPubKeys()) == 0 || n.deposits == nil {
 		return
 	}
 	primary := n.depositRegistryDB()
@@ -584,7 +639,7 @@ func (n *neutrinoClient) loadDepositScripts() {
 	var adds []depositScriptEntry
 	for _, e := range entries {
 		program := hex.EncodeToString(e.pkScript)
-		derived, derr := deriveDepositEntry(e.userID, e.kind, pub)
+		derived, _, derr := n.deriveMatchingDepositEntry(e.userID, e.kind, e.pkScript)
 		if derr != nil || hex.EncodeToString(derived.pkScript) != program {
 			skipped++
 			log.Warn("loadDepositScripts stale watch entry (derivation mismatch), skip",
@@ -643,7 +698,7 @@ func (n *neutrinoClient) syncDepositScriptsWithSidecar() {
 	for _, e := range local {
 		witnessScript := e.witnessScript
 		if len(witnessScript) == 0 {
-			derived, derr := deriveDepositEntry(e.userID, e.kind, n.depositTssPubKey())
+			derived, _, derr := n.deriveMatchingDepositEntry(e.userID, e.kind, e.pkScript)
 			if derr != nil {
 				log.Warn("syncDepositScriptsWithSidecar derive witness script, skip",
 					"userID", e.userID, "kind", e.kind, "err", derr)
@@ -707,8 +762,7 @@ func (n *neutrinoClient) depositScriptSyncWorker() {
 // (userID, 本节点的 tssPub) → program，与链上执行器的判据同源。对不上就跳过并告警 ——
 // 那说明本节点与对方/侧车的群公钥不是同一把（换过钥，或配置错），收下反而会认错账。
 func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEntry) {
-	pub := n.depositTssPubKey()
-	if len(pub) == 0 || n.deposits == nil {
+	if len(n.depositTssPubKeys()) == 0 || n.deposits == nil {
 		return
 	}
 	var witnessScripts [][]byte
@@ -733,7 +787,7 @@ func (n *neutrinoClient) mergeRemoteDepositScripts(entries []*pb.DepositScriptEn
 			log.Warn("mergeRemoteDepositScripts invalid user id, skip", "userID", e.GetUserId(), "err", err)
 			continue
 		}
-		derived, err := deriveDepositEntry(e.GetUserId(), kind, pub)
+		derived, _, err := n.deriveMatchingDepositEntry(e.GetUserId(), kind, e.GetPkScript())
 		if err != nil || !bytes.Equal(derived.pkScript, e.GetPkScript()) {
 			skipped++
 			log.Warn("mergeRemoteDepositScripts derivation mismatch, skip", "userID", e.GetUserId(),

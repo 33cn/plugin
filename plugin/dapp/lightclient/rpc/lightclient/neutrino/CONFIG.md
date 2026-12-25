@@ -527,6 +527,14 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
     照抄"`0,1,2,3`"这种索引式分配会被 alice 的 `EnsureRank` 直接拒，DKG 永远跑不起来。
   - 要求：同一节点在全网配置必须稳定一致；不合规时**启动自检直接拒绝启动**（见 4.3.2），
     不会退化成"每 60s 重试一次 DKG"。
+- `generation` (uint64，默认 0)
+  - 本次运行/新 DKG 针对的门限代次（见 [07-门限换代与迁移.md](../../../../../docs/rgbx-bridge/07-门限换代与迁移.md)）。
+  - 本地 keyring 缺少该代材料时，启动会以代次专属会话名跑一轮 DKG 并保存到多代 keyring；
+    0 保持原有"首次 DKG / 载入既有材料"行为。启动自检接受本地任一已持有代次与链上任一代次匹配。
+- `rotationActivationHeight` (int64，默认 0)
+  - 新代次通过 `thresholdRotationApply` 登记时的激活高度；0 表示不自动提交申请（由运维手工提交）。
+  - 需满足链上时间锁（≥ 当前高度 + 14400 区块）。
+
 - `allowShareMismatch` (bool)
   - 含义：**逃生阀**，默认 `false`（不写即关闭）。见 4.3.1：启动自检发现本地 share 与链上组公钥
     不一致时，关闭（默认）即**拒绝启动**；打开后只打 ERROR 日志、照常启动。
@@ -1046,7 +1054,9 @@ BFA（`BridgedFungibleAsset`）的 `mint` 会带一个 `Claim::Lock`：锁仓发
 | `RGB_SIDECAR_DATA_DIR` | stock 与 schema 的存放目录（该形态不产生钱包/账本文件）。建议用独立目录：validator 只需要 schema，独立副本才谈得上独立验证 |
 | `RGB_BITCOIND_RPC` / `RGB_BITCOIND_USER` / `RGB_BITCOIND_PASS` / `RGB_BITCOIND_CERT` | 只读 witness 解析（`getrawtransaction`、`getblockcount`）；BTC 节点需开 `txindex` |
 | `RGB_SIDECAR_NETWORK` | 链网络，必须与合约/genesis 一致 |
-| `RGB_SIDECAR_TSS_PUBKEY` | TSS 群公钥，用于识别遗留的共享 TSS 脚本；必须与桥一致 |
+| `RGB_SIDECAR_TSS_PUBKEY` | 当前代 TSS 群公钥，用于识别遗留的共享 TSS 脚本；必须与桥当前代一致 |
+| `RGB_SIDECAR_TSS_GENERATIONS` | 可选：JSON 数组 `[{"generation":0,"pubkey":"02..."},{"generation":1,"pubkey":"03..."}]`，配置当前与历史代 TSS 群公钥（旧代充值/RGB seal 脚本与扫集需保留）。未设置时等价于单代 `[{generation:0,pubkey:RGB_SIDECAR_TSS_PUBKEY}]` |
+| `RGB_SIDECAR_CURRENT_GENERATION` | 可选：当前代编号，必须在 `RGB_SIDECAR_TSS_GENERATIONS` 中；缺省取列表最大代次。扫集/提现默认主池脚本取当前代，旧代用户脚本仍可登记与扫集 |
 | `RGB_SIDECAR_CONTRACTS` | 合约声明文件。validator 用它从 genesis **描述**合约（`ListAssets` 的 `precision` / `schemaId`）；`assetId` 必须与 genesis 一致，否则拒绝启动 |
 | `RGB_SIDECAR_EVM_CLAIM_RESOLVER` | 可选；BFA mint 的 EVM claim 校验，语义同 §4.4.10 |
 

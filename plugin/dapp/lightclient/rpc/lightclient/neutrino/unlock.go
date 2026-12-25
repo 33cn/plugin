@@ -164,7 +164,8 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	if err != nil {
 		return fmt.Errorf("unlock: build message: %w", err)
 	}
-	signers := n.tss.waitForSufficientSigners()
+	generation := p.GetGeneration()
+	signers := n.tss.waitForSufficientSignersForGeneration(generation)
 	if len(signers) == 0 {
 		return fmt.Errorf("unlock: no tss signers available")
 	}
@@ -189,7 +190,7 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	}))
 
 	sessionName := unlockSessionName(msg, sessionNonce)
-	res := n.tss.signMsg(rtypes.UnlockSignDigest(msg), sessionName, signers)
+	res := n.tss.signMsgForGeneration(generation, rtypes.UnlockSignDigest(msg), sessionName, signers)
 	if res.err != nil {
 		return fmt.Errorf("unlock: tss sign: %w", res.err)
 	}
@@ -285,7 +286,7 @@ func (t *tssService) handleUnlockSign(notify *ltypes.TssSignNotify) error {
 	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
 		return err
 	}
-	res := t.signMsg(rtypes.UnlockSignDigest(msg), unlockSessionName(msg, notify.SessionNonce), notify.Signers)
+	res := t.signMsgForGeneration(pending.GetGeneration(), rtypes.UnlockSignDigest(msg), unlockSessionName(msg, notify.SessionNonce), notify.Signers)
 	if res.err != nil {
 		return res.err
 	}

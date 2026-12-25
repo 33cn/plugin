@@ -338,6 +338,7 @@ func pending2WithdrawRequest(chain33Pending *rtypes.PendingTx) *withdrawRequest 
 		amount:              btcutil.Amount(chain33Pending.GetAmount()),
 		feeRate:             btcutil.Amount(chain33Pending.GetFeeRate()),
 		toAddress:           chain33Pending.GetTargetAddress(),
+		generation:          chain33Pending.GetGeneration(),
 	}
 }
 
@@ -432,7 +433,7 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		log.Error("processSignBtcTx validateWithdrawTx", "txHash", txHash, "err", err)
 		return err
 	}
-	var signOpts *tssSignOptions
+	signOpts := &tssSignOptions{generation: req.generation}
 	if req.bump != nil {
 		if req.bump.prevSignedTx == nil || len(req.bump.requestTxHash) == 0 {
 			return fmt.Errorf("withdraw replacement is missing the previous signed tx or bump request")
@@ -446,11 +447,9 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		if err = req.bump.prevSignedTx.Serialize(&prevBuf); err != nil {
 			return fmt.Errorf("serialize previous signed withdraw tx: %w", err)
 		}
-		signOpts = &tssSignOptions{
-			prevBtcTxData:     prevBuf.Bytes(),
-			prevInputAmounts:  req.bump.prevInputAmounts,
-			bumpRequestTxHash: req.bump.requestTxHash,
-		}
+		signOpts.prevBtcTxData = prevBuf.Bytes()
+		signOpts.prevInputAmounts = req.bump.prevInputAmounts
+		signOpts.bumpRequestTxHash = req.bump.requestTxHash
 	}
 	btcTxHash := tx.TxHash().String()
 	if err = n.tss.processSignBtcTx(tx, transactionTypeWithdraw, inputAmounts, req.chain33WithdrawHash, signOpts); err != nil {

@@ -183,6 +183,17 @@ func (c *chain33Client) crossChainInfo(ctx context.Context, symbol string) (*rty
 	return out, nil
 }
 
+// crossChainGenerations reads every threshold-key generation of an asset (read-only). The
+// effective store returned by GetCrossChainInfo is the current generation; this surfaces the
+// historical generations and their status for reconciliation.
+func (c *chain33Client) crossChainGenerations(ctx context.Context, symbol string) (*rtypes.CrossChainGenerations, error) {
+	out := &rtypes.CrossChainGenerations{}
+	if err := c.query(ctx, "GetCrossChainGenerations", &rtypes.ReqCrossChainGenerations{AssetSymbol: symbol}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ---------------------------------------------------------------------------
 // sidecar
 // ---------------------------------------------------------------------------

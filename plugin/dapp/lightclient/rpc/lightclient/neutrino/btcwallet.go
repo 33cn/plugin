@@ -108,7 +108,10 @@ type withdrawRequest struct {
 	amount              btcutil.Amount
 	feeRate             btcutil.Amount // sat/byte，0表示使用默认
 	toAddress           string
-	stickyUTXO          *UTXO
+	// generation is the threshold-key generation recorded on the chain33 withdrawal; the
+	// transaction spends that generation's main pool UTXOs and pays change back to it.
+	generation uint64
+	stickyUTXO *UTXO
 	// bump 非 nil 表示这是一次"用户请求加价后的替换交易"。构造、校验、签名、广播仍走
 	// processWithdrawRequest 同一条路径，只是费率要按 dust 上限封顶并额外做 RBF 校验。
 	bump *withdrawBumpContext
@@ -447,33 +450,61 @@ func (b *btcWallet) stop() {
 // waitAndImportTSSAddress 等待TSS地址生成并导入
 func (b *btcWallet) waitAndImportTSSAddress() {
 
-	b.tssPubKey = b.client.tss.tssPublicKey
-	b.tssPkScript = b.client.tss.pkScript
-	b.tssAddress = b.client.tss.tssAddress
-	log.Debug("waitAndImportTSSAddress", "address", b.tssAddress.String())
+	materials := b.client.tss.allGenerationMaterials()
+	if active := b.client.tss.activeMaterial(); active != nil {
+		b.tssPubKey = active.PublicKey
+		b.tssPkScript = active.PkScript
+		b.tssAddress = active.Address
+	}
+	if len(materials) == 0 {
+		b.tssPubKey = b.client.tss.tssPublicKey
+		b.tssPkScript = b.client.tss.pkScript
+		b.tssAddress = b.client.tss.tssAddress
+	}
+	if b.tssAddress == nil {
+		log.Warn("waitAndImportTSSAddress no active tss address yet")
+		return
+	}
+	log.Debug("waitAndImportTSSAddress", "address", b.tssAddress.String(), "generations", len(materials))
 	b.client.waitUntilDone("waitImportTSSAddress", func() bool {
-		// 显式导入TSS公钥到钱包
-		if _, err := b.Wallet.AddressInfo(b.tssAddress); err != nil {
-			if !waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-				log.Error("waitAndImportTSSAddress AddressInfo failed", "err", err)
-				return false
+		// 显式导入每一代 TSS 公钥到钱包：旧代会次的主池 UTXO 仍需被钱包监视与签名路由。
+		if len(materials) == 0 {
+			materials = []*generationKeyMaterial{{
+				PublicKey: b.tssPubKey, Address: b.tssAddress, PkScript: b.tssPkScript,
+			}}
+		}
+		for _, m := range materials {
+			if m.Address == nil {
+				continue
 			}
-			err = b.importTSSPublicKey()
-			if err != nil {
-				log.Error("waitAndImportTSSAddress ImportPublicKey failed", "err", err)
-				return false
+			if _, err := b.Wallet.AddressInfo(m.Address); err != nil {
+				if !waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+					log.Error("waitAndImportTSSAddress AddressInfo failed", "generation", m.Generation, "err", err)
+					return false
+				}
+				if err = b.importTSSPublicKeyFor(m.PublicKey); err != nil {
+					log.Error("waitAndImportTSSAddress ImportPublicKey failed", "generation", m.Generation, "err", err)
+					return false
+				}
 			}
 		}
 		return true
 	}, time.Second*3)
-	log.Info("waitAndImportTSSAddress success", "address", b.tssAddress.String())
+	log.Info("waitAndImportTSSAddress success", "address", b.tssAddress.String(), "generations", len(materials))
 	// 用户充值脚本的 watch 集（P2WSH 每用户地址）：从 neutrino.db 载入并重新导入钱包，
 	// 见 deposit_address.go。必须在钱包打开之后（这里）、HTTP 发放地址之前完成。
 	b.client.loadDepositScripts()
 }
 
 func (b *btcWallet) importTSSPublicKey() error {
-	err := b.Wallet.ImportPublicKey(b.tssPubKey, waddrmgr.WitnessPubKey)
+	return b.importTSSPublicKeyFor(b.tssPubKey)
+}
+
+func (b *btcWallet) importTSSPublicKeyFor(pub *btcec.PublicKey) error {
+	if pub == nil {
+		return fmt.Errorf("nil tss public key")
+	}
+	err := b.Wallet.ImportPublicKey(pub, waddrmgr.WitnessPubKey)
 	if err == nil {
 		return nil
 	}
@@ -485,7 +516,45 @@ func (b *btcWallet) importTSSPublicKey() error {
 	if _, err = b.ensureScopedKeyManager(waddrmgr.KeyScopeBIP0084); err != nil {
 		return err
 	}
-	return b.Wallet.ImportPublicKey(b.tssPubKey, waddrmgr.WitnessPubKey)
+	return b.Wallet.ImportPublicKey(pub, waddrmgr.WitnessPubKey)
+}
+
+// poolPkScriptForGeneration returns the main pool P2WPKH script of a generation. When no
+// keyring is loaded (legacy/single-generation tests) it falls back to the cached script.
+func (b *btcWallet) poolPkScriptForGeneration(generation uint64) []byte {
+	if b.client != nil && b.client.tss != nil && len(b.client.tss.materialsByGen) > 0 {
+		if script := b.client.tss.pkScriptForGeneration(generation); len(script) > 0 {
+			return script
+		}
+		return nil
+	}
+	return b.tssPkScript
+}
+
+// isPoolScript reports whether script is the main pool script of any locally held generation.
+func (b *btcWallet) isPoolScript(script []byte) bool {
+	if b.client != nil && b.client.tss != nil && len(b.client.tss.materialsByGen) > 0 {
+		for _, m := range b.client.tss.allGenerationMaterials() {
+			if len(m.PkScript) > 0 && bytes.Equal(m.PkScript, script) {
+				return true
+			}
+		}
+		return false
+	}
+	return len(b.tssPkScript) > 0 && bytes.Equal(b.tssPkScript, script)
+}
+
+// isPoolPubKey reports whether pub is the group public key of any locally held generation.
+func (b *btcWallet) isPoolPubKey(pub []byte) bool {
+	if b.client != nil && b.client.tss != nil && len(b.client.tss.materialsByGen) > 0 {
+		for _, m := range b.client.tss.allGenerationMaterials() {
+			if m.PublicKey != nil && bytes.Equal(m.PublicKey.SerializeCompressed(), pub) {
+				return true
+			}
+		}
+		return false
+	}
+	return b.tssPubKey != nil && bytes.Equal(b.tssPubKey.SerializeCompressed(), pub)
 }
 
 // ensureScopedKeyManager 取指定 scope 的 key manager；旧/外部钱包库可能没有该 scope
@@ -1194,7 +1263,7 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 		}
 
 		// 主池脚本：既不是充值（不再有 OP_RETURN 承诺），也不是提现目标。
-		if len(b.tssPkScript) > 0 && bytes.Equal(output.PkScript, b.tssPkScript) {
+		if b.isPoolScript(output.PkScript) {
 			log.Debug("analyzeTransaction tss pool output found", "txHash", txHash.String(),
 				"outputIndex", i, "amount", btcutil.Amount(output.Value))
 			continue
@@ -1213,10 +1282,10 @@ func (b *btcWallet) analyzeTransaction(hash *chainhash.Hash, tx *wire.MsgTx) []*
 	}
 
 	hasTssInput := false
-	// 检查输入：直接从witness解析公钥验证是否来自TSS地址（仅支持 P2WPKH，不支持 Taproot/嵌套 SegWit）
-	if len(tx.TxIn) > 0 && b.tssPubKey != nil {
-		if witness := tx.TxIn[0].Witness; len(witness) == 2 &&
-			bytes.Equal(witness[1], b.tssPubKey.SerializeCompressed()) {
+	// 检查输入：直接从witness解析公钥验证是否来自任一已知代次的 TSS 地址
+	// （仅支持 P2WPKH，不支持 Taproot/嵌套 SegWit）。
+	if len(tx.TxIn) > 0 {
+		if witness := tx.TxIn[0].Witness; len(witness) == 2 && b.isPoolPubKey(witness[1]) {
 			hasTssInput = true
 		}
 	}
@@ -1289,8 +1358,9 @@ func (b *btcWallet) buildWithdrawTx(req *withdrawRequest) (*wire.MsgTx, []int64,
 		return b.buildWithdrawReplacementTx(req, outputs)
 	}
 
-	// 手动选择UTXO并构建交易
-	tx, inputAmounts, lockedUTXOs, err := b.buildTransaction(outputs, req.feeRate, req.chain33WithdrawHash, true, req.stickyUTXO)
+	// 手动选择UTXO并构建交易（按提现所属代的代次选池/找零）
+	poolScript := b.poolPkScriptForGeneration(req.generation)
+	tx, inputAmounts, lockedUTXOs, err := b.buildTransactionForPool(outputs, req.feeRate, req.chain33WithdrawHash, true, req.stickyUTXO, poolScript)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1340,6 +1410,11 @@ func (b *btcWallet) withdrawOutputs(req *withdrawRequest) ([]*wire.TxOut, error)
 // 返回: (交易, 输入金额列表, 选中的UTXO列表, 错误)
 func (b *btcWallet) buildTransaction(outputs []*wire.TxOut, feeRate btcutil.Amount, chain33Hash []byte,
 	receiverPaysFee bool, stickyUTXO *UTXO) (*wire.MsgTx, []int64, []*UTXO, error) {
+	return b.buildTransactionForPool(outputs, feeRate, chain33Hash, receiverPaysFee, stickyUTXO, b.tssPkScript)
+}
+
+func (b *btcWallet) buildTransactionForPool(outputs []*wire.TxOut, feeRate btcutil.Amount, chain33Hash []byte,
+	receiverPaysFee bool, stickyUTXO *UTXO, poolScript []byte) (*wire.MsgTx, []int64, []*UTXO, error) {
 	// 计算输出总额
 	var outputTotal btcutil.Amount
 	for _, output := range outputs {
@@ -1351,13 +1426,13 @@ func (b *btcWallet) buildTransaction(outputs []*wire.TxOut, feeRate btcutil.Amou
 	if receiverPaysFee {
 		selectionFeeRate = 0
 	}
-	selectedUTXOs, inputTotal, err := b.selectWithdrawInputs(outputTotal, selectionFeeRate, stickyUTXO, nil)
+	selectedUTXOs, inputTotal, err := b.selectWithdrawInputsForPool(outputTotal, selectionFeeRate, stickyUTXO, nil, poolScript)
 	if err != nil {
 		log.Error("buildTransaction select withdraw inputs failed", "hash", hashStr, "targetAmount", outputTotal, "err", err)
 		return nil, nil, nil, err
 	}
 
-	tx, inputAmounts, err := b.buildTransactionFromInputs(outputs, selectedUTXOs, inputTotal, feeRate, receiverPaysFee, chain33Hash)
+	tx, inputAmounts, err := b.buildTransactionFromInputsForPool(outputs, selectedUTXOs, inputTotal, feeRate, receiverPaysFee, chain33Hash, poolScript)
 	if err != nil {
 		// 构建失败时释放锁定（sticky 输入按既有口径保留）。
 		b.releaseUTXOsExcept(selectedUTXOs, stickyUTXO)
@@ -1371,6 +1446,13 @@ func (b *btcWallet) buildTransaction(outputs []*wire.TxOut, feeRate btcutil.Amou
 func (b *btcWallet) buildTransactionFromInputs(outputs []*wire.TxOut, selectedUTXOs []*UTXO,
 	inputTotal btcutil.Amount, feeRate btcutil.Amount, receiverPaysFee bool,
 	chain33Hash []byte) (*wire.MsgTx, []int64, error) {
+	return b.buildTransactionFromInputsForPool(outputs, selectedUTXOs, inputTotal, feeRate,
+		receiverPaysFee, chain33Hash, b.tssPkScript)
+}
+
+func (b *btcWallet) buildTransactionFromInputsForPool(outputs []*wire.TxOut, selectedUTXOs []*UTXO,
+	inputTotal btcutil.Amount, feeRate btcutil.Amount, receiverPaysFee bool,
+	chain33Hash []byte, poolScript []byte) (*wire.MsgTx, []int64, error) {
 
 	var outputTotal btcutil.Amount
 	for _, output := range outputs {
@@ -1424,8 +1506,8 @@ func (b *btcWallet) buildTransactionFromInputs(outputs []*wire.TxOut, selectedUT
 	// 注意：如果找零过小，会被用于交易费，由平台承担
 	// 还有种方案是将这部分补贴给提现地址，减少用户提现成本
 	if change > minChangeAmount {
-		// 添加找零输出（使用预计算的脚本）
-		tx.AddTxOut(wire.NewTxOut(int64(change), b.tssPkScript))
+		// 添加找零输出（使用该代次的预计算脚本）
+		tx.AddTxOut(wire.NewTxOut(int64(change), poolScript))
 	} else if change < 0 {
 		// 资金不足
 		log.Error("buildTransaction insufficient funds", "hash", hashStr, "targetAmount", outputTotal,
@@ -1468,8 +1550,9 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 	// 上一版已签名的输入仍处于本笔提现的 lease 中（同一个 utxoLockID），它们不是"别人在用"的
 	// UTXO：替换交易必须能把它们重新选回来（否则紧资金池下加价会失败、旧 lease 还会悬挂）。
 	// 这里只把**上一版自己的输入**放进 allow 白名单，其它 lease 仍一律排除。
+	poolScript := b.poolPkScriptForGeneration(req.generation)
 	allowLeased := previousWithdrawInputOutpoints(req.bump.prevSignedTx)
-	selected, inputTotal, err := b.selectWithdrawInputs(req.amount, 0, req.stickyUTXO, allowLeased)
+	selected, inputTotal, err := b.selectWithdrawInputsForPool(req.amount, 0, req.stickyUTXO, allowLeased, poolScript)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1485,12 +1568,12 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 	// 手续费按"尚未加入找零输出"的交易大小计算（与 buildTransactionFromInputs 同口径）。
 	// 交易结构（输入数量、目标脚本长度）与费率无关，所以先用 0 费率组装一次探测交易，
 	// 从它反解出精确的计费大小；这样不必假设收款地址是 P2WPKH。
-	probe, _, err := b.buildTransactionFromInputs(outputs, selected, inputTotal, 0, true, req.chain33WithdrawHash)
+	probe, _, err := b.buildTransactionFromInputsForPool(outputs, selected, inputTotal, 0, true, req.chain33WithdrawHash, poolScript)
 	if err != nil {
 		release()
 		return nil, nil, nil, err
 	}
-	baseSize, err := withdrawFeeBaseSize(probe, b.tssPkScript)
+	baseSize, err := withdrawFeeBaseSize(probe, poolScript)
 	if err != nil {
 		release()
 		return nil, nil, nil, err
@@ -1511,8 +1594,8 @@ func (b *btcWallet) buildWithdrawReplacementTx(req *withdrawRequest,
 	}
 	req.bump.effectiveFeeRate = btcutil.Amount(effective)
 
-	tx, inputAmounts, err := b.buildTransactionFromInputs(outputs, selected, inputTotal,
-		btcutil.Amount(effective), true, req.chain33WithdrawHash)
+	tx, inputAmounts, err := b.buildTransactionFromInputsForPool(outputs, selected, inputTotal,
+		btcutil.Amount(effective), true, req.chain33WithdrawHash, poolScript)
 	if err != nil {
 		release()
 		return nil, nil, nil, err
@@ -1597,6 +1680,11 @@ func withdrawFeeBaseSize(tx *wire.MsgTx, poolScript []byte) (int, error) {
 
 // listUnspent 获取可用UTXO
 func (b *btcWallet) listUnspent() ([]*UTXO, error) {
+	return b.listUnspentForPool(b.tssPkScript)
+}
+
+// listUnspentForPool lists unspent UTXOs belonging to one generation's main pool script.
+func (b *btcWallet) listUnspentForPool(poolScript []byte) ([]*UTXO, error) {
 
 	// 获取钱包中的未花费输出
 	unspentOutputs, err := b.Wallet.ListUnspent(b.requiredConfs, math.MaxInt32, "")
@@ -1627,7 +1715,7 @@ func (b *btcWallet) listUnspent() ([]*UTXO, error) {
 			log.Error("listUnspent invalid script", "script", output.ScriptPubKey, "err", err)
 			continue
 		}
-		if !bytes.Equal(pkScript, b.tssPkScript) {
+		if !bytes.Equal(pkScript, poolScript) {
 			log.Debug("listUnspent skip non-tss utxo", "txid", output.TxID, "vout", output.Vout, "amount", amount)
 			continue
 		}
@@ -1660,6 +1748,11 @@ func (b *btcWallet) listUnspent() ([]*UTXO, error) {
 // inject selectInputsFn when no wallet is available.
 func (b *btcWallet) selectWithdrawInputs(target, feeRate btcutil.Amount, sticky *UTXO,
 	allowLeased map[wire.OutPoint]struct{}) ([]*UTXO, btcutil.Amount, error) {
+	return b.selectWithdrawInputsForPool(target, feeRate, sticky, allowLeased, b.tssPkScript)
+}
+
+func (b *btcWallet) selectWithdrawInputsForPool(target, feeRate btcutil.Amount, sticky *UTXO,
+	allowLeased map[wire.OutPoint]struct{}, poolScript []byte) ([]*UTXO, btcutil.Amount, error) {
 	// 整个「列出 → 过滤有效 lease → 选择 → 锁定」必须与 RGB20 费输入预留互斥，否则两条路径会
 	// 选中同一笔主池 UTXO（见 selectMu 注释）。
 	b.selectMu.Lock()
@@ -1667,7 +1760,7 @@ func (b *btcWallet) selectWithdrawInputs(target, feeRate btcutil.Amount, sticky 
 	if b.selectInputsFn != nil {
 		return b.selectInputsFn(target, feeRate, sticky)
 	}
-	utxos, err := b.selectableUnspent(allowLeased)
+	utxos, err := b.selectableUnspentForPool(allowLeased, poolScript)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list unspent failed: %w", err)
 	}
@@ -1687,12 +1780,16 @@ func (b *btcWallet) selectWithdrawInputs(target, feeRate btcutil.Amount, sticky 
 // 而提现/候选预留用的是 LeaseOutput（落在 wtxmgr）。所以必须显式减去有效 lease，否则上一次
 // (或另一条路径) 已锁定但还没花的 UTXO 会被重复选中。
 func (b *btcWallet) selectableUnspent(allowLeased map[wire.OutPoint]struct{}) ([]*UTXO, error) {
+	return b.selectableUnspentForPool(allowLeased, nil)
+}
+
+func (b *btcWallet) selectableUnspentForPool(allowLeased map[wire.OutPoint]struct{}, poolScript []byte) ([]*UTXO, error) {
 	var utxos []*UTXO
 	var err error
 	if b.listUnspentFn != nil {
 		utxos, err = b.listUnspentFn()
 	} else {
-		utxos, err = b.listUnspent()
+		utxos, err = b.listUnspentForPool(poolScript)
 	}
 	if err != nil {
 		return nil, err
