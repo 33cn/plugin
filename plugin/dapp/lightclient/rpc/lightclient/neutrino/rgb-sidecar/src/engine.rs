@@ -2737,6 +2737,30 @@ impl RgbEngine {
     /// state) to the `recipient_invoice` beneficiary, with change to `change_script`.
     const WITHDRAW_COMMITMENT_PREFIX: &[u8] = b"rgbx:withdraw:";
 
+    /// Dust paid to the tapret host output of a withdrawal carrier transaction. The host is a
+    /// P2TR key-path output under the BIP341 NUMS key (no known private key), so its dust is
+    /// unspendable: the output exists only to carry the RGB tapret commitment.
+    const TAPRET_HOST_DUST: u64 = 546;
+
+    /// BIP341 NUMS x-only internal key (`H = lift_x(sha256(uncompressed G))`).
+    const TAPRET_HOST_INTERNAL_KEY: [u8; 32] = [
+        0x50, 0x92, 0x9b, 0x74, 0xc1, 0xa0, 0x49, 0x54, 0xb7, 0x8b, 0x4b, 0x60, 0x35, 0xe9, 0x7a,
+        0x5e, 0x07, 0x8a, 0x5a, 0x0f, 0x28, 0xec, 0x96, 0xd5, 0x47, 0xbf, 0xee, 0x9a, 0xce, 0x80,
+        0x3a, 0xc0,
+    ];
+
+    fn tapret_host_key() -> Result<bitcoin::secp256k1::XOnlyPublicKey> {
+        bitcoin::secp256k1::XOnlyPublicKey::from_slice(&Self::TAPRET_HOST_INTERNAL_KEY)
+            .map_err(|e| anyhow!("tapret host internal key: {e}"))
+    }
+
+    /// Initial (untweaked) P2TR script of the withdrawal tapret host. `rgb_commit` replaces it
+    /// with the tweaked script committing to the RGB tapret leaf.
+    fn tapret_host_script() -> Result<ScriptBuf> {
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        Ok(ScriptBuf::new_p2tr(&secp, Self::tapret_host_key()?, None))
+    }
+
     /// Build the OP_RETURN script tying a BTC payout transaction to a chain33 withdrawal burn:
     /// `OP_RETURN <"rgbx:withdraw:" || chain33TxHash>`. It matches the BTC withdrawal commitment
     /// format so the chain validates RGB20 confirmations with the same predicate.
@@ -2861,6 +2885,16 @@ impl RgbEngine {
             Some(hash) if !hash.is_empty() => Some(Self::withdrawal_commitment_script(hash)?),
             _ => None,
         };
+        // A withdrawal carries the RGB commitment in the vout-0 tapret host output and the burn
+        // binding in a trailing OP_RETURN. Bitcoin standardness allows at most one OP_RETURN
+        // output, so the RGB commitment must use the tapret (P2TR) close method instead of
+        // OpretFirst; the burn OP_RETURN is then the only OP_RETURN in the transaction.
+        let tapret_host = commitment_script.is_some();
+        let host_dust: u64 = if tapret_host {
+            Self::TAPRET_HOST_DUST
+        } else {
+            0
+        };
         // Extra OP_RETURN output bytes (value + varint + script) so the fee estimate covers it.
         let extra_output_bytes: u64 = commitment_script
             .as_ref()
@@ -2953,15 +2987,18 @@ impl RgbEngine {
         };
         ordered_candidates.sort_by_key(|c| std::cmp::Reverse(c.value));
         // Output model: with RGB change (change_amount > 0) the tx carries 4 outputs —
-        // OP_RETURN, recipient, RGB change seal (dust), plain change — so the funding target must
-        // include both the change-seal dust and a non-dust plain change (P2WPKH dust limit, the
-        // same threshold as SWEEP_DUST_LIMIT). Without RGB change it stays at 3 outputs.
-        let n_outputs: usize = if change_amount > 0 { 4 } else { 3 };
+        // commitment host (OP_RETURN or tapret P2TR), recipient, RGB change seal (dust), plain
+        // change — so the funding target must include both the change-seal dust and a non-dust
+        // plain change (P2WPKH dust limit, the same threshold as SWEEP_DUST_LIMIT). Without RGB
+        // change it stays at 3 outputs. A withdrawal (`withdraw_commitment` present) adds the
+        // trailing burn OP_RETURN and pays dust to the tapret host, so its model is 5 outputs
+        // (with RGB change) or 4 (without) plus `extra_output_bytes`.
+        let n_outputs: usize = (if change_amount > 0 { 4 } else { 3 }) + usize::from(tapret_host);
         loop {
             let est_vbytes =
                 (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64 + extra_output_bytes;
             let fee = est_vbytes * fee_rate;
-            let base_need = recipient_btc + fee;
+            let base_need = recipient_btc + host_dust + fee;
             let leftover = total_btc.saturating_sub(base_need);
             // change_amount == 0 with a leftover in (0, dust) must not emit a dust plain output:
             // keep pulling candidates until it clears the dust limit, or fail below.
@@ -3003,18 +3040,24 @@ impl RgbEngine {
                     n_inputs += 1;
                 }
                 None => {
+                    let host_part = if host_dust > 0 {
+                        format!("{host_dust} tapret host dust + ")
+                    } else {
+                        String::new()
+                    };
                     let need_desc = if change_amount > 0 {
                         format!(
-                            "{recipient_btc} recipient dust + {fee} fee + {recipient_btc} \
-                             RGB change-seal dust + {SWEEP_DUST_LIMIT} min plain change = {need}"
+                            "{recipient_btc} recipient dust + {host_part}{fee} fee + \
+                             {recipient_btc} RGB change-seal dust + {SWEEP_DUST_LIMIT} min plain \
+                             change = {need}"
                         )
                     } else if need > base_need {
                         format!(
-                            "{recipient_btc} recipient dust + {fee} fee + {SWEEP_DUST_LIMIT} \
-                             min plain change = {need}"
+                            "{recipient_btc} recipient dust + {host_part}{fee} fee + \
+                             {SWEEP_DUST_LIMIT} min plain change = {need}"
                         )
                     } else {
-                        format!("{recipient_btc} + {fee} = {need}")
+                        format!("{recipient_btc} + {host_part}{fee} = {need}")
                     };
                     let msg = format!(
                         "BTC inputs ({total_btc}) cannot cover output+fee ({need_desc}); {}",
@@ -3037,7 +3080,7 @@ impl RgbEngine {
         let est_vbytes =
             (10 + 41 * n_inputs + 31 * n_outputs + 68 * n_inputs) as u64 + extra_output_bytes;
         let fee = est_vbytes * fee_rate;
-        let change_btc = total_btc - recipient_btc - fee;
+        let change_btc = total_btc - recipient_btc - host_dust - fee;
 
         // 交易输入 = RGB seal 输入 + 桥自有费输入。
         let mut all_inputs: Vec<OutPoint> = input_outpoints.to_vec();
@@ -3059,9 +3102,16 @@ impl RgbEngine {
                 })
                 .collect(),
             output: vec![
-                TxOut {
-                    value: bitcoin::Amount::from_sat(0),
-                    script_pubkey: ScriptBuf::new_op_return([]),
+                if tapret_host {
+                    TxOut {
+                        value: bitcoin::Amount::from_sat(Self::TAPRET_HOST_DUST),
+                        script_pubkey: Self::tapret_host_script()?,
+                    }
+                } else {
+                    TxOut {
+                        value: bitcoin::Amount::from_sat(0),
+                        script_pubkey: ScriptBuf::new_op_return([]),
+                    }
                 },
                 TxOut {
                     value: bitcoin::Amount::from_sat(recipient_btc),
@@ -3133,9 +3183,16 @@ impl RgbEngine {
         )?;
 
         psbt.push_rgb_transition(transition.clone())?;
-        psbt.outputs[0].set_opret_host();
-        psbt.outputs[0].set_mpc_entropy(rand::rng().random::<u64>())?;
-        psbt.set_rgb_close_method(CloseMethod::OpretFirst);
+        if tapret_host {
+            psbt.outputs[0].tap_internal_key = Some(Self::tapret_host_key()?);
+            psbt.outputs[0].set_mpc_entropy(rand::rng().random::<u64>())?;
+            psbt.outputs[0].set_tapret_host();
+            psbt.set_rgb_close_method(CloseMethod::TapretFirst);
+        } else {
+            psbt.outputs[0].set_opret_host();
+            psbt.outputs[0].set_mpc_entropy(rand::rng().random::<u64>())?;
+            psbt.set_rgb_close_method(CloseMethod::OpretFirst);
+        }
         let fascia = psbt.rgb_commit()?;
         let txid = psbt.get_txid();
         // Cache the un-broadcast anchor so the withdrawal consignment can be validated (locally by
@@ -3474,6 +3531,13 @@ impl RgbEngine {
             self.ledger.reserve_seals(&rec.txid, &rec.input_outpoints)?;
             self.save()?;
         }
+        // Re-cache the recorded anchor as a local (tentative) witness: `finalize_withdrawal`
+        // dropped it from `local_anchors` after the first attempt, and the retry's consignment
+        // validation must still resolve the not-yet-broadcast anchor transaction.
+        self.local_anchors
+            .lock()
+            .unwrap()
+            .insert(psbt.unsigned_tx.compute_txid(), psbt.unsigned_tx.clone());
         // Re-arm the in-memory pending entry: after a sidecar restart it is empty, and
         // `finalize_withdrawal` needs it to merge the transition. (When the first attempt already
         // finalized, the persisted `finalized_withdrawals` record short-circuits that instead.)

@@ -10,14 +10,15 @@ import (
 	"sync"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
-	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 // testDepositTxData 构造一笔最小但**规范编码**的 BTC 付款交易（无 witness、reader 恰好消费完）。
@@ -1059,7 +1060,8 @@ func Test_DepositSignPayload_JSONRoundTrip(t *testing.T) {
 }
 
 // buildWithdrawValidationPSBT 构造一个能通过 ValidateWithdrawPsbt 其余检查的未签 PSBT：
-// 单输入（TSS 脚本 UTXO）+ 一个收款 dust 输出（非 TSS，离开桥控制）+ 找零回 TSS。
+// 单输入（TSS 脚本 UTXO）+ 真机提现布局（vout0 tapret host P2TR、vout1 收款 dust、vout2 找零回 TSS、
+// vout3 burn OP_RETURN）。
 func buildWithdrawValidationPSBT(t *testing.T, sealOutpoint string) []byte {
 	t.Helper()
 	tss := (&fakeBridge{}).TSSPkScript()
@@ -1067,8 +1069,10 @@ func buildWithdrawValidationPSBT(t *testing.T, sealOutpoint string) []byte {
 	require.NoError(t, err)
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(op, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(546, []byte{0x51})) // 收款输出（dust）
-	tx.AddTxOut(wire.NewTxOut(4000, tss))         // 找零回 TSS
+	tx.AddTxOut(tapretHostOut(546))                                    // tapret host（RGB 承诺，dust）
+	tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))                      // 收款输出（dust）
+	tx.AddTxOut(wire.NewTxOut(3000, tss))                              // 找零回 TSS
+	tx.AddTxOut(burnCommitmentOut(t, []byte("chain33-withdraw-hash"))) // 唯一 OP_RETURN
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: tss}
@@ -1080,10 +1084,10 @@ func buildWithdrawValidationPSBT(t *testing.T, sealOutpoint string) []byte {
 // crossCheckWithdrawValidation 构造一份"关闭 change seal"的侧车校验结果（其余字段满足门槛）。
 // opened seal 必须锚定在本笔 PSBT 的 txid 上：签名节点的可支配额核对（S1）按锚定关系确认
 // consignment 与本笔待签交易相关，并据此算被花 seal 面额（见 withdraw_coverage_test.go）。
-// 这里唯一的输出不是 TSS 脚本（vout 0）⇒ 记在"离开桥控制"一侧，面额 1000 = 提现额。
+// 收款输出在 vout 1（vout 0 是 tapret host）⇒ 记在"离开桥控制"一侧，面额 1000 = 提现额。
 func crossCheckWithdrawValidation(t *testing.T, psbtBytes []byte, closedSeal string) *pb.ConsignmentValidation {
 	t.Helper()
-	return anchoredConsignment(t, psbtBytes, 1000, []string{closedSeal}, anchoredSeal{vout: 0, amount: 1000})
+	return anchoredConsignment(t, psbtBytes, 1000, []string{closedSeal}, anchoredSeal{vout: 1, amount: 1000})
 }
 
 // Test_WithdrawValidate_RefreshSealStatusFromSidecar 锁住 afcb7b934 的修复：

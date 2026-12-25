@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
-	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 /*
@@ -68,7 +68,8 @@ func loadP2WSHVector(t *testing.T) (userID string, tssPub, witnessScript, pkScri
 }
 
 // buildWithdrawPSBTWithWitnessScript 构造单输入的提现 PSBT：输入 prevout 脚本/面额/witness_script
-// 由参数给出，其余布局与 buildAnchoredWithdrawPSBT 一致（OP_RETURN + 收款 dust + 找零回 TSS）。
+// 由参数给出，其余布局与 buildAnchoredWithdrawPSBT 一致（vout0 tapret host P2TR + vout1 收款 dust +
+// vout2 找零回 TSS + vout3 burn OP_RETURN）。
 func buildWithdrawPSBTWithWitnessScript(t *testing.T, sealOutpoint string, inputScript []byte, inputValue int64,
 	witnessScript []byte) []byte {
 	t.Helper()
@@ -77,9 +78,10 @@ func buildWithdrawPSBTWithWitnessScript(t *testing.T, sealOutpoint string, input
 	require.NoError(t, err)
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(op, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}))
+	tx.AddTxOut(tapretHostOut(546))
 	tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))
-	tx.AddTxOut(wire.NewTxOut(4000, tss))
+	tx.AddTxOut(wire.NewTxOut(3454, tss))
+	tx.AddTxOut(burnCommitmentOut(t, []byte("chain33-withdraw-hash")))
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: inputValue, PkScript: inputScript}

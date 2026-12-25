@@ -11,12 +11,13 @@ import (
 	"strconv"
 	"strings"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 )
 
 var (
@@ -102,7 +103,7 @@ type ValidateWithdrawRequest struct {
 	Consignment    []byte
 	ExpectedAmount int64
 	// ExpectedRecipientSeal 用户 invoice 解析出的收款脚本（raw pkScript）。提现路径必须非空：
-	// 唯一非 TSS 收款输出与 consignment 的 recipient seal script 都必须逐字节等于它（A1）。
+	// 收款输出（vout 1，非 TSS）与 consignment 的 recipient seal script 都必须逐字节等于它（A1）。
 	ExpectedRecipientSeal []byte
 	// ExpectedAssetID 该提现资产的权威合约 id（本节点注册表/链上口径）；consignment 的 asset_id
 	// 必须等于它（A1）。提现路径必须非空。
@@ -113,8 +114,10 @@ type ValidateWithdrawRequest struct {
 	ExpectedClosedSeals   []string
 	MinSyncedHeight       uint64
 	// ExpectedWithdrawCommitment is the chain33 withdrawal burn tx hash that the BTC payout
-	// transaction must commit to via `rgbx:withdraw:<hash>` OP_RETURN. Required by callers
-	// (coordinator and signing node); empty skips the check only for legacy direct callers.
+	// transaction must commit to via `rgbx:withdraw:<hash>` OP_RETURN (the transaction's only
+	// OP_RETURN; the RGB commitment itself lives in the vout-0 tapret P2TR host output, since
+	// Bitcoin standardness allows at most one OP_RETURN). Required by callers (coordinator and
+	// signing node); empty skips the check only for legacy direct callers.
 	ExpectedWithdrawCommitment []byte
 	// FeeRate sat/vB：协调者在签名轮次里声称的、本笔构建使用的桥选费率。签名节点据此核对
 	// 提现交易手续费在合理范围（防桥自有费输入被超收），并结合 MaxFeeRate 核对实际生效费率。
@@ -142,9 +145,15 @@ type ValidateWithdrawRequest struct {
 }
 
 // rgb20RecipientDustCap 提现交易中允许离开桥控制（非 TSS 脚本）的输出金额上限（sats）。
-// RGB 提现收款输出只承载 dust（侧车硬编码 546 sat）使接收方 UTXO 可花；其它 BTC 必须
-// 找零回 TSS。此上限防止"费输入"被用来向任意地址超付（extfiltrate）。
+// 提现布局有两个非 TSS 输出：vout 0 的 tapret host（NUMS 内部键的 P2TR，仅承载 RGB 承诺，
+// dust 不可花，无已知私钥）与 vout 1 的收款输出（侧车硬编码 546 sat）使接收方 UTXO 可花；
+// 其它 BTC 必须找零回 TSS。此上限防止"费输入"被用来向任意地址超付（extfiltrate）。
 const rgb20RecipientDustCap int64 = 100_000
+
+// rgb20TapretHostDust 是提现交易 vout 0 tapret host 输出必须携带的固定 dust（sats）。它与侧车
+// engine.rs 的 TAPRET_HOST_DUST 相同；签名节点按精确值核对，防止协调者借 host 输出把桥的费池
+// 转给任意 P2TR 脚本（即使金额在 dust 上限内）。
+const rgb20TapretHostDust int64 = 546
 
 // withdrawCommitmentPrefix is the OP_RETURN commitment prefix shared with the rgbx executor
 // and the BTC withdrawal path: `rgbx:withdraw:<32-byte chain33 withdrawal tx hash>`.
@@ -429,6 +438,12 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// （同一份未签 PSBT、同一 txid）。没有它的话，重试会按当前账本（原 seal 已 consumed、找零 seal
 	// 已 minted）重新选 seal，产出另一笔独立有效的转移——用户得两份资产、链上只结算一次。
 	// 空记录（首次）⇒ 不下发，侧车走常规选 seal 路径。
+	//
+	// 重放构建来自侧车的构建归档，**不属于**本次新建：失败时绝不能调 AbandonWithdrawal 把它当孤儿
+	// 删掉（归档删了，下一次重试就只能重建出另一笔交易）。因此 replay 路径既不落 pending-abandon
+	// 记录，也不挂 orphan 释放 defer。
+	stickySeal := a.GetStickySeal(req.Chain33TxHash)
+	replayBuild := stickySeal != ""
 	rsp, err := a.sidecar.Load().BuildWithdrawal(ctx, &pb.BuildWithdrawalRequest{
 		AssetSymbol:        contract.sidecarAssetSymbol(),
 		AssetId:            contract.AssetID,
@@ -436,7 +451,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		RecipientInvoice:   req.RecipientInvoice,
 		ChangeAddress:      changeAddr,
 		FeeRate:            uint32(feeRate),
-		InputSeals:         decodeStickySeals(a.GetStickySeal(req.Chain33TxHash)),
+		InputSeals:         decodeStickySeals(stickySeal),
 		FeeInputCandidates: pbCandidates,
 		Chain33TxHash:      req.Chain33TxHash,
 	})
@@ -449,25 +464,29 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// BuildWithdrawal 成功时侧车已经为这份未签名 PSBT 占住 seal 并写了构建归档。先落一条
 	// "待放弃"持久记录：后续任何未成功落成 sticky/PSBT 的失败（或进程崩溃）都无法仅靠内存
 	// defer 保证释放，releaseWorker 会按这份记录周期重试 AbandonWithdrawal。
-	if perr := a.persistPendingAbandon(rsp.Psbt); perr != nil {
-		if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
-			log.Error("withdraw persist pending abandon failed and immediate abandon failed",
-				"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", perr, "abandonErr", aerr)
+	// 重放构建（replayBuild）沿用已有 sticky/PSBT 记录与侧车归档，不能走这套 orphan 逻辑。
+	buildOwned := false
+	if !replayBuild {
+		if perr := a.persistPendingAbandon(rsp.Psbt); perr != nil {
+			if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
+				log.Error("withdraw persist pending abandon failed and immediate abandon failed",
+					"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", perr, "abandonErr", aerr)
+			}
+			return nil, fmt.Errorf("persist pending withdrawal abandon: %w", perr)
 		}
-		return nil, fmt.Errorf("persist pending withdrawal abandon: %w", perr)
+		buildOwned = true
+		defer func() {
+			if !buildOwned {
+				return
+			}
+			// Any failure or panic before the build is recorded as sticky/PSBT must release the
+			// sidecar reservation. RPC failure leaves the persisted pending record for the worker.
+			if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
+				log.Error("withdraw abandon unrecorded build failed; release worker will retry",
+					"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", aerr)
+			}
+		}()
 	}
-	buildOwned := true
-	defer func() {
-		if !buildOwned {
-			return
-		}
-		// Any failure or panic before the build is recorded as sticky/PSBT must release the
-		// sidecar reservation. RPC failure leaves the persisted pending record for the worker.
-		if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
-			log.Error("withdraw abandon unrecorded build failed; release worker will retry",
-				"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", aerr)
-		}
-	}()
 
 	// 释放未被使用的候选；被使用的继续锁定到 broadcast/放弃。
 	// B5：sticky 重放会返回**上一次构建**的 used_fee_inputs，那些 outpoint 可能不在本次新预留的
@@ -710,10 +729,12 @@ func (e *WithdrawPayoutMismatchError) Error() string {
 //     输入只能是桥自有 BTC 费输入（如 deposit 找零 UTXO），不可能花非 TSS 的币；
 //     注：consignment 的 closed_seals 含完整历史（spent seal 的前序转移），故不做
 //     closed_seals ⊆ PSBT 输入的严格核对（deposit 校验同样不做该核对）。
-//  3. 收款输出是唯一离开桥控制的输出且只承载 dust（其余 BTC 找零回 TSS）、其脚本必须等于
-//     用户 invoice 的收款脚本，consignment 的 asset_id / recipient seal script 必须与提现资产
-//     合约和 invoice 脚本一致；手续费在合理范围（防 fee 输入被超收 / 超付 / 抽走桥 BTC）——这一侧
-//     核对的正是「桥可支配的 BTC（PSBT 全部输入）≥ 离开桥控制的输出 + 手续费」。
+//  3. 输出布局：恰好一个 tapret host（vout 0 的 P2TR，NUMS 内部键，仅承载 RGB 承诺、dust）与
+//     恰好一个收款输出；两者都受 dust 上限约束（其余非 TSS 输出一律拒绝，BTC 找零回 TSS）。
+//     收款输出脚本必须等于用户 invoice 的收款脚本，consignment 的 asset_id / recipient seal
+//     script 必须与提现资产合约和 invoice 脚本一致；手续费在合理范围（防 fee 输入被超收 /
+//     超付 / 抽走桥 BTC）——这一侧核对的正是「桥可支配的 BTC（PSBT 全部输入）≥ 离开桥控制的
+//     输出 + 手续费」。
 //  4. 可支配额覆盖（S1）：签名节点自己算出「可支配额」= 本笔实际动用的 seal 面额合计，
 //     核对它覆盖提现额，且发给用户的资产不超过链上 pending 提现额（防超付）；同步高度 ≥ 门槛。
 //     算不出可支配额一律拒绝（fail-closed），不采信侧车预计算出的单点数字（S1/A2）。
@@ -895,8 +916,13 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	}
 
 	// ---- 输出侧防超付（extfiltrate）----
-	// RGB 提现只有收款输出离开桥控制（非 TSS 脚本），且只承载 dust；其余 BTC 必须找零回 TSS。
+	// RGB 提现的链上布局有两个离开桥控制的输出（非 TSS 脚本），且都只承载 dust：
+	//   - vout 0：tapret host（P2TR，NUMS 内部键），承载 RGB 承诺，dust 不可花；
+	//   - vout 1：收款输出，脚本必须等于 invoice 收款脚本。
+	// 其余 BTC 必须找零回 TSS（唯一 OP_RETURN 是 `rgbx:withdraw:<burn>` 承诺）。
 	// 这样 fee 输入（可能很大）的余额只会回流 TSS，桥不会被抽走。
+	hostIdx := -1
+	var hostVal int64
 	extIdx := -1
 	var extVal int64
 	var extScript []byte
@@ -907,6 +933,14 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		if bytes.Equal(out.PkScript, tssScript) {
 			continue // 找零回 TSS
 		}
+		if isTapretHostScript(out.PkScript) {
+			if hostIdx >= 0 {
+				return fmt.Errorf("more than one tapret host output (vout %d and %d)", hostIdx, i)
+			}
+			hostIdx = i
+			hostVal = out.Value
+			continue
+		}
 		if extIdx >= 0 {
 			return fmt.Errorf("more than one non-TSS output (vout %d and %d)", extIdx, i)
 		}
@@ -914,13 +948,22 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		extVal = out.Value
 		extScript = out.PkScript
 	}
+	if hostIdx < 0 {
+		return fmt.Errorf("no tapret host (P2TR) output in psbt")
+	}
+	if hostIdx != 0 {
+		return fmt.Errorf("tapret host output must be vout 0, got vout %d", hostIdx)
+	}
+	if hostVal != rgb20TapretHostDust {
+		return fmt.Errorf("tapret host output value %d must equal %d sats", hostVal, rgb20TapretHostDust)
+	}
 	if extIdx < 0 {
 		return fmt.Errorf("no recipient (non-TSS) output in psbt")
 	}
 	if extVal > rgb20RecipientDustCap {
 		return fmt.Errorf("non-TSS output value %d exceeds dust cap %d", extVal, rgb20RecipientDustCap)
 	}
-	// A1：唯一离开桥控制的输出必须付给用户 invoice 指定的收款脚本，不能是攻击者脚本。
+	// A1：唯一收款输出必须付给用户 invoice 指定的收款脚本，不能是攻击者脚本。
 	if !bytes.Equal(extScript, req.ExpectedRecipientSeal) {
 		return fmt.Errorf("recipient output script %x does not match the invoice recipient script %x",
 			extScript, req.ExpectedRecipientSeal)
@@ -938,10 +981,11 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	baseSize := int64(p.UnsignedTx.SerializeSize())
 	inputs := int64(len(p.UnsignedTx.TxIn))
 	// 两个估算口径不同，不能混用：
-	//   - 侧车按固定字节模型 `10 + 41*n + 31*3 + 68*n` 计费（见 rgb-sidecar engine.rs
-	//     build_transfer_to_script），费率下限必须用**同一个模型**：侧车按桥选费率收的费恰好
-	//     等于 `模型 × 费率`，改用实际序列化体积会因输出字节数差异（如 OP_RETURN 承诺长度）
-	//     在 1 sat/vB 时把侧车自己的合法交易误判为低于下限；
+	//   - 费率下限沿用侧车基础字节模型 `10 + 41*n + 31*3 + 68*n`（3 个输出：承诺载体/收款/
+	//     找零；见 rgb-sidecar engine.rs build_transfer_to_script）。提现新布局（vout0 tapret
+	//     P2TR host + 收款 + RGB change seal + 普通找零 + burn OP_RETURN）侧车模型更大
+	//     （4/5 个输出 + 57 字节 OP_RETURN，实际序列化体积与旧 OpretFirst 布局相同），所以
+	//     这个下限对侧车按桥选费率构建的交易仍然成立、不会误判"低于 1 sat/vB"；
 	//   - 上界沿用实际序列化体积 + 108/输入的更大口径，只对费率上限做保守约束，不误拒侧车
 	//     会产生的合法矿工费。
 	feeLowerBound := 10 + 41*inputs + 31*3 + 68*inputs
@@ -1110,6 +1154,13 @@ func (a *Adapter) resolveWithdrawCoverage(p *psbt.Packet, v *pb.ConsignmentValid
 // isOpReturnScript 判断 pkScript 是否为不可花的 OP_RETURN 输出。
 func isOpReturnScript(script []byte) bool {
 	return len(script) > 0 && script[0] == txscript.OP_RETURN
+}
+
+// isTapretHostScript 判断 pkScript 是否为 P2TR（OP_1 <32-byte output key>），即提现交易的
+// tapret host 输出。RGB 承诺以 tapret 关法提交在这个 P2TR 输出上（而非 OP_RETURN），使
+// `rgbx:withdraw:<burn>` OP_RETURN 成为交易里唯一的 OP_RETURN（Bitcoin standardness 要求）。
+func isTapretHostScript(script []byte) bool {
+	return len(script) == 34 && script[0] == 0x51 && script[1] == 0x20
 }
 
 // psbtInputOutpoints 提取 PSBT 输入 prevout outpoint 列表。

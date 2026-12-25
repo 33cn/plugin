@@ -8,11 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 )
 
 // 本文件覆盖签名节点侧的「可支配额覆盖」核对（S1）与 A2 残留的语义修正：
@@ -22,6 +23,22 @@ import (
 //   - 算不出可支配额一律 fail-closed 拒绝。
 
 const coverageSealOutpoint = "1111111111111111111111111111111111111111111111111111111111111111:0"
+
+// tapretHostScript 提现交易 vout0 的 tapret host P2TR 脚本（OP_1 <32-byte output key>）。
+// 侧车用 NUMS 内部键 + tapret 叶子 tweak 重写它；测试只需形态符合 P2TR 且区别于收款脚本桩。
+var tapretHostScript = append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xab}, 32)...)
+
+func tapretHostOut(sats int64) *wire.TxOut {
+	return wire.NewTxOut(sats, tapretHostScript)
+}
+
+// burnCommitmentOut 构造 `rgbx:withdraw:<burnHash>` OP_RETURN 输出（提现交易里唯一的 OP_RETURN）。
+func burnCommitmentOut(t *testing.T, burnHash []byte) *wire.TxOut {
+	t.Helper()
+	script, err := txscript.NullDataScript(append([]byte(withdrawCommitmentPrefix), burnHash...))
+	require.NoError(t, err)
+	return wire.NewTxOut(0, script)
+}
 
 // anchoredSeal 一个锚定在本笔提现交易上的 opened seal（vout → 面额）。
 type anchoredSeal struct {
@@ -84,8 +101,11 @@ func buildWithdrawPSBT(t *testing.T, sealOutpoint string, inputScript []byte, in
 	return buf.Bytes()
 }
 
-// buildAnchoredWithdrawPSBT 构造真机布局的提现 PSBT：vout0 = OP_RETURN（RGB 承诺，不可花）、
-// vout1 = 收款 dust（非 TSS 脚本，离开桥控制）、vout2 = 找零回 TSS。
+// buildAnchoredWithdrawPSBT 构造真机布局的提现 PSBT：
+//   - vout0 = tapret host P2TR（RGB 承诺，dust 546 sats，非 TSS、不可花）；
+//   - vout1 = 收款 dust（非 TSS 脚本，离开桥控制）；
+//   - vout2 = 找零回 TSS；
+//   - vout3 = `rgbx:withdraw:<burn>` OP_RETURN（交易里唯一的 OP_RETURN）。
 func buildAnchoredWithdrawPSBT(t *testing.T, sealOutpoint string) []byte {
 	t.Helper()
 	return buildAnchoredWithdrawPSBTFor(t, sealOutpoint, []byte("chain33-withdraw-hash"))
@@ -94,13 +114,11 @@ func buildAnchoredWithdrawPSBT(t *testing.T, sealOutpoint string) []byte {
 func buildAnchoredWithdrawPSBTFor(t *testing.T, sealOutpoint string, burnHash []byte) []byte {
 	t.Helper()
 	tss := (&fakeBridge{}).TSSPkScript()
-	commitScript, err := txscript.NullDataScript(append([]byte(withdrawCommitmentPrefix), burnHash...))
-	require.NoError(t, err)
 	return buildWithdrawPSBT(t, sealOutpoint, tss, 5000,
-		wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+		tapretHostOut(546),
 		wire.NewTxOut(546, []byte{0x51}),
-		wire.NewTxOut(4000, tss),
-		wire.NewTxOut(0, commitScript),
+		wire.NewTxOut(3454, tss),
+		burnCommitmentOut(t, burnHash),
 	)
 }
 
@@ -230,7 +248,7 @@ func Test_WithdrawValidate_CoverageFailClosed(t *testing.T) {
 		},
 		{
 			name:    "seal anchored at an unspendable output",
-			opened:  []*pb.OpenedSeal{{Outpoint: anchor + ":0", Amount: withdraw}},
+			opened:  []*pb.OpenedSeal{{Outpoint: anchor + ":3", Amount: withdraw}},
 			wantErr: "unspendable output",
 		},
 		{
@@ -341,9 +359,10 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 	t.Run("input not controlled by the tss script", func(t *testing.T) {
 		tss := (&fakeBridge{}).TSSPkScript()
 		psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, []byte{0x51}, 5000,
-			wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+			tapretHostOut(546),
 			wire.NewTxOut(546, []byte{0x51}),
-			wire.NewTxOut(4000, tss),
+			wire.NewTxOut(3454, tss),
+			burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 		)
 		mock := NewMockSidecar()
 		mock.ValidateResp = []*pb.ConsignmentValidation{
@@ -365,10 +384,11 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 	t.Run("more than one non-tss output", func(t *testing.T) {
 		tss := (&fakeBridge{}).TSSPkScript()
 		psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, tss, 5000,
-			wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+			tapretHostOut(546),
 			wire.NewTxOut(546, []byte{0x51}),
 			wire.NewTxOut(546, []byte{0x52}),
-			wire.NewTxOut(4000, tss),
+			wire.NewTxOut(3000, tss),
+			burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 		)
 		mock := NewMockSidecar()
 		mock.ValidateResp = []*pb.ConsignmentValidation{
@@ -390,9 +410,10 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 	t.Run("non-tss output above the dust cap", func(t *testing.T) {
 		tss := (&fakeBridge{}).TSSPkScript()
 		psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, tss, 500000,
-			wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+			tapretHostOut(546),
 			wire.NewTxOut(rgb20RecipientDustCap+1, []byte{0x51}),
 			wire.NewTxOut(4000, tss),
+			burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 		)
 		mock := NewMockSidecar()
 		mock.ValidateResp = []*pb.ConsignmentValidation{
@@ -410,6 +431,116 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "exceeds dust cap")
 	})
+}
+
+// Test_WithdrawValidate_TapretHostLayout 新提现布局（vout0 = tapret host P2TR）的输出侧核对：
+//   - 合法新布局通过（只有 P2TR host + 收款输出是非 TSS 输出，且都限 dust）；
+//   - 缺 tapret host、多个 tapret host、host 金额超 dust 上限、收款脚本不符一律拒绝。
+func Test_WithdrawValidate_TapretHostLayout(t *testing.T) {
+	tss := (&fakeBridge{}).TSSPkScript()
+	const withdraw = int64(1000)
+
+	request := func(psbtBytes []byte) *ValidateWithdrawRequest {
+		return &ValidateWithdrawRequest{
+			ExpectedRecipientSeal: []byte{0x51},
+			ExpectedAssetID:       mockSidecarAssetID,
+			ExpectedInvoiceAmount: withdraw,
+			Psbt:                  psbtBytes,
+			Consignment:           []byte("consignment"),
+			ExpectedAmount:        withdraw,
+			MinSyncedHeight:       100,
+		}
+	}
+
+	t.Run("valid tapret layout passes", func(t *testing.T) {
+		psbtBytes := buildAnchoredWithdrawPSBT(t, coverageSealOutpoint)
+		mock := NewMockSidecar()
+		mock.ValidateResp = []*pb.ConsignmentValidation{
+			anchoredConsignment(t, psbtBytes, 546, []string{coverageSealOutpoint},
+				anchoredSeal{vout: 1, amount: withdraw}),
+		}
+		adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+		defer cleanup()
+		require.NoError(t, adapter.ValidateWithdrawPsbt(request(psbtBytes)))
+	})
+
+	cases := []struct {
+		name    string
+		outputs func() []*wire.TxOut
+		wantErr string
+	}{
+		{
+			name: "missing tapret host",
+			outputs: func() []*wire.TxOut {
+				return []*wire.TxOut{
+					wire.NewTxOut(546, []byte{0x51}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "no tapret host",
+		},
+		{
+			name: "more than one tapret host",
+			outputs: func() []*wire.TxOut {
+				secondHost := append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xcd}, 32)...)
+				return []*wire.TxOut{
+					tapretHostOut(546),
+					wire.NewTxOut(546, secondHost),
+					wire.NewTxOut(546, []byte{0x51}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "more than one tapret host",
+		},
+		{
+			name: "tapret host above dust cap",
+			outputs: func() []*wire.TxOut {
+				return []*wire.TxOut{
+					tapretHostOut(rgb20RecipientDustCap + 1),
+					wire.NewTxOut(546, []byte{0x51}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "tapret host output value",
+		},
+		{
+			name: "recipient script mismatch",
+			outputs: func() []*wire.TxOut {
+				return []*wire.TxOut{
+					tapretHostOut(546),
+					wire.NewTxOut(546, []byte{0x52}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "recipient output script",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, tss, 5000, tc.outputs()...)
+			recipientVout := uint32(1)
+			if tc.name == "more than one tapret host" || tc.name == "missing tapret host" {
+				recipientVout = 2
+			}
+			if tc.name == "missing tapret host" {
+				recipientVout = 0
+			}
+			mock := NewMockSidecar()
+			mock.ValidateResp = []*pb.ConsignmentValidation{
+				anchoredConsignment(t, psbtBytes, 3000, []string{coverageSealOutpoint},
+					anchoredSeal{vout: recipientVout, amount: withdraw}),
+			}
+			adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+			defer cleanup()
+			err := adapter.ValidateWithdrawPsbt(request(psbtBytes))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 // ---- E9-B 签名侧 sticky seal 核对 / E11 提现上下文下发 ----

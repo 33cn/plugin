@@ -5,13 +5,13 @@ import (
 	"context"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil/psbt"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rgb20pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
-	"github.com/stretchr/testify/require"
 )
 
 // A1：签名节点必须把链上 pending 的 TargetAddress（用户 invoice）解析成收款脚本，并拒绝
@@ -40,9 +40,10 @@ func Test_validateRgb20WithdrawSign_RejectsAttackerRecipientScript(t *testing.T)
 	require.NoError(t, err)
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(op, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}))
+	tx.AddTxOut(wire.NewTxOut(546, testRgb20TapretHostScript))
 	tx.AddTxOut(wire.NewTxOut(546, []byte{attackerScriptByte}))
-	tx.AddTxOut(wire.NewTxOut(4000, testRgb20TssScript))
+	tx.AddTxOut(wire.NewTxOut(3454, testRgb20TssScript))
+	tx.AddTxOut(testRgb20BurnCommitmentOut(t, chain33Hash))
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: testRgb20TssScript}

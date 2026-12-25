@@ -5,8 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/stretchr/testify/require"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 )
 
 // Finding 1: once BuildWithdrawal returns rsp.Psbt the sidecar has reserved seals and archived
@@ -34,7 +35,7 @@ func Test_Withdraw_ValidationFailureAbandonsBuiltPsbt(t *testing.T) {
 	require.Nil(t, adapter.GetWithdrawPsbt(req.Chain33TxHash))
 }
 
-func Test_Withdraw_ReplayLeaseFailureAbandonsBuiltPsbt(t *testing.T) {
+func Test_Withdraw_ReplayLeaseFailureKeepsRecordedBuild(t *testing.T) {
 	req := withdrawReq("chain33-replay-lease-fail")
 	mock := NewMockSidecar()
 	bridge := &fakeBridge{}
@@ -70,19 +71,23 @@ func Test_Withdraw_ReplayLeaseFailureAbandonsBuiltPsbt(t *testing.T) {
 	_, err = adapter.Withdraw(context.Background(), req)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "re-lease replayed withdrawal fee inputs")
-	require.Equal(t, [][]byte{mock.BuildResp.Psbt}, mock.AbandonRequests(),
-		"the replay build that failed re-lease must be abandoned")
+	require.Empty(t, mock.AbandonRequests(),
+		"replay builds back the sticky record and must never be abandoned on failure")
+	require.Equal(t, mock.BuildResp.Psbt, adapter.GetWithdrawPsbt(req.Chain33TxHash),
+		"the recorded build stays releasable via ReleaseWithdrawBuild")
 	require.Empty(t, adapter.PendingAbandonPsbts())
 }
 
-func Test_Withdraw_RecordWithdrawBuildFailureAbandonsBuiltPsbt(t *testing.T) {
+func Test_Withdraw_RecordWithdrawBuildFailureOnReplayDoesNotAbandon(t *testing.T) {
 	req := withdrawReq("chain33-record-fail")
 	mock := NewMockSidecar()
 	bridge := &fakeBridge{}
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
-	// Pre-seed a conflicting sticky seal so RecordWithdrawBuild rejects the new build.
+	// Pre-seed a conflicting sticky seal (replay path) so RecordWithdrawBuild rejects the
+	// sidecar's mismatched build. A replay build must not be abandoned: its archive backs
+	// the sticky record.
 	require.NoError(t, adapter.SetStickySeal(req.Chain33TxHash, []string{stickySealB}))
 	armWithdrawBuildFor(t, mock, stickySealA, "tx-record", req.Chain33TxHash)
 
@@ -91,8 +96,45 @@ func Test_Withdraw_RecordWithdrawBuildFailureAbandonsBuiltPsbt(t *testing.T) {
 	class, unrecoverable := IsUnrecoverableWithdraw(err)
 	require.True(t, unrecoverable, "err=%v", err)
 	require.Equal(t, unrecoverableClassStickySealMismatch, class)
-	require.Equal(t, [][]byte{mock.BuildResp.Psbt}, mock.AbandonRequests())
+	require.Empty(t, mock.AbandonRequests())
 	require.Empty(t, adapter.PendingAbandonPsbts())
+	require.Equal(t, stickySealB, adapter.GetStickySeal(req.Chain33TxHash))
+}
+
+// Test_Withdraw_ReplayValidationFailureDoesNotAbandon: a sticky-recorded build is replayed
+// after a broadcast failure; if validation or anything else after BuildWithdrawal fails,
+// the replay must NOT call AbandonWithdrawal (that would delete the sidecar's replay archive
+// and make the next retry rebuild a different tx => sticky-seal-mismatch lock).
+func Test_Withdraw_ReplayValidationFailureDoesNotAbandon(t *testing.T) {
+	req := withdrawReq("chain33-replay-validate-fail")
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{signErr: errors.New("sign timeout")}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+
+	// First attempt: build + validate + sticky persist succeed, signing fails.
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
+	_, err := adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "sign psbt")
+	recordedPsbt := mock.BuildResp.Psbt
+	require.Empty(t, mock.AbandonRequests())
+	require.Equal(t, recordedPsbt, adapter.GetWithdrawPsbt(req.Chain33TxHash))
+	require.Empty(t, adapter.PendingAbandonPsbts())
+
+	// Retry replays the sticky build, but validation fails.
+	bridge.signErr = nil
+	armWithdrawBuildFor(t, mock, stickySealA, "tx-replay", req.Chain33TxHash)
+	mock.ValidateResp = []*pb.ConsignmentValidation{{Valid: false, ErrorMessage: "bad consignment"}}
+	_, err = adapter.Withdraw(context.Background(), req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "validate withdrawal")
+	require.Empty(t, mock.AbandonRequests(),
+		"replay build must not be abandoned on validation failure")
+	require.Empty(t, adapter.PendingAbandonPsbts(),
+		"replay build must not leave an orphan abandon marker")
+	require.Equal(t, recordedPsbt, adapter.GetWithdrawPsbt(req.Chain33TxHash))
+	require.Equal(t, stickySealA, adapter.GetStickySeal(req.Chain33TxHash))
 }
 
 func Test_Withdraw_SuccessDoesNotAbandon(t *testing.T) {

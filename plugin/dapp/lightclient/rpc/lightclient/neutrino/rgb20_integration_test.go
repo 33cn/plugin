@@ -10,10 +10,6 @@ import (
 	"testing"
 
 	"github.com/33cn/chain33/types"
-	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
-	rgb20pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
-	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcutil"
@@ -25,6 +21,11 @@ import (
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
+	rgb20pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 const mockSidecarAssetID = "rgb:asset-RGB20_USDT"
@@ -581,19 +582,32 @@ func (s *stubRgb20Bridge) TSSAddress() string { return "bcrt1qxy2kgdygjrsqtzq2n0
 var testRgb20TssScript = []byte{0x00, 0x14, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
 	0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13}
 
+// testRgb20TapretHostScript 提现交易 vout0 tapret host 的 P2TR 脚本（OP_1 <32B output key>）。
+var testRgb20TapretHostScript = append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xab}, 32)...)
+
+// testRgb20BurnCommitmentOut 构造 `rgbx:withdraw:<hash>` OP_RETURN（提现交易唯一的 OP_RETURN）。
+func testRgb20BurnCommitmentOut(t *testing.T, burnHash []byte) *wire.TxOut {
+	t.Helper()
+	script, err := txscript.NullDataScript(append([]byte("rgbx:withdraw:"), burnHash...))
+	require.NoError(t, err)
+	return wire.NewTxOut(0, script)
+}
+
 const testRgb20SealOutpoint = "1111111111111111111111111111111111111111111111111111111111111111:0"
 
-// buildTestRgb20WithdrawPSBT 构造真机布局的提现 PSBT：vout0 = OP_RETURN（RGB 承诺）、
-// vout1 = 收款 dust（非 TSS，离开桥控制）、vout2 = 找零回 TSS。
+// buildTestRgb20WithdrawPSBT 构造真机布局的提现 PSBT：
+// vout0 = tapret host P2TR（RGB 承诺，dust）、vout1 = 收款 dust（非 TSS，离开桥控制）、
+// vout2 = 找零回 TSS、vout3 = `rgbx:withdraw:<burn>` OP_RETURN（唯一 OP_RETURN）。
 func buildTestRgb20WithdrawPSBT(t *testing.T, sealOutpoint string) []byte {
 	t.Helper()
 	op, err := wire.NewOutPointFromString(sealOutpoint)
 	require.NoError(t, err)
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(op, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}))
+	tx.AddTxOut(wire.NewTxOut(546, testRgb20TapretHostScript))
 	tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))
-	tx.AddTxOut(wire.NewTxOut(4000, testRgb20TssScript))
+	tx.AddTxOut(wire.NewTxOut(3454, testRgb20TssScript))
+	tx.AddTxOut(testRgb20BurnCommitmentOut(t, []byte("chain33-withdraw-hash")))
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: testRgb20TssScript}

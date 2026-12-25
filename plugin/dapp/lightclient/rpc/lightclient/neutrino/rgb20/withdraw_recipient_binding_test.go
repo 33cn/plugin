@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 )
 
 // A1：提现 PSBT/consignment 的收款方与资产合约必须绑定到用户 invoice，不能只比字符串。
@@ -21,9 +21,10 @@ func buildWithdrawPSBTPayingTo(t *testing.T, sealOutpoint string, recipientScrip
 	t.Helper()
 	tss := (&fakeBridge{}).TSSPkScript()
 	return buildWithdrawPSBT(t, sealOutpoint, tss, 5000,
-		wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+		tapretHostOut(546),
 		wire.NewTxOut(recipientValue, recipientScript),
-		wire.NewTxOut(4000, tss),
+		wire.NewTxOut(3454, tss),
+		burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 	)
 }
 

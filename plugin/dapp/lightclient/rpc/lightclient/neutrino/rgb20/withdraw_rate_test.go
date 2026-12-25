@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+
+	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 )
 
 // 本文件覆盖"RGB20 提现的矿工费率由桥选择"：
@@ -68,13 +68,15 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 		leaving = int64(1000)
 		change  = int64(200000)
 	)
-	// 输入固定 5000，输出为 OP_RETURN + 收款 dust 546 + 回 TSS 的找零。fee 由此确定。
+	// 输入固定 6000，输出为 tapret host P2TR 546 + 收款 dust 546 + 回 TSS 的找零 + burn OP_RETURN。
+	// fee 由此确定。
 	build := func(t *testing.T, fee int64) []byte {
 		t.Helper()
-		return buildWithdrawPSBT(t, coverageSealOutpoint, tss, 5000,
-			wire.NewTxOut(0, []byte{txscript.OP_RETURN, 0x01}),
+		return buildWithdrawPSBT(t, coverageSealOutpoint, tss, 6000,
+			tapretHostOut(546),
 			wire.NewTxOut(546, []byte{0x51}),
-			wire.NewTxOut(5000-546-fee, tss),
+			wire.NewTxOut(6000-546-546-fee, tss),
+			burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 		)
 	}
 	validate := func(t *testing.T, fee, claimRate, maxFeeRate int64) error {
@@ -101,15 +103,15 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 		})
 	}
 
-	// fee 454 在 [1 sat/vB 下限, 50 sat/vB 上限] 内（侧车计费基准 ≈ 210）。
+	// fee 454 在 [1 sat/vB 下限, 50 sat/vB 上限] 内（该 PSBT 的下限基准 = 10+41+93+68 = 212）。
 	require.NoError(t, validate(t, 454, 2, 50))
 
-	// 低于 1 sat/vB 下限（该 PSBT 的下限基准 = SerializeSize + 68 ≈ 170，fee 100 < 170）。
+	// 低于 1 sat/vB 下限（该 PSBT 的下限基准 212，fee 100 < 212）。
 	err := validate(t, 100, 1, 50)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "effective fee rate below 1 sat/vB")
 
-	// 高于治理上限 5（上限基准 ≈ 210，5×210 = 1050 < fee 4454）；声称费率 20 使旧的 2x 上界仍然
+	// 高于治理上限 5（上限基准约 250，5×250 = 1250 < fee 4454）；声称费率 20 使旧的 2x 上界仍然
 	// 通过，只有治理上限这一条会拒绝它。
 	err = validate(t, 4454, 20, 5)
 	require.Error(t, err)
@@ -117,11 +119,12 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 }
 
 // Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel 回归：1 sat/vB 下限必须用侧车
-// 构费时的同一个字节模型（10 + 41n + 31*3 + 68n），不能用实际序列化体积。
+// 构费时的字节模型（10 + 41n + 31*3 + 68n），不能用实际序列化体积。
 //
-// 提现拼了 2 个输入时（seal 输入 + 桥预留的费输入），侧车按 1 sat/vB 收的费 = 模型值 321；
-// 旧下限 `SerializeSize + 68n` 比它更大（OP_RETURN 承诺等输出字节不计入侧车模型），会把侧车
-// 自己按合法费率构建的交易判成"低于 1 sat/vB"，提现永久重试。
+// 提现拼了 2 个输入时（seal 输入 + 桥预留的费输入），该下限 = 321；旧 `SerializeSize + 68n`
+// 口径会把侧车自己按合法费率构建的交易判成"低于 1 sat/vB"，提现永久重试。新提现布局的侧车
+// 字节模型更大（4/5 个输出 + burn OP_RETURN 57 字节，实际序列化体积不变），所以这个下限对
+// 侧车按桥选费率构建的交易仍然成立。
 func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 	tss := (&fakeBridge{}).TSSPkScript()
 	sealOp, err := wire.NewOutPointFromString(coverageSealOutpoint)
@@ -129,16 +132,18 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 	feeOp, err := wire.NewOutPointFromString(strings.Repeat("22", 32) + ":0")
 	require.NoError(t, err)
 
-	// 侧车模型：10 + 41*2 + 31*3 + 68*2 = 321 sat @ 1 sat/vB。
+	// 下限模型：10 + 41*2 + 31*3 + 68*2 = 321 sat @ 1 sat/vB。
 	const sidecarModelFee = int64(321)
+	// 新提现布局（有 RGB change）侧车模型：10 + 41*2 + 31*5 + 68*2 + 57 = 440 sat @ 1 sat/vB。
+	const newWithdrawModelFee = int64(440)
 	build := func(fee int64) []byte {
 		tx := wire.NewMsgTx(wire.TxVersion)
 		tx.AddTxIn(wire.NewTxIn(sealOp, nil, nil))
 		tx.AddTxIn(wire.NewTxIn(feeOp, nil, nil))
-		opReturn := append([]byte{txscript.OP_RETURN, 0x1e}, make([]byte, 30)...)
-		tx.AddTxOut(wire.NewTxOut(0, opReturn))
+		tx.AddTxOut(tapretHostOut(546))
 		tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))
-		tx.AddTxOut(wire.NewTxOut(2*5000-546-fee, tss))
+		tx.AddTxOut(wire.NewTxOut(2*5000-546-546-fee, tss))
+		tx.AddTxOut(burnCommitmentOut(t, []byte("chain33-withdraw-hash")))
 		p, err := psbt.NewFromUnsignedTx(tx)
 		require.NoError(t, err)
 		for i := range p.Inputs {
@@ -171,6 +176,7 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 		})
 	}
 
-	require.NoError(t, validate(sidecarModelFee), "sidecar's own 1 sat/vB fee must not be rejected")
+	require.NoError(t, validate(sidecarModelFee), "the conservative 1 sat/vB floor must not be rejected")
+	require.NoError(t, validate(newWithdrawModelFee), "the new-withdrawal sidecar model fee must pass")
 	require.ErrorContains(t, validate(sidecarModelFee-1), "effective fee rate below 1 sat/vB")
 }
