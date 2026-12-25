@@ -692,8 +692,34 @@ impl RgbEngine {
         // 载入用户 P2WSH 充值脚本注册表（不存在 = 空集，不报错）。载入失败必须**中止启动**：
         // 带着半份 watch 集跑起来，那些用户的充值会变成"看得见但花不掉"，而故障要等到提现
         // 时才暴露。
-        let mut wallet = BtcWallet::new(rpc.clone(), &cfg.tss_pubkey_hex, cfg.network)?
-            .with_user_scripts_path(cfg.user_scripts_path());
+        let generation_entries: Vec<(u64, String)> = if cfg.tss_generations.is_empty() {
+            vec![(0, cfg.tss_pubkey_hex.clone())]
+        } else {
+            cfg.tss_generations
+                .iter()
+                .map(|g| (g.generation, g.pubkey.clone()))
+                .collect()
+        };
+        let generation_refs: Vec<(u64, &str)> = generation_entries
+            .iter()
+            .map(|(g, p)| (*g, p.as_str()))
+            .collect();
+        let current_generation = cfg.current_generation;
+        if !generation_entries
+            .iter()
+            .any(|(g, _)| *g == current_generation)
+        {
+            return Err(anyhow!(
+                "current TSS generation {current_generation} is not among the configured generations"
+            ));
+        }
+        let mut wallet = BtcWallet::new_multi(
+            rpc.clone(),
+            &generation_refs,
+            current_generation,
+            cfg.network,
+        )?
+        .with_user_scripts_path(cfg.user_scripts_path());
         wallet.load_user_scripts()?;
         let tss_address = wallet.address().clone();
         let tss_script = wallet.script().clone();
@@ -4680,6 +4706,8 @@ mod sweep_tests {
             btc_rpc_cert: None,
             network: Network::Regtest,
             tss_pubkey_hex: VECTOR_TSS_PUB.into(),
+            tss_generations: Vec::new(),
+            current_generation: 0,
             grpc_listen: "0.0.0.0:0".into(),
             contracts: Vec::new(),
         })
@@ -4764,6 +4792,95 @@ mod sweep_tests {
         assert_eq!(txid, build.txid);
 
         let _ = std::fs::remove_dir_all(&engine.cfg.data_dir);
+    }
+
+    /// 代次切换后旧代用户充值脚本上的余额仍然可扫：旧代脚本按旧公钥登记、新代脚本按当前公钥
+    /// 登记，一笔扫集同时花掉两代输入，输出只认当前代主池脚本。
+    #[test]
+    fn sweep_spends_old_and_new_generation_scripts_into_the_current_pool() {
+        const OLD_PUB: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const NEW_PUB: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
+        let dir = std::env::temp_dir().join(format!(
+            "rgb-sidecar-sweep-multigen-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = RgbEngine::open(Config {
+            data_dir: dir.clone(),
+            btc_rpc_host: "127.0.0.1:1".into(),
+            btc_rpc_user: String::new(),
+            btc_rpc_pass: String::new(),
+            btc_rpc_cert: None,
+            network: Network::Regtest,
+            tss_pubkey_hex: NEW_PUB.into(),
+            tss_generations: vec![
+                crate::config::TssGeneration {
+                    generation: 0,
+                    pubkey: OLD_PUB.into(),
+                },
+                crate::config::TssGeneration {
+                    generation: 1,
+                    pubkey: NEW_PUB.into(),
+                },
+            ],
+            current_generation: 1,
+            grpc_listen: "0.0.0.0:0".into(),
+            contracts: Vec::new(),
+        })
+        .unwrap();
+        let old_pub = CompressedPublicKey::from_str(OLD_PUB).unwrap();
+        let new_pub = CompressedPublicKey::from_str(NEW_PUB).unwrap();
+        let old_user = "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u";
+        let new_user = "1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4";
+        let old_ws = deposit_witness_script(old_user, &old_pub).unwrap();
+        let old_pk = ScriptBuf::new_p2wsh(&old_ws.wscript_hash());
+        let new_ws = deposit_witness_script(new_user, &new_pub).unwrap();
+        let new_pk = ScriptBuf::new_p2wsh(&new_ws.wscript_hash());
+        let (accepted, _) = engine
+            .register_deposit_scripts(&[
+                DepositScriptRequest {
+                    user_id: old_user.to_string(),
+                    kind: crate::wallet::DEPOSIT_SCRIPT_KIND_BTC,
+                    pk_script: old_pk.as_bytes().to_vec(),
+                    witness_script: old_ws.as_bytes().to_vec(),
+                },
+                DepositScriptRequest {
+                    user_id: new_user.to_string(),
+                    kind: crate::wallet::DEPOSIT_SCRIPT_KIND_BTC,
+                    pk_script: new_pk.as_bytes().to_vec(),
+                    witness_script: new_ws.as_bytes().to_vec(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            accepted, 2,
+            "old- and new-generation deposit scripts must both register"
+        );
+
+        let current_pool = engine.tss_script().clone();
+        let old_pool = engine.wallet.script_for_generation(0).unwrap().clone();
+        assert_ne!(current_pool, old_pool);
+        let utxos = vec![
+            utxo(0, 20_000, old_pk.clone()),
+            utxo(1, 30_000, new_pk.clone()),
+        ];
+        let build = engine
+            .build_sweep_from_utxos(utxos, 2, 2)
+            .unwrap()
+            .expect("old and new generation deposits must both be sweepable");
+        assert_eq!(build.input_count, 2);
+        let tx = &build.psbt.unsigned_tx;
+        assert_eq!(tx.output.len(), 1);
+        assert_eq!(
+            tx.output[0].script_pubkey, current_pool,
+            "sweep must pay into the current generation main pool"
+        );
+        // Each P2WSH input keeps its own generation's witnessScript (with embedded tssPub).
+        let ws0 = build.psbt.inputs[0].witness_script.clone().unwrap();
+        let ws1 = build.psbt.inputs[1].witness_script.clone().unwrap();
+        assert_eq!(ws0, old_ws);
+        assert_eq!(ws1, new_ws);
     }
 
     #[test]

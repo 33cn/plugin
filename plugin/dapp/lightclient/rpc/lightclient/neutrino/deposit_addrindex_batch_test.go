@@ -280,7 +280,7 @@ func Test_depositAddrIndexScanner_batchCallCount(t *testing.T) {
 	require.Equal(t, scriptCount, subRequests)
 	require.Zero(t, rpc.searchCalls, "the first page must not use the per-script RPC")
 	for _, script := range scripts {
-		require.Equal(t, int64(5), watermarks[script.userID])
+		require.Equal(t, int64(5), watermarks[testDepositEntryKey(script)])
 	}
 }
 
@@ -312,10 +312,10 @@ func Test_depositAddrIndexScanner_batchScriptErrorIsolation(t *testing.T) {
 	scanner.batch = batch
 
 	scanner.scanOnce(context.Background())
-	require.Zero(t, watermarks["fail-a"])
-	require.Zero(t, watermarks["fail-b"])
-	require.Equal(t, int64(5), watermarks["ok-c"])
-	require.Equal(t, int64(5), watermarks["ok-d"])
+	require.Zero(t, watermarks[testDepositScriptKey("fail-a")])
+	require.Zero(t, watermarks[testDepositScriptKey("fail-b")])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey("ok-c")])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey("ok-d")])
 
 	// The failed round must not arm the tip gate, so the unchanged tip is scanned again.
 	callsBefore, _ := batch.counters()
@@ -340,7 +340,7 @@ func Test_depositAddrIndexScanner_batchNoHistoryAdvancesWatermark(t *testing.T) 
 	scanner.scanOnce(context.Background())
 
 	require.Empty(t, commits)
-	require.Equal(t, int64(5), watermarks["no-history-batch"])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey("no-history-batch")])
 	require.Zero(t, rpc.searchCalls)
 }
 
@@ -393,7 +393,7 @@ func Test_depositAddrIndexScanner_batchContinuationPages(t *testing.T) {
 	calls, subRequests := batch.counters()
 	require.Equal(t, 1, calls)
 	require.Equal(t, 1, subRequests)
-	require.Equal(t, int64(5), watermarks["paged"])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey("paged")])
 }
 
 // Test_depositAddrIndexScanner_batchLargeN verifies the 10k-script round structure without any
@@ -421,8 +421,8 @@ func Test_depositAddrIndexScanner_batchLargeN(t *testing.T) {
 	require.Equal(t, n, subRequests)
 	require.Zero(t, rpc.searchCalls)
 	require.Len(t, watermarks, n)
-	require.Equal(t, int64(5), watermarks["large-user-000000"])
-	require.Equal(t, int64(5), watermarks[fmt.Sprintf("large-user-%06d", n-1)])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey("large-user-000000")])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(fmt.Sprintf("large-user-%06d", n-1))])
 }
 
 // Test_depositAddrIndexScanner_batchHTTPFailureFallsBackPerScript: a whole-batch transport failure
@@ -459,7 +459,7 @@ func Test_depositAddrIndexScanner_batchHTTPFailureFallsBackPerScript(t *testing.
 	require.Equal(t, int32(scriptCount/2), atomic.LoadInt32(&requests), "ceil(4/2) batch attempts")
 	require.Equal(t, scriptCount, rpc.searchCalls, "each script retried once on the per-script path")
 	for _, script := range scripts {
-		require.Equal(t, int64(5), watermarks[script.userID])
+		require.Equal(t, int64(5), watermarks[testDepositEntryKey(script)])
 	}
 }
 
@@ -499,7 +499,7 @@ func Test_depositAddrIndexScanner_batchTimeoutDoesNotFallBack(t *testing.T) {
 
 	require.Zero(t, rpc.searchCalls, "a timeout must not be retried per script")
 	for _, script := range scripts {
-		require.Zero(t, watermarks[script.userID])
+		require.Zero(t, watermarks[testDepositEntryKey(script)])
 	}
 }
 
@@ -557,7 +557,7 @@ func Test_depositAddrIndexScanner_batchOversizeResponseNoWatermark(t *testing.T)
 
 	require.Zero(t, rpc.searchCalls, "oversized replies must not be retried per script")
 	for _, script := range scripts {
-		require.Zero(t, watermarks[script.userID])
+		require.Zero(t, watermarks[testDepositEntryKey(script)])
 	}
 }
 

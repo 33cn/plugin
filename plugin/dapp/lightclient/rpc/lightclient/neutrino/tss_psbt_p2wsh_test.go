@@ -105,7 +105,7 @@ func (f *p2wshSignFixture) deriveExtraScript(t *testing.T, userID string) (witne
 // signFn 是本夹具的"TSS 组签名"替身：对传入的 sighash 用群私钥出 DER 签名（不带 sighash 字节，
 // 与真实 signMsg 的返回口径一致）。注入点与生产同构（psbtSignFunc）。
 func (f *p2wshSignFixture) signFn() psbtSignFunc {
-	return func(sigHash []byte, _ string) *signResult {
+	return func(_ uint64, sigHash []byte, _ string) *signResult {
 		if len(sigHash) != 32 {
 			// 不是 32 字节就不是 BIP143 sighash，直接失败而不是让 ecdsa.Sign 去猜。
 			return &signResult{err: fmt.Errorf("unexpected sighash length %d", len(sigHash))}
@@ -389,9 +389,9 @@ func TestSignPsbtWithSigners_sessionNamePerAttempt(t *testing.T) {
 	}
 	capture := func(dst *[]string) psbtSignFunc {
 		inner := f.signFn()
-		return func(sigHash []byte, sessionName string) *signResult {
+		return func(generation uint64, sigHash []byte, sessionName string) *signResult {
 			*dst = append(*dst, sessionName)
-			return inner(sigHash, sessionName)
+			return inner(generation, sigHash, sessionName)
 		}
 	}
 	svc := f.newSigningService(t)

@@ -135,6 +135,7 @@ func TestExecWithdraw_BtcFeeRateRules(t *testing.T) {
 		t.Cleanup(func() { util.CloseTestDB(dir, state) })
 		api := &mocks.QueueProtocolAPI{}
 		api.On("GetConfig").Return(testCfg)
+		api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 		r.SetAPI(api)
 		r.SetStateDB(state)
 
@@ -150,9 +151,10 @@ func TestExecWithdraw_BtcFeeRateRules(t *testing.T) {
 		require.NoError(t, err)
 		applyStateKV(t, state, rec.KV)
 
+		destAddr, _ := newTestnetWitnessAddr(t)
 		withdraw := &rtypes.WithdrawAsset{
 			Amount: 600, FeeRate: feeRate,
-			DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+			DestinationAddr: destAddr,
 			AssetSymbol:     "BTC",
 		}
 		_, err = r.Exec_Withdraw(withdraw, signedTestTx("exec-btc-fee"), 0)

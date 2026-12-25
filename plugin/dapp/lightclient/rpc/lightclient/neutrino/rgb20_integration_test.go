@@ -209,7 +209,7 @@ func Test_signPsbtWithSigners_broadcastTxLowSSig(t *testing.T) {
 	p.Inputs[0].SighashType = txscript.SigHashAll
 
 	ts := &tssService{tssPublicKey: pub}
-	signed, err := ts.signPsbtWithSigners(p, []string{"peer"}, 1, func(sigHash []byte, _ string) *signResult {
+	signed, err := ts.signPsbtWithSigners(p, []string{"peer"}, 1, func(_ uint64, sigHash []byte, _ string) *signResult {
 		sig := ecdsa.Sign(priv, sigHash)
 		r := sig.R()
 		s := sig.S()

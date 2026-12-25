@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/33cn/chain33/common/address"
@@ -27,7 +28,7 @@ const (
 	KeyPrefixLocalDB = "LODB-rgbx-"
 
 	dkgConfirmationsKeyPrefix = KeyPrefixStateDB + "dkg-confirmations-"
-	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress。
+	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress + "-" + amount。
 	depositUsedTxIDKeyPrefix = KeyPrefixStateDB + "deposited-txid-"
 	// withdrawFinalKeyPrefix indexes the terminal state of a withdrawal burn (S3).
 	// key = prefix + sha256(burnTxHash), value = withdrawFinalSettled or withdrawFinalReleased.
@@ -82,17 +83,23 @@ func formatCrossChainInfoKey(symbol string) []byte {
 	return rtypes.FormatCrossChainInfoKey(symbol)
 }
 
-// formatDepositUsedTxIDKey 以解析后 btc 交易的 (txid, depositAddress) 作为充值唯一标识。
+// formatDepositUsedTxIDKey 以解析后 btc 交易的 (txid, depositAddress, amount) 作为充值唯一标识。
 //
-// 同一笔 BTC 交易可以同时付给多个用户的 P2WSH 充值脚本（validateDepositTxContent 按
-// destination 汇总金额），因此去重键必须带上收款地址；只用整笔 txid 会让第二个用户的
-// 合法认领被 ErrDuplicateDepositProof 拒绝。txid 仍是交易的规范身份（不随 TxData 编码变化）。
-func formatDepositUsedTxIDKey(txID []byte, depositAddr string) []byte {
-	key := make([]byte, 0, len(depositUsedTxIDKeyPrefix)+len(txID)+1+len(depositAddr))
+// 同一笔 BTC 交易可以同时付给多个用户的 P2WSH 充值脚本（validateDepositTxContentWithGeneration
+// 按 destination 汇总金额），同一用户也可能同时持有旧代与新代两个脚本（换代过渡窗口内），
+// 因此去重键必须带上收款地址与本次认领金额：只用整笔 txid 会让第二个用户的合法认领被无谓拒绝，
+// 只带地址会让同一交易付给该用户两代脚本的两笔充值互相冲突。金额是认领身份的一部分——每个
+// (脚本, 交易) 只有一个合法认领金额（该脚本输出之和），两代脚本若金额相同则选代阶段按
+// ErrDepositGenerationAmbiguous 拒绝，金额不同则由本键区分。txid 仍是交易的规范身份（不随
+// TxData 编码变化）。
+func formatDepositUsedTxIDKey(txID []byte, depositAddr string, amount int64) []byte {
+	key := make([]byte, 0, len(depositUsedTxIDKeyPrefix)+len(txID)+1+len(depositAddr)+1+20)
 	key = append(key, depositUsedTxIDKeyPrefix...)
 	key = append(key, txID...)
 	key = append(key, '-')
-	return append(key, depositAddr...)
+	key = append(key, depositAddr...)
+	key = append(key, '-')
+	return append(key, []byte(strconv.FormatInt(amount, 10))...)
 }
 
 // readDkgConfirmations reads the JSON-encoded DKG confirmation record for one (symbol, dkgAddress).

@@ -11,6 +11,7 @@ import (
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 )
 
 var (
@@ -50,7 +51,7 @@ var (
 	//
 	// E15-a 卫生项（纵深防御）：提现是 receiverPaysFee=true（btcwallet.go buildTransaction），
 	// 收款输出只有 amount−fee；而去掉充值 OP_RETURN 后，链上充值判定取的是"实际付到派生
-	// P2WSH 的输出值"（validateDepositTxContent 累加实际输出，**不是**名义金额）。
+	// P2WSH 的输出值"（validateDepositTxContentWithGeneration 累加实际输出，**不是**名义金额）。
 	// 两条前提合起来 ⇒ 把提现目标填成自己的充值地址再拿那笔付款当充值证明，这一圈
 	// **是自我限制的**：用户每轮净亏一次手续费，桥的总资产不变（BTC 落在桥自己控制的
 	// P2WSH 里，用户拿不走），真实后果只是主池流动性被反复抽干（其他用户提现可能因
@@ -207,6 +208,35 @@ var (
 	// rate. Monotonicity against the last rate actually applied to the BTC transaction is a
 	// bridge-side decision; the chain does not anchor to previous bump requests.
 	ErrBumpWithdrawFeeRateNotHigher = errors.New("bump withdraw fee rate not higher")
+	// ErrNoActiveCrossChainGeneration no registered generation has activated yet at the
+	// queried height (fail-closed: nothing may use the asset's key material).
+	ErrNoActiveCrossChainGeneration = errors.New("no active cross chain generation")
+	// ErrDepositGenerationNotActive the registered deposit item belongs to a generation that
+	// is not effective at the current height.
+	ErrDepositGenerationNotActive = errors.New("deposit script generation not active")
+	// ErrDepositGenerationRetired the registered deposit item belongs to a generation past
+	// its transition window; claims are refused (fail-closed).
+	ErrDepositGenerationRetired = errors.New("deposit script generation retired")
+	// ErrDepositGenerationAmbiguous the BTC transaction pays the same amount to more than one
+	// registered generation of this deposit address, so the claim cannot be attributed.
+	ErrDepositGenerationAmbiguous = errors.New("deposit script generation ambiguous")
+	// ErrInvalidThresholdRotation the rotation apply/approve payload is malformed.
+	ErrInvalidThresholdRotation = errors.New("invalid threshold rotation")
+	// ErrThresholdRotationInvalidGeneration the requested generation is not the next
+	// sequential generation (no skipping and no overwriting an existing generation).
+	ErrThresholdRotationInvalidGeneration = errors.New("threshold rotation generation invalid")
+	// ErrThresholdRotationKeyReuse the rotation reuses key material from an existing generation.
+	ErrThresholdRotationKeyReuse = errors.New("threshold rotation reuses existing key material")
+	// ErrThresholdRotationInvalidActivation the activation height does not increase or falls
+	// inside the rotation timelock.
+	ErrThresholdRotationInvalidActivation = errors.New("threshold rotation activation height invalid")
+	// ErrThresholdRotationApplyNotExist no threshold rotation record exists for the apply id.
+	ErrThresholdRotationApplyNotExist = errors.New("threshold rotation apply not exist")
+	// ErrThresholdRotationNotPending the threshold rotation was not fully guardian-confirmed
+	// or was already approved.
+	ErrThresholdRotationNotPending = errors.New("threshold rotation not pending")
+	// ErrThresholdRotationSnapshotMismatch guardian submissions for one apply id disagree.
+	ErrThresholdRotationSnapshotMismatch = errors.New("threshold rotation snapshot mismatch")
 )
 
 const (
@@ -254,6 +284,10 @@ func (r *rgbx) CheckTx(tx *types.Transaction, index int) error {
 		err = r.checkRegisterDepositScript(txHash, tx.From())
 	case rtypes.TyBumpWithdrawFee:
 		err = r.checkBumpWithdrawFee(tx.From(), txHash, action.GetBumpWithdrawFee())
+	case rtypes.TyThresholdRotationApply:
+		err = r.checkThresholdRotationApply(txHash, tx.From(), action.GetThresholdRotationApply())
+	case rtypes.TyThresholdRotationApprove:
+		err = r.checkThresholdRotationApprove(txHash, action.GetThresholdRotationApprove())
 	default:
 		err = types.ErrActionNotSupport
 
@@ -408,33 +442,8 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 			"assetKind", kind.String(), "precision", commitDKG.GetPrecision(), "err", err)
 		return err
 	}
-	pkScript, err := r.decodeBtcAddressScript(commitDKG.GetDkgAddress())
-	if err != nil || !bytes.Equal(pkScript, commitDKG.GetPkScript()) {
-		elog.Error("checkCommitDKG decode btc address script", "txHash", txHash,
-			"symbol", symbol, "dkgAddress", commitDKG.GetDkgAddress(),
-			"pkScript", hex.EncodeToString(commitDKG.GetPkScript()), "expectPkScript", hex.EncodeToString(pkScript), "err", err)
-		return ErrInvalidDkgAddress
-	}
-	// 所有 symbol（含 BTC/XBTC）都必须提交 TSS 组公钥，并校验 hash160(pubkey) == pkScript[2:]，
-	// 确保群公钥与 DKG 地址一致（原 RGB20 分支 BL-1 提升为全局）。
-	//
-	// 为什么 BTC 符号也必须带：P2WSH 充值地址 = f(userID, tssPub)，执行器/桥都靠这把钥重建脚本
-	// （validate_proof.go 的 deriveDepositPkScript）。缺了它充值根本无法判定；带了别的钥，
-	// 用户打进的 BTC 会落到桥认不出的脚本里。所以"取不到即报错"，**不留无 pubkey 的兼容分支**
-	// （本链未上线，不存在需要照顾的历史 CrossChainInfo）。
-	// 只接受 33 字节压缩公钥（ParseDepositTssPubKey）：非压缩的同一把钥会派生出另一个地址。
-	pub, err := rtypes.ParseDepositTssPubKey(commitDKG.GetPubkey())
-	if err != nil {
-		elog.Error("checkCommitDKG parse tss pubkey", "txHash", txHash, "symbol", symbol,
-			"pubkeyLen", len(commitDKG.GetPubkey()), "err", err)
-		return ErrInvalidDkgAddress
-	}
-	pubHash := btcutil.Hash160(pub)
-	if len(pkScript) != 22 || pkScript[0] != txscript.OP_0 || pkScript[1] != 0x14 ||
-		!bytes.Equal(pubHash, pkScript[2:]) {
-		elog.Error("checkCommitDKG pubkey mismatch", "txHash", txHash, "symbol", symbol,
-			"pubHash", hex.EncodeToString(pubHash), "pkScript", hex.EncodeToString(pkScript))
-		return ErrInvalidDkgAddress
+	if err := r.validateDkgKeyMaterial(txHash, symbol, commitDKG.GetDkgAddress(), commitDKG.GetPkScript(), commitDKG.GetPubkey()); err != nil {
+		return err
 	}
 	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
 	if err != nil {
@@ -453,6 +462,35 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 	if err == nil {
 		elog.Error("checkCommitDKG duplicate cross chain info", "txHash", txHash, "symbol", symbol)
 		return ErrDuplicateDKGCommit
+	}
+	return nil
+}
+
+// validateDkgKeyMaterial validates the DKG commitment fields shared by CommitDKG and
+// thresholdRotationApply: the tssAddress must decode to pkScript and the compressed group
+// pubkey must hash160 to pkScript[2:] (same semantics as the original DKG commitment check).
+func (r *rgbx) validateDkgKeyMaterial(txHash, symbol, dkgAddress string, pkScript, pubkey []byte) error {
+	decoded, err := r.decodeBtcAddressScript(dkgAddress)
+	if err != nil || !bytes.Equal(decoded, pkScript) {
+		elog.Error("validateDkgKeyMaterial decode btc address script", "txHash", txHash,
+			"symbol", symbol, "dkgAddress", dkgAddress,
+			"pkScript", hex.EncodeToString(pkScript), "expectPkScript", hex.EncodeToString(decoded), "err", err)
+		return ErrInvalidDkgAddress
+	}
+	// All symbols (including BTC/XBTC) must submit the TSS group pubkey and prove
+	// hash160(pubkey) == pkScript[2:]; only the 33-byte compressed form is accepted.
+	pub, err := rtypes.ParseDepositTssPubKey(pubkey)
+	if err != nil {
+		elog.Error("validateDkgKeyMaterial parse tss pubkey", "txHash", txHash, "symbol", symbol,
+			"pubkeyLen", len(pubkey), "err", err)
+		return ErrInvalidDkgAddress
+	}
+	pubHash := btcutil.Hash160(pub)
+	if len(decoded) != 22 || decoded[0] != txscript.OP_0 || decoded[1] != 0x14 ||
+		!bytes.Equal(pubHash, decoded[2:]) {
+		elog.Error("validateDkgKeyMaterial pubkey mismatch", "txHash", txHash, "symbol", symbol,
+			"pubHash", hex.EncodeToString(pubHash), "pkScript", hex.EncodeToString(decoded))
+		return ErrInvalidDkgAddress
 	}
 	return nil
 }
@@ -647,43 +685,10 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 	if err := r.checkWithdrawFeeRules(txHash, canonical, info, withdraw); err != nil {
 		return err
 	}
-
-	destScript, err := r.decodeBtcAddressScript(withdraw.GetDestinationAddr())
-	if err != nil {
-		elog.Error("checkWithdraw invalid btc destination", "txHash", txHash, "address", withdraw.GetDestinationAddr(), "err", err)
-		return ErrInvalidWithdrawDestination
-	}
-	// E15-a：拒"提现目标 = 发起人自己的充值脚本"。理由与两条前提见 ErrWithdrawToDepositScript。
-	//
-	// tssPub 取自链上 CrossChainInfo（fail-closed：读不到 / 没带 pubkey 都拒 —— 同一份信息
-	// 在提现确认（validateWithdrawTxContent）那里也是必需的，早拒比事后卡住好）。
-	// 注意 info 用**归一后的原始** symbol 查（canonical）：CrossChainInfo 的 key 是登记时的
-	// 原始符号（"btc" → "BTC"），而上面的 symbol 已经过 ensureCrossChainSymbol（"btc" → "XBTC"）
-	// —— 用后者查不到。
-	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
-	if err != nil {
-		elog.Error("checkWithdraw invalid tss pubkey", "txHash", txHash, "symbol", symbol,
-			"pubkeyLen", len(info.GetPubkey()), "err", err)
-		return ErrInvalidCrossChainInfo
-	}
-	// 判定为什么是这个形态（而不是"目标是不是 native P2WSH"）：链上拿到的是目标地址的输出
-	// 脚本，对 native P2WSH 只有 34 字节的 `OP_0 <sha256(witnessScript)>` —— witnessScript
-	// 本身在花费前不可见，所以"看目标脚本是不是 <data> OP_DROP <tssPub> OP_CHECKSIG 形态"
-	// 在链上**不可判定**。可判定的等价形式是"program 是否等于按 (发起人, tssPub) 能确定性
-	// 重建出来的那个充值 program"，而发起人自己的充值地址正是这条自循环唯一能得手的形态
-	// （充值金额必须落在按 depositAddress 派生的脚本上，depositAddress 就是发起人的 chain33
-	// 地址）。一般的 P2WSH（交易所/多签/闪电通道）与 P2TR 目标一律放行。
-	//
-	// 覆盖面边界（A4 落链后）：用**另一个**自己控制的 chain33 地址 B 的充值地址当提现目标
-	// 这条路径已被链上登记门禁闭合——B 要认领充值，其充值地址必须先经 RegisterDepositScript
-	// 登记（checkDeposit 强制）；登记后桥会把它导入 watch 集，提现输出里的该 P2WSH 会被
-	// withdrawOutputs 的 watched 检查识别。链上这条"不可提现到本人当前充值脚本"仍保留为
-	// 零成本兜底（同一地址立即拒绝，不必等桥侧识别）。
-	if rtypes.IsDepositPkScript(destScript, fromAddr, tssPub) {
-		elog.Error("checkWithdraw destination is own deposit script", "txHash", txHash,
-			"fromAddr", fromAddr, "symbol", symbol, "address", withdraw.GetDestinationAddr(),
-			"destScript", hex.EncodeToString(destScript))
-		return ErrWithdrawToDepositScript
+	if err := r.checkWithdrawDestinationNotOwnDeposit(txHash, fromAddr, canonical, withdraw); err != nil {
+		elog.Error("checkWithdraw own deposit script check", "txHash", txHash, "symbol", symbol,
+			"address", withdraw.GetDestinationAddr(), "err", err)
+		return err
 	}
 	accDB, err := r.newAccount(symbol)
 	if err != nil {
@@ -695,6 +700,36 @@ func (r *rgbx) checkWithdraw(fromAddr, txHash string, withdraw *rtypes.WithdrawA
 		elog.Error("checkWithdraw insufficient balance", "txHash", txHash, "from", fromAddr,
 			"symbol", symbol, "need", withdraw.GetAmount(), "balance", balance)
 		return types.ErrInsufficientBalance
+	}
+	return nil
+}
+
+// checkWithdrawDestinationNotOwnDeposit rejects a BTC-class withdrawal whose destination is
+// the sender's own deposit script (E15-a). Every recorded generation is checked, including
+// pending and retired ones: a pending generation's address can be derived before activation,
+// and accepting it as a withdrawal target would let the attacker register that address after
+// activation and claim the same BTC payment back into the bridge. The key material is read
+// from the raw CrossChainInfo (fail-closed: missing / invalid pubkey rejects the withdrawal).
+//
+// Shared by CheckTx (checkWithdraw) and Exec_Withdraw so a block producer cannot bypass the
+// mempool gate.
+func (r *rgbx) checkWithdrawDestinationNotOwnDeposit(txHash, fromAddr, canonical string, withdraw *rtypes.WithdrawAsset) error {
+	destScript, err := r.decodeBtcAddressScript(withdraw.GetDestinationAddr())
+	if err != nil {
+		elog.Error("checkWithdraw invalid btc destination", "txHash", txHash,
+			"address", withdraw.GetDestinationAddr(), "err", err)
+		return ErrInvalidWithdrawDestination
+	}
+	isOwnDeposit, err := r.isOwnDepositScriptForAnyGeneration(canonical, fromAddr, destScript)
+	if err != nil {
+		elog.Error("isOwnDepositScriptForAnyGeneration", "txHash", txHash, "symbol", canonical, "err", err)
+		return err
+	}
+	if isOwnDeposit {
+		elog.Error("checkWithdraw destination is own deposit script", "txHash", txHash,
+			"fromAddr", fromAddr, "symbol", canonical, "address", withdraw.GetDestinationAddr(),
+			"destScript", hex.EncodeToString(destScript))
+		return ErrWithdrawToDepositScript
 	}
 	return nil
 }
@@ -751,15 +786,16 @@ func (r *rgbx) checkWithdrawFeeRules(txHash, canonical string, info *rtypes.Cros
 // 旧口径（TxData 原始字节哈希）可被"同一笔交易的另一份编码"绕过：追加尾部字节后 key 变化、
 // 重复检查不触发，而 merkle/金额/OP_RETURN 校验沿用同一份解析结果 → 同一笔真实充值可重复铸币。
 // 故唯一标识改用交易的规范化身份：先对 TxData 做严格解析（尾部多余字节直接拒绝），
-// 再以解析后交易的 (btc txid, depositAddress) 查重。txid 对同一笔交易恒定、不随 TxData
+// 再以解析后交易的 (btc txid, depositAddress, amount) 查重。txid 对同一笔交易恒定、不随 TxData
 // 的编码变化，因此"同一笔真实充值的另一份编码"必然命中同一 key；带上收款地址使同一笔
-// 交易付给多个用户时各人能独立认领。
+// 交易付给多个用户时各人能独立认领；带上认领金额使同一交易付给同一用户两代充值脚本时
+// 两笔充值各有自己的键。
 func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset) error {
 	txID, err := parseBtcTxIDStrict(txHash, deposit.GetTxProof().GetTxData())
 	if err != nil {
 		return err
 	}
-	if _, err = r.GetStateDB().Get(formatDepositUsedTxIDKey(txID, deposit.GetDepositAddress())); !errors.Is(err, types.ErrNotFound) {
+	if _, err = r.GetStateDB().Get(formatDepositUsedTxIDKey(txID, deposit.GetDepositAddress(), deposit.GetAmount())); !errors.Is(err, types.ErrNotFound) {
 		elog.Error("checkDeposit duplicate proof", "txHash", txHash, "symbol", deposit.GetAssetSymbol(),
 			"proofID", "btc-txid", "btcTxID", hex.EncodeToString(txID),
 			"depositAddr", deposit.GetDepositAddress(), "err", err)
@@ -768,71 +804,174 @@ func (r *rgbx) checkDepositDuplicate(txHash string, deposit *rtypes.DepositAsset
 	return nil
 }
 
-// checkDepositScriptRegistered enforces the on-chain BTC deposit-address registration gate
-// (A4): a BTC-class (P2WSH) deposit may only be claimed for an address that was registered via
-// RegisterDepositScript, and the stored item must still match the current
-// (depositAddress, BTC tssPub) derivation. RGB20 deposits are bound by their signed deposit
+// resolveRegisteredDepositGenerations enforces the on-chain BTC deposit-address registration
+// gate (A4): a BTC-class (P2WSH) deposit may only be claimed for an address that was registered
+// via RegisterDepositScript, and the stored item must still match the (depositAddress, BTC
+// tssPub) derivation of its own generation. RGB20 deposits are bound by their signed deposit
 // request, thresholdSig and sealScript instead and do not go through this gate.
 //
 // Why this is consensus-level: without it, an attacker can use a second address's BTC deposit
 // script as a withdrawal destination (the bridge ignores outputs to unregistered scripts) and
 // then claim a deposit with the same BTC payment, draining the main pool in a loop.
-func (r *rgbx) checkDepositScriptRegistered(txHash string, deposit *rtypes.DepositAsset) error {
+//
+// It validates the user's on-chain deposit registrations
+// (head + archived per-generation records) against the BTC generations they claim to belong
+// to. It returns every generation whose registration still matches its own derivation; the
+// payment transaction then selects which of them the deposit actually paid to.
+func (r *rgbx) resolveRegisteredDepositGenerations(txHash string, deposit *rtypes.DepositAsset) ([]*rtypes.CrossChainGeneration, error) {
 	addr := deposit.GetDepositAddress()
-	item := &rtypes.DepositScriptItem{}
-	err := readDB(r.GetStateDB(), formatDepositScriptKey(addr), item)
+	head := &rtypes.DepositScriptItem{}
+	err := readDB(r.GetStateDB(), formatDepositScriptKey(addr), head)
 	if err != nil {
 		if errors.Is(err, types.ErrNotFound) {
-			elog.Error("checkDepositScriptRegistered not registered", "txHash", txHash,
+			elog.Error("resolveRegisteredDepositGenerations not registered", "txHash", txHash,
 				"depositAddr", addr)
-			return ErrDepositScriptNotRegistered
+			return nil, ErrDepositScriptNotRegistered
 		}
-		elog.Error("checkDepositScriptRegistered read registration", "txHash", txHash,
+		elog.Error("resolveRegisteredDepositGenerations read registration", "txHash", txHash,
 			"depositAddr", addr, "err", err)
-		return err
+		return nil, err
 	}
-	if item.GetUserID() != addr || item.GetSpec() != rtypes.P2WSHDepositSpecV1 {
-		elog.Error("checkDepositScriptRegistered item mismatch", "txHash", txHash,
-			"depositAddr", addr, "registeredUserID", item.GetUserID(),
-			"spec", item.GetSpec())
-		return ErrDepositScriptMismatch
-	}
-	info, err := r.getCrossChainInfo(rtypes.BTCSymbol)
+	raw, err := r.readCrossChainInfoRaw(rtypes.BTCSymbol)
 	if err != nil {
-		elog.Error("checkDepositScriptRegistered get btc crossChainInfo", "txHash", txHash, "err", err)
-		return ErrGetCrossChainInfo
+		elog.Error("resolveRegisteredDepositGenerations get btc crossChainInfo", "txHash", txHash, "err", err)
+		return nil, ErrGetCrossChainInfo
 	}
-	if err = checkBtcDepositScriptVersion(txHash, info); err != nil {
-		return err
+	candidates := []*rtypes.DepositScriptItem{head}
+	for _, gen := range allCrossChainGenerations(raw) {
+		if gen.GetGeneration() == head.GetGeneration() {
+			continue
+		}
+		item := &rtypes.DepositScriptItem{}
+		if perr := readDB(r.GetStateDB(), formatDepositScriptGenerationKey(gen.GetGeneration(), addr), item); perr == nil {
+			candidates = append(candidates, item)
+		} else if !errors.Is(perr, types.ErrNotFound) {
+			return nil, perr
+		}
 	}
-	tssPub, err := rtypes.ParseDepositTssPubKey(info.GetPubkey())
+	var matched []*rtypes.CrossChainGeneration
+	for _, item := range candidates {
+		if item.GetUserID() != addr || item.GetSpec() != rtypes.P2WSHDepositSpecV1 {
+			elog.Error("resolveRegisteredDepositGenerations item mismatch", "txHash", txHash,
+				"depositAddr", addr, "registeredUserID", item.GetUserID(),
+				"spec", item.GetSpec(), "generation", item.GetGeneration())
+			return nil, ErrDepositScriptMismatch
+		}
+		gen, ok := generationByNumber(raw, item.GetGeneration())
+		if !ok {
+			elog.Error("resolveRegisteredDepositGenerations unknown generation", "txHash", txHash,
+				"depositAddr", addr, "generation", item.GetGeneration())
+			continue
+		}
+		if err = checkBtcDepositScriptVersionValue(txHash, rtypes.BTCSymbol, gen.GetBtcDepositScriptVersion()); err != nil {
+			return nil, err
+		}
+		tssPub, perr := rtypes.ParseDepositTssPubKey(gen.GetPubkey())
+		if perr != nil {
+			elog.Error("resolveRegisteredDepositGenerations invalid btc tss pubkey", "txHash", txHash,
+				"generation", gen.GetGeneration(), "pubkeyLen", len(gen.GetPubkey()), "err", perr)
+			return nil, ErrInvalidCrossChainInfo
+		}
+		expectPkScript, derr := rtypes.DeriveDepositPkScript(addr, tssPub)
+		if derr != nil {
+			elog.Error("resolveRegisteredDepositGenerations derive pkScript", "txHash", txHash,
+				"depositAddr", addr, "err", derr)
+			return nil, ErrInvalidDepositScript
+		}
+		expectRgbPkScript, derr := rtypes.DeriveRgbSealPkScript(addr, tssPub)
+		if derr != nil {
+			elog.Error("resolveRegisteredDepositGenerations derive rgb seal", "txHash", txHash,
+				"depositAddr", addr, "err", derr)
+			return nil, ErrInvalidDepositScript
+		}
+		if item.GetPkScript() != hex.EncodeToString(expectPkScript) ||
+			item.GetRgbPkScript() != hex.EncodeToString(expectRgbPkScript) {
+			continue
+		}
+		matched = append(matched, gen)
+	}
+	if len(matched) == 0 {
+		elog.Error("resolveRegisteredDepositGenerations derivation mismatch", "txHash", txHash,
+			"depositAddr", addr, "registeredPkScript", head.GetPkScript(),
+			"registeredGeneration", head.GetGeneration())
+		return nil, ErrDepositScriptMismatch
+	}
+	return matched, nil
+}
+
+// selectDepositGenerationForPayment picks the registered generation whose P2WSH script and
+// output amount exactly match this claim, then applies activation / retirement fail-closed
+// rules. Every recorded generation of the address is considered (a single BTC transaction may
+// pay both the old and the new generation's script); only a unique (script, amount) match is
+// accepted, and retired generations are never selectable.
+func (r *rgbx) selectDepositGenerationForPayment(txHash string, deposit *rtypes.DepositAsset, gens []*rtypes.CrossChainGeneration, btcTx *wire.MsgTx) (*rtypes.CrossChainGeneration, error) {
+	height := r.GetHeight()
+	raw, err := r.readCrossChainInfoRaw(rtypes.BTCSymbol)
 	if err != nil {
-		elog.Error("checkDepositScriptRegistered invalid btc tss pubkey", "txHash", txHash,
-			"pubkeyLen", len(info.GetPubkey()), "err", err)
-		return ErrInvalidCrossChainInfo
+		return nil, ErrGetCrossChainInfo
 	}
-	expectPkScript, err := rtypes.DeriveDepositPkScript(addr, tssPub)
-	if err != nil {
-		elog.Error("checkDepositScriptRegistered derive pkScript", "txHash", txHash,
-			"depositAddr", addr, "err", err)
-		return ErrInvalidDepositScript
+	addr := deposit.GetDepositAddress()
+	var exact, retiredExact, pendingExact, paidWrongAmount []*rtypes.CrossChainGeneration
+	for _, gen := range gens {
+		expectPkScript, derr := rtypes.DeriveDepositPkScript(addr, gen.GetPubkey())
+		if derr != nil {
+			return nil, ErrInvalidDepositScript
+		}
+		var amount int64
+		matched := 0
+		for _, out := range btcTx.TxOut {
+			if bytes.Equal(out.PkScript, expectPkScript) {
+				amount += out.Value
+				matched++
+			}
+		}
+		if matched == 0 {
+			continue
+		}
+		if amount != deposit.GetAmount() {
+			paidWrongAmount = append(paidWrongAmount, gen)
+			continue
+		}
+		switch {
+		case gen.GetActivationHeight() > height:
+			pendingExact = append(pendingExact, gen)
+		case isGenerationRetired(raw, gen.GetGeneration(), height):
+			retiredExact = append(retiredExact, gen)
+		default:
+			exact = append(exact, gen)
+		}
 	}
-	expectRgbPkScript, err := rtypes.DeriveRgbSealPkScript(addr, tssPub)
-	if err != nil {
-		elog.Error("checkDepositScriptRegistered derive rgb seal", "txHash", txHash,
-			"depositAddr", addr, "err", err)
-		return ErrInvalidDepositScript
+	switch {
+	case len(exact) > 1 || len(exact)+len(retiredExact)+len(pendingExact) > 1:
+		elog.Error("selectDepositGenerationForPayment ambiguous generation match", "txHash", txHash,
+			"depositAddr", addr, "amount", deposit.GetAmount(),
+			"activeMatches", len(exact), "retiredMatches", len(retiredExact),
+			"pendingMatches", len(pendingExact))
+		return nil, ErrDepositGenerationAmbiguous
+	case len(exact) == 1:
+		return exact[0], nil
+	case len(retiredExact) > 0:
+		gen := retiredExact[0]
+		elog.Error("selectDepositGenerationForPayment generation retired", "txHash", txHash,
+			"depositAddr", addr, "generation", gen.GetGeneration(),
+			"retireHeight", retireHeight(raw, gen.GetGeneration()), "height", height)
+		return nil, ErrDepositGenerationRetired
+	case len(pendingExact) > 0:
+		gen := pendingExact[0]
+		elog.Error("selectDepositGenerationForPayment generation not active", "txHash", txHash,
+			"depositAddr", addr, "generation", gen.GetGeneration(),
+			"activationHeight", gen.GetActivationHeight(), "height", height)
+		return nil, ErrDepositGenerationNotActive
+	case len(paidWrongAmount) > 0:
+		elog.Error("selectDepositGenerationForPayment amount mismatch", "txHash", txHash,
+			"depositAddr", addr, "expectedAmount", deposit.GetAmount(),
+			"candidateGenerations", len(paidWrongAmount))
+		return nil, ErrInvalidDepositAmount
 	}
-	if item.GetPkScript() != hex.EncodeToString(expectPkScript) ||
-		item.GetRgbPkScript() != hex.EncodeToString(expectRgbPkScript) {
-		elog.Error("checkDepositScriptRegistered derivation mismatch", "txHash", txHash,
-			"depositAddr", addr, "registeredPkScript", item.GetPkScript(),
-			"expectPkScript", hex.EncodeToString(expectPkScript),
-			"registeredRgbPkScript", item.GetRgbPkScript(),
-			"expectRgbPkScript", hex.EncodeToString(expectRgbPkScript))
-		return ErrDepositScriptMismatch
-	}
-	return nil
+	elog.Error("selectDepositGenerationForPayment no registered generation paid", "txHash", txHash,
+		"symbol", deposit.GetAssetSymbol(), "depositAddr", addr,
+		"candidateGenerations", len(gens))
+	return nil, ErrInvalidDepositScript
 }
 
 func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
@@ -900,7 +1039,7 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 				"symbol", deposit.GetAssetSymbol(), "err", err)
 			return err
 		}
-		if err := verifyThresholdSig(info.GetPubkey(), deposit); err != nil {
+		if err := r.verifyThresholdSigForAsset(canonical, deposit); err != nil {
 			elog.Error("checkDeposit rgb20 verifyThresholdSig", "txHash", txHash, "symbol", deposit.GetAssetSymbol(), "err", err)
 			return err
 		}
@@ -916,11 +1055,17 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 		// 否则攻击者可把提现目标填成自己另一个未登记 BTC 充值地址（不在桥 watch 集 → 绕开
 		// E15-a 的 watched 输出检查），再用同一笔 BTC 付款认领充值，循环抽取主池流动性。
 		// RGB20 分支不走这里：其归属由 signed request + thresholdSig + sealScript 绑定。
-		if err = r.checkDepositScriptRegistered(txHash, deposit); err != nil {
+		gens, err := r.resolveRegisteredDepositGenerations(txHash, deposit)
+		if err != nil {
+			return err
+		}
+		gen, err := r.selectDepositGenerationForPayment(txHash, deposit, gens, btcTx)
+		if err != nil {
 			return err
 		}
 		// 硬切：充值只认 P2WSH 派生脚本（金额 + 归属一次判定），不再有 OP_RETURN 承诺。
-		if err = r.validateDepositTxContent(txHash, deposit, btcTx); err != nil {
+		// 金额校验必须按登记地址所属代的公钥重建，不能用当前生效代（旧代过渡窗口内认领）。
+		if err = r.validateDepositTxContentWithGeneration(txHash, deposit, btcTx, gen); err != nil {
 			return err
 		}
 	}
@@ -1150,13 +1295,6 @@ func (r *rgbx) checkUnlock(txHash string, unlock *rtypes.UnlockAsset) error {
 			"unlockSymbol", unlock.GetAssetSymbol(), "withdrawSymbol", withdraw.GetAssetSymbol())
 		return ErrOperationMismatch
 	}
-	// Fail-closed: the group public key is required to verify the signature.
-	info, err := r.getCrossChainInfo(withdrawSymbol)
-	if err != nil {
-		elog.Error("checkUnlock getCrossChainInfo", "txHash", txHash,
-			"symbol", withdrawSymbol, "err", err)
-		return ErrGetCrossChainInfo
-	}
 	symbol := ensureCrossChainSymbol(withdrawSymbol)
 	opID, err := rtypes.BurnOperationID(symbol, burnTxHash)
 	if err != nil {
@@ -1217,5 +1355,12 @@ func (r *rgbx) checkUnlock(txHash string, unlock *rtypes.UnlockAsset) error {
 		return types.ErrInsufficientBalance
 	}
 	// Signature verification last, matching checkDeposit: all cheap/permanent checks come first.
-	return verifyUnlockSig(info.GetPubkey(), unlock)
+	// Verify with the group key of the generation that locked this withdrawal.
+	pubkey, err := r.unlockPubkeyForWithdraw(withdraw)
+	if err != nil {
+		elog.Error("checkUnlock generation pubkey", "txHash", txHash, "symbol", withdrawSymbol,
+			"generation", withdraw.GetGeneration(), "err", err)
+		return err
+	}
+	return verifyUnlockSig(pubkey, unlock)
 }

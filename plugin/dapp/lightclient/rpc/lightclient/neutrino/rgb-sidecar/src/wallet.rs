@@ -10,7 +10,7 @@
 //! liveness view: a per-script `O(outputs)` `gettxout` round is batched into one JSON-RPC request
 //! per chunk, and `getblockcount` is read once per sweep instead of once per script (O4-lite).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -180,24 +180,34 @@ struct UserScriptRec {
     witness_script: String,
 }
 
-/// Name of the per-user registry file. `sha256(userID)` keeps the name fixed-size and independent
-/// of the user ID's length / characters; the user ID itself is stored in the file body.
-#[cfg(test)]
-fn user_script_file_name(user_id: &str) -> String {
-    user_script_file_name_for(user_id, DEPOSIT_SCRIPT_KIND_BTC)
+/// Per-(kind, userID, pkScript) registry file name. The pkScript is part of the hash so a user's
+/// BTC and RGB seal scripts and the scripts of different key generations never overwrite each
+/// other. `sha256` keeps the name fixed-size and independent of the user ID's length.
+fn user_script_file_name_for(user_id: &str, kind: u32, pk_script_hex: &str) -> String {
+    let normalized_pk = pk_script_hex.to_ascii_lowercase();
+    let digest = sha256::Hash::hash(format!("{kind}:{user_id}:{normalized_pk}").as_bytes());
+    format!("{}.json", hex_of(&digest.to_byte_array()))
 }
 
-/// Per-(kind, userID) registry file name. The kind is part of the hash so a user's BTC and
-/// RGB seal scripts (two independent programs) never overwrite each other.
-fn user_script_file_name_for(user_id: &str, kind: u32) -> String {
-    let digest = sha256::Hash::hash(format!("{kind}:{user_id}").as_bytes());
-    format!("{}.json", hex_of(&digest.to_byte_array()))
+/// Derived per-generation key material (public only): P2WPKH pool script plus the shared seal
+/// script of that generation. Historical generations are kept so old deposits/seals can still
+/// be recognised and swept after a rotation.
+#[derive(Clone, Debug)]
+struct GenerationKey {
+    pubkey: CompressedPublicKey,
+    address: Address,
+    script: ScriptBuf,
+    shared_seal_witness_script: ScriptBuf,
+    shared_seal_script: ScriptBuf,
 }
 
 pub struct BtcWallet {
     rpc: Arc<BtcdRpc>,
     address: Address,
     script: ScriptBuf,
+    /// All known generations keyed by generation number, including the current one.
+    generation_keys: BTreeMap<u64, GenerationKey>,
+    current_generation: u64,
     /// 该 symbol 的 TSS 群公钥（33 字节压缩）。用户充值脚本必须由它派生 —— 见
     /// [`deposit_witness_script`]，登记时用它把桥下发的条目重新推导一遍再比对。
     tss_pubkey: CompressedPublicKey,
@@ -221,24 +231,75 @@ pub struct BtcWallet {
 
 impl BtcWallet {
     pub fn new(rpc: Arc<BtcdRpc>, tss_pubkey_hex: &str, network: Network) -> Result<Self> {
-        // chain33 getCrossChainInfo returns pubkey with a "0x" prefix; strip it before hex parsing.
-        let hex = tss_pubkey_hex.strip_prefix("0x").unwrap_or(tss_pubkey_hex);
-        let pubkey = CompressedPublicKey::from_str(hex)
-            .map_err(|e| anyhow!("invalid TSS pubkey {tss_pubkey_hex}: {e}"))?;
-        let address = Address::p2wpkh(&pubkey, network);
-        let script = address.script_pubkey();
-        let shared_seal_witness_script = shared_seal_witness_script(&pubkey)?;
-        let shared_seal_script = ScriptBuf::new_p2wsh(&shared_seal_witness_script.wscript_hash());
+        Self::new_multi(rpc, &[(0u64, tss_pubkey_hex)], 0, network)
+    }
+
+    /// Build a wallet that knows the current and historical threshold-key generations. `None`
+    /// for generations is never allowed; callers derive the list from `Config`.
+    pub fn new_multi(
+        rpc: Arc<BtcdRpc>,
+        generations: &[(u64, &str)],
+        current_generation: u64,
+        network: Network,
+    ) -> Result<Self> {
+        if generations.is_empty() {
+            return Err(anyhow!("no TSS generations configured for wallet"));
+        }
+        let mut keys = BTreeMap::new();
+        for (generation, raw_hex) in generations {
+            // chain33 getCrossChainInfo returns pubkey with a "0x" prefix; strip it before hex parsing.
+            let hex = raw_hex.strip_prefix("0x").unwrap_or(raw_hex);
+            let pubkey = CompressedPublicKey::from_str(hex)
+                .map_err(|e| anyhow!("invalid TSS pubkey {raw_hex}: {e}"))?;
+            let address = Address::p2wpkh(&pubkey, network);
+            let script = address.script_pubkey();
+            let shared_seal_witness_script = shared_seal_witness_script(&pubkey)?;
+            let shared_seal_script =
+                ScriptBuf::new_p2wsh(&shared_seal_witness_script.wscript_hash());
+            keys.insert(
+                *generation,
+                GenerationKey {
+                    pubkey,
+                    address,
+                    script,
+                    shared_seal_witness_script,
+                    shared_seal_script,
+                },
+            );
+        }
+        let current = keys
+            .get(&current_generation)
+            .cloned()
+            .ok_or_else(|| anyhow!(
+                "current TSS generation {current_generation} is not among the configured generations"
+            ))?;
         Ok(Self {
             rpc,
-            address,
-            script,
-            tss_pubkey: pubkey,
+            address: current.address.clone(),
+            script: current.script.clone(),
+            tss_pubkey: current.pubkey,
+            shared_seal_witness_script: current.shared_seal_witness_script.clone(),
+            shared_seal_script: current.shared_seal_script.clone(),
+            generation_keys: keys,
+            current_generation,
             user_scripts: HashMap::new(),
-            shared_seal_witness_script,
-            shared_seal_script,
             user_scripts_path: None,
         })
+    }
+
+    /// Current generation number of the main pool.
+    pub fn current_generation(&self) -> u64 {
+        self.current_generation
+    }
+
+    /// P2WPKH pool address of one generation.
+    pub fn address_for_generation(&self, generation: u64) -> Option<&Address> {
+        self.generation_keys.get(&generation).map(|k| &k.address)
+    }
+
+    /// P2WPKH pool script of one generation.
+    pub fn script_for_generation(&self, generation: u64) -> Option<&ScriptBuf> {
+        self.generation_keys.get(&generation).map(|k| &k.script)
     }
 
     /// 该 symbol 的 TSS 群公钥（33 字节压缩）。
@@ -286,9 +347,11 @@ impl BtcWallet {
         &self.shared_seal_witness_script
     }
 
-    /// 该脚本是否为共享 seal 脚本。
+    /// 该脚本是否为任一已配置代次的共享 seal 脚本。
     pub fn is_shared_seal_script(&self, script: &ScriptBuf) -> bool {
-        script == &self.shared_seal_script
+        self.generation_keys
+            .values()
+            .any(|k| &k.shared_seal_script == script)
     }
 
     /// btcd is queried live on `list_unspent`, so there is nothing to sync. Kept for API parity.
@@ -377,17 +440,38 @@ impl BtcWallet {
         pk_script: &ScriptBuf,
         witness_script: Option<&[u8]>,
     ) -> Result<bool> {
-        let derived = self.derive_user_witness_script_kind(user_id, kind)?;
-        let expected = ScriptBuf::new_p2wsh(&derived.wscript_hash());
-        if expected != *pk_script {
-            return Err(anyhow!(
-                "deposit script (kind {kind}) for {user_id}: bridge pkScript {} is not the p2wsh program \
-                 of the script this sidecar derives from (userID, its own tss pubkey {}); the two \
-                 derivations disagree (different group key, or the frozen template drifted on one side)",
-                hex_of(pk_script.as_bytes()),
-                hex_of(&self.tss_pubkey.to_bytes())
-            ));
+        // Try every configured generation (current and historical): old-generation user scripts
+        // stay valid inside the transition window and must remain sweepable/signable.
+        let mut derived = None;
+        for key in self.generation_keys.values() {
+            let ws = match kind {
+                DEPOSIT_SCRIPT_KIND_BTC => deposit_witness_script(user_id, &key.pubkey),
+                DEPOSIT_SCRIPT_KIND_RGB_SEAL => rgb_seal_witness_script(user_id, &key.pubkey),
+                other => {
+                    return Err(anyhow!(
+                        "unknown deposit script kind {other} (expected 0 or 1)"
+                    ))
+                }
+            }?;
+            if ScriptBuf::new_p2wsh(&ws.wscript_hash()) == *pk_script {
+                derived = Some(ws);
+                break;
+            }
         }
+        let derived = derived.ok_or_else(|| {
+            let known: Vec<String> = self
+                .generation_keys
+                .values()
+                .map(|k| hex_of(&k.pubkey.to_bytes()))
+                .collect();
+            anyhow!(
+                "deposit script (kind {kind}) for {user_id}: bridge pkScript {} does not match the \
+                 p2wsh program derived from (userID, any configured tss pubkey {:?}); the two \
+                 derivations disagree (unknown group key, or the frozen template drifted on one side)",
+                hex_of(pk_script.as_bytes()),
+                known
+            )
+        })?;
         if let Some(provided) = witness_script.filter(|ws| !ws.is_empty()) {
             let provided = ScriptBuf::from_bytes(provided.to_vec());
             if provided != derived {
@@ -447,9 +531,13 @@ impl BtcWallet {
         script: &ScriptBuf,
         accept: impl Fn(u32) -> bool,
     ) -> Option<ScriptBuf> {
-        if script == &self.shared_seal_script {
+        if let Some(k) = self
+            .generation_keys
+            .values()
+            .find(|k| &k.shared_seal_script == script)
+        {
             return accept(DEPOSIT_SCRIPT_KIND_SHARED_SEAL)
-                .then(|| self.shared_seal_witness_script.clone());
+                .then(|| k.shared_seal_witness_script.clone());
         }
         self.user_scripts
             .get(script)
@@ -464,8 +552,9 @@ impl BtcWallet {
 
     /// 该脚本是否在 watch 集里（主池脚本、已登记的用户充值脚本，或共享 seal 脚本）。
     pub fn is_watched(&self, script: &ScriptBuf) -> bool {
-        script == &self.script
-            || script == &self.shared_seal_script
+        self.generation_keys
+            .values()
+            .any(|k| &k.script == script || &k.shared_seal_script == script)
             || self.user_scripts.contains_key(script)
     }
 
@@ -569,14 +658,20 @@ impl BtcWallet {
         }
 
         // Migrate the legacy file: write one file per entry, then retire it. A failed write keeps
-        // the legacy file, and the next start retries the (idempotent) migration. A user that
-        // already has a per-user file keeps it: that file is the newer source (the legacy file
+        // the legacy file, and the next start retries the (idempotent) migration. A script that
+        // already has a per-script file keeps it: that file is the newer source (the legacy file
         // may be a leftover from a migration that crashed before the rename).
         if legacy_exists {
-            let per_user: std::collections::HashSet<(u32, &str)> =
-                recs.iter().map(|r| (r.kind, r.user_id.as_str())).collect();
+            let per_script: std::collections::HashSet<(u32, String, String)> = recs
+                .iter()
+                .map(|r| (r.kind, r.user_id.clone(), r.pk_script.to_ascii_lowercase()))
+                .collect();
             for rec in &legacy_recs {
-                if per_user.contains(&(rec.kind, rec.user_id.as_str())) {
+                if per_script.contains(&(
+                    rec.kind,
+                    rec.user_id.clone(),
+                    rec.pk_script.to_ascii_lowercase(),
+                )) {
                     continue;
                 }
                 self.write_user_script_rec(rec)?;
@@ -597,7 +692,8 @@ impl BtcWallet {
         Ok(())
     }
 
-    /// Persist one entry as `user_scripts/<sha256(userID)>.json`, next to the legacy file path.
+    /// Persist one entry as `user_scripts/<sha256(kind:userID:pkScript)>.json`, next to the legacy
+    /// file path.
     fn save_user_script(&self, pk_script: &ScriptBuf, entry: &UserDepositScript) -> Result<()> {
         self.write_user_script_rec(&UserScriptRec {
             user_id: entry.user_id.clone(),
@@ -611,8 +707,11 @@ impl BtcWallet {
         let Some(path) = self.user_scripts_path.as_ref() else {
             return Ok(());
         };
-        let file =
-            user_scripts_dir_for(path).join(user_script_file_name_for(&rec.user_id, rec.kind));
+        let file = user_scripts_dir_for(path).join(user_script_file_name_for(
+            &rec.user_id,
+            rec.kind,
+            &rec.pk_script,
+        ));
         // Atomic like the rest of the sidecar's state (tmp → fsync → rename): losing this registry
         // to a torn write means losing the `witnessScript` of every address already handed out,
         // i.e. BTC that can never be spent again.
@@ -649,9 +748,12 @@ impl BtcWallet {
     /// swallowed into an empty set, and demoting a seal to `Consumed` on that basis would be
     /// irreversible.
     pub fn list_unspent_all_checked(&self) -> (Vec<WalletUtxo>, bool) {
-        let mut scripts = Vec::with_capacity(self.user_scripts.len() + 2);
-        scripts.push(self.script.clone());
-        scripts.push(self.shared_seal_script.clone());
+        let mut scripts =
+            Vec::with_capacity(self.user_scripts.len() + 2 * self.generation_keys.len());
+        for key in self.generation_keys.values() {
+            scripts.push(key.script.clone());
+            scripts.push(key.shared_seal_script.clone());
+        }
         scripts.extend(self.user_scripts.keys().cloned());
         self.list_unspent_many_checked(&scripts)
     }
@@ -819,6 +921,90 @@ mod tests {
 
     fn vector_pubkey() -> CompressedPublicKey {
         CompressedPublicKey::from_str(VECTOR_TSS_PUB).unwrap()
+    }
+
+    fn test_wallet_multi() -> BtcWallet {
+        test_wallet_multi_with(Option::None)
+    }
+
+    fn test_wallet_multi_with(user_scripts_path: Option<PathBuf>) -> BtcWallet {
+        const PUB1: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
+        let rpc =
+            Arc::new(BtcdRpc::connect("127.0.0.1:1", "", "", None, Network::Regtest).unwrap());
+        let w = BtcWallet::new_multi(rpc, &[(0, VECTOR_TSS_PUB), (1, PUB1)], 1, Network::Regtest)
+            .unwrap();
+        match user_scripts_path {
+            Some(p) => w.with_user_scripts_path(p),
+            None => w,
+        }
+    }
+
+    #[test]
+    fn multi_generation_wallet_accepts_old_and_new_deposit_scripts() {
+        let mut w = test_wallet_multi();
+        assert_eq!(w.current_generation(), 1);
+        assert_ne!(
+            w.script_for_generation(0).unwrap(),
+            w.script_for_generation(1).unwrap()
+        );
+        assert_eq!(w.script(), w.script_for_generation(1).unwrap());
+
+        // Old-generation user BTC deposit script (generation 0) still registers and is watched.
+        let old_pub = vector_pubkey();
+        let old_ws =
+            deposit_witness_script("1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", &old_pub).unwrap();
+        let old_pk = ScriptBuf::new_p2wsh(&old_ws.wscript_hash());
+        assert!(w
+            .register_deposit_script_kind(
+                "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u",
+                DEPOSIT_SCRIPT_KIND_BTC,
+                &old_pk,
+                Some(old_ws.as_bytes())
+            )
+            .unwrap());
+        assert!(w.is_watched(&old_pk));
+        assert_eq!(w.btc_deposit_witness_script_for(&old_pk), Some(old_ws));
+
+        // New-generation RGB seal script registers too.
+        let new_pub = *w.tss_pubkey();
+        let new_ws =
+            rgb_seal_witness_script("1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", &new_pub).unwrap();
+        let new_pk = ScriptBuf::new_p2wsh(&new_ws.wscript_hash());
+        assert!(w
+            .register_deposit_script_kind(
+                "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s",
+                DEPOSIT_SCRIPT_KIND_RGB_SEAL,
+                &new_pk,
+                Some(new_ws.as_bytes())
+            )
+            .unwrap());
+
+        // Old-generation shared seal script remains recognised for PSBT witness resolution.
+        let old_shared_ws = shared_seal_witness_script(&old_pub).unwrap();
+        let old_shared = ScriptBuf::new_p2wsh(&old_shared_ws.wscript_hash());
+        assert!(w.is_shared_seal_script(&old_shared));
+        assert_eq!(
+            w.deposit_witness_script_for(&old_shared, |k| k == DEPOSIT_SCRIPT_KIND_SHARED_SEAL),
+            Some(old_shared_ws)
+        );
+
+        // A script derived from an unknown key is still refused (fail-closed).
+        let bad_priv = [0x5au8; 32];
+        let bad_pub = bitcoin::secp256k1::PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &bitcoin::secp256k1::SecretKey::from_slice(&bad_priv).unwrap(),
+        );
+        let bad = CompressedPublicKey(bad_pub);
+        let bad_ws = deposit_witness_script("1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", &bad).unwrap();
+        let bad_pk = ScriptBuf::new_p2wsh(&bad_ws.wscript_hash());
+        assert!(w
+            .register_deposit_script_kind(
+                "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u",
+                DEPOSIT_SCRIPT_KIND_BTC,
+                &bad_pk,
+                Some(bad_ws.as_bytes())
+            )
+            .is_err());
     }
 
     #[test]
@@ -1075,6 +1261,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two generations registered for the same user must write distinct files and both reload.
+    #[test]
+    fn same_user_multiple_generations_persist_and_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgb-sidecar-wallet-multigen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("user_scripts.json");
+
+        let old_pub = vector_pubkey();
+        let old_ws = deposit_witness_script(VECTOR_USER_ID, &old_pub).unwrap();
+        let old_pk = ScriptBuf::new_p2wsh(&old_ws.wscript_hash());
+        let new_ws_expected;
+        let new_pk;
+        {
+            let mut w = test_wallet_multi_with(Some(path.clone()));
+            let new_pub = *w.tss_pubkey();
+            assert_ne!(old_pub, new_pub);
+            let new_ws = deposit_witness_script(VECTOR_USER_ID, &new_pub).unwrap();
+            let new_pk_local = ScriptBuf::new_p2wsh(&new_ws.wscript_hash());
+            assert_ne!(old_pk, new_pk_local);
+
+            assert!(w
+                .register_deposit_script_kind(
+                    VECTOR_USER_ID,
+                    DEPOSIT_SCRIPT_KIND_BTC,
+                    &old_pk,
+                    Some(old_ws.as_bytes()),
+                )
+                .unwrap());
+            assert!(w
+                .register_deposit_script_kind(
+                    VECTOR_USER_ID,
+                    DEPOSIT_SCRIPT_KIND_BTC,
+                    &new_pk_local,
+                    Some(new_ws.as_bytes()),
+                )
+                .unwrap());
+            assert_eq!(w.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC).len(), 2);
+            assert_eq!(w.witness_script_for(&old_pk), Some(old_ws.clone()));
+            assert_eq!(w.witness_script_for(&new_pk_local), Some(new_ws.clone()));
+            new_ws_expected = new_ws;
+            new_pk = new_pk_local;
+        }
+
+        // Restart: both generations' files load back and stay independently resolvable.
+        let mut reloaded = test_wallet_multi_with(Some(path));
+        reloaded.load_user_scripts().unwrap();
+        assert_eq!(reloaded.user_scripts().len(), 2);
+        assert_eq!(
+            reloaded.scripts_for_kind(DEPOSIT_SCRIPT_KIND_BTC).len(),
+            2,
+            "both generations must remain in the BTC script registry"
+        );
+        assert_eq!(reloaded.witness_script_for(&old_pk), Some(old_ws));
+        assert_eq!(reloaded.witness_script_for(&new_pk), Some(new_ws_expected));
+        assert_eq!(
+            reloaded.user_id_for(&old_pk).as_deref(),
+            Some(VECTOR_USER_ID)
+        );
+        assert_eq!(
+            reloaded.user_id_for(&new_pk).as_deref(),
+            Some(VECTOR_USER_ID)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn load_fails_closed_on_a_corrupted_entry() {
         let dir =
@@ -1146,10 +1401,14 @@ mod tests {
             dir.join("user_scripts.json.migrated").exists(),
             "the legacy file is kept as a backup, not deleted"
         );
-        for user in ["user-a", "user-b"] {
+        for (user, pk) in [("user-a", &pk_a), ("user-b", &pk_b)] {
             assert!(
                 dir.join("user_scripts")
-                    .join(user_script_file_name(user))
+                    .join(user_script_file_name_for(
+                        user,
+                        DEPOSIT_SCRIPT_KIND_BTC,
+                        &hex_of(pk.as_bytes())
+                    ))
                     .exists(),
                 "each migrated entry needs its own file"
             );

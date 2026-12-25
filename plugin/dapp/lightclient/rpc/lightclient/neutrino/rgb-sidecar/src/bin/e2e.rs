@@ -125,6 +125,8 @@ async fn main() -> Result<()> {
         btc_rpc_cert: None,
         network: Network::Regtest,
         tss_pubkey_hex,
+        tss_generations: Vec::new(),
+        current_generation: 0,
         grpc_listen: "0.0.0.0:0".into(),
         contracts: Vec::new(),
     };

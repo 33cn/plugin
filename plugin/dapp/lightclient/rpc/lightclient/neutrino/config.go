@@ -329,6 +329,13 @@ type tssConfig struct {
 	// 关闭时 fail-closed 拒绝启动（panic）—— 不一致的节点能"参与签名"但产出链上不认，是静默失灵。
 	// 只在为了临时把节点拉起来做冷修时打开，修好必须改回 false。
 	AllowShareMismatch bool `json:"allowShareMismatch"`
+	// Generation 本节点本次运行/新 DKG 所针对的代次（默认 0 = 初始代）。
+	// 当该代次的本地密钥材料尚不存在时，启动会以代次专属会话名跑一轮新的 DKG，
+	// 完成后保存到多代 keyring（见 tss_generations.go）。
+	Generation uint64 `json:"generation"`
+	// RotationActivationHeight 新代次登记到链上时的激活高度（thresholdRotationApply）。
+	// 0 = 不自动提交换代申请（由运维用 chain33-cli 手工提交）。
+	RotationActivationHeight int64 `json:"rotationActivationHeight"`
 }
 
 // mainChainConfirmations 返回本链 pending 的等待深度（未配置时用默认值）。

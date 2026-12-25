@@ -249,10 +249,11 @@ func TestRgbx_Exec_Deposit(t *testing.T) {
 
 func TestRgbx_Exec_Withdraw(t *testing.T) {
 	r := newRgbx()
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := &rtypes.WithdrawAsset{
 		Amount:          600,
 		FeeRate:         10,
-		DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+		DestinationAddr: destAddr,
 		AssetSymbol:     "BTC",
 	}
 	dir, state, _ := util.CreateTestDB()
@@ -261,10 +262,12 @@ func TestRgbx_Exec_Withdraw(t *testing.T) {
 	r.SetAPI(api)
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
 	// withdraw 使用 newAccount 直接操作账户，symbol 为 "BTC"
 	// 但为了测试通过，需要设置 cross chain info 和账户余额
-	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	acc, err := r.(*rgbx).newAccount("xBTC")
 	require.Nil(t, err)
 	_, err = acc.Mint(testCommitAddr, 1000)

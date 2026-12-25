@@ -217,6 +217,8 @@ async fn main() -> Result<()> {
         btc_rpc_cert: cert_path.clone(),
         network,
         tss_pubkey_hex: tss_pubkey_hex.clone(),
+        tss_generations: Vec::new(),
+        current_generation: 0,
         grpc_listen: "0.0.0.0:0".into(),
         contracts: Vec::new(),
     };

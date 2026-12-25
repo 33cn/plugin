@@ -116,7 +116,7 @@ func Test_checkDeposit_rejectsAppendedTxDataReplay(t *testing.T) {
 	f := newE1DepositFixture(t)
 	require.NoError(t, f.r.checkDeposit("tx-first", f.deposit(f.raw)))
 	// 模拟 Exec_Deposit 写入已消费标记（txid 口径，见 Exec_Deposit）
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr, f.amount), []byte("used")))
 
 	// 原始字节重复提交：改动前后都应被拒
 	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-replay-same", f.deposit(f.raw)))
@@ -133,7 +133,7 @@ func Test_checkDeposit_rejectsAppendedTxDataReplay(t *testing.T) {
 // 同一笔交易必须被拒。
 func Test_checkDeposit_duplicateByCanonicalTxID(t *testing.T) {
 	f := newE1DepositFixture(t)
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr, f.amount), []byte("used")))
 
 	require.Equal(t, ErrDuplicateDepositProof, f.r.checkDeposit("tx-replay", f.deposit(f.raw)))
 }
@@ -143,7 +143,7 @@ func Test_checkDeposit_duplicateByCanonicalTxID(t *testing.T) {
 func Test_checkDeposit_normalAndDistinctTxData(t *testing.T) {
 	f := newE1DepositFixture(t)
 	require.NoError(t, f.r.checkDeposit("tx-fresh", f.deposit(f.raw)))
-	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr), []byte("used")))
+	require.NoError(t, f.state.Set(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr, f.amount), []byte("used")))
 
 	// 另一笔不同 txid 的充值：不受影响（把它的 txid 作为已消费记录写入，也不影响上面的 txid）
 	otherTx := &wire.MsgTx{Version: 2}
@@ -187,7 +187,7 @@ func Test_Exec_Deposit_writesDepositTxIDKey(t *testing.T) {
 	for _, item := range recp.GetKV() {
 		kv[string(item.GetKey())] = item.GetValue()
 	}
-	require.Contains(t, kv, string(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr)))
+	require.Contains(t, kv, string(formatDepositUsedTxIDKey(f.txID.CloneBytes(), f.depositAddr, f.amount)))
 }
 
 // Test_checkDeposit_sameBtcTxPaysTwoUsers covers F1: one BTC transaction may pay several

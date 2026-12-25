@@ -96,6 +96,9 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 			// RGB 资产身份（contractId / schemaId / seal 派生版本）是发行期事实：CommitDKG 时
 			// 合约可能还没发行，所以这里留零值（0 / empty），由桥核对出合约后经
 			// crossChainAssetMeta 一次性回填。回填前 RGB20 充值 fail-closed；BTC 分支不读它们。
+			// 初始 DKG 建立第 0 代，自本区块高度起生效；后续换代经治理动作追加。
+			Generation:       0,
+			ActivationHeight: r.GetHeight(),
 		}
 		// BTC 充值脚本派生方案在建记录时就已确定（不依赖任何发行后事实），因此随 CommitDKG
 		// 一起落链；登记与充值路径据此拒绝本版不认识的方案。RGB20 记录不使用 BTC 脚本，留 0。
@@ -134,7 +137,7 @@ func (r *rgbx) Exec_CrossChainMeta(meta *rtypes.CrossChainAssetMeta, tx *types.T
 		elog.Error("Exec_CrossChainMeta invalid committer", "txHash", txHash, "fromAddr", tx.From())
 		return nil, ErrInvalidGuardianCommitter
 	}
-	info, err := r.getCrossChainInfo(meta.GetAssetSymbol())
+	info, err := r.readCrossChainInfoRaw(meta.GetAssetSymbol())
 	if err != nil {
 		elog.Error("Exec_CrossChainMeta getCrossChainInfo", "txHash", txHash,
 			"symbol", meta.GetAssetSymbol(), "err", err)
@@ -281,7 +284,7 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 				"symbol", symbol, "err", err)
 			return nil, err
 		}
-		if err := verifyThresholdSig(info.GetPubkey(), deposit); err != nil {
+		if err := r.verifyThresholdSigForAsset(canonical, deposit); err != nil {
 			elog.Error("Exec_Deposit verifyThresholdSig", "txHash", hex.EncodeToString(txHash), "symbol", symbol, "err", err)
 			return nil, err
 		}
@@ -336,7 +339,7 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 	// 铸造成功才登记：防双铸标记（E1 的 txid 口径）+ 全局操作台账（S2：记录 + 下标 + 供应量）。
 	// 三者都是回执 KV，随 stateDB 一起提交/回滚。
 	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatDepositUsedTxIDKey(txID, owner),
+		Key:   formatDepositUsedTxIDKey(txID, owner, deposit.GetAmount()),
 		Value: []byte("used"),
 	})
 	// RGB20: burn the request id so the same signed request cannot mint twice.
@@ -393,6 +396,14 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 			"symbol", canonical, "err", err)
 		return nil, err
 	}
+	// Defense in depth: the E15-a self-deposit guard must hold for blocks that bypass CheckTx.
+	if !rtypes.IsRgb20CrossChainAsset(info) {
+		if err := r.checkWithdrawDestinationNotOwnDeposit(hex.EncodeToString(txHash), tx.From(), canonical, withdraw); err != nil {
+			elog.Error("Exec_Withdraw destination is own deposit script", "txHash", hex.EncodeToString(txHash),
+				"symbol", canonical, "err", err)
+			return nil, err
+		}
+	}
 	symbol := ensureCrossChainSymbol(canonical)
 	accDB, err := r.newAccount(symbol)
 	if err != nil {
@@ -439,6 +450,9 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 	// 取台账与账户，不能随提交时用了哪种拼写而分叉。txhash 仍由原始交易决定，不受影响。
 	withdrawPayload := proto.Clone(withdraw).(*rtypes.WithdrawAsset)
 	withdrawPayload.AssetSymbol = canonical
+	// Bind the withdrawal to the generation that is effective at lock time: settlement pays
+	// out from that generation's TSS script even after a later rotation activates.
+	withdrawPayload.Generation = info.GetGeneration()
 	receipt.KV = append(receipt.KV, &types.KeyValue{
 		Key:   formatPayloadKey(txHash),
 		Value: types.Encode(withdrawPayload),
@@ -456,6 +470,7 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 			TargetAddress: withdraw.GetDestinationAddr(),
 			Amount:        withdraw.GetAmount(),
 			FeeRate:       withdraw.GetFeeRate(),
+			Generation:    info.GetGeneration(),
 		}),
 	})
 	return receipt, nil

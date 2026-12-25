@@ -43,6 +43,16 @@ impl SidecarMode {
     }
 }
 
+/// One threshold-key generation known to the sidecar. The sidecar holds no private key; it only
+/// needs each generation's compressed group pubkey to derive its P2WPKH pool script, shared seal
+/// script and per-user P2WSH scripts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TssGeneration {
+    pub generation: u64,
+    pub pubkey: String,
+}
+
 /// Runtime configuration of the RGB sidecar.
 ///
 /// The TSS group's *bare compressed* secp256k1 pubkey is the single descriptor key
@@ -65,6 +75,11 @@ pub struct Config {
     pub network: Network,
     /// Compressed pubkey hex of the TSS key. `wpkh(<this>)` is the descriptor.
     pub tss_pubkey_hex: String,
+    /// All known threshold-key generations (current and historical). Empty in tests/legacy
+    /// deployments: treated as a single generation 0 carrying `tss_pubkey_hex`.
+    pub tss_generations: Vec<TssGeneration>,
+    /// Generation number of the current main pool (`tss_pubkey_hex`).
+    pub current_generation: u64,
     /// gRPC listen address, e.g. `0.0.0.0:50061`.
     pub grpc_listen: String,
     /// Contracts this deployment declares. Adopted during `RgbEngine::open`, and a declaration
@@ -217,6 +232,8 @@ pub struct StartupSettings {
     pub btc_rpc_pass: String,
     pub btc_rpc_cert: Option<PathBuf>,
     pub tss_pubkey_hex: String,
+    pub tss_generations: Vec<TssGeneration>,
+    pub current_generation: u64,
     pub grpc_listen: String,
 }
 
@@ -271,32 +288,93 @@ pub fn resolve_startup_settings(
     }
     let btc_rpc_cert = get("RGB_BITCOIND_CERT").map(PathBuf::from);
 
-    let tss_pubkey_hex = match get("RGB_SIDECAR_TSS_PUBKEY") {
-        Some(pubkey) => pubkey,
-        None if allow_dev => DEV_TEST_TSS_PUBKEY_HEX.to_string(),
-        None => bail!(
-            "RGB_SIDECAR_TSS_PUBKEY must be set explicitly; set {DEV_DEFAULTS_ENV}=true only \
-             for local dev/test"
-        ),
+    let normalize_pubkey = |raw: &str, source: &str| -> Result<String> {
+        let stripped = raw
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| raw.trim().strip_prefix("0X"))
+            .unwrap_or(raw.trim())
+            .to_string();
+        if !allow_dev && stripped.eq_ignore_ascii_case(DEV_TEST_TSS_PUBKEY_HEX) {
+            bail!(
+                "refusing the built-in test TSS pubkey in production; set the real group key or \
+                 set {DEV_DEFAULTS_ENV}=true for dev/test"
+            );
+        }
+        let parsed = PublicKey::from_str(&stripped)
+            .map_err(|e| anyhow!("{source} is not a valid secp256k1 pubkey: {e}"))?;
+        if !parsed.compressed {
+            bail!("{source} must be a 33-byte compressed pubkey");
+        }
+        // Normalize to lowercase so hex pubkeys compare case-insensitively across
+        // RGB_SIDECAR_TSS_PUBKEY and RGB_SIDECAR_TSS_GENERATIONS.
+        Ok(stripped.to_ascii_lowercase())
     };
-    // `rgbx getCrossChainInfo` (and operators copying it) may carry a `0x` prefix; the rest of
-    // the sidecar and the descriptor parser expect bare compressed hex.
-    let tss_pubkey_hex = tss_pubkey_hex
-        .strip_prefix("0x")
-        .or_else(|| tss_pubkey_hex.strip_prefix("0X"))
-        .unwrap_or(&tss_pubkey_hex)
-        .to_string();
-    if !allow_dev && tss_pubkey_hex.eq_ignore_ascii_case(DEV_TEST_TSS_PUBKEY_HEX) {
-        bail!(
-            "refusing the built-in test TSS pubkey in production; set the real group key or \
-             set {DEV_DEFAULTS_ENV}=true for dev/test"
-        );
-    }
-    let parsed = PublicKey::from_str(&tss_pubkey_hex)
-        .map_err(|e| anyhow!("RGB_SIDECAR_TSS_PUBKEY is not a valid secp256k1 pubkey: {e}"))?;
-    if !parsed.compressed {
-        bail!("RGB_SIDECAR_TSS_PUBKEY must be a 33-byte compressed pubkey");
-    }
+
+    let (tss_pubkey_hex, tss_generations, current_generation) = if let Some(raw_gens) =
+        get("RGB_SIDECAR_TSS_GENERATIONS")
+    {
+        let mut gens: Vec<TssGeneration> = serde_json::from_str(&raw_gens)
+            .map_err(|e| anyhow!("RGB_SIDECAR_TSS_GENERATIONS is not valid JSON: {e}"))?;
+        if gens.is_empty() {
+            bail!("RGB_SIDECAR_TSS_GENERATIONS must contain at least one generation");
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut seen_pubkeys = std::collections::HashSet::new();
+        for g in &mut gens {
+            if !seen.insert(g.generation) {
+                bail!(
+                    "RGB_SIDECAR_TSS_GENERATIONS has duplicate generation {}",
+                    g.generation
+                );
+            }
+            g.pubkey = normalize_pubkey(&g.pubkey, "RGB_SIDECAR_TSS_GENERATIONS pubkey")?;
+            if !seen_pubkeys.insert(g.pubkey.clone()) {
+                bail!(
+                    "RGB_SIDECAR_TSS_GENERATIONS has duplicate pubkey {}",
+                    g.pubkey
+                );
+            }
+        }
+        gens.sort_by_key(|g| g.generation);
+        let current = match get("RGB_SIDECAR_CURRENT_GENERATION") {
+            Some(raw) => raw
+                .parse::<u64>()
+                .map_err(|e| anyhow!("RGB_SIDECAR_CURRENT_GENERATION={raw:?}: {e}"))?,
+            None => gens.iter().map(|g| g.generation).max().unwrap_or(0),
+        };
+        let current_entry = gens
+                .iter()
+                .find(|g| g.generation == current)
+                .ok_or_else(|| anyhow!(
+                    "RGB_SIDECAR_CURRENT_GENERATION={current} is not listed in RGB_SIDECAR_TSS_GENERATIONS"
+                ))?;
+        let pubkey = current_entry.pubkey.clone();
+        if let Some(explicit) = get("RGB_SIDECAR_TSS_PUBKEY") {
+            let explicit = normalize_pubkey(&explicit, "RGB_SIDECAR_TSS_PUBKEY")?;
+            if explicit != pubkey {
+                bail!(
+                        "RGB_SIDECAR_TSS_PUBKEY does not match the current generation in RGB_SIDECAR_TSS_GENERATIONS"
+                    );
+            }
+        }
+        (pubkey, gens, current)
+    } else {
+        let raw = match get("RGB_SIDECAR_TSS_PUBKEY") {
+            Some(pubkey) => pubkey,
+            None if allow_dev => DEV_TEST_TSS_PUBKEY_HEX.to_string(),
+            None => bail!(
+                "RGB_SIDECAR_TSS_PUBKEY (or RGB_SIDECAR_TSS_GENERATIONS) must be set explicitly; \
+                     set {DEV_DEFAULTS_ENV}=true only for local dev/test"
+            ),
+        };
+        let pubkey = normalize_pubkey(&raw, "RGB_SIDECAR_TSS_PUBKEY")?;
+        let gens = vec![TssGeneration {
+            generation: 0,
+            pubkey: pubkey.clone(),
+        }];
+        (pubkey, gens, 0)
+    };
 
     let grpc_listen = get("RGB_SIDECAR_LISTEN").unwrap_or_else(|| "127.0.0.1:50061".to_string());
 
@@ -307,6 +385,8 @@ pub fn resolve_startup_settings(
         btc_rpc_pass,
         btc_rpc_cert,
         tss_pubkey_hex,
+        tss_generations,
+        current_generation,
         grpc_listen,
     })
 }
@@ -573,6 +653,99 @@ mod startup_settings_tests {
         ]))
         .expect("hex-prefixed pubkey");
         assert_eq!(ok.tss_pubkey_hex, DEV_TEST_TSS_PUBKEY_HEX);
+    }
+
+    #[test]
+    fn multi_generation_settings_parse_and_validate() {
+        const PUB0: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const PUB1: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
+        let gens = format!(
+            r#"[{{"generation":0,"pubkey":"0x{PUB0}"}},{{"generation":1,"pubkey":"{PUB1}"}}]"#
+        );
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
+        ]))
+        .expect("multi generation settings");
+        assert_eq!(ok.current_generation, 1);
+        assert_eq!(ok.tss_pubkey_hex, PUB1);
+        assert_eq!(ok.tss_generations.len(), 2);
+        assert_eq!(ok.tss_generations[0].pubkey, PUB0);
+
+        // Default current generation is the highest listed one.
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+        ]))
+        .unwrap();
+        assert_eq!(ok.current_generation, 1);
+
+        // Explicit legacy pubkey must agree with the current generation entry.
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_TSS_PUBKEY", PUB0),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"));
+
+        // Current generation missing is rejected.
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "9"),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not listed"));
+    }
+
+    #[test]
+    fn pubkey_hex_comparison_is_case_insensitive_and_duplicates_are_rejected() {
+        const PUB0: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const PUB1: &str = "03d1ee32d73a68fe4cef8b5736a0ec96bd4cd3395b3dfee7d6423acc857b286ec2";
+        // Mixed-case pubkeys in the generations list and an upper-case legacy pubkey must agree.
+        let gens = format!(
+            r#"[{{"generation":0,"pubkey":"{}"}},{{"generation":1,"pubkey":"{}"}}]"#,
+            PUB0.to_uppercase(),
+            PUB1.to_uppercase()
+        );
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
+            (
+                "RGB_SIDECAR_TSS_PUBKEY",
+                &format!("0X{}", PUB1.to_uppercase()),
+            ),
+        ]))
+        .expect("case-insensitive pubkey match");
+        assert_eq!(ok.tss_pubkey_hex, PUB1);
+        assert_eq!(ok.tss_generations[0].pubkey, PUB0);
+        assert_eq!(ok.tss_generations[1].pubkey, PUB1);
+
+        // Legacy explicit pubkey that differs only by case must still match.
+        let ok = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &gens),
+            ("RGB_SIDECAR_CURRENT_GENERATION", "1"),
+            ("RGB_SIDECAR_TSS_PUBKEY", PUB1),
+        ]))
+        .expect("lower-case explicit pubkey matches upper-case generation");
+        assert_eq!(ok.tss_pubkey_hex, PUB1);
+
+        // Duplicate pubkeys across generations are rejected even when their hex case differs.
+        let dup = format!(
+            r#"[{{"generation":0,"pubkey":"{}"}},{{"generation":1,"pubkey":"{}"}}]"#,
+            PUB0,
+            PUB0.to_uppercase()
+        );
+        let err = resolve_startup_settings(env(&[
+            ("RGB_SIDECAR_ALLOW_DEV_DEFAULTS", "true"),
+            ("RGB_SIDECAR_TSS_GENERATIONS", &dup),
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate pubkey"));
     }
 
     #[test]

@@ -71,7 +71,7 @@ func Test_hasWithdrawCommitment(t *testing.T) {
 	require.False(t, hasExpectedOpReturnData(txDep, append([]byte(withdrawCommitmentPrefix), []byte("addr")...)))
 }
 
-// Test_rgbx_validateDepositTxContent P2WSH 充值绑定：按 (充值地址, tssPub) 重建 program 再核金额。
+// Test_rgbx_validateDepositTxContent P2WSH 充值绑定：按 (充值地址, 对应代 tssPub) 重建 program 再核金额。
 //
 // 用例覆盖 C0 §2.2 的单测要点：派生一致 / 通过 / 金额差 1 sat / 另一个用户 / 另一把 tssPub /
 // 一笔 tx 付两个用户各自只算自己那份 / 非规范（非派生脚本）输出不被计入。
@@ -86,6 +86,17 @@ func Test_rgbx_validateDepositTxContent(t *testing.T) {
 
 	userA := newP2WSHDepositFixture(t, frozenVectorA)
 	userB := newP2WSHDepositFixture(t, frozenVectorB)
+	genFor := func(info *rtypes.CrossChainInfo) *rtypes.CrossChainGeneration {
+		return &rtypes.CrossChainGeneration{
+			Generation:              info.GetGeneration(),
+			TssAddress:              info.GetTssAddress(),
+			PkScript:                info.GetPkScript(),
+			Pubkey:                  info.GetPubkey(),
+			ActivationHeight:        info.GetActivationHeight(),
+			BtcDepositScriptVersion: info.GetBtcDepositScriptVersion(),
+			RgbSealScriptVersion:    info.GetRgbSealScriptVersion(),
+		}
+	}
 
 	btcTx := &wire.MsgTx{}
 	btcTx.TxOut = append(btcTx.TxOut,
@@ -94,63 +105,58 @@ func Test_rgbx_validateDepositTxContent(t *testing.T) {
 		wire.NewTxOut(5000, []byte{0x51}), // 与任何用户的 P2WSH 无关的输出
 	)
 
-	// 1) 没有 CrossChainInfo → 取不到 tssPub，直接拒
-	err := r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
-	require.Equal(t, ErrGetCrossChainInfo, err)
-
-	// 2) CrossChainInfo 存在但没有 pubkey（旧状态/未带 pubkey 的 CommitDKG）→ 拒，且不留兼容分支
+	// 1) 没有 pubkey（旧状态/未带 pubkey 的 CommitDKG）→ 拒，且不留兼容分支
 	//    （脚本方案版本先置成本版，确保本用例只钉 pubkey 这一条判据）
-	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{
+	noPub := &rtypes.CrossChainInfo{
 		AssetSymbol: "BTC", PkScript: []byte{0x51},
 		AssetKind:               uint32(rtypes.CrossChainAssetBtc),
 		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
-	})))
-	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
+	}
+	err := r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), btcTx, genFor(noPub))
 	require.Equal(t, ErrInvalidCrossChainInfo, err)
 
-	// 3) pubkey 合法（= 用户 A 的那把）：各自只算自己那份
-	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(userA.crossChainInfo([]byte{0x51}))))
-	require.NoError(t, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx))
+	// 2) pubkey 合法（= 用户 A 的那把）：各自只算自己那份
+	infoA := userA.crossChainInfo([]byte{0x51})
+	require.NoError(t, r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), btcTx, genFor(infoA)))
 
-	// 4) 用户 B 在同一个 symbol 下：另一把 tssPub ⇒ 执行器重建不出 B 的脚本（B 的地址属于另一个 symbol）
-	err = r.(*rgbx).validateDepositTxContent("h1", userB.deposit(400), btcTx)
+	// 3) 用户 B 在同一个 symbol 下：另一把 tssPub ⇒ 执行器重建不出 B 的脚本（B 的地址属于另一个 symbol）
+	err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userB.deposit(400), btcTx, genFor(infoA))
 	require.Equal(t, ErrInvalidDepositScript, err)
 
-	// 5) 金额多 1 / 少 1 sat → ErrInvalidDepositAmount（分母只含该用户自己的那段）
-	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(601), btcTx)
+	// 4) 金额多 1 / 少 1 sat → ErrInvalidDepositAmount（分母只含该用户自己的那段）
+	err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(601), btcTx, genFor(infoA))
 	require.Equal(t, ErrInvalidDepositAmount, err)
-	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(599), btcTx)
+	err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(599), btcTx, genFor(infoA))
 	require.Equal(t, ErrInvalidDepositAmount, err)
 
-	// 6) 把与本次充值无关的输出（付给别的脚本）算进来也没用：金额只看派生脚本那段
+	// 5) 把与本次充值无关的输出（付给别的脚本）算进来也没用：金额只看派生脚本那段
 	bigTx := &wire.MsgTx{}
 	bigTx.TxOut = append(bigTx.TxOut,
 		wire.NewTxOut(600, userA.pkScript),
 		wire.NewTxOut(100000, []byte{0x51}),
 	)
-	require.NoError(t, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), bigTx))
-	require.Equal(t, ErrInvalidDepositAmount, r.(*rgbx).validateDepositTxContent("h1", userA.deposit(100600), bigTx))
+	require.NoError(t, r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), bigTx, genFor(infoA)))
+	require.Equal(t, ErrInvalidDepositAmount,
+		r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(100600), bigTx, genFor(infoA)))
 
-	// 7) 完全没有付给该用户的输出 → ErrInvalidDepositScript（与"金额不对"区分开）
+	// 6) 完全没有付给该用户的输出 → ErrInvalidDepositScript（与"金额不对"区分开）
 	noOutput := &wire.MsgTx{}
 	noOutput.TxOut = append(noOutput.TxOut, wire.NewTxOut(600, userB.pkScript))
-	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), noOutput)
+	err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), noOutput, genFor(infoA))
 	require.Equal(t, ErrInvalidDepositScript, err)
 
-	// 8) 同一地址、旧世代的 tssPub（改写 CrossChainInfo 模拟 re-key）→ 重建不出原脚本 → 拒
+	// 7) 同一地址、旧世代的 tssPub → 重建不出原脚本 → 拒
 	oldGen := newP2WSHDepositFixture(t, frozenVectorB)
-	info := userA.crossChainInfo([]byte{0x51})
-	info.Pubkey = oldGen.tssPub
-	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(info)))
-	err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), noOutput)
+	oldInfo := userA.crossChainInfo([]byte{0x51})
+	oldInfo.Pubkey = oldGen.tssPub
+	err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), noOutput, genFor(oldInfo))
 	require.Equal(t, ErrInvalidDepositScript, err)
 
-	// 9) BTC 脚本方案版本缺失（0）或未知：一律 fail-closed，不按 V1 假定派生。
+	// 8) BTC 脚本方案版本缺失（0）或未知：一律 fail-closed，不按 V1 假定派生。
 	for _, version := range []uint32{0, rtypes.BtcDepositScriptVersionV1 + 1} {
 		badVersion := userA.crossChainInfo([]byte{0x51})
 		badVersion.BtcDepositScriptVersion = version
-		require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(badVersion)))
-		err = r.(*rgbx).validateDepositTxContent("h1", userA.deposit(600), btcTx)
+		err = r.(*rgbx).validateDepositTxContentWithGeneration("h1", userA.deposit(600), btcTx, genFor(badVersion))
 		require.Equal(t, ErrUnsupportedBtcDepositScriptVersion, err, "version=%d", version)
 	}
 }

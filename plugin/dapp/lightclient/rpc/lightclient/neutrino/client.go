@@ -8,6 +8,7 @@ package neutrino
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -547,24 +548,36 @@ func (e *errTssShareMismatch) Error() string {
 // checkTssShareAgainstChain 自检本地 share（DKG 组公钥）与每个已知 symbol 的链上 CrossChainInfo。
 // 返回 nil 表示一致或无法判定；返回 *errTssShareMismatch 表示两边都有且不一致。
 func (n *neutrinoClient) checkTssShareAgainstChain() error {
-	localPub, err := n.loadTssGroupPubKeyFromDB()
+	localPubs, err := n.loadTssGroupPubKeysFromDB()
 	if err != nil {
 		log.Warn("checkTssShareAgainstChain local dkg result unreadable, skip check", "err", err)
 		return nil
 	}
-	if localPub == nil {
+	if len(localPubs) == 0 {
 		// 情形②：本地还没有 DKG 结果（首次启动 / DKG 还没跑）。
 		log.Info("checkTssShareAgainstChain no local dkg result, skip check")
 		return nil
 	}
 	symbols := n.shareCheckSymbols()
-	mismatches := checkShareAgainstChainInfos(localPub, symbols, n.queryCrossChainInfoBounded)
+	mismatches := checkShareAgainstChainGenerations(localPubs, symbols, n.queryChainGenerations)
 	if len(mismatches) > 0 {
 		return &errTssShareMismatch{mismatches: mismatches}
 	}
-	log.Info("checkTssShareAgainstChain passed", "symbols", symbols,
-		"localGroupPubkey", fmt.Sprintf("%x", localPub.SerializeCompressed()))
+	keys := make([]string, 0, len(localPubs))
+	for _, pub := range localPubs {
+		keys = append(keys, fmt.Sprintf("%x", pub.SerializeCompressed()))
+	}
+	log.Info("checkTssShareAgainstChain passed", "symbols", symbols, "localGroupPubkeys", keys)
 	return nil
+}
+
+// loadTssGroupPubKeysFromDB reads every local generation's group pubkey (legacy primary key
+// plus the multi-generation keyring).
+func (n *neutrinoClient) loadTssGroupPubKeysFromDB() ([]*btcec.PublicKey, error) {
+	if n.neutrinoCfg.Database == nil {
+		return nil, nil
+	}
+	return loadLocalGroupPubKeysFromDB(n.neutrinoCfg.Database)
 }
 
 // shareCheckSymbols 自检覆盖的 symbol 集合：BTC（链上 CrossChainInfo 不带 pubkey，按 hash160 比对）
@@ -697,54 +710,130 @@ func (n *neutrinoClient) queryCrossChainInfoBounded(symbol string) (*rtypes.Cros
 // 返回所有不一致的 symbol 描述，空 = 全部一致或全部不判定。
 func checkShareAgainstChainInfos(localPub *btcec.PublicKey, symbols []string,
 	query func(symbol string) (*rtypes.CrossChainInfo, error)) []string {
+	return checkShareAgainstChainGenerations([]*btcec.PublicKey{localPub}, symbols,
+		func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			info, err := query(symbol)
+			if err != nil {
+				return nil, err
+			}
+			return crossChainInfoToGenerations(info), nil
+		})
+}
 
-	localPubBytes := localPub.SerializeCompressed()
-	localPubHash := btcutil.Hash160(localPubBytes)
+// crossChainInfoToGenerations adapts an effective CrossChainInfo response (single-generation
+// or fallback) to the generation list shape.
+func crossChainInfoToGenerations(info *rtypes.CrossChainInfo) []*rtypes.CrossChainGenerationInfo {
+	if info == nil || info.GetTssAddress() == "" {
+		return nil
+	}
+	items := []*rtypes.CrossChainGenerationInfo{{
+		Generation:       info.GetGeneration(),
+		TssAddress:       info.GetTssAddress(),
+		PkScript:         info.GetPkScript(),
+		Pubkey:           info.GetPubkey(),
+		ActivationHeight: info.GetActivationHeight(),
+		Status:           "active",
+	}}
+	for _, gen := range info.GetGenerations() {
+		if gen == nil {
+			continue
+		}
+		items = append(items, &rtypes.CrossChainGenerationInfo{
+			Generation:       gen.GetGeneration(),
+			TssAddress:       gen.GetTssAddress(),
+			PkScript:         gen.GetPkScript(),
+			Pubkey:           gen.GetPubkey(),
+			ActivationHeight: gen.GetActivationHeight(),
+		})
+	}
+	return items
+}
+
+// checkShareAgainstChainGenerations verifies that every symbol on chain matches at least one of
+// the locally held generations (current or historical). A node that still only holds an old
+// generation's share is allowed to start (it can still route/sweep old-generation funds).
+func checkShareAgainstChainGenerations(localPubs []*btcec.PublicKey, symbols []string,
+	query func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error)) []string {
+	localBytes := make([][]byte, 0, len(localPubs))
+	localHashes := make([][]byte, 0, len(localPubs))
+	for _, pub := range localPubs {
+		if pub == nil {
+			continue
+		}
+		b := pub.SerializeCompressed()
+		localBytes = append(localBytes, b)
+		localHashes = append(localHashes, btcutil.Hash160(b))
+	}
 	var mismatches []string
 	for _, symbol := range symbols {
-		info, err := query(symbol)
+		items, err := query(symbol)
 		if err != nil {
 			if errors.Is(err, errCrossChainInfoNotOnChain) {
-				// 情形①：链上还没有该 symbol 的 CrossChainInfo（DKG 尚未 commit /
-				// guardian 未凑齐）。启动早期的正常形态。
-				log.Info("checkShareAgainstChainInfos cross chain info not committed yet, skip symbol",
+				log.Info("checkShareAgainstChainGenerations cross chain info not committed yet, skip symbol",
 					"symbol", symbol)
 			} else {
-				// 查询不可用（主链 hang / 插件未启用 / 非 rgbx 链）：没有判据，不判定。
-				log.Warn("checkShareAgainstChainInfos query cross chain info failed, skip symbol",
+				log.Warn("checkShareAgainstChainGenerations query cross chain info failed, skip symbol",
 					"symbol", symbol, "err", err)
 			}
 			continue
 		}
-		// 防御：查询成功但 CrossChainInfo 里连 TssAddress 都没有（不成形的记录）→ 不判定。
-		if info == nil || info.GetTssAddress() == "" {
-			log.Info("checkShareAgainstChainInfos empty cross chain info, skip symbol", "symbol", symbol)
+		var pubItems, scriptItems []*rtypes.CrossChainGenerationInfo
+		for _, it := range items {
+			if it == nil || it.GetTssAddress() == "" {
+				continue
+			}
+			if len(it.GetPubkey()) > 0 {
+				pubItems = append(pubItems, it)
+			} else if isP2WPKHScript(it.GetPkScript()) {
+				scriptItems = append(scriptItems, it)
+			}
+		}
+		if len(pubItems) == 0 && len(scriptItems) == 0 {
+			log.Info("checkShareAgainstChainGenerations no comparable on-chain field, skip symbol", "symbol", symbol)
 			continue
 		}
-		switch {
-		case len(info.GetPubkey()) > 0:
-			// 链上带 TSS 组公钥，逐字节比对。**这是全部 symbol 的正常路径**：C1 起 checkCommitDKG
-			// 对所有 symbol（含 BTC/XBTC）强制 33 字节压缩公钥（P2WSH 充值地址 = f(userID, tssPub)，
-			// 靠的就是这把钥），桥侧对应的提交见 tss_commit.go 的 buildCommitDKGPayload。
-			if !bytes.Equal(info.GetPubkey(), localPubBytes) {
-				mismatches = append(mismatches, fmt.Sprintf(
-					"symbol=%s localGroupPubkey=%x chainPubkey=%x chainTssAddress=%s",
-					symbol, localPubBytes, info.GetPubkey(), info.GetTssAddress()))
+		matched := false
+		for _, it := range pubItems {
+			for _, lb := range localBytes {
+				if bytes.Equal(it.GetPubkey(), lb) {
+					matched = true
+				}
 			}
-		case isP2WPKHScript(info.GetPkScript()):
-			// 链上记录没有 pubkey 时的退化路径（C1 前提交的 BTC CrossChainInfo 属这种形态；
-			// 硬切后新提交的一律带 pubkey，因此这条只剩防御意义）：比对
-			// hash160(组公钥) == pkScript[2:]，与链上 checkCommitDKG 的判定口径一致、与网络无关。
-			if !bytes.Equal(localPubHash, info.GetPkScript()[2:]) {
-				mismatches = append(mismatches, fmt.Sprintf(
-					"symbol=%s localGroupPubkeyHash160=%x chainPkScript=%x chainTssAddress=%s",
-					symbol, localPubHash, info.GetPkScript(), info.GetTssAddress()))
-			}
-		default:
-			// 链上既没有 pubkey 也没有可比对的 P2WPKH 脚本：没有判据，不判定。
-			log.Warn("checkShareAgainstChainInfos no comparable on-chain field, skip symbol",
-				"symbol", symbol, "chainTssAddress", info.GetTssAddress())
 		}
+		for _, it := range scriptItems {
+			for _, lh := range localHashes {
+				if bytes.Equal(lh, it.GetPkScript()[2:]) {
+					matched = true
+				}
+			}
+		}
+		if matched {
+			continue
+		}
+		// Build a diagnostic mentioning the on-chain keys and the local keys.
+		var chainKeys []string
+		for _, it := range items {
+			if it == nil {
+				continue
+			}
+			key := hex.EncodeToString(it.GetPubkey())
+			if key == "" {
+				key = fmt.Sprintf("pkscript:%x", it.GetPkScript())
+			}
+			chainKeys = append(chainKeys, fmt.Sprintf("gen=%d pub=%s addr=%s",
+				it.GetGeneration(), key, it.GetTssAddress()))
+		}
+		var locals []string
+		for _, lb := range localBytes {
+			locals = append(locals, hex.EncodeToString(lb))
+		}
+		msg := fmt.Sprintf("symbol=%s localGroupPubkeys=%v chainGenerations=[%s]",
+			symbol, locals, strings.Join(chainKeys, "; "))
+		if len(scriptItems) > 0 && len(localHashes) > 0 {
+			msg += fmt.Sprintf(" localGroupPubkeyHash160=%x chainPkScript=%x",
+				localHashes[0], scriptItems[0].GetPkScript())
+		}
+		mismatches = append(mismatches, msg)
 	}
 	return mismatches
 }

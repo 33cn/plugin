@@ -772,6 +772,122 @@ func Test_checkWithdraw_depositScriptGuard(t *testing.T) {
 	}))
 }
 
+// Test_checkWithdraw_depositScriptGuard_pendingGeneration E15-a: a pending (not yet activated)
+// generation's deposit script must already be rejected as a withdrawal target, otherwise the
+// attacker can withdraw to it before activation, register it after activation, and claim the
+// same BTC payment back (self-deposit loop). Both the CheckTx gate and Exec_Withdraw enforce it.
+func Test_checkWithdraw_depositScriptGuard_pendingGeneration(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv)
+	fromAddr := tx.From()
+	require.Equal(t, testCommitAddr, fromAddr)
+
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	r.SetAPI(api)
+	api.On("GetConfig").Return(testCfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
+		Return(&types.ReplyString{Data: "testnet3"}, nil)
+	r.SetStateDB(state)
+	r.SetEnv(100, 0, 0)
+
+	user := newP2WSHDepositFixture(t, frozenVectorA)
+	pendingPub := newP2WSHDepositFixture(t, frozenVectorB).tssPub
+	info := user.crossChainInfo([]byte{0x51})
+	info.Generation = 0
+	info.ActivationHeight = 0
+	info.Generations = []*rtypes.CrossChainGeneration{{
+		Generation:              1,
+		Pubkey:                  pendingPub,
+		ActivationHeight:        1000,
+		BtcDepositScriptVersion: rtypes.BtcDepositScriptVersionV1,
+	}}
+	require.NoError(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(info)))
+
+	acc, err := r.newAccount("xbtc")
+	require.NoError(t, err)
+	_, err = acc.Mint(fromAddr, 100000)
+	require.NoError(t, err)
+
+	pendingAddr, err := rtypes.DeriveDepositAddress(fromAddr, pendingPub, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	withdraw := &rtypes.WithdrawAsset{
+		AssetSymbol: "btc", Amount: 10000, FeeRate: 10, DestinationAddr: pendingAddr,
+	}
+	require.Equal(t, ErrWithdrawToDepositScript, r.checkWithdraw(fromAddr, "tx", withdraw))
+
+	_, err = r.Exec_Withdraw(withdraw, signedTestTx("withdraw-to-pending-gen"), 0)
+	require.Equal(t, ErrWithdrawToDepositScript, err)
+}
+
+// Test_checkWithdraw_pendingRotationApplyGuard E15-a: a quorum-confirmed rotation apply that
+// has not been approved yet already exposes the next generation's pubkey. The withdraw
+// self-deposit guard must reject a withdrawal to that future deposit address in both CheckTx
+// and Exec_Withdraw; after approval the same address is rejected through the recorded
+// generation, and ordinary withdrawals are unaffected throughout.
+func Test_checkWithdraw_pendingRotationApplyGuard(t *testing.T) {
+	f := newRotationFixture(t)
+	f.r.SetEnv(100, 0, 0)
+	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	apply, _, pendingPub := f.applyPayload(t, 1, activation)
+	applyID := thresholdRotationApplyID(apply)
+
+	recA, err := f.submitApply(t, apply, f.addrA, f.privA, "pending-guard-a")
+	require.NoError(t, err)
+	applyStateKV(t, f.state, recA.KV)
+	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "pending-guard-b")
+	require.NoError(t, err)
+	require.Len(t, recB.KV, 3, "quorum writes confirmations, pending apply and pending index")
+	applyStateKV(t, f.state, recB.KV)
+
+	pendingIndex, err := readThresholdRotationPendingIndex(f.state, rtypes.BTCSymbol)
+	require.NoError(t, err)
+	require.Equal(t, []string{applyID}, pendingIndex.ApplyIDs)
+
+	sender := f.addrC
+	acc, err := f.r.newAccount(ensureCrossChainSymbol(rtypes.BTCSymbol))
+	require.NoError(t, err)
+	_, err = acc.Mint(sender, 1_000_000)
+	require.NoError(t, err)
+
+	// Future generation deposit address (sender, pendingApply.Pubkey) is rejected before approval.
+	pendingAddr, err := rtypes.DeriveDepositAddress(sender, pendingPub, &chaincfg.TestNet3Params)
+	require.NoError(t, err)
+	pendingWithdraw := &rtypes.WithdrawAsset{
+		AssetSymbol: rtypes.BTCSymbol, Amount: 10000, FeeRate: 10, DestinationAddr: pendingAddr,
+	}
+	require.Equal(t, ErrWithdrawToDepositScript, f.r.checkWithdraw(sender, "tx-pending", pendingWithdraw))
+	_, err = f.r.Exec_Withdraw(pendingWithdraw, signedTxBy(t, f.privC, "withdraw-pending-gen"), 0)
+	require.Equal(t, ErrWithdrawToDepositScript, err)
+
+	// A normal withdrawal target is not affected while the apply is pending.
+	normalAddr, _ := newTestnetWitnessAddr(t)
+	normalWithdraw := &rtypes.WithdrawAsset{
+		AssetSymbol: rtypes.BTCSymbol, Amount: 10000, FeeRate: 10, DestinationAddr: normalAddr,
+	}
+	require.NoError(t, f.r.checkWithdraw(sender, "tx-normal", normalWithdraw))
+	_, err = f.r.Exec_Withdraw(normalWithdraw, signedTxBy(t, f.privC, "withdraw-normal-pending"), 0)
+	require.NoError(t, err)
+
+	// Approval removes the pending index entry; the address stays blocked via the recorded
+	// generation and normal withdrawals keep passing.
+	recApprove, err := f.r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
+		ApplyId: applyID, AutonomyItemId: "item-1",
+	}, signedTxBy(t, f.privC, "approve-pending-guard"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, f.state, recApprove.KV)
+
+	pendingIndex, err = readThresholdRotationPendingIndex(f.state, rtypes.BTCSymbol)
+	require.NoError(t, err)
+	require.Empty(t, pendingIndex.ApplyIDs)
+	require.Equal(t, ErrWithdrawToDepositScript, f.r.checkWithdraw(sender, "tx-approved", pendingWithdraw))
+	_, err = f.r.Exec_Withdraw(pendingWithdraw, signedTxBy(t, f.privC, "withdraw-approved-gen"), 0)
+	require.Equal(t, ErrWithdrawToDepositScript, err)
+	require.NoError(t, f.r.checkWithdraw(sender, "tx-normal-after", normalWithdraw))
+}
+
 func mustDecodeScript(t *testing.T, r *rgbx, addr string) []byte {
 	t.Helper()
 	script, err := r.decodeBtcAddressScript(addr)
@@ -829,7 +945,7 @@ func Test_checkDeposit(t *testing.T) {
 	r.SetAPI(api)
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
-	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID, depAddr), []byte("1")))
+	require.Nil(t, state.Set(formatDepositUsedTxIDKey(dupTxID, depAddr, 1), []byte("1")))
 
 	for idx, tc := range tcArr {
 		value.Deposit = tc.action.(*rtypes.DepositAsset)

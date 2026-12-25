@@ -48,6 +48,15 @@ func testDepositEntry(userID string) depositScriptEntry {
 	return depositScriptEntry{userID: userID, pkScript: testP2WSHDepositScript(userID)}
 }
 
+// testDepositScriptKey is the per-script watermark key used by the address-index scanner.
+func testDepositScriptKey(userID string) string {
+	return hex.EncodeToString(testP2WSHDepositScript(userID))
+}
+
+func testDepositEntryKey(e depositScriptEntry) string {
+	return hex.EncodeToString(e.pkScript)
+}
+
 func testDepositTx(seed byte, outputs ...*wire.TxOut) *wire.MsgTx {
 	tx := wire.NewMsgTx(wire.TxVersion)
 	prev := wire.OutPoint{Hash: chainhash.HashH([]byte{seed}), Index: 0}
@@ -155,20 +164,20 @@ func newTestDepositAddrIndexScanner(rpc depositAddrIndexRPC, scripts []depositSc
 		requiredConfs: 6,
 		batchSize:     2,
 		scripts:       func() []depositScriptEntry { return scripts },
-		processed:     func(chainhash.Hash, string) bool { return false },
+		processed:     func(chainhash.Hash, string, btcutil.Amount) bool { return false },
 		knownRgbTxid:  func(string) bool { return false },
 		validate:      validatePendingDeposit,
 		commit:        func(p *btcPendingTx) error { *commits = append(*commits, p); return nil },
-		loadWatermarks: func(userIDs []string) map[string]int64 {
-			out := make(map[string]int64, len(userIDs))
-			for _, userID := range userIDs {
-				out[userID] = watermarks[userID]
+		loadWatermarks: func(keys []string) map[string]int64 {
+			out := make(map[string]int64, len(keys))
+			for _, key := range keys {
+				out[key] = watermarks[key]
 			}
 			return out
 		},
 		saveWatermarks: func(updates map[string]int64) error {
-			for userID, height := range updates {
-				watermarks[userID] = height
+			for key, height := range updates {
+				watermarks[key] = height
 			}
 			return nil
 		},
@@ -205,7 +214,7 @@ func Test_depositAddrIndexScanner_attributesDeposit(t *testing.T) {
 	require.Equal(t, int32(5), commits[0].blockHeight)
 	require.Equal(t, blockHash, commits[0].blockHash)
 	require.Equal(t, tx.TxHash(), commits[0].txHash)
-	require.Equal(t, int64(5), watermarks[testDepositUserA], "watermark advances to the confirmed ceiling")
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserA)], "watermark advances to the confirmed ceiling")
 }
 
 // Test_depositAddrIndexScanner_confirmationGate checks the requiredConfirmations gate: a tx with too
@@ -229,7 +238,7 @@ func Test_depositAddrIndexScanner_confirmationGate(t *testing.T) {
 
 	scanner.scanOnce(context.Background())
 	require.Empty(t, commits, "an under-confirmed deposit must not be committed")
-	require.Equal(t, int64(5), watermarks[testDepositUserA], "the watermark stops at the confirmed ceiling")
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserA)], "the watermark stops at the confirmed ceiling")
 
 	// The tip advances; now height 9 has 6 confirmations.
 	rpc.bestHeight = 14
@@ -237,7 +246,7 @@ func Test_depositAddrIndexScanner_confirmationGate(t *testing.T) {
 	scanner.scanOnce(context.Background())
 	require.Len(t, commits, 1)
 	require.EqualValues(t, 5000, commits[0].depositAmount)
-	require.Equal(t, int64(9), watermarks[testDepositUserA])
+	require.Equal(t, int64(9), watermarks[testDepositScriptKey(testDepositUserA)])
 }
 
 // Test_depositAddrIndexScanner_skipsProcessedAndRgbTxids covers both exclusion gates.
@@ -249,7 +258,7 @@ func Test_depositAddrIndexScanner_skipsProcessedAndRgbTxids(t *testing.T) {
 		{
 			name: "already processed",
 			apply: func(s *depositAddrIndexScanner, txid chainhash.Hash) {
-				s.processed = func(h chainhash.Hash, _ string) bool { return h == txid }
+				s.processed = func(h chainhash.Hash, _ string, _ btcutil.Amount) bool { return h == txid }
 			},
 		},
 		{
@@ -280,7 +289,7 @@ func Test_depositAddrIndexScanner_skipsProcessedAndRgbTxids(t *testing.T) {
 			scanner.scanOnce(context.Background())
 
 			require.Empty(t, commits)
-			require.Equal(t, int64(5), watermarks[testDepositUserA],
+			require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserA)],
 				"a transaction that was deliberately skipped still counts as handled")
 		})
 	}
@@ -327,9 +336,9 @@ func Test_depositAddrIndexScanner_isolatesScriptFailures(t *testing.T) {
 
 	require.Len(t, commits, 1)
 	require.Equal(t, testDepositUserB, commits[0].chain33DepositAddress)
-	require.Zero(t, watermarks[testDepositUserA], "an RPC failure must not advance that script's watermark")
-	require.Equal(t, int64(5), watermarks[testDepositUserB])
-	require.Zero(t, watermarks[testDepositUserC], "a commit failure must not advance that script's watermark")
+	require.Zero(t, watermarks[testDepositScriptKey(testDepositUserA)], "an RPC failure must not advance that script's watermark")
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserB)])
+	require.Zero(t, watermarks[testDepositScriptKey(testDepositUserC)], "a commit failure must not advance that script's watermark")
 }
 
 // Test_depositAddrIndexScanner_watermarkOverlap checks restart semantics: scanning resumes from
@@ -350,7 +359,7 @@ func Test_depositAddrIndexScanner_watermarkOverlap(t *testing.T) {
 	rpc.addHeader(overlapBlock, 12, 10)
 
 	var commits []*btcPendingTx
-	watermarks := map[string]int64{testDepositUserA: 15}
+	watermarks := map[string]int64{testDepositScriptKey(testDepositUserA): 15}
 	scanner := newTestDepositAddrIndexScanner(rpc, []depositScriptEntry{
 		{userID: testDepositUserA, pkScript: scriptA},
 	}, watermarks, &commits)
@@ -359,7 +368,7 @@ func Test_depositAddrIndexScanner_watermarkOverlap(t *testing.T) {
 
 	require.Len(t, commits, 1, "only the transaction in the reorg overlap is re-examined")
 	require.Equal(t, txOverlap.TxHash(), commits[0].txHash)
-	require.Equal(t, int64(16), watermarks[testDepositUserA])
+	require.Equal(t, int64(16), watermarks[testDepositScriptKey(testDepositUserA)])
 }
 
 // Test_depositAddrIndexScanner_multiUserDepositCommitsEachUser matches analyzeTransaction and
@@ -421,8 +430,8 @@ func Test_depositAddrIndexScanner_processedPerUser(t *testing.T) {
 		{userID: testDepositUserA, pkScript: scriptA},
 		{userID: testDepositUserB, pkScript: scriptB},
 	}, watermarks, &commits)
-	scanner.processed = func(h chainhash.Hash, userID string) bool {
-		return h == tx.TxHash() && userID == testDepositUserA
+	scanner.processed = func(h chainhash.Hash, userID string, amount btcutil.Amount) bool {
+		return h == tx.TxHash() && userID == testDepositUserA && amount == 100
 	}
 
 	scanner.scanOnce(context.Background())
@@ -456,8 +465,8 @@ func Test_depositAddrIndexScanner_skipsInvalidRegisteredScript(t *testing.T) {
 
 	require.Len(t, commits, 1)
 	require.Equal(t, testDepositUserB, commits[0].chain33DepositAddress)
-	require.Zero(t, watermarks[testDepositUserA])
-	require.Equal(t, int64(5), watermarks[testDepositUserB])
+	require.Zero(t, watermarks[testDepositScriptKey(testDepositUserA)])
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserB)])
 }
 
 // Test_depositAddrIndexScanner_noHistoryAdvancesWatermark checks that btcd's -5 ("no information
@@ -480,7 +489,7 @@ func Test_depositAddrIndexScanner_noHistoryAdvancesWatermark(t *testing.T) {
 
 	require.Empty(t, commits)
 	require.Equal(t, 1, rpc.searchCalls)
-	require.Equal(t, int64(5), watermarks[testDepositUserA],
+	require.Equal(t, int64(5), watermarks[testDepositScriptKey(testDepositUserA)],
 		"a no-history address is a completed scan and advances the watermark")
 }
 
@@ -550,7 +559,7 @@ func Test_depositAddrIndexScanner_headerCacheAcrossRounds(t *testing.T) {
 	scanner.scanOnce(context.Background())
 	require.Equal(t, 2, rpc.searchCalls, "the new tip must be scanned")
 	require.Equal(t, 1, rpc.headerCalls, "the cached height avoids a second getblockheader")
-	require.Equal(t, int64(6), watermarks[testDepositUserA])
+	require.Equal(t, int64(6), watermarks[testDepositScriptKey(testDepositUserA)])
 }
 
 // Test_depositAddrIndexScanner_batchesWatermarks checks that all watermark updates of a round are
@@ -594,7 +603,7 @@ func Test_depositAddrIndexScanner_batchesWatermarks(t *testing.T) {
 		scanner.scanOnce(context.Background())
 		require.Equal(t, 1, *batchCalls, "several scripts still commit through one batch call")
 		for _, userID := range users {
-			require.Equal(t, int64(5), watermarks[userID])
+			require.Equal(t, int64(5), watermarks[testDepositScriptKey(userID)])
 		}
 	})
 
@@ -608,7 +617,7 @@ func Test_depositAddrIndexScanner_batchesWatermarks(t *testing.T) {
 		scanner.scanOnce(context.Background())
 		require.Equal(t, 1, *batchCalls)
 		for _, userID := range users {
-			require.Zero(t, watermarks[userID], "a failed batch must not partially apply")
+			require.Zero(t, watermarks[testDepositScriptKey(userID)], "a failed batch must not partially apply")
 		}
 
 		// A failed round does not update the tip gate, so the unchanged tip is retried: every
