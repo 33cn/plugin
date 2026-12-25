@@ -830,7 +830,7 @@ func Test_checkWithdraw_depositScriptGuard_pendingGeneration(t *testing.T) {
 func Test_checkWithdraw_pendingRotationApplyGuard(t *testing.T) {
 	f := newRotationFixture(t)
 	f.r.SetEnv(100, 0, 0)
-	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	activation := 100 + thresholdRotationTimelockBlocks + 10
 	apply, _, pendingPub := f.applyPayload(t, 1, activation)
 	applyID := thresholdRotationApplyID(apply)
 

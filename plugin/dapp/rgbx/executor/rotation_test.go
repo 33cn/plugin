@@ -119,8 +119,8 @@ func Test_selectGenerationAt_activationBoundaries(t *testing.T) {
 		require.Equal(t, tc.want, gen.GetGeneration(), "height=%d", tc.height)
 	}
 	// retirement starts generationTransitionBlocks after the successor activates
-	require.Equal(t, int64(100+generationTransitionBlocks), retireHeight(raw, 0))
-	require.Equal(t, int64(200+generationTransitionBlocks), retireHeight(raw, 1))
+	require.Equal(t, 100+generationTransitionBlocks, retireHeight(raw, 0))
+	require.Equal(t, 200+generationTransitionBlocks, retireHeight(raw, 1))
 	require.Equal(t, int64(0), retireHeight(raw, 2))
 	require.True(t, isGenerationRetired(raw, 0, 100+generationTransitionBlocks))
 	require.False(t, isGenerationRetired(raw, 0, 100+generationTransitionBlocks-1))
@@ -128,7 +128,7 @@ func Test_selectGenerationAt_activationBoundaries(t *testing.T) {
 
 func Test_ThresholdRotation_GovernanceValidationAndActivation(t *testing.T) {
 	f := newRotationFixture(t)
-	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	activation := 100 + thresholdRotationTimelockBlocks + 10
 
 	// Non-guardian committer is rejected by CheckTx.
 	apply, _, _ := f.applyPayload(t, 1, activation)
@@ -281,7 +281,7 @@ func Test_DepositScript_GenerationRotation_OldAddressClaimAndRetire(t *testing.T
 
 	// rotate to generation 1 (activation clears timelock from height 100)
 	f.r.SetEnv(100, 0, 0)
-	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	activation := 100 + thresholdRotationTimelockBlocks + 10
 	apply := f.rotate(t, activation)
 	retire0 := activation + generationTransitionBlocks
 
@@ -408,7 +408,7 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 	require.NoError(t, types.Decode(rec0.GetLogs()[0].GetLog(), item0))
 
 	f.r.SetEnv(100, 0, 0)
-	activation := int64(100 + thresholdRotationTimelockBlocks + 10)
+	activation := 100 + thresholdRotationTimelockBlocks + 10
 	f.rotate(t, activation)
 
 	f.r.SetEnv(activation, 0, 0)
