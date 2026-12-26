@@ -1746,7 +1746,8 @@ deposit_btc() {
             known=true
             break
         fi
-        if compose logs para1 2>/dev/null | grep -q "watch set grown.*userID=${USER_MAIN_ADDR}"; then
+        if compose logs para1 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g' |
+            grep -E "watch set grown.*userID=${USER_MAIN_ADDR}|loadDepositScripts done.*btcScripts=[1-9][0-9]*.*walletWatching=true" >/dev/null; then
             known=true
             break
         fi
@@ -2330,7 +2331,7 @@ observe_para_prefork_wait() {
     if [ "$hold" -le 0 ]; then
         gate_seen=no
         if container_running signet-para1 &&
-            docker logs --tail 5000 signet-para1 2>&1 | grep -qF "$gate_marker"; then
+            docker logs --tail 5000 signet-para1 2>&1 | grep -F "$gate_marker" >/dev/null; then
             gate_seen=yes
         fi
         PREFORK_GATE_OBSERVED="$gate_seen"
@@ -2377,7 +2378,7 @@ observe_para_prefork_wait() {
         h="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
         [[ "$h" =~ ^[0-9]+$ ]] || h=0
         if [ "$gate_seen" = "no" ] && container_running signet-para1; then
-            if docker logs --since "$marker_since" --tail 5000 signet-para1 2>&1 | grep -qF "$gate_marker"; then
+            if docker logs --since "$marker_since" --tail 5000 signet-para1 2>&1 | grep -F "$gate_marker" >/dev/null; then
                 gate_seen=yes
                 log "pre-fork hold: fork-gate wait marker observed in signet-para1 logs after $((now - start))s"
             fi

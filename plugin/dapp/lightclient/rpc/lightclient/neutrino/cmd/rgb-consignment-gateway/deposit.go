@@ -398,6 +398,10 @@ func (g *gateway) handleDepositRequestGet(w http.ResponseWriter, r *http.Request
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !g.depositEnabled() {
+		http.Error(w, "deposit requests are not configured", http.StatusServiceUnavailable)
+		return
+	}
 	if !g.limiter.allow(clientIP(r, g.cfg.trustProxy)) {
 		w.Header().Set("Retry-After", "60")
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)

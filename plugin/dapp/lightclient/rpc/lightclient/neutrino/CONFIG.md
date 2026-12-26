@@ -31,9 +31,11 @@
   - 含义：**部署期配置的 BTC 区块头锚点**（高度 + 该高度区块的 `getblockhash` 哈希，64 位十六进制，
     输出统一小写，输入大小写均可）。不配置或两者都为空 = 关闭，只使用 btcd `chaincfg` 内置锚点。
   - **生产上只需在主链节点配置这一处**（`[exec.sub.lightclient]`）：主链执行器把它作为共识信任根
-    `btcCheckpointTable` 的最高锚点（`Query_GetBtcCheckpoint` 返回它）；各 para 节点的 neutrino 中继
-    启动时向主链查询同一个锚点并自动采用（bootstrap 起点 = `height + 1`，写入自己的
-    `ChainParams.Checkpoints`），**para 节点通常不需要配置本段**。**不要**在
+    `btcCheckpointTable` 的最高锚点（`Query_GetBtcCheckpoint` 返回它）；**`isOfficialNode=true` 的
+    para 官方节点**的 neutrino 中继启动时向主链查询同一个锚点并自动采用（bootstrap 起点 = `height + 1`，
+    写入自己的 `ChainParams.Checkpoints`），**para 节点通常不需要配置本段**。非 official 节点不运行
+    neutrino 中继（不调用 `initOfficialNeutrinoRuntime`/`submitBitcoinHeaders`），只在 `initNeutrinoConfig`
+    里按本地 `[exec.sub.lightclient]` + 内置 chaincfg 校验。**不要**在
     `[rpc.sub.light.neutrino]` 里配置这两个字段。
   - **必须成对出现**：只配高度或只配哈希、高度 ≤ 0、非法 hex / 长度不为 64、或（网络有内置锚点时）
     高度不严格高于内置最高锚点，都会让节点**启动失败**（fail-closed）。没有内置锚点的网络
@@ -126,8 +128,10 @@
 - **部署期锚点 = `[exec.sub.lightclient]` 的 `btcCheckpointHeight` + `btcCheckpointHash`**（见 2.1）：
   这是**主网上线推荐的更新鲜起点**做法，不需要改插件代码。配置在主链节点后：
   - 执行器把它追加进 `btcCheckpointTable`（必须是最高锚点，`Query_GetBtcCheckpoint` 返回它）；
-  - neutrino 中继在启动时向主链查询 `Query_GetBtcCheckpoint`，把主链锚点追加进自己生效的
-    `chaincfg.Params.Checkpoints`，并据此推出 bootstrap 起点 `configuredHeight + 1`（见 4.1.1）。
+  - **`isOfficialNode=true` 的 para 官方节点**才启动 neutrino 中继：中继启动时向主链查询
+    `Query_GetBtcCheckpoint`，把主链锚点追加进自己生效的 `chaincfg.Params.Checkpoints`，并据此推出
+    bootstrap 起点 `configuredHeight + 1`（见 4.1.1）。非 official 节点不参与中继查询/提交，只在
+    `initNeutrinoConfig` 按本地 `[exec.sub.lightclient]` + 内置 chaincfg 校验。
   - **生产只需主链配这一处**：para 节点无需复制 `[exec.sub.lightclient]`；若某节点本地也配了
     `btcCheckpointHeight/Hash`，必须与主链锚点完全一致，否则在启动期或 fork 激活后的锚点解析阶段
     按 fail-closed 报错退出（不静默覆盖）。
@@ -138,7 +142,7 @@
   已有 BTC 头链的节点不要更换锚点。获取方式：在可信的自有 Bitcoin 节点上对目标高度执行
   `getblockhash <height>`（例如 `bitcoin-cli getblockhash <height>`），把输出（64 位 hex）填进
   `btcCheckpointHash`。bityuan 部署仓库的 `chain33.toml` 模板只需用同一组变量写进主链配置，
-  para 节点无需复制（中继启动时自动跟随主链锚点）。
+  para 官方节点无需复制（其 neutrino 中继启动时自动跟随主链锚点；非 official 节点不跑中继）。
 - **锚点随 btcd 版本变化**：`TestBtcCheckpointTableGolden` 钉住了内置最高锚点，**升级 btcd 会让它变红**——
   那是一次显式事件：锚点集合同时影响执行器**和中继**（neutrino 把自己的头链硬锚在 btcd 的 checkpoint 上，
   同步到该高度时 hash 必须相同，否则断 peer 并回滚头库），需要确认所有节点配置一致（部署期锚点与 btcd
@@ -678,8 +682,9 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   主链查询不可用/不支持（查询失败只跳过该 symbol，不判 mismatch）；② 本地还没有任何 DKG 结果
   （首次启动、DKG 还没跑）；③ 本地 DKG 记录读出来解不开（损坏）。
 - 查询与回退：主查询 `GetCrossChainGenerations` 使用 8s 超时、**单次尝试**（不重试）；只有链上明确返回
-  `ErrActionNotSupport`（旧执行器不支持多代查询）才回退到 `GetCrossChainInfo` 单代路径，该回退查询才带
-  **8s 超时 + 最多 2 次尝试**（仅传输层错误重试，间隔 1s）。瞬时失败/超时/空列表一律 fail-closed（不降级
+  `ErrActionNotSupport`（旧执行器不支持多代查询）才回退到 `GetCrossChainInfo` 单代路径（`queryCrossChainInfoBounded`），
+  该回退查询才带 **8s 超时 + 最多 2 次尝试**（传输层错误与 decode 失败都会重试，间隔 1s；执行器明确的业务结果不重试）。
+  瞬时失败/超时/空列表一律 fail-closed（不降级
   成单代结果），因此**不会因为主链 `QueryChain` hang 而卡住启动**；查不到按"不判定"处理。
 - 逃生阀：`tss.allowShareMismatch=true`（见 4.3）。打开后不一致只打一条 ERROR 日志、照常启动——
   **打开期间该节点"参与签名但不被认"，只是把静默失灵换成了可运行的静默失灵**，仅用于临时拉起来冷修。

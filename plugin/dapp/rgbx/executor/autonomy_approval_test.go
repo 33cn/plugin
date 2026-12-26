@@ -113,7 +113,8 @@ func Test_checkAutonomyApprovedItem(t *testing.T) {
 	})
 
 	t.Run("key stored only in canonical 0x form is found via normalized fallback", func(t *testing.T) {
-		// Remove the bare-hex alias by only writing the canonical 0x key.
+		// Write only the canonical "0x"+lower-case key: the direct lookup for bare/upper itemIDs
+		// misses and must fall back to the canonical key.
 		writeRealKey(itemID, base())
 		for _, queryItemID := range []string{
 			testAutonomyItemHex,

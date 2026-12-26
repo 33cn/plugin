@@ -111,7 +111,7 @@
 
 | from | to | 触发者 | 授权要求 | 链上判据 |
 |---|---|---|---|---|
-| — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:678-...` |
+| — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:678-749` |
 | `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:1150-1154`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
 | `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 

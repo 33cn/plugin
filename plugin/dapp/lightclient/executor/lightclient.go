@@ -49,8 +49,10 @@ func Init(_ string, cfg *types.Chain33Config, sub []byte) {
 }
 
 // mainChainExecutorEnabled reports whether a configured dapp fork height enables the executor.
-// chain33 converts Enable=-1 and a missing key to types.MaxHeight; both must be treated as
-// disabled, so only a non-negative height strictly below MaxHeight counts as enabled.
+// chain33 converts an explicit Enable=-1 to types.MaxHeight (disabled). A registered dapp fork key
+// omitted from toml keeps its compiled default 0 (enabled); only a completely unregistered key
+// reports types.MaxHeight. Either way, MaxHeight and negative heights must be treated as disabled,
+// so only a non-negative height strictly below MaxHeight counts as enabled.
 func mainChainExecutorEnabled(forkHeight int64) bool {
 	return forkHeight >= 0 && forkHeight < types.MaxHeight
 }

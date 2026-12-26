@@ -48,7 +48,7 @@ func bridgeConfigFieldNames() string {
 func bridgeConfigApplyCMD() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "bridge-config-apply",
-		Short: "propose a bridge configuration change (step 1 of 2)",
+		Short: "propose a bridge configuration change (await autonomy approval before approve)",
 		Run:   bridgeConfigApply,
 		Example: "bridge-config-apply --asset-symbol XBTC --max-per-tx 100000000 --fields maxPerTx\n" +
 			"  bridge-config-apply --pause-deposit=true --fields pauseDeposit\n" +
@@ -245,7 +245,7 @@ func parseRgb20WithdrawFees(raw []string) ([]*rtypes.Rgb20WithdrawFee, error) {
 func bridgeConfigApproveCMD() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "bridge-config-approve",
-		Short:   "activate an approved bridge configuration change (step 2 of 2)",
+		Short:   "activate an approved bridge configuration change (after autonomy approval)",
 		Run:     bridgeConfigApprove,
 		Example: "bridge-config-approve --apply-id <applyTxHashHex> --item-id <autonomyItemId>",
 	}

@@ -460,9 +460,10 @@ func anchorRejectDetail(first *ltypes.BtcHeader, params *chaincfg.Params, checkp
 // same source): the relay derives the start height from its effective btc checkpoint table, so a
 // mismatch means the relay and executor do not share the same checkpoint set (config keys differ
 // across nodes, different btcd builds, or extraBtcCheckpoints).
-const anchorMismatchHint = " (the relay follows the on-chain lightclient anchor: remove any conflicting local " +
-	"btcCheckpointHeight/btcCheckpointHash from [exec.sub.lightclient] on para nodes, use the same btcd build " +
-	"on both sides, or check the executor's extraBtcCheckpoints)"
+const anchorMismatchHint = " (configure btcCheckpointHeight/btcCheckpointHash once on the main chain in " +
+	"[exec.sub.lightclient]; the relay follows the on-chain lightclient anchor, so remove any conflicting local " +
+	"btcCheckpointHeight/btcCheckpointHash on para nodes, use the same btcd build on both sides, or check the " +
+	"executor's extraBtcCheckpoints)"
 
 func toWireHeader(head *ltypes.BtcHeader) (*wire.BlockHeader, error) {
 	preHash, err := chainhash.NewHashFromStr(head.GetPreviousHash())

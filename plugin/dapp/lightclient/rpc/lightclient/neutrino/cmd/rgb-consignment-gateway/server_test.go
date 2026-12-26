@@ -495,7 +495,10 @@ func TestRateLimit(t *testing.T) {
 }
 
 func TestRateLimitDepositRequestGet(t *testing.T) {
-	_, ts, _ := newTestServer(t, func(c *config) { c.rateLimit = 2 })
+	_, ts, _ := newTestServer(t, func(c *config) {
+		c.rateLimit = 2
+		c.chainTitle = testChainTitle
+	})
 	for i := 0; i < 2; i++ {
 		res, err := ts.Client().Get(ts.URL + "/deposit/requests/does-not-exist")
 		require.NoError(t, err)
@@ -507,6 +510,23 @@ func TestRateLimitDepositRequestGet(t *testing.T) {
 	res.Body.Close()
 	assert.Equal(t, http.StatusTooManyRequests, res.StatusCode)
 	assert.Equal(t, "60", res.Header.Get("Retry-After"))
+}
+
+func TestDepositRequestGetDisabled(t *testing.T) {
+	// testConfig leaves chain-title empty, which disables the deposit API.
+	_, ts, _ := newTestServer(t, nil)
+	for _, path := range []string{
+		"/deposit/requests/req-one",
+		"/deposit/requests/req-one/status",
+	} {
+		res, err := ts.Client().Get(ts.URL + path)
+		require.NoError(t, err)
+		body, readErr := io.ReadAll(res.Body)
+		res.Body.Close()
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusServiceUnavailable, res.StatusCode, path)
+		assert.Contains(t, string(body), "deposit requests are not configured", path)
+	}
 }
 
 func TestRateLimitTrustProxy(t *testing.T) {

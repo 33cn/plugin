@@ -155,14 +155,14 @@ func readThresholdRotationConfirmations(kdb db.KV, key []byte, out *thresholdRot
 }
 
 func normalizeThresholdRotationApplyID(id string) (string, error) {
-	id = strings.TrimPrefix(strings.TrimSpace(id), "0x")
+	id = normalizeAutonomyID(id)
 	if id == "" {
 		return "", ErrInvalidThresholdRotation
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		return "", ErrInvalidThresholdRotation
 	}
-	return strings.ToLower(id), nil
+	return id, nil
 }
 
 // latestCrossChainGeneration returns the highest-numbered recorded generation.

@@ -639,17 +639,18 @@ func (r *rgbx) checkBridgeConfigApprove(approve *rtypes.BridgeConfigApprove) err
 	return nil
 }
 
-// normalizeBridgeConfigApplyID validates an apply id (hex, optional 0x prefix) and returns
-// its canonical lower-case hex form, which is also the apply record key suffix.
+// normalizeBridgeConfigApplyID validates an apply id (hex, optional 0x/0X prefix) and returns
+// its canonical lower-case bare hex form, which is also the apply record key suffix. Prefix
+// stripping and lowercasing share normalizeAutonomyID so CLI and chain accept the same shapes.
 func normalizeBridgeConfigApplyID(id string) (string, error) {
-	id = strings.TrimPrefix(strings.TrimSpace(id), "0x")
+	id = normalizeAutonomyID(id)
 	if id == "" {
 		return "", ErrInvalidBridgeConfig
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		return "", ErrInvalidBridgeConfig
 	}
-	return strings.ToLower(id), nil
+	return id, nil
 }
 
 // Exec_BridgeConfigApply stores a complete snapshot as a pending record keyed by this

@@ -19,8 +19,9 @@ func formatAutonomyItemKey(itemID string) []byte {
 
 // normalizeAutonomyID canonicalizes an autonomy item id / apply tx hash for comparison:
 // trims whitespace, strips an optional 0x/0X prefix and lowercases the hex text. The autonomy
-// executor stores ProposalID/ItemTxHash verbatim as operators provided them (possibly with 0x or
-// mixed case), while the rgbx approve actions carry normalized bare lower-case hex apply ids.
+// executor writes ProposalID as "0x" + lower-case hex (propItemID(common.ToHex(txhash))), while
+// PropItem.ItemTxHash is passed through verbatim from the operator payload (possibly with 0x or
+// mixed case); rgbx approve actions carry normalized bare lower-case hex apply ids.
 func normalizeAutonomyID(id string) string {
 	id = strings.TrimSpace(id)
 	if len(id) >= 2 && (id[:2] == "0x" || id[:2] == "0X") {

@@ -267,10 +267,12 @@ func (g *btcBootstrapAnchorGuard) check(chain btcChainHeaderView, startHeight ui
 	if g.report.allow(fmt.Sprintf("mismatch:%d:%d", g.anchorHeight, startHeight)) {
 		log.Error("submitBitcoinHeaders the locally derived bootstrap start height does not match the on-chain "+
 			"btc checkpoint, refusing to submit btc headers (fail-closed): the relay and the lightclient "+
-			"executor do not share the same btc checkpoint table (set identical btcCheckpointHeight/"+
-			"btcCheckpointHash in [exec.sub.lightclient] on every node, use the same btcd build on both sides, "+
-			"or drop the compile-time extra checkpoints). The first bootstrap header's parent must be a known "+
-			"anchor, otherwise the main chain rejects every batch with ErrBtcHeaderNoAnchor",
+			"executor do not share the same btc checkpoint table (configure btcCheckpointHeight/"+
+			"btcCheckpointHash once on the main chain in [exec.sub.lightclient] so para relays follow it; "+
+			"remove any conflicting local btcCheckpointHeight/btcCheckpointHash on para nodes, use the same "+
+			"btcd build on both sides, or drop the compile-time extra checkpoints). The first bootstrap "+
+			"header's parent must be a known anchor, otherwise the main chain rejects every batch with "+
+			"ErrBtcHeaderNoAnchor",
 			"localStartHeight", startHeight, "onChainAnchorHeight", g.anchorHeight,
 			"onChainExpectedLocalStartHeight", g.anchorHeight+1)
 	}
