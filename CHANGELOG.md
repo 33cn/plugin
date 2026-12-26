@@ -1,5 +1,12 @@
 changelog
 
+## [1.77.7](https://github.com/33cn/plugin/compare/v1.77.6...v1.77.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **exchange:** reject int64 overflow in order cost and average price ([fcf6d1a](https://github.com/33cn/plugin/commit/fcf6d1a67124b30f1871ac16839155a9f253af2f))
+
 ## [1.77.6](https://github.com/33cn/plugin/compare/v1.77.5...v1.77.6) (2026-12-25)
 
 
