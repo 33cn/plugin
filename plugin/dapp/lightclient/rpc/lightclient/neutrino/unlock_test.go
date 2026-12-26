@@ -10,6 +10,7 @@ import (
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/lightninglabs/neutrino"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -241,4 +242,37 @@ func Test_unlockSessionName(t *testing.T) {
 	other := proto.Clone(msg).(*rtypes.UnlockAsset)
 	other.Amount++
 	require.NotEqual(t, unlockSessionName(msg, 7), unlockSessionName(other, 7))
+}
+
+// Test_handleUnrecoverableRgb20Withdraw_requestsUnlockAndRecordsState covers the bridge-side
+// mismatch/unrecoverable -> unlock request path: a payout mismatch is retryable (not
+// unrecoverable), while a permanent error with no payment signature records the unlock-pending
+// state (which is not a payment signature, so the unlock retry remains eligible).
+func Test_handleUnrecoverableRgb20Withdraw_requestsUnlockAndRecordsState(t *testing.T) {
+	dir := t.TempDir()
+	_, db, err := openWalletDB(dir, "unlock_state.db")
+	if err != nil {
+		t.Skipf("openWalletDB requires bdb driver (environment): %v", err)
+	}
+	defer db.Close()
+	n := &neutrinoClient{neutrinoCfg: neutrino.Config{Database: db}}
+
+	// Payout mismatch is deliberately NOT unrecoverable: it retries and is resolved by manual
+	// Abandon/Unlock or by fixing the fee configuration.
+	mismatch := &rgb20.WithdrawPayoutMismatchError{Payout: 900, Expected: 950, Pending: 1000, Fee: 50}
+	_, unrecoverable := rgb20.IsUnrecoverableWithdraw(mismatch)
+	require.False(t, unrecoverable, "payout mismatch must stay retryable")
+
+	// A permanent sidecar error with no signature triggers an automatic unlock request.
+	pending := testWithdrawPending()
+	cause := rgb20.NewUnrecoverableWithdrawError("asset-contract-mismatch", errors.New("contract mismatch"))
+	class, unrecoverable := rgb20.IsUnrecoverableWithdraw(cause)
+	require.True(t, unrecoverable)
+	require.Equal(t, "asset-contract-mismatch", class)
+
+	continueSettle := n.handleUnrecoverableRgb20Withdraw(pending, class, cause)
+	require.False(t, continueSettle)
+	require.Equal(t, withdrawStatusUnlockPending, n.getWithdrawState(pending.GetTxHash()))
+	require.True(t, unlockEligible(true, n.getWithdrawState(pending.GetTxHash()), n.hasSignedPayment(pending.GetTxHash())),
+		"unlock-pending is a local request state, not a payment signature")
 }

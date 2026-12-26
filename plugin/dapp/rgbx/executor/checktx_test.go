@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
@@ -249,11 +247,11 @@ func Test_checkConfirm(t *testing.T) {
 	tcArr := []*testCase{
 		{
 			expectErr: ErrPendingTxNotExist,
-			action:    &rtypes.ConfirmTx{TxIndex: 1, ActionType: rtypes.TyMintAction},
+			action:    &rtypes.ConfirmTx{TxIndex: 1, TxHash: []byte("missing"), ActionType: rtypes.TyMintAction},
 		},
 		{
-			expectErr: ErrTxAlreadyConfirmed,
-			action:    &rtypes.ConfirmTx{TxBlockHeight: 1, ActionType: rtypes.TyMintAction},
+			expectErr: ErrConfirmPayloadNotExist,
+			action:    &rtypes.ConfirmTx{TxBlockHeight: 1, TxIndex: 0, TxHash: []byte("confirmed"), ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: ErrConfirmedHashNotEqual,
@@ -265,7 +263,7 @@ func Test_checkConfirm(t *testing.T) {
 		},
 		{
 			expectErr: ErrWithdrawConfirmTimeoutNotAllowed,
-			action:    &rtypes.ConfirmTx{TxBlockHeight: 3, Timeout: true, ActionType: rtypes.TyWithdrawAsset},
+			action:    &rtypes.ConfirmTx{TxBlockHeight: 3, TxIndex: 0, TxHash: []byte("wt"), Timeout: true, ActionType: rtypes.TyWithdrawAsset},
 		},
 		{
 			expectErr: ErrInvalidBtcTxProof,
@@ -296,15 +294,26 @@ func Test_checkConfirm(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	// Consensus pending records live in stateDB, keyed by the confirmed tx hash.
 	require.Nil(t, state.Set(formatPayloadKey(nil), types.Encode(&rtypes.PendingTx{})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash")), types.Encode(&rtypes.MintAsset{Symbol: "x", TotalAmount: 1})))
-	require.Nil(t, local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyMintAction, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()}})))
-	require.Nil(t, local.Set(formatPendingTxKey(3, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyWithdrawAsset, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()}})))
-	require.Nil(t, local.Set(formatPendingTxKey(2, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     []byte("other"),
+	require.Nil(t, state.Set(formatPayloadKey([]byte("wt")), types.Encode(&rtypes.WithdrawAsset{})))
+	require.Nil(t, state.Set(formatPendingTxStateKey(nil), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 0, TxIndex: 0, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()},
 	})))
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("confirmed")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 1, TxIndex: 0,
+	})))
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("wt")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyWithdrawAsset, TxBlockHeight: 3, TxIndex: 0,
+		TxHash: []byte("wt"), Utxo: &rtypes.OutPoint{Hash: out.Hash.String()},
+	})))
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 2, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash: []byte("other"),
+	})))
+	// A stale localdb tombstone is ignored: consensus validation reads only stateDB.
 	require.Nil(t, local.Set(formatPendingTxKey(1, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyMintAction, Confirmed: true})))
 
 	for idx, tc := range tcArr {
@@ -330,43 +339,43 @@ func Test_checkConfirm(t *testing.T) {
 	rootHash, err := chainhash.NewHash(root)
 	require.Nil(t, err)
 
-	// Pending / payload at (10, 0) for the valid proof case
-	require.Nil(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     []byte("hash10"),
+	// Pending / payload at (10, 0) for the valid proof case (consensus pending in stateDB).
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash10")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 10, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash: []byte("hash10"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash10")), types.Encode(&rtypes.MintAsset{Symbol: "y", TotalAmount: 1})))
 
 	// Pending / payload at (11, 0) for block height mismatch case
-	require.Nil(t, local.Set(formatPendingTxKey(11, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     []byte("hash11"),
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash11")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 11, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash: []byte("hash11"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash11")), types.Encode(&rtypes.MintAsset{Symbol: "z", TotalAmount: 1})))
 
 	// Pending / payload at (12, 0) for merkle proof mismatch case
-	require.Nil(t, local.Set(formatPendingTxKey(12, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     []byte("hash12"),
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash12")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 12, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash: []byte("hash12"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash12")), types.Encode(&rtypes.MintAsset{Symbol: "w", TotalAmount: 1})))
 
 	// Pending / payload at (13, 0) for spending input index out of range case
-	require.Nil(t, local.Set(formatPendingTxKey(13, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     []byte("hash13"),
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash13")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 13, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash: []byte("hash13"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash13")), types.Encode(&rtypes.MintAsset{Symbol: "x13", TotalAmount: 1})))
 
 	// Pending / payload at (14, 0) for spending input utxo mismatch case
-	require.Nil(t, local.Set(formatPendingTxKey(14, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: "1111111111111111111111111111111111111111111111111111111111111111"},
-		TxHash:     []byte("hash14"),
+	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash14")), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyMintAction, TxBlockHeight: 14, TxIndex: 0,
+		Utxo:   &rtypes.OutPoint{Hash: "1111111111111111111111111111111111111111111111111111111111111111"},
+		TxHash: []byte("hash14"),
 	})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash14")), types.Encode(&rtypes.MintAsset{Symbol: "x14", TotalAmount: 1})))
 
@@ -398,36 +407,25 @@ func Test_checkConfirm(t *testing.T) {
 		MerkleProof: badBranch,
 	}
 
-	// Mock header queries for each proof height.
+	// Consensus-state headers for each proof height.
 	// Height 10: exact match -> validateBtcTxProof should succeed.
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(req types.Message) bool {
-		h, ok := req.(*ltypes.ReqGetBtcHeader)
-		return ok && h != nil && h.Height == 10
-	})).Return(&ltypes.BtcHeader{
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(10), types.Encode(&ltypes.BtcHeader{
 		Hash:       "dead10",
 		Height:     10,
 		MerkleRoot: rootHash.String(),
-	}, nil)
-
-	// Height 11: header height is 10 (doesn't match proof.BlockHeight=11)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(req types.Message) bool {
-		h, ok := req.(*ltypes.ReqGetBtcHeader)
-		return ok && h != nil && h.Height == 11
-	})).Return(&ltypes.BtcHeader{
+	})))
+	// Height 11: stored header height is 10 (doesn't match proof.BlockHeight=11)
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(11), types.Encode(&ltypes.BtcHeader{
 		Hash:       "dead11",
 		Height:     10,
 		MerkleRoot: rootHash.String(),
-	}, nil)
-
+	})))
 	// Height 12: header returns valid data but merkle branch in proof is wrong
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(req types.Message) bool {
-		h, ok := req.(*ltypes.ReqGetBtcHeader)
-		return ok && h != nil && h.Height == 12
-	})).Return(&ltypes.BtcHeader{
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(12), types.Encode(&ltypes.BtcHeader{
 		Hash:       "dead12",
 		Height:     12,
 		MerkleRoot: rootHash.String(),
-	}, nil)
+	})))
 
 	btcProofCases := []*testCase{
 		{
@@ -624,6 +622,7 @@ func Test_checkWithdraw(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 	// checkWithdraw 需要链上那条记录：既能取 tssPub（E15-a 判"目标是不是发起人自己的充值脚本"），
 	// 也要靠它登记**资产类别**决定走哪条门禁分支（BTC 类按 P2WSH 派生脚本判定）。两者都缺 ⇒ 早拒。
 	infoWithPub := func() *rtypes.CrossChainInfo {
@@ -706,6 +705,7 @@ func Test_checkWithdraw_depositScriptGuard(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 
 	params := &chaincfg.TestNet3Params
 	user := newP2WSHDepositFixture(t, frozenVectorA)
@@ -791,6 +791,7 @@ func Test_checkWithdraw_depositScriptGuard_pendingGeneration(t *testing.T) {
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 	r.SetEnv(100, 0, 0)
 
 	user := newP2WSHDepositFixture(t, frozenVectorA)
@@ -873,6 +874,7 @@ func Test_checkWithdraw_pendingRotationApplyGuard(t *testing.T) {
 
 	// Approval removes the pending index entry; the address stays blocked via the recorded
 	// generation and normal withdrawals keep passing.
+	setAutonomyApprovedItemForTest(t, f.state, "item-1", applyID)
 	recApprove, err := f.r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
 		ApplyId: applyID, AutonomyItemId: "item-1",
 	}, signedTxBy(t, f.privC, "approve-pending-guard"), 0)
@@ -952,8 +954,7 @@ func Test_checkDeposit(t *testing.T) {
 		testCheck(t, r, tx, action, tc.expectErr, idx)
 	}
 
-	// decode ok, header query fails
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(nil, errors.New("no header"))
+	// decode ok, header missing from consensus state → fail closed
 	value.Deposit = &rtypes.DepositAsset{
 		AssetSymbol:    "btc",
 		Amount:         1,
@@ -1044,33 +1045,21 @@ func Test_checkCommitDKG(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
+	setGuardianStatusForTest(t, state, testCommitAddr)
+	guardianKey := []byte(paraNodeGroupStatusKeyPrefix + rgbxCfg.GuardianParachainTitle)
 
 	for idx, tc := range tcArr {
 		switch idx {
 		case 4:
-			api.ExpectedCalls = nil
-			api.On("GetConfig").Return(testCfg)
-			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
-			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(nil, errors.New("query fail"))
+			require.NoError(t, state.Delete(guardianKey))
 		case 5:
-			api.ExpectedCalls = nil
-			api.On("GetConfig").Return(testCfg)
-			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
-			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-				&paratypes.ParaNodeGroupStatus{TargetAddrs: "other1,other2"}, nil)
+			setGuardianStatusForTest(t, state, "other1,other2")
 		case 6:
-			api.ExpectedCalls = nil
-			api.On("GetConfig").Return(testCfg)
-			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
-			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-				&paratypes.ParaNodeGroupStatus{TargetAddrs: testCommitAddr}, nil)
+			setGuardianStatusForTest(t, state, testCommitAddr)
 			require.Nil(t, state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
 		case 7:
-			api.ExpectedCalls = nil
-			api.On("GetConfig").Return(testCfg)
-			api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
-			api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-				&paratypes.ParaNodeGroupStatus{TargetAddrs: testCommitAddr}, nil)
+			setGuardianStatusForTest(t, state, testCommitAddr)
 			require.Nil(t, state.Delete(formatCrossChainInfoKey("btc")))
 		}
 		value.CommitDKG = tc.action.(*rtypes.CommitDKG)

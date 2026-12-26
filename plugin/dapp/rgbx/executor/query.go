@@ -502,3 +502,13 @@ func (r *rgbx) Query_ListPendingTxByFrom(req *types.ReqString) (types.Message, e
 	}
 	return reply, nil
 }
+
+// Query_GetGuardianParachainTitle returns the effective guardianParachainTitle used to verify
+// user-signed deposit requests, so the bridge can fail closed when its own ChainTitle differs.
+func (r *rgbx) Query_GetGuardianParachainTitle(_ *types.ReqNil) (types.Message, error) {
+	title := rgbxCfg.GuardianParachainTitle
+	if title == "" {
+		title = defaultGuardianParachainTitle
+	}
+	return &types.ReplyString{Data: title}, nil
+}

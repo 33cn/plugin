@@ -654,7 +654,7 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 - **重试优先重发**这份已签对象，不再驱动签名轮次：不再每 30s 空跑一轮 GG18（签名轮次是整条链路上
   最贵的一步，30s 起）。
 - 这份落盘产物是**性能缓存，不是重试的唯一依据**：产物丢了就重新签一轮，记录自己能走通，不会卡死。
-  重签是安全的 —— 签的是 `C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))`，内容只有金额 /
+  重签是安全的 —— 签的是 `C = sha256("rgbx/deposit/v1" || 0x00 || types.Encode(DepositAsset{thresholdSig:nil}))`，内容只有金额 /
   目标地址 / 资产符号 + SPV 证明，没有 nonce、时间戳或 UTXO 选择，所以同一笔充值每次重签得到的 `C`
   逐字节相同；链上还按 `(btc txid, depositAddress)` 去重（`formatDepositUsedTxIDKey`）兜底，不会多铸
   （一笔 BTC 交易付给多个已登记 P2WSH 地址时，每个地址可分别认领）。
@@ -836,6 +836,9 @@ Ordering and failure semantics:
   and the confirm hash still work.
 - Consumers should treat `(X-Withdraw-Hash, X-Consignment-Hash)` as the idempotency key: retries
   may deliver the same bytes more than once.
+- `url` must be `https` (or `rpcs`) unless `allowInsecureGatewayHTTP=true`; startup refuses a
+  plaintext `http`/`rpc` upload URL otherwise. Uploads use the shared gateway client: redirects
+  are not followed, and connect/response-header waits are bounded.
 
 Query the registered value with `rgbx get-withdraw-consignment --tx-hash <burn hex>` (returns the
 sha256 hex), or `GetWithdrawConsignmentHash` over JSON-RPC. It returns `ErrNotFound` when the
@@ -858,6 +861,19 @@ gatewayToken="<shared secret>"
 # Push runtime metrics to the gateway every 30s. Go duration; empty = default 30s,
 # "0s" (or any non-positive value) disables pushing.
 gatewayMetricsInterval="30s"
+# Allow plaintext http/rpc for transportGateway (default false; https/rpcs required).
+# Set true only for a trusted internal/local gateway (e.g. CI compose).
+allowInsecureGatewayHTTP=false
+# Allow user-invoice transports with http/rpc schemes and private/loopback targets
+# (default false: https/rpcs only, loopback/RFC1918/link-local/metadata IPs rejected;
+# redirects disabled). Set true only for local tests.
+allowInsecureTransports=false
+# Max total delivery attempts per withdrawal consignment (<=0 means default 5).
+withdrawDeliveryMaxAttempts=5
+# Allow plaintext gRPC to a non-loopback TCP sidecarAddr (default false). Unix sockets
+# and loopback (127.0.0.1/::1/localhost) are always allowed; production should use a
+# unix socket (or TLS/mTLS), and only set true for a trusted private network.
+allowInsecureSidecarTCP=false
 # E2E only: loopback/unix listener for sign-psbt (requires testSignPsbt).
 testListen=""   # production: empty
 ```
@@ -866,7 +882,15 @@ testListen=""   # production: empty
   there.
 - `transportGateway` is where the bridge polls `consignment.get` and subscribes to
   `/bridge/deposit/requests/stream` (SSE). It must be reachable *outbound* from the bridge; the
-  gateway does not need to reach the bridge.
+  gateway does not need to reach the bridge. Plaintext `http`/`rpc` gateway URLs are rejected at
+  startup unless `allowInsecureGatewayHTTP=true`; use `https`/`rpcs` in production.
+- Invoice `transports` from withdrawals are restricted to `https`/`rpcs` (and any `http`/`rpc`
+  only with `allowInsecureTransports=true` for tests). Targets resolving to loopback, RFC1918,
+  link-local/metadata (e.g. `169.254.169.254`), or unspecified addresses are rejected unless the
+  endpoint equals the configured `transportGateway` endpoint (or `allowInsecureTransports=true`).
+  Gateway/transport HTTP clients never follow redirects and bound the response-header wait
+  (30s) plus connect/idle timeouts; each withdrawal delivery makes at most
+  `withdrawDeliveryMaxAttempts` attempts (default 5).
 - `gatewayToken` authenticates `/bridge/*`. An empty token disables the deposit-request stream.
 - `gatewayMetricsInterval` is how often the bridge POSTs a runtime snapshot to
   `<transportGateway>/bridge/metrics` (only when `transportGateway` and `gatewayToken` are set).
@@ -958,6 +982,9 @@ disableWithdrawals=false
 # Automatic breaker: after this many DISTINCT burns were refused for a payout mismatch
 # ("transfer pays the user X but pending − fee requires Y"), this node stops signing new
 # withdrawals until it is restarted. 0 = default (3); negative disables the breaker.
+# Node-local in-memory state (not shared across nodes, not persisted): each node trips on its
+# own refusals; fix the fee config and restart to recover. Already-broadcast withdrawals still
+# confirm normally.
 maxPayoutMismatchBurns=3
 ```
 
@@ -1117,7 +1144,10 @@ watch 集也能独立验证充值。`closed_seals` 依赖 stock 中**已接受�
   认同一开关），生产部署禁止设置。
 - **网络隔离**：侧车 gRPC 端口只应监听/发布在受控内网或 unix socket 上（不经公网暴露）；即便已启用
   token，也应把 `50061` 限制在 compose 内部网络 / 部署内网，或用 mTLS/反向代理做传输层保护。
-  不要把侧车端口直接映射到公网。
+  不要把侧车端口直接映射到公网。明文 gRPC 传输只默认允许 unix socket 或 loopback
+  （`127.0.0.1` / `::1` / `localhost`）；非 loopback TCP 地址（如 compose 的 `rgb-sidecar:50061`）
+  必须在 `[rpc.sub.light.neutrino.rgb20]` 显式设置 `allowInsecureSidecarTCP=true`，否则启动/连接
+  fail-closed 报错。生产建议 unix socket 或 TLS，且不要打开该开关。
 - **故障症状**：token 不一致/缺失时 gRPC 返回 `Unauthenticated`，桥无法连接侧车（启动期精度核对
   失败或后台轮询报错）。检查两侧环境变量与 TOML 配置是否一致后重启对应进程即可。
 

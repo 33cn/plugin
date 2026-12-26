@@ -11,7 +11,6 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
@@ -112,6 +111,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
 		script, _ := txscript.NullDataScript(data)
 		tx.AddTxOut(wire.NewTxOut(0, script))
+		tx.AddTxOut(wire.NewTxOut(1000, []byte("owner-out")))
 		buf := new(bytes.Buffer)
 		_ = tx.SerializeNoWitness(buf)
 		return buf.Bytes()
@@ -264,6 +264,7 @@ func TestRgbx_Exec_Withdraw(t *testing.T) {
 	api.On("GetConfig").Return(cfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 	// withdraw 使用 newAccount 直接操作账户，symbol 为 "BTC"
 	// 但为了测试通过，需要设置 cross chain info 和账户余额
 	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
@@ -286,9 +287,8 @@ func TestRgbx_Exec_CommitDKG(t *testing.T) {
 	r.SetAPI(api)
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: testCommitAddr}, nil)
 	r.SetStateDB(state)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 
 	recp := testExec(t, r, rtypes.NameCommitDKGAction, commit, nil, 0)
 	require.NotNil(t, recp)
@@ -345,21 +345,23 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	defer util.CloseTestDB(dir, state)
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(testCfg)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
-		Hash:       "deadbeef",
-		Height:     100,
-		MerkleRoot: rootHash.String(),
-	}, nil)
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash:       "deadbeef",
+		Height:     100,
+		MerkleRoot: rootHash.String(),
+	})
 
-	// Pending payload (MintAsset) in state, pending tx in local db.
+	// Pending payload and consensus pending tx in state; localdb intentionally left empty.
 	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     pendingHash,
+	require.NoError(t, state.Set(formatPendingTxStateKey(pendingHash), types.Encode(&rtypes.PendingTx{
+		ActionType:    rtypes.TyMintAction,
+		TxBlockHeight: 10,
+		TxIndex:       0,
+		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:        pendingHash,
 	})))
 
 	tx := &types.Transaction{}
@@ -446,10 +448,12 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		ActionType: rtypes.TyMintAction,
-		Utxo:       &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash:     pendingHash,
+	require.NoError(t, state.Set(formatPendingTxStateKey(pendingHash), types.Encode(&rtypes.PendingTx{
+		ActionType:    rtypes.TyMintAction,
+		TxBlockHeight: 10,
+		TxIndex:       0,
+		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:        pendingHash,
 	})))
 
 	tx := &types.Transaction{}
@@ -468,4 +472,40 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	// spendHash must equal the clean txid, not DoubleHashH of the dirty bytes
 	require.Equal(t, txID.String(), asset.GenesisBtcTxHash)
 	require.NotEqual(t, chainhash.DoubleHashH(txData).String(), asset.GenesisBtcTxHash)
+}
+
+// TestRgbx_Exec_Confirm_rejectsMissingOwnerOutput: opRetOutIdx+1 is the default owner/change
+// output; if the certified BTC tx has no such output, Exec must fail with an explicit error
+// instead of minting/crediting an unspendable frozen utxo.
+func TestRgbx_Exec_Confirm_rejectsMissingOwnerOutput(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	pendingHash := []byte("missing-owner-out")
+	require.NoError(t, state.Set(formatPayloadKey(pendingHash),
+		types.Encode(&rtypes.MintAsset{Symbol: "noowner", TotalAmount: 1})))
+	txData := func() []byte {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+		script, err := txscript.NullDataScript(pendingHash)
+		require.NoError(t, err)
+		tx.AddTxOut(wire.NewTxOut(0, script)) // only OP_RETURN; no opRetIdx+1 output
+		buf := new(bytes.Buffer)
+		require.NoError(t, tx.SerializeNoWitness(buf))
+		return buf.Bytes()
+	}()
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv)
+	_, err := r.Exec_Confirm(&rtypes.ConfirmTx{
+		ActionType: rtypes.TyMintAction,
+		TxHash:     pendingHash,
+		UtxoProof:  &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
+		BtcTxProof: &rtypes.BtcTxProof{TxData: txData},
+	}, tx, 0)
+	require.ErrorIs(t, err, ErrConfirmOutputIndexOutOfRange)
 }

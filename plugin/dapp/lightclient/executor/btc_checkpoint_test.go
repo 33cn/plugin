@@ -246,7 +246,7 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 
 	t.Run("net without anchors tells the operator to start from genesis", func(t *testing.T) {
 		first := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 1, regtest.PowLimitBits, ts)
-		err := checkBootstrapAnchor(first, regtest, nil)
+		err := checkBootstrapAnchor(first, regtest)
 		require.ErrorIs(t, err, ErrBtcHeaderNoAnchor)
 
 		msg := err.Error()
@@ -270,7 +270,7 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 		defer delete(btcCheckpointTable, regtest.Net)
 
 		first := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 5, regtest.PowLimitBits, ts)
-		err := checkBootstrapAnchor(first, regtest, nil)
+		err := checkBootstrapAnchor(first, regtest)
 		require.ErrorIs(t, err, ErrBtcHeaderNoAnchor)
 
 		msg := err.Error()
@@ -284,7 +284,7 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 	t.Run("genesis hash mismatch also carries the detail", func(t *testing.T) {
 		// 高度 0 但 hash 不是本网络创世：同样是 ErrBtcHeaderNoAnchor，同样要给出可操作信息。
 		bogus := &ltypes.BtcHeader{Height: 0, Hash: strings.Repeat("cd", 32)}
-		err := checkBootstrapAnchor(bogus, regtest, nil)
+		err := checkBootstrapAnchor(bogus, regtest)
 		require.ErrorIs(t, err, ErrBtcHeaderNoAnchor)
 		require.Contains(t, err.Error(), "firstHeight=0")
 		require.Contains(t, err.Error(), "genesisHash="+regtest.GenesisHash.String())
@@ -297,6 +297,6 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 		defer delete(btcCheckpointTable, regtest.Net)
 
 		h101 := mineBtcHeader(t, cp100, 101, regtest.PowLimitBits, ts.Add(time.Minute))
-		require.NoError(t, checkBootstrapAnchor(h101, regtest, nil))
+		require.NoError(t, checkBootstrapAnchor(h101, regtest))
 	})
 }

@@ -26,7 +26,6 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/walletdb"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -1121,13 +1120,10 @@ func normalizeLowS(sig *ecdsa.Signature) *ecdsa.Signature {
 	return sig
 }
 
-// computeRgb20DepositMsg 计算 RGB20 充值 TSS 签名的消息：
-// C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))，与 rgbx 合约 computeDepositSignMessage 一致。
+// computeRgb20DepositMsg 计算 RGB20 充值 TSS 签名的消息：直接复用 rtypes.DepositSignDigest
+// （带 "rgbx/deposit/v1" domain separation），与 rgbx 合约 computeDepositSignMessage 同一实现。
 func computeRgb20DepositMsg(dep *rtypes.DepositAsset) []byte {
-	d := proto.Clone(dep).(*rtypes.DepositAsset)
-	d.ThresholdSig = nil
-	h := sha256.Sum256(types.Encode(d))
-	return h[:]
+	return rtypes.DepositSignDigest(dep)
 }
 
 // signPsbt 解析 PSBT，逐输入签名（CGGMP），写 partial_sigs，广播前 low-S 归一化。

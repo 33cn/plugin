@@ -179,3 +179,20 @@ func Test_PublishConsignmentAsync_UnconfiguredURLWarns(t *testing.T) {
 	sum := sha256.Sum256(consignment)
 	require.Equal(t, sum[:], a.WithdrawConsignmentHash(burn))
 }
+
+// Test_PublishConsignment_RejectsRedirect pins the hardened client policy on the fallback path:
+// a redirect is refused rather than followed (bearer token must not be forwarded elsewhere).
+func Test_PublishConsignment_RejectsRedirect(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	err := publishConsignment(context.Background(), nil,
+		ConsignmentPublishConfig{URL: srv.URL, Token: "secret", TimeoutSeconds: 1},
+		[]byte("burn"), []byte("consignment"))
+	require.ErrorIs(t, err, ErrGatewayRedirect)
+	require.Equal(t, int32(1), atomic.LoadInt32(&hits), "redirect target must not be followed")
+}

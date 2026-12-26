@@ -23,21 +23,30 @@ func (r *rgbx) Exec_Mint(mint *rtypes.MintAsset, tx *types.Transaction, index in
 	txHash := hex.EncodeToString(tx.Hash())
 	elog.Debug("Exec_Mint", "txHash", txHash, "symbol", mint.Symbol,
 		"amount", mint.TotalAmount, "genesisOut", mint.GetGenesisOut().ToString())
-	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatPayloadKey(tx.Hash()),
-		Value: types.Encode(mint),
-	})
+	pendingTx := &rtypes.PendingTx{
+		ActionType:    rtypes.TyMintAction,
+		Timestamp:     r.GetBlockTime(),
+		TxBlockHeight: r.GetHeight(),
+		TxIndex:       int64(index),
+		TxHash:        tx.Hash(),
+		Utxo:          mint.GetGenesisOut(),
+	}
+	receipt.KV = append(receipt.KV,
+		&types.KeyValue{
+			Key:   formatPayloadKey(tx.Hash()),
+			Value: types.Encode(mint),
+		},
+		// The pending record is committed with the receipt KV (consensus state), so CheckTx
+		// validates Confirm against the same state every node computes for the block.
+		&types.KeyValue{
+			Key:   formatPendingTxStateKey(tx.Hash()),
+			Value: types.Encode(pendingTx),
+		},
+	)
 
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
-		Ty: rtypes.TyPendingTxLog,
-		Log: types.Encode(&rtypes.PendingTx{
-			ActionType:    rtypes.TyMintAction,
-			Timestamp:     r.GetBlockTime(),
-			TxBlockHeight: r.GetHeight(),
-			TxIndex:       int64(index),
-			TxHash:        tx.Hash(),
-			Utxo:          mint.GetGenesisOut(),
-		}),
+		Ty:  rtypes.TyPendingTxLog,
+		Log: types.Encode(pendingTx),
 	})
 
 	return receipt, nil
@@ -70,23 +79,27 @@ func (r *rgbx) Exec_Transfer(transfer *rtypes.TransferAsset, tx *types.Transacti
 
 	// from是btc utxo, 记录并等待confirm交易
 	if transfer.GetFromUtxo() != "" {
-		receipt := &types.Receipt{
-			Ty: types.ExecOk,
-			KV: []*types.KeyValue{{Key: formatPayloadKey(tx.Hash()), Value: types.Encode(transfer)}},
-		}
 		// check tx 阶段已经校验过地址
 		utxo, _ := rtypes.NewOutPointFromString(transfer.GetFromUtxo())
 		utxo.PkScript = transfer.GetFromUtxoPkScript()
+		pendingTx := &rtypes.PendingTx{
+			ActionType:    rtypes.TyTransferAction,
+			Timestamp:     r.GetBlockTime(),
+			TxBlockHeight: r.GetHeight(),
+			TxIndex:       int64(index),
+			TxHash:        tx.Hash(),
+			Utxo:          utxo,
+		}
+		receipt := &types.Receipt{
+			Ty: types.ExecOk,
+			KV: []*types.KeyValue{
+				{Key: formatPayloadKey(tx.Hash()), Value: types.Encode(transfer)},
+				{Key: formatPendingTxStateKey(tx.Hash()), Value: types.Encode(pendingTx)},
+			},
+		}
 		receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
-			Ty: rtypes.TyPendingTxLog,
-			Log: types.Encode(&rtypes.PendingTx{
-				ActionType:    rtypes.TyTransferAction,
-				Timestamp:     r.GetBlockTime(),
-				TxBlockHeight: r.GetHeight(),
-				TxIndex:       int64(index),
-				TxHash:        tx.Hash(),
-				Utxo:          utxo,
-			}),
+			Ty:  rtypes.TyPendingTxLog,
+			Log: types.Encode(pendingTx),
 		})
 		return receipt, nil
 	}
@@ -189,6 +202,27 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 			"spendHash", spendHash, "txOutLen", len(btcTx.TxOut),
 			"expectCommit", hex.EncodeToString(commitment))
 		return &types.Receipt{Ty: types.ExecOk}, nil
+	}
+
+	// The opRetIdx+1 output is the default owner (mint) / change owner (transfer without an
+	// explicit ChangeAddr). If the certified BTC tx has no such output, fail with an explicit
+	// error instead of silently minting/crediting an unspendable "frozen" utxo.
+	nextOutIdx := int(confirm.GetUtxoProof().GetOpRetOutputIdx()) + 1
+	if nextOutIdx >= len(btcTx.TxOut) {
+		needsOwnerOutput := confirm.ActionType == rtypes.TyMintAction
+		if confirm.ActionType == rtypes.TyTransferAction {
+			transferPayload := &rtypes.TransferAsset{}
+			if terr := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), transferPayload); terr == nil &&
+				transferPayload.GetChangeAddr() == "" {
+				needsOwnerOutput = true
+			}
+		}
+		if needsOwnerOutput {
+			elog.Error("Exec_Confirm owner/change output missing", "action", action,
+				"txHash", txHash, "confirmHash", confirmHash,
+				"opRetOutIdx", opRetIdx, "txOutLen", len(btcTx.TxOut))
+			return nil, ErrConfirmOutputIndexOutOfRange
+		}
 	}
 
 	// mint 与 transfer 都走上面那份 UtxoProof/SpendingTx 证明，结算成功后统一登记"已消费"键。

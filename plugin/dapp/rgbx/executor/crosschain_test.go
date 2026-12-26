@@ -142,6 +142,7 @@ func TestCrossChainDepositWithdrawConfirmExec(t *testing.T) {
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setBtcNetNameForTest(t, state, "testnet3")
 	// 跨链资产必须先登记（真实链上由 CommitDKG 建）：执行器要靠它的类别决定充值/提现走哪条分支。
 	setCrossChainInfoForTest(t, state, "btc", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
 		newP2WSHDepositFixture(t, frozenVectorA).tssPub)

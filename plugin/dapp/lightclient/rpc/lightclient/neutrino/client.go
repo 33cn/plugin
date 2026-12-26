@@ -217,6 +217,77 @@ func (n *neutrinoClient) rgb20NodeID() string {
 	return id
 }
 
+// errBridgeGuardianTitleMismatch marks a *definitive* mismatch between the bridge's ChainTitle
+// and the on-chain rgbx guardianParachainTitle (fail permanent, unlike a transient RPC failure).
+var errBridgeGuardianTitleMismatch = errors.New("bridge chain title mismatch")
+
+func isBridgeGuardianTitleMismatch(err error) bool {
+	return errors.Is(err, errBridgeGuardianTitleMismatch)
+}
+
+// checkBridgeGuardianTitle fail-closes when the bridge's ChainTitle (what it verifies and asks
+// the gateway to use) differs from the rgbx executor's guardianParachainTitle (what the chain
+// verifies user-signed deposit requests with). Mismatch would make every deposit request fail
+// on chain after the bridge has already issued an invoice.
+func (n *neutrinoClient) checkBridgeGuardianTitle() error {
+	ctx, cancel := context.WithTimeout(n.ctx, shareCheckQueryTimeout)
+	defer cancel()
+	reply, err := n.mainChainGrpc.QueryChain(ctx, &types.ChainExecutor{
+		Driver:   rtypes.RgbxX,
+		FuncName: "GetGuardianParachainTitle",
+		Param:    types.Encode(&types.ReqNil{}),
+	})
+	if err != nil {
+		return fmt.Errorf("query rgbx guardianParachainTitle: %w", err)
+	}
+	if !reply.GetIsOk() {
+		// A chain-level error reply is a failed query, not a title verdict.
+		return fmt.Errorf("query rgbx guardianParachainTitle: node returned failure: %s",
+			strings.TrimSpace(string(reply.GetMsg())))
+	}
+	guardian := &types.ReplyString{}
+	if err := types.Decode(reply.GetMsg(), guardian); err != nil {
+		return fmt.Errorf("decode rgbx guardianParachainTitle: %w", err)
+	}
+	return validateBridgeGuardianTitle(n.chainTitle, guardian.GetData())
+}
+
+func validateBridgeGuardianTitle(chainTitle, guardianTitle string) error {
+	if strings.TrimSpace(chainTitle) != strings.TrimSpace(guardianTitle) {
+		return fmt.Errorf("%w: bridge chain title %q does not match rgbx guardianParachainTitle %q: "+
+			"deposit requests signed with one will be rejected by the other",
+			errBridgeGuardianTitleMismatch, chainTitle, guardianTitle)
+	}
+	return nil
+}
+
+// recheckBridgeGuardianTitle retries the guardian-title query in the background after a transient
+// startup failure (main-chain gRPC/RPC not ready). A real mismatch still fails closed.
+func (n *neutrinoClient) recheckBridgeGuardianTitle(interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second * 3
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		err := n.checkBridgeGuardianTitle()
+		if err == nil {
+			log.Info("bridge chain title / rgbx guardianParachainTitle verified")
+			return
+		}
+		if isBridgeGuardianTitleMismatch(err) {
+			log.Error("bridge chain title / rgbx guardianParachainTitle mismatch, refuse to continue", "err", err)
+			panic(err)
+		}
+		log.Debug("bridge chain title / rgbx guardianParachainTitle recheck deferred", "err", err)
+	}
+}
+
 // initRgb20Adapter 按配置构造 RGB20 侧车适配器（所有节点都需要：签名节点用只读校验）。
 func (n *neutrinoClient) initRgb20Adapter() error {
 	if n.cfg.Rgb20.SidecarAddr == "" {
@@ -240,6 +311,11 @@ func (n *neutrinoClient) initRgb20Adapter() error {
 		// hostname 保证同 rank 的多个节点在网关侧仍是不同的 series。
 		NodeID:     n.rgb20NodeID(),
 		ChainTitle: n.chainTitle,
+		// Transport/侧车安全配置：默认 fail-closed，需显式 opt-in 才允许明文/内网。
+		AllowInsecureTransports:     n.cfg.Rgb20.AllowInsecureTransports,
+		AllowInsecureGatewayHTTP:    n.cfg.Rgb20.AllowInsecureGatewayHTTP,
+		AllowInsecureSidecarTCP:     n.cfg.Rgb20.AllowInsecureSidecarTCP,
+		WithdrawDeliveryMaxAttempts: n.cfg.Rgb20.WithdrawDeliveryMaxAttempts,
 		// 无上下文的测试签名（E2E 的 sign-psbt 端点）：按配置透传，默认关闭。
 		TestSignPsbt: n.cfg.Rgb20.TestSignPsbt,
 		// 头链保留深度 B：头链只提交到 best - B，充值提交前的本地深度门控据此把链上判据换算成本地判据。
@@ -293,6 +369,19 @@ func (n *neutrinoClient) Start() {
 		}
 		log.Error("Start tss share consistency check failed, tolerated by tss.allowShareMismatch=true (escape hatch)",
 			"err", err)
+	}
+	if n.rgb20 != nil {
+		if err := n.checkBridgeGuardianTitle(); err != nil {
+			if isBridgeGuardianTitleMismatch(err) {
+				log.Error("Start bridge chain title / rgbx guardianParachainTitle check failed, refuse to start", "err", err)
+				panic(err)
+			}
+			// Transient failure (main chain gRPC/RPC not ready yet, decode error): do not
+			// crash-loop at startup; recheck in the background and fail closed on a real mismatch.
+			log.Warn("Start bridge chain title / rgbx guardianParachainTitle check deferred: "+
+				"main chain not ready, rechecking in background", "err", err)
+			go n.recheckBridgeGuardianTitle(shareCheckQueryTimeout)
+		}
 	}
 	n.tss.start()
 	go n.subMsg()

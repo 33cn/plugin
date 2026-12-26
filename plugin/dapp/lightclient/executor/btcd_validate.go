@@ -207,7 +207,7 @@ func (c *btcChainContext) FindPreviousCheckpoint() (blockchain.HeaderCtx, error)
 	if !ok {
 		return nil, nil
 	}
-	return newBtcHeaderContext(&ltypes.BtcHeader{Height: height, Hash: hash}, nil, nil), nil
+	return newBtcHeaderContext(&ltypes.BtcHeader{Height: height, Hash: hash}, nil, nil, nil), nil
 }
 
 // previousCheckpoint 取 (height, hash) 之前（严格小于）最近的一个锚点。
@@ -239,22 +239,36 @@ func highestCheckpointBelow(checkpoints map[uint64]string, limit uint64) (uint64
 	return best, bestHash, found
 }
 
+// btcHeaderContext is the deterministic header context handed to btcd. Ancestors come only
+// from the candidate batch (in-memory parent chain) and consensus state (statedb header
+// table); LocalDB is deliberately never consulted.
 type btcHeaderContext struct {
-	header   *ltypes.BtcHeader
-	parent   blockchain.HeaderCtx
-	localDB  dbm.KV
-	ancestor map[uint64]blockchain.HeaderCtx
+	header  *ltypes.BtcHeader
+	parent  blockchain.HeaderCtx
+	stateDB dbm.KV
+	params  *chaincfg.Params
 }
 
-func newBtcHeaderContext(header *ltypes.BtcHeader, parent blockchain.HeaderCtx, localDB dbm.KV) *btcHeaderContext {
-	ctx := &btcHeaderContext{
-		header:   header,
-		parent:   parent,
-		localDB:  localDB,
-		ancestor: make(map[uint64]blockchain.HeaderCtx),
+func newBtcHeaderContext(header *ltypes.BtcHeader, parent blockchain.HeaderCtx, stateDB dbm.KV,
+	params *chaincfg.Params) *btcHeaderContext {
+	return &btcHeaderContext{
+		header:  header,
+		parent:  parent,
+		stateDB: stateDB,
+		params:  params,
 	}
-	ctx.ancestor[header.GetHeight()] = ctx
-	return ctx
+}
+
+// newBtcGenesisHeaderContext builds the synthetic height-0 context from chaincfg. It lets
+// chains bootstrapped from genesis validate median-time-past from height 1 onward.
+func newBtcGenesisHeaderContext(params *chaincfg.Params, stateDB dbm.KV) *btcHeaderContext {
+	genesis := &ltypes.BtcHeader{
+		Hash:   params.GenesisHash.String(),
+		Height: 0,
+		Time:   params.GenesisBlock.Header.Timestamp.Unix(),
+		Bits:   int64(params.GenesisBlock.Header.Bits),
+	}
+	return newBtcHeaderContext(genesis, nil, stateDB, params)
 }
 
 func (h *btcHeaderContext) Height() int32 {
@@ -273,23 +287,29 @@ func (h *btcHeaderContext) Parent() blockchain.HeaderCtx {
 	if h.parent != nil {
 		return h.parent
 	}
-	// Attach 上下文（checkBtcHeaders 里 newBtcHeaderContext(prevHeader, nil, localDB)）没有内存
-	// 父链，而 btcd 的 CalcPastMedianTime 是用 Parent() 逐级回溯的，不走 RelativeAncestorCtx 的
-	// localDB 兜底。结果：每批**首个**头只有"前一个头"一个时间样本，真实网络里时间戳偶然回退
-	// （signet 201248 比 201247 早，但仍高于过去 11 块的中位数）就会被误判 ErrBtcHeaderTimeTooOld。
-	// 这里用 localDB 把父链补齐（高度每次 -1，不会成环）；hash 对不上（分支不同）时不补。
-	if h.localDB == nil || h.header.GetHeight() == 0 {
+	if h.header.GetHeight() == 0 {
 		return nil
 	}
 	parentHeight := h.header.GetHeight() - 1
-	parentHeader, err := getBtcHeader(h.localDB, parentHeight)
+	// Genesis is the only ancestor not stored in consensus state: synthesize it from the
+	// network parameters, but only when the child really points at the network genesis.
+	if parentHeight == 0 && h.params != nil && h.params.GenesisHash != nil &&
+		h.header.GetPreviousHash() == h.params.GenesisHash.String() {
+		parent := newBtcGenesisHeaderContext(h.params, h.stateDB)
+		h.parent = parent
+		return parent
+	}
+	if h.stateDB == nil {
+		return nil
+	}
+	parentHeader, err := getBtcHeaderFromState(h.stateDB, parentHeight)
 	if err != nil {
 		return nil
 	}
 	if parentHeader.GetHash() != h.header.GetPreviousHash() {
 		return nil
 	}
-	parent := newBtcHeaderContext(parentHeader, nil, h.localDB)
+	parent := newBtcHeaderContext(parentHeader, nil, h.stateDB, h.params)
 	h.parent = parent
 	return parent
 }
@@ -298,57 +318,26 @@ func (h *btcHeaderContext) RelativeAncestorCtx(distance int32) blockchain.Header
 	if distance <= 0 {
 		return h
 	}
-
 	curr := blockchain.HeaderCtx(h)
 	for i := int32(0); i < distance && curr != nil; i++ {
 		curr = curr.Parent()
 	}
-	if curr != nil {
-		if ancestor, ok := curr.(*btcHeaderContext); ok {
-			h.ancestor[ancestor.header.GetHeight()] = ancestor
-		}
-		return curr
-	}
-
-	targetHeight := int64(h.header.GetHeight()) - int64(distance)
-	if targetHeight < 0 {
-		return nil
-	}
-	if ancestor, ok := h.ancestor[uint64(targetHeight)]; ok {
-		return ancestor
-	}
-	if h.localDB == nil {
-		return nil
-	}
-	targetHeader, err := getBtcHeader(h.localDB, uint64(targetHeight))
-	if err != nil {
-		return nil
-	}
-	ancestor := newBtcHeaderContext(targetHeader, nil, h.localDB)
-	h.ancestor[targetHeader.GetHeight()] = ancestor
-	return ancestor
+	return curr
 }
-
-// maxAnchorTraceDepth 沿 prevHash 回查 localDB 的最大步数（纯防御性上限，防止恶意构造的超长回查）。
-const maxAnchorTraceDepth = 1 << 20
 
 // checkBootstrapAnchor 校验 bootstrap（链上还没有任何 BTC 头）时的首个头是否锚定在该网络的真实链上。
 //
 // 为什么必须做：没有任何锚点时，"谁先提交谁就定义这条链"——攻击者把 Bits 设成网络最大目标
 // （= powLimit，PoW sanity 只校验"自己的 hash ≤ 自己声明的 Bits"，因此必过），可以秒挖出一个头
 // 作为链的起点，随后在同一个难度调整窗口内难度不变，一路自造出一条承载伪造充值交易的"比特币链"。
-// 唯一的根治办法是要求首个头必须落在真实链上：
+// 唯一的根治办法是要求首个头必须落在真实链上。信任根只有两处（都是共识常量，不依赖任何节点私有状态）：
 //
 //	① 直接接创世：高度 1 且 prevHash == 该网络创世 hash（由 btcd chaincfg 给出，无需维护数据）；
-//	② 命中已知锚点：prevHash == btcCheckpointTable 中 (height-1) 的区块 hash；
-//	③ localDB 可回溯：沿 prevHash 逐级回查已存的头，最终到达创世或某个锚点。
+//	② 命中已知锚点：prevHash == btcCheckpointTable 中 (height-1) 的区块 hash。
 //
-// 三条都不满足即拒绝。mainnet/testnet3 的锚点来自 btcd chaincfg（见 btcCheckpointTable），
-// 因此中继的提交起点必须正好是"本网络最高锚点 + 1"；这个起点**不是配置项**，而是中继从**同一份**
-// chaincfg 自己推出来的（neutrino 的 btcHeaderStartHeight；中继启动期还会拿本执行器给出的锚点做一次
-// 同样的断言，见 neutrino 的 btcBootstrapAnchorGuard）。两边推不出同一个值只可能是两边 btcd 的
-// checkpoint 表不同源（含本执行器启用了 extraBtcCheckpoints，见那里写的 fail-closed 后果）。
-func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params, ldb dbm.KV) error {
+// 不再提供"沿 localDB 回溯"的第三条路径：localdb 由非共识的 ExecLocal 写入，被替换成攻击者自造链后
+// 就能把任意首个头伪装成"可回溯到创世/锚点"。
+func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) error {
 	height := first.GetHeight()
 	genesisHash := params.GenesisHash.String()
 	checkpoints := btcCheckpointTable[params.Net]
@@ -358,7 +347,7 @@ func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params, ldb 
 	reject := func() error {
 		detail := anchorRejectDetail(first, params, checkpoints)
 		elog.Error("checkBootstrapAnchor first btc header cannot be anchored to the real chain "+
-			"(neither genesis, nor a known checkpoint, nor traceable in localdb)", "detail", detail)
+			"(neither genesis nor a known checkpoint)", "detail", detail)
 		return fmt.Errorf("%w: %s", ErrBtcHeaderNoAnchor, detail)
 	}
 
@@ -375,10 +364,6 @@ func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params, ldb 
 	}
 	// ② 首个头的父块刚好是一个已知锚点。
 	if hash, ok := checkpoints[height-1]; ok && hash == first.GetPreviousHash() {
-		return nil
-	}
-	// ③ 沿 prevHash 回查 localDB。
-	if traceHeaderToAnchor(height-1, first.GetPreviousHash(), params, ldb, checkpoints) {
 		return nil
 	}
 	return reject()
@@ -413,30 +398,6 @@ func anchorRejectDetail(first *ltypes.BtcHeader, params *chaincfg.Params, checkp
 // anchorRejectDetail 的说明）。
 const anchorMismatchHint = " (start height is derived by the relay from the same btcd chaincfg, it is not a config item: " +
 	"sync-upgrade btcd on both sides, or drop the extra compile-time anchors added via extraBtcCheckpoints)"
-
-// traceHeaderToAnchor 判断"高度 height、hash 为 hash 的头"是否能沿 prevHash 回溯到锚点
-// （创世或 btcCheckpointTable 中的记录）。依赖 localDB 里按高度存的历史头。
-func traceHeaderToAnchor(height uint64, hash string, params *chaincfg.Params, ldb dbm.KV, checkpoints map[uint64]string) bool {
-	if ldb == nil {
-		return false
-	}
-	genesisHash := params.GenesisHash.String()
-	for i := 0; i < maxAnchorTraceDepth; i++ {
-		if height == 0 {
-			return hash == genesisHash
-		}
-		if want, ok := checkpoints[height]; ok && want == hash {
-			return true
-		}
-		header, err := getBtcHeader(ldb, height)
-		if err != nil || header.GetHash() != hash {
-			return false
-		}
-		height--
-		hash = header.GetPreviousHash()
-	}
-	return false
-}
 
 func toWireHeader(head *ltypes.BtcHeader) (*wire.BlockHeader, error) {
 	preHash, err := chainhash.NewHashFromStr(head.GetPreviousHash())

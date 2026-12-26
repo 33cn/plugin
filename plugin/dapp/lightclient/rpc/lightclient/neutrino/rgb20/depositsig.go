@@ -20,12 +20,13 @@ import (
  * 因此把签名轮次的产出落盘：**先落盘、再提交**；重试时若已有落盘产物就只重发，省掉一轮 CGGMP 签名。
  *
  * 注意这只是**性能缓存**，不是重试的唯一依据：产物丢了（落盘失败后重启、数据目录被清、从旧快照
- * 恢复）就再签一轮 —— 充值重签是逐字节幂等的（签的是 C = sha256(Encode(DepositAsset{thresholdSig:nil}))，
+ * 恢复）就再签一轮 —— 充值重签是逐字节幂等的（签的是 C = sha256("rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil}))，
  * 只有金额/地址/符号/sealScript + SPV 证明，没有 nonce、时间戳或 UTXO 选择），链上还按 txid 去重兜底。
  *
  * 粒度选"完整 DepositAsset"而不是只存 thresholdSig 字节：链上验签的消息是
- * C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))（与 tss.computeRgb20DepositMsg、
- * rgbx 执行器 computeDepositSignMessage 同口径）—— 金额、目标地址、资产符号、SPV 证明都在这个编码里。
+ * C = sha256("rgbx/deposit/v1" || 0x00 || types.Encode(DepositAsset{thresholdSig:nil}))
+ * （tss.computeRgb20DepositMsg / rgbx 执行器 computeDepositSignMessage 都调用 rtypes.DepositSignDigest）
+ * —— 金额、目标地址、资产符号、SPV 证明都在这个编码里。
  * 重发时若重新构造 DepositAsset（例如重新取一次 SPV，merkle 分支/高度与签名时不同），签名就对不上了；
  * 存整份对象则"签的是什么就重发什么"，不存在这个风险。
  */
@@ -50,24 +51,44 @@ type SignedDepositArtifact struct {
 
 // DepositSignatureStore 已签充值产物存储（内存缓存 + KVStore 持久化，与 SealIndex/ReceiveStore 同构）。
 type DepositSignatureStore struct {
-	mu    sync.RWMutex
-	store KVStore
+	mu      sync.RWMutex
+	store   KVStore
+	metrics *bridgeMetricCounters
 	// cache txid -> artifact
 	cache map[string]*SignedDepositArtifact
 }
 
-func newDepositSignatureStore(store KVStore) *DepositSignatureStore {
-	s := &DepositSignatureStore{store: store, cache: make(map[string]*SignedDepositArtifact)}
+func newDepositSignatureStore(store KVStore, metrics ...*bridgeMetricCounters) *DepositSignatureStore {
+	var m *bridgeMetricCounters
+	if len(metrics) > 0 {
+		m = metrics[0]
+	}
+	s := &DepositSignatureStore{store: store, cache: make(map[string]*SignedDepositArtifact), metrics: m}
 	s.load()
 	return s
 }
 
 func (s *DepositSignatureStore) load() {
+	type badEntry struct {
+		key    []byte
+		raw    []byte
+		reason string
+	}
+	var bad []badEntry
 	_ = s.store.ForEach(depositSigBucket, func(k, v []byte) error {
 		art := &SignedDepositArtifact{}
 		if err := unmarshalJSON(v, art); err != nil || art.Deposit == nil {
-			// 解不出来的条目直接忽略：它不能用来重发（宁可按"没有产物"处理，由上层决定怎么走）。
-			log.Error("deposit sig load: bad artifact", "txid", string(k), "err", err)
+			reason := "invalid artifact"
+			if err != nil {
+				reason = "decode: " + err.Error()
+			}
+			log.Error("deposit sig load: bad artifact; quarantining", "txid", string(k), "err", err)
+			// Collect first: ForEach holds the store's read lock, so mutation must happen after it.
+			bad = append(bad, badEntry{
+				key:    append([]byte(nil), k...),
+				raw:    append([]byte(nil), v...),
+				reason: reason,
+			})
 			return nil
 		}
 		if art.Txid == "" {
@@ -77,6 +98,15 @@ func (s *DepositSignatureStore) load() {
 		s.cache[art.Txid] = art
 		return nil
 	})
+	for _, b := range bad {
+		if qerr := quarantineRecord(s.store, depositSigBucket, b.key, b.raw, b.reason); qerr != nil {
+			log.Error("deposit sig quarantine failed", "txid", string(b.key), "err", qerr)
+			continue
+		}
+		if s.metrics != nil {
+			s.metrics.inc(metricRecordQuarantined)
+		}
+	}
 }
 
 // Get 取该付款交易的已签产物；没有则返回 (nil, nil)。

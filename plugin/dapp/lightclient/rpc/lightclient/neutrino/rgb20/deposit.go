@@ -43,7 +43,8 @@ type DepositRequest struct {
 
 // DepositSignPayload rgb20-deposit 签名轮次消息（BL-3/HR-6）。
 // 主节点经 TssSignNotify.Payload 下发（JSON 编码）；签名节点独立验证后签
-// C = sha256(types.Encode(DepositAsset{thresholdSig:nil}))。
+// C = sha256("rgbx/deposit/v1" || 0x00 || types.Encode(DepositAsset{thresholdSig:nil}))
+// （见 rtypes.DepositSignDigest）。
 type DepositSignPayload struct {
 	Deposit        *rtypes.DepositAsset `json:"deposit"`        // thresholdSig 为空
 	Consignment    []byte               `json:"consignment"`    // 侧车结算产生的 consignment
@@ -266,7 +267,7 @@ func (a *Adapter) onSettledTransfer(t *pb.TransferState) error {
 // 提交失败（含被链上拒绝）不丢产物：下一轮轮询直接重发同一份已签对象。
 // 产物真的丢了（落盘失败后重启、数据目录被清、从旧快照恢复）也能自愈：没有产物就走下面
 // 构造 + 签名那条路径，重签一份完全相同的对象再提交 —— 充值重签是逐字节幂等的
-// （签的是 C = sha256(Encode(DepositAsset{thresholdSig:nil}))，内容只有金额/地址/符号/sealScript + SPV 证明，
+// （签的是 C = sha256("rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil}))，内容只有金额/地址/符号/sealScript + SPV 证明，
 // 没有 nonce、时间戳或 UTXO 选择），链上仍按 txid 去重（formatDepositUsedTxIDKey）兜底。
 func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 	if rec == nil {
@@ -502,13 +503,10 @@ func (a *Adapter) submitSignedDeposit(rec *ReceiveRecord, art *SignedDepositArti
 		return fmt.Errorf("submit deposit: %w", err)
 	}
 	return a.markDepositMinted(rec)
-} // depositAlreadyConsumedMarker 链上"这笔付款交易已被用于铸造"的判据：rgbx 执行器按 btc-txid 去重
-// （checkDeposit 查 formatDepositUsedTxIDKey，返回 ErrDuplicateDepositProof = "duplicate deposit proof"）。
-// 与 neutrino 侧提现重试按 "already confirmed" 子串把重复提交当幂等成功是同一做法（同仓既有约定）。
-const depositAlreadyConsumedMarker = "duplicate deposit proof"
-
+} // isDepositAlreadyConsumed 链上"这笔付款交易已被用于铸造"的判据：rgbx 执行器按 btc-txid 去重，
+// 返回 rtypes.ErrDuplicateDepositProof；RPC 边界（rpc.go）把链上回复的对应错误还原成该 sentinel。
 func isDepositAlreadyConsumed(err error) bool {
-	return err != nil && strings.Contains(err.Error(), depositAlreadyConsumedMarker)
+	return errors.Is(err, rtypes.ErrDuplicateDepositProof)
 }
 
 // markDepositMinted 铸造成功后的本地状态推进：seal 置 minted、receive 置 minted、清掉落盘产物。
@@ -737,13 +735,13 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	if reqAddr != payload.Deposit.DepositAddress {
 		return fmt.Errorf("address binding mismatch: req=%s dep=%s", reqAddr, payload.Deposit.DepositAddress)
 	}
-	// 金额匹配
+	// 金额匹配：有 receive 记录时它必须是权威金额；无记录时以 payload 的金额为准。
 	reqAmount := payload.Deposit.Amount
 	if rec != nil {
+		if rec.Amount != payload.Deposit.Amount {
+			return fmt.Errorf("amount mismatch: rec=%d dep=%d", rec.Amount, payload.Deposit.Amount)
+		}
 		reqAmount = rec.Amount
-	}
-	if reqAmount != payload.Deposit.Amount {
-		return fmt.Errorf("amount mismatch: req=%d dep=%d", reqAmount, payload.Deposit.Amount)
 	}
 	// SPV 独立验证（对 lightclient 头）：签名节点必须能独立确认付款交易上链。
 	if a.bridge == nil {

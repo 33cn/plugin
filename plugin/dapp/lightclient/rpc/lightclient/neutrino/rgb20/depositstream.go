@@ -42,14 +42,17 @@ type depositRequestEvent struct {
 }
 
 // gatewayBaseURL returns scheme://host from the configured transport gateway URL. The /bridge/*
-// endpoints hang off the same origin; only the path is dropped.
+// endpoints hang off the same origin; only the path is dropped. The gateway may be configured
+// with any scheme the transport speaks (`rpc://`/`rpcs://` as well as `http`/`https`), so the
+// endpoint is normalized exactly like the JSON-RPC transport endpoint before taking its origin.
 func gatewayBaseURL(transportGateway string) (string, error) {
-	u, err := url.Parse(transportGateway)
-	if err != nil {
-		return "", fmt.Errorf("transportGateway %q: %w", transportGateway, err)
+	normalized, ok := NormalizeTransportEndpoint(transportGateway)
+	if !ok {
+		return "", fmt.Errorf("transportGateway %q: not a supported http(s)/rpc(s) URL", transportGateway)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("transportGateway %q: not an http(s) URL", transportGateway)
+	u, err := url.Parse(normalized)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("transportGateway %q: invalid URL", transportGateway)
 	}
 	return u.Scheme + "://" + u.Host, nil
 }
@@ -65,7 +68,9 @@ func (a *Adapter) runDepositRequestStream() {
 	streamURL := base + "/bridge/deposit/requests/stream"
 	invoiceURL := base + "/bridge/deposit/invoices"
 	// No Client.Timeout: the stream is long lived and ends with the context or the connection.
-	client := &http.Client{}
+	// The transport still bounds the response-header wait, so a bridge that never replies
+	// cannot pin the goroutine forever.
+	client := newGatewayHTTPClient(0)
 	log.Info("rgb20 deposit request stream started", "url", streamURL)
 
 	delay := depositStreamRetryBase

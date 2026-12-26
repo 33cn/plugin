@@ -633,3 +633,114 @@ func TestConsolidate_builtPersistFailureAbandonsBeforeSigning(t *testing.T) {
 	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
 	require.Error(t, err)
 }
+
+// TestValidateConsolidatePsbt_rejects_userDepositScriptOutputs pins the "bridge payment must not
+// land on a user P2WSH deposit script" invariant for consolidation: neither the shared-seal
+// output nor the BTC change output may pay a registered user deposit script.
+func TestValidateConsolidatePsbt_rejects_userDepositScriptOutputs(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
+	userDeposit := make([]byte, 34)
+	userDeposit[0], userDeposit[1] = 0x00, 0x20
+	bridge.registerDepositScript(userDeposit, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u")
+
+	baseReq := ValidateConsolidateRequest{
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
+	}
+	for _, outIdx := range []int{1, 2} { // 1 = shared-seal output, 2 = change
+		t.Run("output", func(t *testing.T) {
+			p, err := psbt.NewFromRawBytes(bytes.NewReader(f.psbt), false)
+			require.NoError(t, err)
+			p.UnsignedTx.TxOut[outIdx].PkScript = userDeposit
+			var buf bytes.Buffer
+			require.NoError(t, p.Serialize(&buf))
+			req := baseReq
+			req.Psbt = buf.Bytes()
+			err = adapter.ValidateConsolidatePsbt(&req)
+			require.ErrorContains(t, err, "neither the shared seal script nor the main pool")
+		})
+	}
+}
+
+// finalizedPSBTForTest marks every input of psbtBytes as finalized and returns the signed PSBT
+// bytes, its txid and the raw network transaction extracted from it.
+func finalizedPSBTForTest(t *testing.T, psbtBytes []byte) (signedPSBT []byte, txid string, rawTx []byte) {
+	t.Helper()
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	require.NoError(t, err)
+	for i := range p.Inputs {
+		var w bytes.Buffer
+		require.NoError(t, psbt.WriteTxWitness(&w, wire.TxWitness{[]byte{0x51}}))
+		p.Inputs[i].FinalScriptWitness = w.Bytes()
+		p.Inputs[i].FinalScriptSig = nil
+		p.Inputs[i].PartialSigs = nil
+	}
+	var buf bytes.Buffer
+	require.NoError(t, p.Serialize(&buf))
+	tx, err := psbt.Extract(p)
+	require.NoError(t, err)
+	var raw bytes.Buffer
+	require.NoError(t, tx.Serialize(&raw))
+	return buf.Bytes(), tx.TxHash().String(), raw.Bytes()
+}
+
+// TestConsolidate_outboxWriteFailureRecoversFinalizedTx: FinalizeConsolidation has already
+// consumed the input seals. If the outbox write fails, the signed built marker must let the next
+// tick recover and broadcast the finalized transaction (never silently lose it and never abandon
+// it), and the fee input must remain leased because the finalized tx spends it.
+func TestConsolidate_outboxWriteFailureRecoversFinalizedTx(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	signedPSBT, txid, rawTx := finalizedPSBTForTest(t, f.psbt)
+	bridge.signedPSBT = signedPSBT
+	mock.FinalizeConsolidationResp = &pb.FinalizeConsolidationResponse{
+		Txid: txid, SealOutpoint: txid + ":1", RawTx: rawTx,
+	}
+	failing := &failingBucketStore{KVStore: adapter.store, failBucket: consolidationPendingBucket}
+	adapter.store = failing
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "persist consolidation broadcast outbox")
+	marker, err := adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.NoError(t, err, "the signed built marker must remain after an outbox write failure")
+	require.Equal(t, signedPSBT, marker, "the marker was upgraded to the signed PSBT before finalize")
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "04"), Index: 0}.String()
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
+		"the finalized tx spends its fee input; recovery still needs that lease")
+	require.Empty(t, mock.consolidationAbandonRequests(),
+		"a finalized consolidation must never be abandoned")
+
+	// Next tick: the sidecar reports the consolidation already finalized (released=false).
+	// Recovery extracts the raw tx from the marker, moves it into the outbox, and the flush
+	// broadcasts it.
+	failing.failBucket = nil
+	mock.AbandonReleases = []bool{false}
+	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{} // no new build this round
+	bridge.mu.Lock()
+	bridge.reserveConsolidationFn = nil // this round is recovery only; do not lease new fee inputs
+	bridge.mu.Unlock()
+	_, err = adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.NoError(t, err)
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err, "recovered marker is cleared after moving the tx to the outbox")
+	require.Contains(t, bridge.rawBroadcasts, txid, "the recovered finalized tx must be broadcast")
+	_, err = adapter.store.Get(consolidationPendingBucket, []byte(txid))
+	require.Error(t, err, "successful broadcast clears the recovered outbox entry")
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
+		"recoverOrphanedConsolidations must not release a finalized consolidation's fee input")
+}

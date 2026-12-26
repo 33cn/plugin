@@ -151,11 +151,12 @@ func TestMetricsPusherPostsToGateway(t *testing.T) {
 	defer srv.Close()
 
 	a := newMetricsTestAdapter(t, Config{
-		TransportGateway:       srv.URL + "/0.2/json-rpc",
-		GatewayToken:           "token-0123456789",
-		GatewayMetricsInterval: 20 * time.Millisecond,
-		NodeID:                 "node-x",
-		ChainTitle:             "user.p.test.",
+		TransportGateway:         srv.URL + "/0.2/json-rpc",
+		AllowInsecureGatewayHTTP: true,
+		GatewayToken:             "token-0123456789",
+		GatewayMetricsInterval:   20 * time.Millisecond,
+		NodeID:                   "node-x",
+		ChainTitle:               "user.p.test.",
 	})
 	a.metrics.inc(metricDepositMinted)
 	a.wg.Add(1)
@@ -192,9 +193,10 @@ func TestMetricsPushFailureDoesNotPanic(t *testing.T) {
 	defer srv.Close()
 
 	a := newMetricsTestAdapter(t, Config{
-		TransportGateway: srv.URL,
-		GatewayToken:     "token-0123456789",
-		NodeID:           "node-x",
+		TransportGateway:         srv.URL,
+		AllowInsecureGatewayHTTP: true,
+		GatewayToken:             "token-0123456789",
+		NodeID:                   "node-x",
 	})
 	// A refused push is logged and swallowed; the assertion is that this returns at all.
 	a.pushMetrics(context.Background(), srv.URL+"/bridge/metrics", srv.Client())

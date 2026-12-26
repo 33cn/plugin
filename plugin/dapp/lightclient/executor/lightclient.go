@@ -138,6 +138,36 @@ func getBtcHeader(ldb db.KV, height uint64) (*ltypes.BtcHeader, error) {
 	return header, err
 }
 
+// getBtcHeaderFromState reads the consensus-state canonical header table. This is the only
+// source consensus validation may use for historical header context (LocalDB is a query cache).
+func getBtcHeaderFromState(sdb db.KV, height uint64) (*ltypes.BtcHeader, error) {
+	header := &ltypes.BtcHeader{}
+	err := readDB(sdb, btcHeaderStateKey(height), header)
+	if err != nil {
+		return nil, err
+	}
+	if header.GetHash() == "" {
+		return nil, types.ErrNotFound
+	}
+	return header, nil
+}
+
+// getBtcContextAnchor returns the trusted anchor height recorded at bootstrap, if any.
+func getBtcContextAnchor(sdb db.KV) (uint64, bool, error) {
+	anchor := &types.Int64{}
+	err := readDB(sdb, btcContextAnchorKey(), anchor)
+	if err == types.ErrNotFound {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if anchor.GetData() < 0 {
+		return 0, false, types.ErrInvalidParam
+	}
+	return uint64(anchor.GetData()), true, nil
+}
+
 func getBtcHeight(ldb db.KV, hash string) (*types.Int64, error) {
 
 	height := &types.Int64{}

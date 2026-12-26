@@ -515,6 +515,9 @@ function config_para_file() {
         rgb20_gateway_block='
 testListen="127.0.0.1:17000"
 transportGateway="http://gateway:8080/0.2/json-rpc"
+# CI 本地网关走 http + loopback transport（仅测试/本地环境显式允许）。
+allowInsecureGatewayHTTP=true
+allowInsecureTransports=true
 gatewayToken="'"${RGB20_GATEWAY_TOKEN}"'"
 # #85: push runtime metrics to the gateway quickly so the scenario can assert on them.
 gatewayMetricsInterval="2s"
@@ -565,7 +568,9 @@ threshold=${TSS_THRESHOLD}
 rank=${rank}
 
 [rpc.sub.light.neutrino.rgb20]
-sidecarAddr="${RGB20_SIDECAR_ADDR}"${rgb20_gateway_block}
+sidecarAddr="${RGB20_SIDECAR_ADDR}"
+# CI compose 侧车服务名不是 loopback（明文 gRPC），仅测试环境显式允许。
+allowInsecureSidecarTCP=true${rgb20_gateway_block}
 # 注意这里**没有** precision：精度不是配置，是合约声明的值（桥从侧车读、核对后回填上链）。
 # testSignPsbt 打开 E2E 的 sign-psbt 测试端点（用 TSS 组签任意 PSBT，模拟用户付款）。
 # 该能力等于"用组私钥签任意内容"，签名节点无从核对 ⇒ 生产环境必须为 false（默认关闭），

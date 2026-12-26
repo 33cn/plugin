@@ -23,7 +23,7 @@ func Test_CrossChainMeta_backfill(t *testing.T) {
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	r.SetAPI(mockGuardianAPI(t, testCommitAddr))
+	r.SetAPI(mockGuardianAPI(t, state, testCommitAddr))
 	r.SetStateDB(state)
 
 	pub := newP2WSHDepositFixture(t, frozenVectorA).tssPub
@@ -75,7 +75,7 @@ func Test_CrossChainMeta_rejections(t *testing.T) {
 	r := newRgbx().(*rgbx)
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	r.SetAPI(mockGuardianAPI(t, testCommitAddr))
+	r.SetAPI(mockGuardianAPI(t, state, testCommitAddr))
 	r.SetStateDB(state)
 
 	pub := newP2WSHDepositFixture(t, frozenVectorA).tssPub
@@ -122,7 +122,7 @@ func Test_CrossChainMeta_identityBackfill(t *testing.T) {
 	tx.Sign(types.SECP256K1, testPriv) // guardian
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	r.SetAPI(mockGuardianAPI(t, testCommitAddr))
+	r.SetAPI(mockGuardianAPI(t, state, testCommitAddr))
 	r.SetStateDB(state)
 
 	pub := newP2WSHDepositFixture(t, frozenVectorA).tssPub
@@ -220,7 +220,7 @@ func Test_Exec_CommitDKG_registersKindAndPrecision(t *testing.T) {
 	r := newRgbx().(*rgbx)
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	r.SetAPI(mockGuardianAPI(t, testCommitAddr))
+	r.SetAPI(mockGuardianAPI(t, state, testCommitAddr))
 	r.SetStateDB(state)
 
 	addr, pkScript, pub := newTestnetWitnessAddrAndPub(t)

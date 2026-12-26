@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	manager "github.com/33cn/chain33/system/dapp/manage/types"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/golang/protobuf/proto"
@@ -20,8 +19,9 @@ import (
  *
  *  1. bridgeConfigApply stores a complete snapshot as a pending record keyed by the apply
  *     transaction hash. The proposer then references that id in an autonomy item.
- *  2. bridgeConfigApprove asks the on-chain autonomy executor whether (itemId, applyId) was
- *     approved. Only then is the snapshot promoted to the effective config state.
+ *  2. bridgeConfigApprove checks the autonomy proposal item in the executing statedb for an
+ *     approved (itemId, applyId) pair. Only then is the snapshot promoted to the effective
+ *     config state.
  *
  * Effective config lives in consensus state, so every node reaches the same verdict for a
  * given block. When no config was ever approved the bridge is unlimited (all switches off),
@@ -629,8 +629,8 @@ func rgb20FeesTighten(oldFees, newFees []*rtypes.Rgb20WithdrawFee) bool {
 	return true
 }
 
-// checkBridgeConfigApprove performs the cheap payload checks. The autonomy query and the
-// record status check happen in Exec (they read state that may change between CheckTx and
+// checkBridgeConfigApprove performs the cheap payload checks. The autonomy approval state and
+// the record status check happen in Exec (they read state that may change between CheckTx and
 // block execution).
 func (r *rgbx) checkBridgeConfigApprove(approve *rtypes.BridgeConfigApprove) error {
 	if approve == nil || approve.GetApplyConfigId() == "" || approve.GetAutonomyItemId() == "" {
@@ -685,8 +685,9 @@ func (r *rgbx) Exec_BridgeConfigApply(apply *rtypes.BridgeConfigApply, tx *types
 	}, nil
 }
 
-// Exec_BridgeConfigApprove queries the autonomy executor for an approved (itemId, applyId)
-// pair and, only on success, promotes the stored snapshot to the effective config state.
+// Exec_BridgeConfigApprove checks the autonomy item in consensus state for an approved
+// (itemId, applyId) pair and, only on success, promotes the stored snapshot to the effective
+// config state.
 func (r *rgbx) Exec_BridgeConfigApprove(approve *rtypes.BridgeConfigApprove, _ *types.Transaction, _ int) (*types.Receipt, error) {
 	if err := r.checkBridgeConfigApprove(approve); err != nil {
 		return nil, err
@@ -718,19 +719,10 @@ func (r *rgbx) Exec_BridgeConfigApprove(approve *rtypes.BridgeConfigApprove, _ *
 		elog.Error("Exec_BridgeConfigApprove apply record not pending", "applyId", id, "status", record.Status)
 		return nil, ErrBridgeConfigNotPending
 	}
-	cfg := r.GetAPI().GetConfig()
-	autonomyExec := types.ConfSub(cfg, manager.ManageX).GStr(types.AutonomyCfgKey)
-	if autonomyExec == "" {
-		elog.Error("Exec_BridgeConfigApprove autonomy exec not configured", "applyId", id)
-		return nil, types.ErrNotFound
-	}
-	// Same query shape as chain33's manage executor: success means the item was approved.
-	if _, err = r.GetAPI().QueryChain(&types.ChainExecutor{
-		Driver:   autonomyExec,
-		FuncName: "IsAutonomyApprovedItem",
-		Param:    types.Encode(&types.ReqMultiStrings{Datas: []string{approve.GetAutonomyItemId(), id}}),
-	}); err != nil {
-		elog.Error("Exec_BridgeConfigApprove autonomy query", "applyId", id,
+	// Read the autonomy approval from the executing block's statedb: QueryChain resolves
+	// against the node tip, so block validity would depend on when a node validates.
+	if err = checkAutonomyApprovedItem(r.GetStateDB(), approve.GetAutonomyItemId(), id); err != nil {
+		elog.Error("Exec_BridgeConfigApprove autonomy approval", "applyId", id,
 			"itemId", approve.GetAutonomyItemId(), "err", err)
 		return nil, err
 	}

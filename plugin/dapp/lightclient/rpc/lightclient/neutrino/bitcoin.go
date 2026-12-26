@@ -435,8 +435,13 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 	// pending，若这里照常构造原始交易，会覆盖输入金额记录，甚至把旧版本重新广播出去。
 	// 替换后的重播由 signedtx.go 的最新记录负责。
 	if req.bump == nil {
-		if applied, ok := n.getAppliedWithdrawFeeRate(req.chain33WithdrawHash); ok &&
-			int64(req.feeRate) < int64(applied) {
+		applied, ok, err := n.getAppliedWithdrawFeeRate(req.chain33WithdrawHash)
+		if err != nil {
+			log.Error("processWithdrawRequest read applied withdraw fee rate; failing closed",
+				"txHash", txHash, "err", err)
+			return err
+		}
+		if ok && int64(req.feeRate) < int64(applied) {
 			log.Debug("processWithdrawRequest skip: a higher-fee replacement is already applied",
 				"txHash", txHash,
 				"originalFeeRate", req.feeRate, "appliedFeeRate", applied)

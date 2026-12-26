@@ -72,7 +72,8 @@ func btcReadHeader(ldb dbm.KVDB, height uint64) (*ltypes.BtcHeader, error) {
 	return getBtcHeader(ldb, height)
 }
 
-// getBtcChainState 读取 statedb 里的头链状态；尚未写入（升级前的历史数据 / 全新链）时返回空状态。
+// getBtcChainState 读取 statedb 里的头链状态；全新链尚未写入时返回空状态。
+// 只存在节点私有 localdb 的旧状态不受支持（未上线，升级需要全新的链状态）。
 func getBtcChainState(sdb dbm.KV) (*ltypes.BtcChainState, error) {
 	state := &ltypes.BtcChainState{}
 	err := readDB(sdb, btcChainStateKey(), state)
@@ -85,13 +86,13 @@ func getBtcChainState(sdb dbm.KV) (*ltypes.BtcChainState, error) {
 	return state, nil
 }
 
-// loadBtcChainState 读取头链状态，并在 statedb 里还没有状态时用 btc-lastheader + localDB 重建窗口。
+// loadBtcChainState 读取头链状态，并在 statedb 里还没有窗口时用 btc-lastheader + statedb 的
+// 逐高度头表重建窗口。
 //
-// 兼容性：B3/B4 之前上链的历史数据只有 btc-lastheader 一个 tip，没有窗口。若不重建，升级后第一个
-// 批头就会因为"父块不在窗口里"被拒，等于把老链直接卡死。重建从 tip 沿 prevHash 回溯 localDB 里
-// 按高度存的头（最多收满窗口），失败也不报错：窗口退化成只有 tip 一个节点，扩展（最常见路径）照常
-// 可用，只有回退会被拒（fail-closed）。
-func loadBtcChainState(sdb dbm.KV, ldb dbm.KVDB) (*ltypes.BtcChainState, error) {
+// 只读共识状态：LocalDB 是节点私有的查询缓存，绝不能参与共识重建（否则各节点的窗口/上下文会
+// 不同）。statedb 的头表若在中途有缺口，重建就停在那里；窗口退化成只有 tip 一个节点是确定性的，
+// 扩展仍可用、回退会被拒（fail-closed）。
+func loadBtcChainState(sdb dbm.KV) (*ltypes.BtcChainState, error) {
 	state, err := getBtcChainState(sdb)
 	if err != nil {
 		return nil, err
@@ -106,15 +107,15 @@ func loadBtcChainState(sdb dbm.KV, ldb dbm.KVDB) (*ltypes.BtcChainState, error) 
 	if tip.GetHash() == "" {
 		return state, nil
 	}
-	return rebuildBtcChainState(tip, ldb), nil
+	return rebuildBtcChainState(tip, sdb), nil
 }
 
-// rebuildBtcChainState 用 tip（statedb 的 btc-lastheader）和 localDB 的逐高度头重建窗口。
-func rebuildBtcChainState(tip *ltypes.BtcHeader, ldb dbm.KVDB) *ltypes.BtcChainState {
+// rebuildBtcChainState 用 tip（statedb 的 btc-lastheader）和 statedb 的逐高度头表重建窗口。
+func rebuildBtcChainState(tip *ltypes.BtcHeader, sdb dbm.KV) *ltypes.BtcChainState {
 	headers := []*ltypes.BtcHeader{tip}
 	cur := tip
 	for len(headers) < btcWorkWindowSize && cur.GetHeight() > 0 {
-		prev, err := btcReadHeader(ldb, cur.GetHeight()-1)
+		prev, err := getBtcHeaderFromState(sdb, cur.GetHeight()-1)
 		if err != nil || prev.GetHash() == "" || prev.GetHash() != cur.GetPreviousHash() {
 			break
 		}
@@ -167,16 +168,15 @@ func findBtcAttachNode(state *ltypes.BtcChainState, first *ltypes.BtcHeader) (*l
 }
 
 // resolveBtcAttachHeader 取挂载点的完整头（构建难度/时间校验上下文用）。
-// 优先用 statedb 里的 tip（扩展路径最常见，且不依赖 localDB 是否完整），否则按高度读 localDB。
-// 两者都拿不到时 fail-closed：没有父块头就无法校验难度与时间。
-func resolveBtcAttachHeader(node *ltypes.BtcChainNode, tip *ltypes.BtcHeader, ldb dbm.KVDB) (*ltypes.BtcHeader, error) {
+// 只从共识状态读（statedb 的 tip 或逐高度头表），不读 LocalDB；拿不到就 fail-closed。
+func resolveBtcAttachHeader(node *ltypes.BtcChainNode, tip *ltypes.BtcHeader, sdb dbm.KV) (*ltypes.BtcHeader, error) {
 	if tip != nil && tip.GetHash() != "" &&
 		tip.GetHash() == node.GetHash() && tip.GetHeight() == node.GetHeight() {
 		return tip, nil
 	}
-	header, err := btcReadHeader(ldb, node.GetHeight())
+	header, err := getBtcHeaderFromState(sdb, node.GetHeight())
 	if err != nil || header.GetHash() != node.GetHash() {
-		elog.Error("resolveBtcAttachHeader missing attach header", "height", node.GetHeight(),
+		elog.Error("resolveBtcAttachHeader missing attach header in consensus state", "height", node.GetHeight(),
 			"hash", node.GetHash(), "err", err)
 		return nil, ErrBtcHeaderContextMissing
 	}
@@ -208,8 +208,8 @@ func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader) (*
 
 	attachWork := new(big.Int)
 	if len(nodes) == 0 {
-		// bootstrap：链上还没有任何索引，本批的锚点（创世/checkpoint/可回溯历史）不在窗口里，
-		// 工作量从本批首个头起算。
+		// bootstrap：链上还没有任何索引，本批首个头的父块必须锚定到创世或已知 checkpoint
+		// （见 checkBootstrapAnchor），该锚点不在窗口里，工作量从本批首个头起算。
 		if headers[0].GetHeight() > 0 {
 			plan.forkHeight = headers[0].GetHeight() - 1
 		}

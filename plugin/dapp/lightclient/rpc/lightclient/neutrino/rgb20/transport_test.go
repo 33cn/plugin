@@ -561,6 +561,7 @@ func TestStartWithGatewayConfigured(t *testing.T) {
 	mock := NewMockSidecar()
 	adapter, cleanup := newTransportTestAdapter(t, mock, func(c *Config) {
 		c.TransportGateway = "http://127.0.0.1:1/0.2/json-rpc"
+		c.AllowInsecureGatewayHTTP = true
 		c.TransportEndpoint = "rpcs://gw.example.com/0.2/json-rpc"
 	})
 	defer cleanup()

@@ -72,6 +72,9 @@ type SidecarConfig struct {
 	AuthToken string
 	// AllowInsecure 仅测试用：显式允许空 token 直连（也可用 RGB_SIDECAR_ALLOW_INSECURE）。
 	AllowInsecure bool
+	// AllowInsecureTCP 显式允许对非 loopback TCP 侧车地址使用明文 gRPC（默认 false）。
+	// unix socket 与 loopback（127.0.0.1/::1/localhost）始终允许。
+	AllowInsecureTCP bool
 }
 
 // Sidecar 是 RGB 侧车的 gRPC 客户端封装，向侧车发起全部 RGB 共识操作。
@@ -87,6 +90,9 @@ type Sidecar struct {
 func NewSidecar(ctx context.Context, cfg SidecarConfig) (*Sidecar, error) {
 	if cfg.Addr == "" {
 		return nil, fmt.Errorf("sidecar addr empty")
+	}
+	if err := ValidateSidecarAddr(cfg.Addr, cfg.AllowInsecureTCP); err != nil {
+		return nil, err
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second

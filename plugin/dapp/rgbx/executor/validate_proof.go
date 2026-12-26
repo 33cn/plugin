@@ -11,7 +11,6 @@ import (
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
-	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -322,9 +321,53 @@ func (r *rgbx) validateWithdrawTxContent(txHash string, pendingTx *rtypes.Pendin
 			"destAmount", destAmount, "expectAmount", pendingTx.GetAmount())
 		return ErrInvalidWithdrawAmount
 	}
+	// The bridge pays the receiver `pending.Amount - fee`, where fee is bounded by
+	// (estimateBtcFee) = (unsigned tx size + 108 bytes per input) * feeRate. Reject a payout
+	// that burns an unreasonably large fee (the receiver would silently receive far less than
+	// the pending amount). The signed tx's stripped size equals the unsigned size for segwit
+	// inputs; include the witness size too and fall back to the +108/input estimate so the
+	// bound always covers the bridge's fee calculation.
+	fee := pendingTx.GetAmount() - destAmount
+	if fee < 0 {
+		return ErrInvalidWithdrawAmount
+	}
+	feeRate := pendingTx.GetFeeRate()
+	if feeRate <= 0 {
+		feeRate = 1
+	}
+	// A fee bump re-signs the payout at a higher rate and is recorded in consensus state
+	// without rewriting the PendingTx, so the bound must use the higher accepted rate.
+	bumpRate, err := r.latestAcceptedBumpFeeRate(pendingTx.GetTxHash())
+	if err != nil {
+		elog.Error("validateWithdrawTxContent bump fee rate", "txHash", txHash,
+			"pendingTxHash", hex.EncodeToString(pendingTx.GetTxHash()), "err", err)
+		return err
+	}
+	if bumpRate > feeRate {
+		feeRate = bumpRate
+	}
+	feeBaseSize := int64(btcTx.SerializeSizeStripped()) + int64(len(btcTx.TxIn))*btcWitnessEstimatePerInput
+	if signedSize := int64(btcTx.SerializeSize()); signedSize > feeBaseSize {
+		feeBaseSize = signedSize
+	}
+	maxFee := feeBaseSize*feeRate + withdrawFeeToleranceSats
+	if fee > maxFee {
+		elog.Error("validateWithdrawTxContent fee too high", "txHash", txHash,
+			"fee", fee, "maxFee", maxFee, "feeRate", feeRate,
+			"amount", pendingTx.GetAmount(), "destAmount", destAmount)
+		return ErrInvalidWithdrawAmount
+	}
 
 	return nil
 }
+
+const (
+	// btcWitnessEstimatePerInput is the per-input witness size estimate used by the bridge's
+	// estimateBtcFee (signature + pubkey + stack framing).
+	btcWitnessEstimatePerInput = 108
+	// withdrawFeeToleranceSats absorbs minor size differences (e.g. signature DER length).
+	withdrawFeeToleranceSats = 546
+)
 
 // getCrossChainInfo reads the registered record for a cross-chain asset. It accepts both the
 // original and the mapped spelling (exact spelling first), so governance and action paths that
@@ -394,12 +437,7 @@ func (r *rgbx) decodeBtcAddressScript(addr string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	params := ltypes.GetBtcChainParams(netName)
-	decoded, err := btcutil.DecodeAddress(addr, params)
-	if err != nil {
-		return nil, err
-	}
-	return txscript.PayToAddrScript(decoded)
+	return decodeBtcAddressScriptForNet(addr, netName)
 }
 
 // parseBtcTxIDStrict 严格解析 BtcTxProof.TxData 并返回解析后交易的 txid（规范身份）。
@@ -482,36 +520,23 @@ func (r *rgbx) validateBtcTxProof(txHash string, proof *rtypes.BtcTxProof) (*wir
 	return &btcTx, nil
 }
 
-func (r *rgbx) getBtcNetName() (string, error) {
-	msg, err := r.GetAPI().Query(ltypes.LightclientX, "GetBtcNetName", &types.ReqNil{})
-	if err != nil {
-		elog.Error("getBtcNetName query", "err", err)
-		return "", err
-	}
-	return msg.(*types.ReplyString).Data, nil
-}
-
-// getBtcCanonicalTip 读 lightclient 的 canonical BTC tip（statedb 里的 btc-lastheader）。
+// getBtcCanonicalTip 从**当前执行区块的 statedb**读 lightclient 的 canonical BTC tip
+// （mavl-lightclient-btc-lastheader），不经过 tip-state query。
 //
-// 为什么是 GetBtcLastHeader（statedb）而不是 GetBtcHeader（localdb）：
-//   - btc-lastheader 写在 **statedb**，由 lightclient 的 Exec_BtcHeaders 在 canonical 链切换时写入
-//     （B3/B4 之后重组回退也会改写它），是"全网共识可见"的头链 tip；query 带 stateHash，
-//     读到的是**链上状态**、各节点一致 ⇒ 满足"共识判定只依赖共识状态"。
-//   - btc-header-<height> 在 **localdb**，是节点私有的逐高度索引（见 lightclient/executor/kv.go）。
-//     读它做共识判定会让"区块是否合法"依赖各节点本地库（本地库落后/丢失时结论不同），
-//     正是本次要避免的老毛病（对照 checkWithdrawConfirm 里 S3 守卫的同类理由）。
+// 为什么必须读执行状态的 statedb：GetAPI().Query 不绑定 StateHash，执行器只能按链上当前 tip
+// 开一个全新的 statedb 来回答，历史重放 / 追赶同步时校验证明会对着错误的链状态；而共识判定
+// 必须只依赖"本区块执行时的父状态 + 本区块已执行交易写入"这一份确定性视图。
 //
-// 头链还没写入过任何头时，lightclient 返回零值头（Hash == ""）而不是错误，调用方需按"无 tip"处理。
+// 头链还没写入过任何头时返回零值头（Hash == ""），调用方按"无 tip"处理（fail-closed）。
 func (r *rgbx) getBtcCanonicalTip() (*ltypes.BtcHeader, error) {
-	msg, err := r.GetAPI().Query(ltypes.LightclientX, "GetBtcLastHeader", &types.ReqNil{})
-	if err != nil {
-		elog.Error("getBtcCanonicalTip query", "err", err)
-		return nil, err
+	header := &ltypes.BtcHeader{}
+	err := readDB(r.GetStateDB(), ltypes.BtcLastHeaderStateKey(), header)
+	if errors.Is(err, types.ErrNotFound) {
+		return header, nil
 	}
-	header, ok := msg.(*ltypes.BtcHeader)
-	if !ok || header == nil {
-		elog.Error("getBtcCanonicalTip invalid header")
-		return nil, types.ErrInvalidParam
+	if err != nil {
+		elog.Error("getBtcCanonicalTip read executing statedb", "err", err)
+		return nil, err
 	}
 	return header, nil
 }
@@ -574,17 +599,18 @@ func (r *rgbx) checkBtcConfirmations(action, txHash string, proof *rtypes.BtcTxP
 	return nil
 }
 
+// getBtcHeader reads the canonical BTC header at height from the executing block's statedb
+// (lightclient's consensus header table). A missing entry fails closed: consensus validation
+// must never fall back to the node-private LocalDB index or a tip-state query.
 func (r *rgbx) getBtcHeader(height uint64) (*ltypes.BtcHeader, error) {
-
-	msg, err := r.GetAPI().Query(ltypes.LightclientX, "GetBtcHeader", &ltypes.ReqGetBtcHeader{Height: height})
-	if err != nil {
-		elog.Error("getBtcHeader query", "height", height, "err", err)
+	header := &ltypes.BtcHeader{}
+	if err := readDB(r.GetStateDB(), ltypes.BtcHeaderStateKey(height), header); err != nil {
+		elog.Error("getBtcHeader read executing statedb", "height", height, "err", err)
 		return nil, err
 	}
-	header, ok := msg.(*ltypes.BtcHeader)
-	if !ok || header == nil {
-		elog.Error("getBtcHeader invalid header", "height", height)
-		return nil, types.ErrInvalidParam
+	if header.GetHash() == "" {
+		elog.Error("getBtcHeader empty header in consensus state", "height", height)
+		return nil, types.ErrNotFound
 	}
 	return header, nil
 }

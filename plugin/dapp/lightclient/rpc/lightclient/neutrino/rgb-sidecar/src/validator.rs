@@ -23,9 +23,9 @@ use rgbstd::persistence::sqlite::SqliteStock;
 
 use crate::config::Config;
 use crate::engine::{
-    describe_contract, hex_encode, inspect_consignment, install_builtin_schemas,
-    validate_consignment_with, BtcdResolver, ConsignmentInspection, OffchainResolver,
-    SealScriptView,
+    apply_consignment_validation, describe_contract, hex_encode, inspect_consignment,
+    install_builtin_schemas, validate_consignment_with, BtcdResolver, ConsignmentInspection,
+    OffchainResolver, SealScriptView,
 };
 use crate::invoice::{
     consignment_from_bytes_with_resolver, contract_from_bytes_with_resolver, network_to_chainnet,
@@ -146,14 +146,7 @@ impl ValidatorEngine {
             &resolver,
             self.claim_resolver.as_deref(),
         );
-        match validated {
-            Ok(_) => inspection.valid = true,
-            Err(e) => {
-                inspection.valid = false;
-                inspection.error = Some(format!("{e}"));
-                inspection.opened_seals.clear();
-            }
-        }
+        apply_consignment_validation(&mut inspection, validated.map(|_| ()), expected_amount);
         Ok(inspection)
     }
 

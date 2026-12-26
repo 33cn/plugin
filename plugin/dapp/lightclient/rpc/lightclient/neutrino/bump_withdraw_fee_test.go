@@ -172,7 +172,7 @@ func (f *bumpHandlerFake) handler() *bumpWithdrawFeeHandler {
 		getSignedTx: func([]byte) ([]byte, bool, error) {
 			return f.prevRaw, len(f.prevRaw) > 0, nil
 		},
-		getAppliedRate: func([]byte) (btcutil.Amount, bool) { return f.applied, f.hasApplied },
+		getAppliedRate: func([]byte) (btcutil.Amount, bool, error) { return f.applied, f.hasApplied, nil },
 		loadInputAmounts: func([]byte) ([]int64, bool) {
 			return f.amounts, f.amounts != nil
 		},
@@ -567,7 +567,8 @@ func TestReplaceSignedWithdrawTx_monotonicAcrossRestart(t *testing.T) {
 	defer reopened.Close()
 	restarted := &neutrinoClient{neutrinoCfg: neutrino.Config{Database: reopened}}
 
-	applied, ok := restarted.getAppliedWithdrawFeeRate(burn)
+	applied, ok, err := restarted.getAppliedWithdrawFeeRate(burn)
+	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, btcutil.Amount(10), applied)
 

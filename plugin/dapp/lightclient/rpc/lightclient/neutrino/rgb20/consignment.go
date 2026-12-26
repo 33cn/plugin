@@ -111,8 +111,7 @@ func (a *Adapter) IsRgb20WithdrawTxid(txid string) bool {
 // publishConsignmentAsync 启动后台交付：先落盘之后调用，绝不阻塞提现广播/确认。
 //
 // 返回 false 表示没有启动上传（未配置 url / 空 consignment / 适配器已停止），调用方与测试
-// 据此区分"只告警"路径。上传 goroutine 不在 Adapter.wg 里登记（避免与 Stop 的 Wait 竞争
-// WaitGroup 计数）；它只靠 a.ctx 终止，且进程退出时本就无需等待一次旁路交付。
+// 据此区分"只告警"路径。上传 goroutine 登记在 Adapter.wg 里，Stop 会取消 ctx 并等待它退出。
 func (a *Adapter) publishConsignmentAsync(withdrawHash, consignment []byte) bool {
 	cfg := a.cfg.ConsignmentPublish
 	if cfg.URL == "" {
@@ -130,8 +129,12 @@ func (a *Adapter) publishConsignmentAsync(withdrawHash, consignment []byte) bool
 			"withdrawHash", hex.EncodeToString(withdrawHash))
 		return false
 	}
-	go publishConsignmentWithRetry(a.ctx, a.publishClient, cfg, withdrawHash, consignment,
-		consignmentPublishRetryBase, maxConsignmentPublishRetryInterval)
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		publishConsignmentWithRetry(a.ctx, a.publishClient, cfg, withdrawHash, consignment,
+			consignmentPublishRetryBase, maxConsignmentPublishRetryInterval)
+	}()
 	return true
 }
 
@@ -207,7 +210,7 @@ func publishConsignment(ctx context.Context, client *http.Client, cfg Consignmen
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	}
 	if client == nil {
-		client = &http.Client{Timeout: cfg.timeout()}
+		client = newGatewayHTTPClient(cfg.timeout())
 	}
 	resp, err := client.Do(req)
 	if err != nil {

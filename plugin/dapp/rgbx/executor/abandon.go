@@ -2,8 +2,10 @@ package executor
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strconv"
 
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -28,7 +30,27 @@ import (
 const (
 	abandonRequestKeyPrefix     = KeyPrefixStateDB + "abandon-req-"
 	abandonHeightCountKeyPrefix = KeyPrefixStateDB + "abandon-count-"
+	// abandonDedupKeyPrefix indexes equivalent abandon proposals: sha256 over the
+	// length-prefixed (burnTxHash, owner, reason). An identical repeat adds no new record.
+	abandonDedupKeyPrefix = KeyPrefixStateDB + "abandon-dedup-"
 )
+
+func formatAbandonDedupKey(abandon *rtypes.AbandonWithdraw) []byte {
+	burn := abandon.GetBurnTxHash()
+	owner := abandon.GetOwner()
+	reason := abandon.GetReason()
+	h := sha256.New()
+	h.Write([]byte(strconv.Itoa(len(burn))))
+	h.Write([]byte{0})
+	h.Write(burn)
+	h.Write([]byte(strconv.Itoa(len(owner))))
+	h.Write([]byte{0})
+	h.Write([]byte(owner))
+	h.Write([]byte(strconv.Itoa(len(reason))))
+	h.Write([]byte{0})
+	h.Write([]byte(reason))
+	return append([]byte(abandonDedupKeyPrefix), h.Sum(nil)...)
+}
 
 // The storage layout, per-height counter and paging rules are shared with the other
 // height-indexed request lists (see height_index.go); these wrappers keep the abandon keys and
@@ -110,10 +132,23 @@ func (r *rgbx) Exec_Abandon(abandon *rtypes.AbandonWithdraw, tx *types.Transacti
 	if err := r.checkAbandon(txHash, abandon); err != nil {
 		return nil, err
 	}
+	dedupKey := formatAbandonDedupKey(abandon)
+	if _, derr := r.GetStateDB().Get(dedupKey); derr == nil {
+		elog.Info("Exec_Abandon duplicate equivalent proposal; idempotent no-op", "txHash", txHash,
+			"burnTxHash", hex.EncodeToString(abandon.GetBurnTxHash()), "owner", abandon.GetOwner())
+		return &types.Receipt{Ty: types.ExecOk}, nil
+	} else if !errors.Is(derr, types.ErrNotFound) {
+		return nil, derr
+	}
 	height := r.GetHeight()
 	sequence, err := r.abandonHeightCount(height)
 	if err != nil {
 		return nil, err
+	}
+	if sequence >= maxHeightIndexItems {
+		elog.Error("Exec_Abandon per-height request limit reached", "height", height,
+			"limit", maxHeightIndexItems)
+		return nil, ErrHeightIndexLimitReached
 	}
 	item := &rtypes.AbandonWithdrawItem{
 		TxHash:     tx.Hash(),
@@ -127,9 +162,11 @@ func (r *rgbx) Exec_Abandon(abandon *rtypes.AbandonWithdraw, tx *types.Transacti
 	elog.Info("Exec_Abandon recorded", "txHash", txHash,
 		"burnTxHash", hex.EncodeToString(abandon.GetBurnTxHash()), "owner", abandon.GetOwner(),
 		"proposer", tx.From(), "height", height, "index", index)
+	kvs := append([]*types.KeyValue{{Key: dedupKey, Value: []byte("1")}},
+		r.heightIndexKVs(abandonRequestKeyPrefix, abandonHeightCountKeyPrefix, height, sequence, item)...)
 	return &types.Receipt{
 		Ty: types.ExecOk,
-		KV: r.heightIndexKVs(abandonRequestKeyPrefix, abandonHeightCountKeyPrefix, height, sequence, item),
+		KV: kvs,
 		Logs: []*types.ReceiptLog{
 			{Ty: rtypes.TyAbandonWithdrawLog, Log: types.Encode(item)},
 		},

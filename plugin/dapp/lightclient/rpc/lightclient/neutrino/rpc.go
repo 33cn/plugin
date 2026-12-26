@@ -4,9 +4,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"google.golang.org/grpc/status"
 )
 
 func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo {
@@ -69,9 +71,36 @@ func (n *neutrinoClient) sendTx2MainChain(tx *types.Transaction) error {
 
 	reply, err := n.mainChainGrpc.SendTransaction(n.ctx, tx)
 	if err == nil && !reply.GetIsOk() {
-		err = errors.New(string(reply.GetMsg()))
+		msg := string(reply.GetMsg())
+		if isDuplicateDepositProofMessage(msg) {
+			return rtypes.ErrDuplicateDepositProof
+		}
+		err = errors.New(msg)
+	} else if err != nil {
+		// Keep an already-wrapped sentinel intact so callers using errors.Is still see it and
+		// the original context is preserved.
+		if errors.Is(err, rtypes.ErrDuplicateDepositProof) {
+			return err
+		}
+		// chain33 SendTransaction over gRPC surfaces the executor error as a gRPC status
+		// ("rpc error: code = Unknown desc = duplicate deposit proof"), so the bare string
+		// comparison below never matched and minted deposits retried forever.
+		if isDuplicateDepositProofMessage(status.Convert(err).Message()) ||
+			isDuplicateDepositProofMessage(err.Error()) {
+			return rtypes.ErrDuplicateDepositProof
+		}
 	}
 	return err
+}
+
+func isDuplicateDepositProofMessage(msg string) bool {
+	target := rtypes.ErrDuplicateDepositProof.Error()
+	msg = strings.TrimSpace(msg)
+	if msg == target {
+		return true
+	}
+	// Fallback for status framing or executor wrappers around the exact message.
+	return strings.HasSuffix(msg, "desc = "+target) || strings.HasSuffix(msg, ": "+target)
 }
 
 func (n *neutrinoClient) getRgbxConfirmedHeight() *types.Int64 {

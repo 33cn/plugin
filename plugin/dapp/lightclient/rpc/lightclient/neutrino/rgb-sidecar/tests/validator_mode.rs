@@ -314,3 +314,40 @@ fn validator_fails_closed_with_a_broken_stock() -> Result<()> {
     assert!(msg.contains(DB_FILE), "must name the stock file: {msg}");
     Ok(())
 }
+
+/// The validator profile must apply the same `expected_amount` delivery check as the full engine:
+/// a consignment whose last bundle opens no seal with exactly the expected amount is invalid, and
+/// the reported recipient fields are cleared rather than left pointing at a mismatched seal.
+#[test]
+fn validator_enforces_the_expected_delivery_amount() -> Result<()> {
+    let fx = fixture("validator-expected-amount-issuer")?;
+    let engine = ValidatorEngine::open(validator_config(
+        &data_dir("validator-expected-amount"),
+        &fx,
+        Network::Regtest,
+        false,
+    ))?;
+
+    let mismatched = engine.validate_consignment(&fx.consignment, Some(AMOUNT - 1), None)?;
+    assert!(
+        !mismatched.valid,
+        "an expected amount that no opened seal carries must be rejected"
+    );
+    assert_eq!(mismatched.recipient_amount, 0);
+    assert!(mismatched.recipient_seal.is_none());
+    assert!(mismatched.recipient_seal_script.is_none());
+    let err = mismatched.error.unwrap_or_default();
+    assert!(
+        err.contains("expected amount"),
+        "the rejection must name the expected amount: {err}"
+    );
+
+    let matched = engine.validate_consignment(&fx.consignment, Some(AMOUNT), None)?;
+    assert!(
+        matched.valid,
+        "a matching expected amount must validate: {:?}",
+        matched.error
+    );
+    assert_eq!(matched.recipient_amount, AMOUNT);
+    Ok(())
+}

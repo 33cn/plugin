@@ -2,6 +2,7 @@ package rgb20
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -57,16 +58,21 @@ type ReceiveRecord struct {
 
 // SetConsignment 写入 consignment 并触发侧车结算。
 func (r *ReceiveStore) SetConsignment(receiveID string, consignment []byte) error {
-	rec, err := r.Get(receiveID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, err := r.getLocked(receiveID)
 	if err != nil {
 		return err
 	}
 	rec.Consignment = consignment
-	return r.Put(rec)
+	return r.putLocked(rec)
 }
 
 // ReceiveStore 管理 receive_id ↔ Chain33 请求映射与归因。
+// mu serializes read-modify-write updates (status, consignment, settlement) so concurrent
+// writers cannot lose each other's fields.
 type ReceiveStore struct {
+	mu    sync.Mutex
 	store KVStore
 }
 
@@ -76,6 +82,12 @@ func newReceiveStore(store KVStore) *ReceiveStore {
 
 // Put 保存/更新一条充值记录。
 func (r *ReceiveStore) Put(rec *ReceiveRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.putLocked(rec)
+}
+
+func (r *ReceiveStore) putLocked(rec *ReceiveRecord) error {
 	if rec == nil || rec.ReceiveID == "" {
 		return fmt.Errorf("invalid receive record")
 	}
@@ -97,15 +109,23 @@ func (r *ReceiveStore) GetByRequestID(requestID string) (*ReceiveRecord, error) 
 	if requestID == "" {
 		return nil, fmt.Errorf("empty request id")
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	receiveID, err := r.store.Get(receiveRequestIndexBucket, []byte(requestID))
 	if err != nil {
 		return nil, err
 	}
-	return r.Get(string(receiveID))
+	return r.getLocked(string(receiveID))
 }
 
 // Get 按 receive_id 读取充值记录。
 func (r *ReceiveStore) Get(receiveID string) (*ReceiveRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.getLocked(receiveID)
+}
+
+func (r *ReceiveStore) getLocked(receiveID string) (*ReceiveRecord, error) {
 	val, err := r.store.Get(receiveBucket, []byte(receiveID))
 	if err != nil {
 		return nil, err
@@ -119,17 +139,21 @@ func (r *ReceiveStore) Get(receiveID string) (*ReceiveRecord, error) {
 
 // UpdateStatus 更新充值记录状态。
 func (r *ReceiveStore) UpdateStatus(receiveID, status string) error {
-	rec, err := r.Get(receiveID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, err := r.getLocked(receiveID)
 	if err != nil {
 		return err
 	}
 	rec.Status = status
-	return r.Put(rec)
+	return r.putLocked(rec)
 }
 
 // Settle 结算：写入付款交易与打开的 seal，标记 settled。
 func (r *ReceiveStore) Settle(receiveID, txid string, vout uint32, seal string) error {
-	rec, err := r.Get(receiveID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, err := r.getLocked(receiveID)
 	if err != nil {
 		return err
 	}
@@ -138,7 +162,7 @@ func (r *ReceiveStore) Settle(receiveID, txid string, vout uint32, seal string) 
 	rec.Seal = seal
 	rec.Status = ReceiveStatusSettled
 	rec.SettledAt = time.Now().Unix()
-	if err := r.Put(rec); err != nil {
+	if err := r.putLocked(rec); err != nil {
 		return err
 	}
 	return r.putKnownTxid(txid, receiveID)
@@ -160,6 +184,8 @@ func (r *ReceiveStore) IsKnownRgbTxid(txid string) bool {
 
 // ListByStatus 按状态列出充值记录（用于恢复/超时清理）。
 func (r *ReceiveStore) ListByStatus(status string) ([]*ReceiveRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var out []*ReceiveRecord
 	err := r.store.ForEach(receiveBucket, func(_, v []byte) error {
 		rec := &ReceiveRecord{}
@@ -182,9 +208,11 @@ func (r *ReceiveStore) AttrByTxid(txid string) (*ReceiveRecord, error) {
 	if txid == "" {
 		return nil, fmt.Errorf("empty txid")
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	val, err := r.store.Get(txidBucket, []byte(txid))
 	if err != nil {
 		return nil, err
 	}
-	return r.Get(string(val))
+	return r.getLocked(string(val))
 }

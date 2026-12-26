@@ -10,7 +10,6 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	"github.com/33cn/plugin/plugin/dapp/rgbx/depositrequest"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -28,16 +27,15 @@ func testNetParams() *chaincfg.Params {
 	return &chaincfg.TestNet3Params
 }
 
-func mockGuardianAPI(t *testing.T, commitAddr string) *mocks.QueueProtocolAPI {
+func mockGuardianAPI(t *testing.T, state kvSetter, commitAddr string) *mocks.QueueProtocolAPI {
 	t.Helper()
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: commitAddr}, nil)
-	// B8：充值路径会读 canonical tip（statedb）。默认给足深度，深度规则本身由 btc_confirm_test.go 覆盖。
-	api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(
-		&ltypes.BtcHeader{Hash: "tip", Height: testBtcConfirmedTipHeight()}, nil)
+	setBtcNetNameForTest(t, state, "testnet3")
+	setGuardianStatusForTest(t, state, commitAddr)
+	// B8：充值路径从执行状态读 canonical tip。默认给足深度，深度规则本身由 btc_confirm_test.go 覆盖。
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: testBtcConfirmedTipHeight()})
 	return api
 }
 
@@ -106,11 +104,14 @@ func Test_computeDepositSignMessage_deterministic(t *testing.T) {
 	m2 := computeDepositSignMessage(dep)
 	require.Equal(t, m1, m2)
 
-	// 与 sha256(types.Encode(DepositAsset{thresholdSig:nil})) 一致
+	// 与 domain-separated 摘要一致：sha256("rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil}))
 	dep.ThresholdSig = nil
-	raw := types.Encode(dep)
-	h := sha256.Sum256(raw)
-	require.Equal(t, h[:], m1)
+	h := sha256.New()
+	h.Write([]byte(rtypes.DepositSignDomain))
+	h.Write([]byte{0})
+	h.Write(types.Encode(dep))
+	require.Equal(t, h.Sum(nil), m1)
+	require.Equal(t, rtypes.DepositSignDigest(dep), m1)
 
 	// sealScript is part of the signed message: changing it changes the digest, so the TSS
 	// signature covers the beneficiary seal.
@@ -162,7 +163,7 @@ func Test_checkCommitDKG_rgb20_pubkey(t *testing.T) {
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	api := mockGuardianAPI(t, testCommitAddr)
+	api := mockGuardianAPI(t, state, testCommitAddr)
 	r.SetAPI(api)
 	r.SetStateDB(state)
 
@@ -250,9 +251,8 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	api := mockGuardianAPI(t, testCommitAddr)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(
-		&ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()}, nil)
+	api := mockGuardianAPI(t, state, testCommitAddr)
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	// 链上登记的类别是 RGB20，充值才走 thresholdSig 门禁分支（不再按符号字面量判断）。
@@ -423,7 +423,7 @@ func Test_execCommitDKG_rgb20_pubkey(t *testing.T) {
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
-	api := mockGuardianAPI(t, testCommitAddr)
+	api := mockGuardianAPI(t, state, testCommitAddr)
 	r.SetAPI(api)
 	r.SetStateDB(state)
 

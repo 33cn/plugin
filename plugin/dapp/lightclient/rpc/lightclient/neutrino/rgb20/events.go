@@ -38,6 +38,7 @@ type eventRecorder struct {
 	token    string
 	store    KVStore
 	client   *http.Client
+	metrics  *bridgeMetricCounters
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -54,17 +55,22 @@ type bridgeEventWire struct {
 
 // newEventRecorder returns nil when the gateway is not configured: callers treat a nil recorder
 // as "record nothing".
-func newEventRecorder(cfg Config, store KVStore) *eventRecorder {
+func newEventRecorder(cfg Config, store KVStore, metrics ...*bridgeMetricCounters) *eventRecorder {
 	base, err := gatewayBaseURL(cfg.TransportGateway)
 	if err != nil || cfg.GatewayToken == "" || store == nil {
 		return nil
+	}
+	var m *bridgeMetricCounters
+	if len(metrics) > 0 {
+		m = metrics[0]
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &eventRecorder{
 		endpoint: base + "/bridge/events",
 		token:    cfg.GatewayToken,
 		store:    store,
-		client:   &http.Client{Timeout: bridgeEventPostTimeout},
+		client:   newGatewayHTTPClient(bridgeEventPostTimeout),
+		metrics:  m,
 		ctx:      ctx,
 		cancel:   cancel,
 		wake:     make(chan struct{}, 1),
@@ -168,9 +174,15 @@ func (r *eventRecorder) drain() bool {
 	for _, entry := range pending {
 		ev := &bridgeEventWire{}
 		if err := json.Unmarshal(entry.val, ev); err != nil {
-			log.Error("bridge event outbox entry is not decodable; dropping", "err", err)
-			if derr := r.store.Delete([]byte(bridgeEventOutboxBucket), entry.key); derr != nil {
-				log.Error("bridge event outbox delete failed", "err", derr)
+			log.Error("bridge event outbox entry is not decodable; quarantining",
+				"key", hex.EncodeToString(entry.key), "err", err)
+			if qerr := quarantineRecord(r.store, []byte(bridgeEventOutboxBucket), entry.key, entry.val, "decode: "+err.Error()); qerr != nil {
+				log.Error("bridge event outbox quarantine failed; keeping entry for retry", "err", qerr)
+				ok = false
+				continue
+			}
+			if r.metrics != nil {
+				r.metrics.inc(metricRecordQuarantined)
 			}
 			continue
 		}

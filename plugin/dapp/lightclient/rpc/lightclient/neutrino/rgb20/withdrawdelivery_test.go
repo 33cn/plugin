@@ -39,10 +39,19 @@ func TestWithdrawTransportEndpointsSkipsUnsupportedAndDuplicates(t *testing.T) {
 		"rpcs://gw.example.com/0.2/json-rpc",
 		"https://gw.example.com/0.2/json-rpc",
 		"wss://gw.example.com",
-	})
+		"rpc://127.0.0.1:8080/0.2/json-rpc",
+	}, false)
 	want := []string{"https://gw.example.com/0.2/json-rpc"}
 	if len(got) != len(want) || got[0] != want[0] {
 		t.Fatalf("withdrawTransportEndpoints = %v, want %v", got, want)
+	}
+	// Explicit opt-in for tests/local environments admits http/rpc transports.
+	got = withdrawTransportEndpoints([]string{
+		"rpcs://gw.example.com/0.2/json-rpc",
+		"rpc://127.0.0.1:8080/0.2/json-rpc",
+	}, true)
+	if len(got) != 2 || got[1] != "http://127.0.0.1:8080/0.2/json-rpc" {
+		t.Fatalf("withdrawTransportEndpoints(allowInsecure) = %v", got)
 	}
 }
 
@@ -191,7 +200,8 @@ func TestRecordWithdrawConsignmentPostsToGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	recordWithdrawConsignmentWithRetry(ctx, ts.URL, "bcrt:bcrt1qtest", testTxID, nil,
-		[]byte("withdraw-bytes"), time.Millisecond, time.Millisecond)
+		[]byte("withdraw-bytes"), time.Millisecond, time.Millisecond,
+		withdrawDeliveryOptions{allowInsecureTransports: true})
 
 	if gotRecipient != "bcrt:bcrt1qtest" || gotTxID != testTxID {
 		t.Fatalf("params = (%q, %q)", gotRecipient, gotTxID)
@@ -218,7 +228,8 @@ func TestPostConsignmentToAnyEndpointFallsThrough(t *testing.T) {
 	defer good.Close()
 
 	endpoint, err := postConsignmentToAnyEndpoint(context.Background(), []string{bad.URL, good.URL},
-		"bcrt:bcrt1qtest", testTxID, nil, []byte("bytes"))
+		"bcrt:bcrt1qtest", testTxID, nil, []byte("bytes"),
+		withdrawDeliveryOptions{allowInsecureTransports: true})
 	if err != nil {
 		t.Fatalf("postConsignmentToAnyEndpoint: %v", err)
 	}

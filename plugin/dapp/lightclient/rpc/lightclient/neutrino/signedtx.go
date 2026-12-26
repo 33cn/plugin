@@ -209,11 +209,12 @@ func (n *neutrinoClient) dropSignedWithdrawTx(burnTxHash []byte) {
 	}
 }
 
-// getAppliedWithdrawFeeRate 读取该 burn 已生效的提现费率。ok=false 表示还没有替换过
-// （或记录损坏），调用方应回退到链上原始提现费率。
-func (n *neutrinoClient) getAppliedWithdrawFeeRate(burnTxHash []byte) (btcutil.Amount, bool) {
+// getAppliedWithdrawFeeRate 读取该 burn 已生效的提现费率。ok=false 表示还没有替换过。
+// A database read or decode error is returned to the caller (fail-closed): treating it as
+// "no record" would reset the fee-rate floor and allow re-signing at a lower rate.
+func (n *neutrinoClient) getAppliedWithdrawFeeRate(burnTxHash []byte) (btcutil.Amount, bool, error) {
 	if n == nil || n.neutrinoCfg.Database == nil || len(burnTxHash) == 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	var raw []byte
 	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
@@ -226,17 +227,17 @@ func (n *neutrinoClient) getAppliedWithdrawFeeRate(burnTxHash []byte) (btcutil.A
 	})
 	if err != nil {
 		log.Error("getAppliedWithdrawFeeRate", "burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
-		return 0, false
+		return 0, false, fmt.Errorf("read applied withdraw fee rate: %w", err)
 	}
 	if len(raw) == 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	rate, err := strconv.ParseInt(string(raw), 10, 64)
 	if err != nil || rate <= 0 {
 		log.Error("getAppliedWithdrawFeeRate decode", "burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
-		return 0, false
+		return 0, false, fmt.Errorf("decode applied withdraw fee rate: %w", err)
 	}
-	return btcutil.Amount(rate), true
+	return btcutil.Amount(rate), true, nil
 }
 
 func (n *neutrinoClient) setAppliedWithdrawFeeRate(burnTxHash []byte, rate btcutil.Amount) error {
@@ -356,7 +357,21 @@ func broadcastErrorIsAlreadyKnown(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "already") || strings.Contains(msg, "txn-already-known")
+	// Specific "node already has this tx" messages only (never a generic "already" match).
+	for _, marker := range []string{
+		"txn-already-known",
+		"txn-already-in-mempool",
+		"already have transaction",
+		"transaction already exists",
+		"transaction already in the mempool",
+		"transaction already in block chain",
+		"already-in-chain",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // pendingWithdrawByBurnHash finds the in-memory pending entry for a burn.

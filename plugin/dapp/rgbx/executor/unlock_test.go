@@ -545,3 +545,34 @@ func Test_rgbx_isOperationSettled_terminalStates(t *testing.T) {
 	require.NoError(t, f.state.Set(formatWithdrawFinalKey(f.burnHash), withdrawFinalReleased))
 	require.False(t, f.r.isOperationSettled(rec), "released means the burn was refunded, never settled")
 }
+
+// Test_rgbx_unlockAfterRejectedConfirmRefundsFullAmount walks rejected settle -> unlock ->
+// final balance. A failed Confirm (invalid payout/consignment) leaves the locked amount intact;
+// the later Unlock refunds exactly the ledger amount to the original owner.
+func Test_rgbx_unlockAfterRejectedConfirmRefundsFullAmount(t *testing.T) {
+	f := newUnlockFixture(t)
+	symbol := ensureCrossChainSymbol(unlockTestSymbol)
+	acc, err := f.r.newAccount(symbol)
+	require.NoError(t, err)
+	lockAddr := f.r.crossChainLockAddress(acc)
+	require.Equal(t, f.amount, acc.LoadAccount(lockAddr).GetBalance())
+
+	// Wrong payout/consignment proof is rejected while the funds stay locked.
+	err = f.r.checkWithdrawConfirm("tx", "confirm", &rtypes.ConfirmTx{
+		TxHash:          f.burnHash,
+		ConsignmentHash: make([]byte, 3), // invalid length
+	}, &rtypes.PendingTx{AssetSymbol: unlockTestSymbol, Amount: f.amount})
+	require.ErrorIs(t, err, ErrInvalidConsignmentHash)
+	require.Equal(t, f.amount, acc.LoadAccount(lockAddr).GetBalance())
+	require.Equal(t, int64(0), acc.LoadAccount(f.owner).GetBalance())
+
+	// Unlock refunds the full ledger amount and writes the released terminal state.
+	receipt, err := f.r.Exec_Unlock(f.msg, &types.Transaction{}, 0)
+	require.NoError(t, err)
+	applyStateKV(t, f.state, receipt.KV)
+	require.Equal(t, int64(0), acc.LoadAccount(lockAddr).GetBalance())
+	require.Equal(t, f.amount, acc.LoadAccount(f.owner).GetBalance())
+	value, err := f.state.Get(formatWithdrawFinalKey(f.burnHash))
+	require.NoError(t, err)
+	require.Equal(t, withdrawFinalReleased, value)
+}

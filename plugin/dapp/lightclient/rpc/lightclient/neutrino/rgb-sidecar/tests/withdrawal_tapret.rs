@@ -244,6 +244,7 @@ fn commitment_withdrawal_without_rgb_change_has_four_outputs() -> Result<()> {
 #[test]
 fn withdrawal_without_commitment_keeps_opret_host() -> Result<()> {
     let (mut engine, dir, tss_addr, _genesis, fee, asset_id) = setup("opret-legacy")?;
+    let recipient_script = p2wpkh(&USER_SECRET).1;
     let inv = invoice(&asset_id, 40_000_000)?;
     let built = engine.build_withdrawal(
         SYMBOL,
@@ -269,7 +270,11 @@ fn withdrawal_without_commitment_keeps_opret_host() -> Result<()> {
         !tx.output.iter().any(|o| is_p2tr(&o.script_pubkey)),
         "no tapret P2TR output in the legacy OpretFirst layout"
     );
-    let insp = engine.validate_consignment(&built.consignment, Some(40_000_000), None)?;
+    let insp = engine.validate_consignment(
+        &built.consignment,
+        Some(40_000_000),
+        Some(&recipient_script),
+    )?;
     assert!(
         insp.valid,
         "legacy consignment validation failed: {:?}",
@@ -336,6 +341,60 @@ fn replay_after_finalize_restores_local_anchor_for_validation() -> Result<()> {
     );
 
     let _ = tss_addr;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A withdrawal whose asset fee is nonzero: the chain33 pending amount is `payout + fee`, while
+/// the consignment's recipient opened seal carries only the payout. Validation must match the
+/// recipient payout exactly (the old pending-amount expectation rejected every fee-bearing
+/// withdrawal), and a mismatched expectation must still be rejected.
+#[test]
+fn withdrawal_validation_matches_the_recipient_payout_not_the_pending_amount() -> Result<()> {
+    let (mut engine, dir, tss_addr, _genesis, fee, asset_id) = setup("tapret-withdraw-fee")?;
+    let recipient_script = p2wpkh(&USER_SECRET).1;
+    let payout: i64 = 40_000_000;
+    let asset_fee: i64 = 25_000;
+    let pending = payout + asset_fee;
+    let inv = invoice(&asset_id, payout)?;
+
+    let built = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        pending,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+        &BURN,
+    )?;
+    // The build sends the invoice amount (payout) to the recipient and returns the rest as change.
+    assert!(built.change_amount > asset_fee);
+
+    let accepted =
+        engine.validate_consignment(&built.consignment, Some(payout), Some(&recipient_script))?;
+    assert!(
+        accepted.valid,
+        "the recipient payout is the delivered amount: {:?}",
+        accepted.error
+    );
+    assert_eq!(accepted.recipient_amount, payout);
+
+    let rejected =
+        engine.validate_consignment(&built.consignment, Some(pending), Some(&recipient_script))?;
+    assert!(
+        !rejected.valid,
+        "the pending amount includes the fee and no opened seal carries it"
+    );
+    assert_eq!(rejected.recipient_amount, 0);
+    assert!(rejected.recipient_seal.is_none());
+    assert!(rejected.recipient_seal_script.is_none());
+    assert!(rejected
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("expected amount"));
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -216,4 +216,13 @@ func Test_Withdraw_RejectsInvoiceWithoutTheFeeDeducted(t *testing.T) {
 	require.NotNil(t, bridge.signRequest(), "金额对的提现必须正常进入签名")
 	require.Equal(t, 1, bridge.broadcastCallCount())
 	require.Equal(t, stickySealA, adapter.GetStickySeal(req.Chain33TxHash))
+
+	// 侧车的 expected_amount 必须是收款人应得的 payout（pending − fee），不能是 pending 总额：
+	// 收款人打开的 seal 只带 payout，传 pending 会让 fee>0 的提现在侧车侧被拒。
+	validateReqs := mock.validateRequests()
+	require.NotEmpty(t, validateReqs, "提现交叉核对必须调用侧车 ValidateConsignment")
+	for _, vr := range validateReqs {
+		require.Equal(t, testWithdrawPending-testWithdrawFee, vr.GetExpectedAmount(),
+			"sidecar expected_amount must be the recipient payout, not the pending amount")
+	}
 }

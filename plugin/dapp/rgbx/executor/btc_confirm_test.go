@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"testing"
 
@@ -66,6 +65,7 @@ func newB8Fixture(t *testing.T) *b8Fixture {
 	f.api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
 	f.api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(
 		&types.ReplyString{Data: "testnet3"}, nil)
+	setBtcNetNameForTest(t, state, "testnet3")
 	f.r = newRgbx().(*rgbx)
 	f.r.SetAPI(f.api)
 	f.r.SetStateDB(state)
@@ -88,24 +88,34 @@ func newB8Fixture(t *testing.T) *b8Fixture {
 	_, f.branch = merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	// SPV 头：单交易区块，header.merkleRoot == txid。
-	f.api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	// SPV 头：单交易区块，header.merkleRoot == txid（写入共识状态，供 rgbx 执行状态直接读取）。
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "b8-block", Height: testB8ProofHeight, MerkleRoot: rootHash.String(),
-	}, nil)
+	})
 
 	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(f.user.crossChainInfo(f.pkScript))))
+	setBtcNetNameForTest(t, state, "testnet3")
 	f.api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
 	setDepositScriptRegisteredForTest(t, f.r, state, f.depositAddr)
 	return f
 }
 
-// expectTip 声明 canonical tip（GetBtcLastHeader 的返回值），并返回可变更的指针：
-// 直接改 (*tip).Height 即可模拟 tip 前进 / 重组回退。每个 fixture 只调用一次。
+// expectTip 把 canonical tip 写入执行状态的 statedb，并返回可变更的指针：
+// 直接改 (*tip).Height 后需要调用 setTip 把新高度落进 state。每个 fixture 只调用一次。
 func (f *b8Fixture) expectTip(height uint64) *ltypes.BtcHeader {
 	f.tip = &ltypes.BtcHeader{Hash: "b8-tip", Height: height}
-	// testify 的 Return 保存的是这里的指针，调用方修改其指向内容对后续调用可见。
-	f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(f.tip, nil)
+	if err := f.state.Set(ltypes.BtcLastHeaderStateKey(), types.Encode(f.tip)); err != nil {
+		panic(err)
+	}
+	return f.tip
+}
+
+// setTip updates the canonical tip in executing state (simulates tip advance / reorg rollback).
+func (f *b8Fixture) setTip(t *testing.T, height uint64) *ltypes.BtcHeader {
+	t.Helper()
+	f.tip = &ltypes.BtcHeader{Hash: "b8-tip", Height: height}
+	require.NoError(t, f.state.Set(ltypes.BtcLastHeaderStateKey(), types.Encode(f.tip)))
 	return f.tip
 }
 
@@ -144,13 +154,13 @@ func Test_checkDeposit_btcConfirmationsBoundary(t *testing.T) {
 	required := uint64(rgbxCfg.MinBtcConfirmations)
 
 	f := newB8Fixture(t)
-	tip := f.expectTip(testB8ProofHeight + required - 1)
+	f.expectTip(testB8ProofHeight + required - 1)
 
 	// 刚好满足：tip == proof.Height + N - 1（确认数恰为 N）
 	require.NoError(t, f.r.checkDeposit("tx-exact", f.deposit(f.raw)))
 
 	// 少 1 个确认 → 拒
-	tip.Height = testB8ProofHeight + required - 2
+	tip := f.setTip(t, testB8ProofHeight+required-2)
 	err := f.r.checkDeposit("tx-short", f.deposit(f.raw))
 	require.ErrorIs(t, err, ErrInsufficientBtcConfirmations)
 	require.Contains(t, err.Error(), fmt.Sprintf("tipHeight=%d", tip.Height))
@@ -158,7 +168,7 @@ func Test_checkDeposit_btcConfirmationsBoundary(t *testing.T) {
 	require.Contains(t, err.Error(), fmt.Sprintf("required=%d", required))
 
 	// tip 低于证明高度（该块所在分叉已被回退掉）→ 拒
-	tip.Height = testB8ProofHeight - 1
+	f.setTip(t, testB8ProofHeight-1)
 	require.ErrorIs(t, f.r.checkDeposit("tx-below", f.deposit(f.raw)), ErrInsufficientBtcConfirmations)
 }
 
@@ -220,19 +230,19 @@ func Test_checkDeposit_btcConfirmationsReorgRollback(t *testing.T) {
 	required := uint64(rgbxCfg.MinBtcConfirmations)
 
 	f := newB8Fixture(t)
-	tip := f.expectTip(testB8ProofHeight + required - 1)
+	f.expectTip(testB8ProofHeight + required - 1)
 	require.NoError(t, f.r.checkDeposit("tx-before-reorg", f.deposit(f.raw)))
 
 	// B3/B4 之后 canonical tip 可以下降（更重的分叉替换了原链）：深度缩水 → 同一份证明被拒。
-	tip.Height = testB8ProofHeight + required - 2
+	f.setTip(t, testB8ProofHeight+required-2)
 	require.ErrorIs(t, f.r.checkDeposit("tx-after-reorg", f.deposit(f.raw)), ErrInsufficientBtcConfirmations)
 }
 
 // Test_checkDeposit_btcConfirmationsFailClosed 拿不到 tip 时 fail-closed：查询失败 / 头链为空都拒。
 func Test_checkDeposit_btcConfirmationsFailClosed(t *testing.T) {
-	t.Run("query error", func(t *testing.T) {
+	t.Run("corrupt tip state", func(t *testing.T) {
 		f := newB8Fixture(t)
-		f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(nil, errors.New("lightclient down"))
+		require.NoError(t, f.state.Set(ltypes.BtcLastHeaderStateKey(), []byte("bad-data")))
 		err := f.r.checkDeposit("tx", f.deposit(f.raw))
 		require.ErrorIs(t, err, ErrInsufficientBtcConfirmations)
 		require.Contains(t, err.Error(), "tipHeight=unknown")
@@ -242,16 +252,9 @@ func Test_checkDeposit_btcConfirmationsFailClosed(t *testing.T) {
 	t.Run("empty tip", func(t *testing.T) {
 		f := newB8Fixture(t)
 		// lightclient 头链从未写入时返回零值头（Hash == ""），不是错误。
-		f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{}, nil)
 		err := f.r.checkDeposit("tx", f.deposit(f.raw))
 		require.ErrorIs(t, err, ErrInsufficientBtcConfirmations)
 		require.Contains(t, err.Error(), "tipHeight=none")
-	})
-
-	t.Run("invalid tip type", func(t *testing.T) {
-		f := newB8Fixture(t)
-		f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&types.ReplyString{Data: "x"}, nil)
-		require.ErrorIs(t, f.r.checkDeposit("tx", f.deposit(f.raw)), ErrInsufficientBtcConfirmations)
 	})
 }
 
@@ -292,7 +295,7 @@ func Test_checkDeposit_permanentErrorsNotMaskedByConfirmations(t *testing.T) {
 // Test_checkDeposit_btcConfirmationsOnCheckTxPath 走 CheckTx 全链路（充值的共识强制点）。
 func Test_checkDeposit_btcConfirmationsOnCheckTxPath(t *testing.T) {
 	f := newB8Fixture(t)
-	tip := f.expectTip(testB8ProofHeight + uint64(rgbxCfg.MinBtcConfirmations) - 1)
+	f.expectTip(testB8ProofHeight + uint64(rgbxCfg.MinBtcConfirmations) - 1)
 
 	action := &rtypes.RgbxAction{Ty: rtypes.TyDepositAsset, Value: &rtypes.RgbxAction_Deposit{}}
 	tx := &types.Transaction{}
@@ -302,7 +305,7 @@ func Test_checkDeposit_btcConfirmationsOnCheckTxPath(t *testing.T) {
 	tx.Payload = types.Encode(action)
 	require.NoError(t, f.r.CheckTx(tx, 0))
 
-	tip.Height = testB8ProofHeight
+	f.setTip(t, testB8ProofHeight)
 	deposit.Deposit = f.deposit(f.raw)
 	tx.Payload = types.Encode(action)
 	require.ErrorIs(t, f.r.CheckTx(tx, 0), ErrInsufficientBtcConfirmations)
@@ -314,7 +317,7 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	required := uint64(rgbxCfg.MinBtcConfirmations)
 
 	f := newB8Fixture(t)
-	tip := f.expectTip(testB8ProofHeight + required - 1)
+	f.expectTip(testB8ProofHeight + required - 1)
 
 	// BTC(XBTC) 提现确认：pending + 一份指向同样高度的证明。fixture 的 btc 交易带的是
 	// burn {1,2,3} 的提现承诺，这里用别的 burn ⇒ 承诺不匹配。
@@ -326,7 +329,7 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	require.Equal(t, ErrInvalidBtcProofCommitment, f.r.checkWithdrawConfirm("tx", "confirm", confirm, pending))
 
 	// 深度不足时，同一份证明的报错仍是承诺错误（顺序断言），而不是"确认不足"。
-	tip.Height = testB8ProofHeight - 1
+	f.setTip(t, testB8ProofHeight-1)
 	require.Equal(t, ErrInvalidBtcProofCommitment, f.r.checkWithdrawConfirm("tx", "confirm", confirm, pending))
 
 	// RGB20 分支（只核 burn OP_RETURN 承诺）：深度不足必须被拒 —— 这是 B8 对提现路径的净效果。
@@ -344,10 +347,10 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	require.ErrorIs(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending), ErrInsufficientBtcConfirmations)
 
 	// 深度刚好满足 → 通过（承诺已匹配，RGB20 分支不再有其它链上校验）
-	tip.Height = testB8ProofHeight + required - 1
+	f.setTip(t, testB8ProofHeight+required-1)
 	require.NoError(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending))
 
 	// 再少 1 个确认 → 拒
-	tip.Height = testB8ProofHeight + required - 2
+	f.setTip(t, testB8ProofHeight+required-2)
 	require.ErrorIs(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending), ErrInsufficientBtcConfirmations)
 }

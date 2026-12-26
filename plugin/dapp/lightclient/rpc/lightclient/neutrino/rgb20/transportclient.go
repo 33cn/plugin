@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -35,11 +37,85 @@ const (
 	transportResponseLimit = 64 << 20
 	// transportRequestTimeout bounds one JSON-RPC call.
 	transportRequestTimeout = 30 * time.Second
+	// gatewayResponseHeaderTimeout bounds how long a gateway request may wait for response
+	// headers. Long-lived SSE bodies stay open beyond this; only the header wait is bounded.
+	gatewayResponseHeaderTimeout = 30 * time.Second
+	gatewayDialTimeout           = 10 * time.Second
+	gatewayIdleConnTimeout       = 90 * time.Second
 )
 
 // ErrConsignmentNotFound means the gateway has no consignment for this recipient yet
 // (protocol error -400). It is a normal "not delivered yet" state, not a failure.
 var ErrConsignmentNotFound = errors.New("consignment not found")
+
+// ErrGatewayRedirect is returned when a gateway responds with a redirect. Gateway requests
+// must not follow redirects (SSRF / token-leak protection).
+var ErrGatewayRedirect = errors.New("gateway redirect not allowed")
+
+// newGatewayHTTPClient builds the shared HTTP client for gateway/transport calls: no redirects,
+// bounded connect/idle/header wait, and an optional overall request timeout (0 for SSE streams).
+func newGatewayHTTPClient(timeout time.Duration) *http.Client {
+	return newGatewayHTTPClientWithHeaderTimeout(timeout, gatewayResponseHeaderTimeout)
+}
+
+func newGatewayHTTPClientWithHeaderTimeout(timeout, headerTimeout time.Duration) *http.Client {
+	return newGatewayHTTPClientWithPolicy(timeout, headerTimeout, nil, true)
+}
+
+// newUserEndpointHTTPClient builds the client for a user-supplied invoice transport endpoint.
+// Unlike the operator-configured gateway client it never uses an environment proxy (a proxy
+// would bypass the address policy and dial the target itself) and, unless insecure transports
+// are explicitly enabled for tests, enforces the disallowed-IP policy again at connect time
+// after DNS resolution (net.Dialer.Control), closing the DNS-rebinding gap left by the
+// pre-flight hostname check.
+func newUserEndpointHTTPClient(timeout time.Duration, allowInsecure bool) *http.Client {
+	var control func(string, string, syscall.RawConn) error
+	if !allowInsecure {
+		control = disallowPrivateIPDialControl
+	}
+	return newGatewayHTTPClientWithPolicy(timeout, gatewayResponseHeaderTimeout, control, false)
+}
+
+func newGatewayHTTPClientWithPolicy(timeout, headerTimeout time.Duration,
+	control func(string, string, syscall.RawConn) error, allowProxy bool) *http.Client {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   gatewayDialTimeout,
+			KeepAlive: 30 * time.Second,
+			Control:   control,
+		}).DialContext,
+		ResponseHeaderTimeout: headerTimeout,
+		IdleConnTimeout:       gatewayIdleConnTimeout,
+		TLSHandshakeTimeout:   gatewayDialTimeout,
+		ExpectContinueTimeout: time.Second,
+	}
+	if allowProxy {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return ErrGatewayRedirect
+		},
+	}
+}
+
+// disallowPrivateIPDialControl is the net.Dialer.Control hook that rejects a connection whose
+// resolved address is loopback/private/link-local/metadata (or otherwise non-public). The
+// address is the dialer's post-DNS `ip:port`, so a hostname that re-resolves between the
+// pre-flight check and the connection cannot bypass the policy.
+func disallowPrivateIPDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: dial address %q: %v", ErrTransportEndpointRejected, address, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || isDisallowedTransportIP(ip) {
+		return fmt.Errorf("%w: resolved address %q is not public", ErrTransportEndpointRejected, host)
+	}
+	return nil
+}
 
 // TransportRPCError is a JSON-RPC error returned by the gateway.
 type TransportRPCError struct {
@@ -125,7 +201,7 @@ func NewTransportClient(endpoint string, httpClient *http.Client) (*TransportCli
 		return nil, fmt.Errorf("transport gateway endpoint %q: missing host", endpoint)
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: transportRequestTimeout}
+		httpClient = newGatewayHTTPClient(transportRequestTimeout)
 	}
 	return &TransportClient{endpoint: endpoint, httpClient: httpClient}, nil
 }
@@ -412,6 +488,9 @@ func IsRetryableTransportError(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrConsignmentNotFound) {
+		return false
+	}
+	if errors.Is(err, ErrTransportEndpointRejected) || errors.Is(err, ErrGatewayRedirect) {
 		return false
 	}
 	var rpcErr *TransportRPCError

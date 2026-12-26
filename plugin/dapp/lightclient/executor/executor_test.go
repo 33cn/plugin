@@ -92,11 +92,17 @@ func TestLightclientCheckBtcHeaders(t *testing.T) {
 
 	regtest := &chaincfg.RegressionNetParams
 	ts := types.Now().Add(-time.Hour)
-	prev := mineBtcHeader(t, nil, 100, regtest.PowLimitBits, ts)
-	next := mineBtcHeader(t, prev, 101, regtest.PowLimitBits, ts.Add(time.Minute))
+	// Seed the consensus-state header table with heights 90..100 so median-time-past has
+	// the full 11 samples. LocalDB is still populated but must not be used for consensus.
+	var prev *ltypes.BtcHeader
+	for h := uint64(90); h <= 100; h++ {
+		prev = mineBtcHeader(t, prev, h, regtest.PowLimitBits, ts.Add(time.Duration(h-90)*time.Minute))
+		require.NoError(t, stateDB.Set(btcHeaderStateKey(h), types.Encode(prev)))
+		require.NoError(t, localDB.Set(btcHeaderKey(h), types.Encode(prev)))
+	}
+	next := mineBtcHeader(t, prev, 101, regtest.PowLimitBits, ts.Add(20*time.Minute))
 
 	require.NoError(t, stateDB.Set(btcLastHeaderKey(), types.Encode(prev)))
-	require.NoError(t, localDB.Set(btcHeaderKey(prev.Height), types.Encode(prev)))
 
 	t.Run("illegal commit address", func(t *testing.T) {
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{next}}, illegalPriv)
@@ -251,12 +257,12 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 		require.ErrorIs(t, cli.CheckTx(tx, 0), ErrBtcHeaderNoAnchor)
 	})
 
-	t.Run("first header traceable through localdb to genesis is accepted", func(t *testing.T) {
+	t.Run("first header traceable only through localdb is rejected", func(t *testing.T) {
 		cli, localDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
 		lightCfg.CommitAddress = commitAddr
 
-		// localDB 里已有 1..4 的连续头（stateDB tip 丢失但 localDB 保留的场景）。
+		// localDB 里伪造一条回到创世的连续头链：不能作为 bootstrap 锚点（信任根只有创世/checkpoint）。
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
 		h2 := mineBtcHeader(t, h1, 2, regtest.PowLimitBits, ts.Add(time.Minute))
 		h3 := mineBtcHeader(t, h2, 3, regtest.PowLimitBits, ts.Add(2*time.Minute))
@@ -267,7 +273,7 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 
 		h5 := mineBtcHeader(t, h4, 5, regtest.PowLimitBits, ts.Add(4*time.Minute))
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h5}}, commitPriv)
-		require.NoError(t, cli.CheckTx(tx, 0))
+		require.ErrorIs(t, cli.CheckTx(tx, 0), ErrBtcHeaderNoAnchor)
 	})
 
 	t.Run("broken localdb chain does not anchor", func(t *testing.T) {
@@ -331,18 +337,22 @@ func TestLightclientExecBtcHeaders(t *testing.T) {
 		recp, err := cli.Exec_BtcHeaders(&ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{commit}}, &types.Transaction{}, 0)
 		require.NoError(t, err)
 		require.EqualValues(t, types.ExecOk, recp.Ty)
-		// B3/B4：切换 canonical tip 时同时写 tip 与链索引窗口
-		require.Len(t, recp.KV, 2)
-		require.Equal(t, btcLastHeaderKey(), recp.KV[0].Key)
-		require.Equal(t, btcChainStateKey(), recp.KV[1].Key)
+		// B3/B4：切换 canonical tip 时写 tip、链索引窗口、逐高度头表与 bootstrap 锚点
+		require.Equal(t, []byte(types.Encode(commit)), kvValue(recp.KV, btcLastHeaderKey()))
+		require.NotNil(t, kvValue(recp.KV, btcHeaderStateKey(commit.Height)))
+		require.Equal(t, int64(100), func() int64 {
+			anchor := &types.Int64{}
+			require.NoError(t, types.Decode(kvValue(recp.KV, btcContextAnchorKey()), anchor))
+			return anchor.GetData()
+		}())
 
 		saved := &ltypes.BtcHeader{}
-		require.NoError(t, types.Decode(recp.KV[0].Value, saved))
+		require.NoError(t, types.Decode(kvValue(recp.KV, btcLastHeaderKey()), saved))
 		require.Equal(t, commit.Height, saved.Height)
 		require.Equal(t, commit.Hash, saved.Hash)
 
 		state := &ltypes.BtcChainState{}
-		require.NoError(t, types.Decode(recp.KV[1].Value, state))
+		require.NoError(t, types.Decode(kvValue(recp.KV, btcChainStateKey()), state))
 		require.Equal(t, []uint64{100, 101}, chainHeights(state))
 		require.Equal(t, commit.Hash, state.GetNodes()[1].GetHash())
 		require.NotEmpty(t, state.GetNodes()[1].GetWork, "每个候选节点都要带累积工作量")

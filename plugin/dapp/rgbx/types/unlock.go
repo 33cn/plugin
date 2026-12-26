@@ -20,7 +20,7 @@ const UnlockSignDomain = "rgbx/unlock/v1"
 //	C = sha256(UnlockSignDomain || 0x00 || types.Encode(UnlockAsset{unlockSig: nil}))
 //
 // 链上验签与桥侧签名**必须调用同一个函数**：签名端与验签端各写一份是上一类问题的来源
-// （充值侧的 computeDepositSignMessage / computeRgb20DepositMsg 就是两份，靠测试对齐）。
+// （充值侧用 DepositSignDigest，同样带 domain separation）。
 //
 // 被签内容覆盖 burnTxHash、assetSymbol、amount、owner 四个字段，因此签名绑定到具体某
 // 一笔提现、具体金额、具体收款人，不能挪用到别的 pending 上。unlockSig 自身不参与摘要

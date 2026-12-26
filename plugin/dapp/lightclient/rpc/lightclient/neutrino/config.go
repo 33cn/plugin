@@ -9,6 +9,7 @@ import (
 
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btclog"
@@ -213,6 +214,19 @@ type rgb20Config struct {
 	Contracts []rgb20Contract `json:"contracts"`
 	// ChangeAddress 提现找零地址（TSS P2WPKH 地址）；留空则由 TSS 地址自动填充。
 	ChangeAddress string `json:"changeAddress"`
+	// AllowInsecureTransports 仅测试/本地：允许用户 invoice 携带 http/rpc transport 并放行
+	// 内网/loopback 目标。默认 false：只允许 https/rpcs，且拒绝 loopback / RFC1918 / link-local /
+	// metadata 等内网地址（配置的 transportGateway 端点除外）。
+	AllowInsecureTransports bool `json:"allowInsecureTransports"`
+	// AllowInsecureGatewayHTTP 显式允许 transportGateway 与 consignmentPublish.url 使用明文
+	// http/rpc（默认 false）。仅用于受信任的内网/本地网关（如 CI compose）；生产应使用
+	// https/rpcs。
+	AllowInsecureGatewayHTTP bool `json:"allowInsecureGatewayHTTP"`
+	// AllowInsecureSidecarTCP 显式允许对非 loopback TCP 侧车地址使用明文 gRPC（默认 false）。
+	// unix socket 与 loopback（127.0.0.1/::1/localhost）始终允许；生产建议 unix socket 或 TLS。
+	AllowInsecureSidecarTCP bool `json:"allowInsecureSidecarTCP"`
+	// WithdrawDeliveryMaxAttempts 单次提现 consignment 交付的最大总尝试次数（<=0 用默认 5）。
+	WithdrawDeliveryMaxAttempts int `json:"withdrawDeliveryMaxAttempts"`
 	// TestSignPsbt 是否允许"无提现上下文的 PSBT 签名"（E2E 的 sign-psbt 测试端点用）。
 	// 该能力等价于"用 TSS 组私钥签任意 PSBT"（签名节点无从核对被签内容），**生产必须为 false**
 	// （默认 false），只有 E2E/regtest 部署显式打开。
@@ -500,6 +514,26 @@ func (c *config) validateDepositConfig() error {
 	return nil
 }
 
+// validateRgb20Config enforces the outbound/inbound transport security configuration at
+// startup (fail-closed): plaintext gateway HTTP and plaintext non-loopback sidecar TCP must be
+// explicitly allowed.
+func (c *config) validateRgb20Config() error {
+	if err := rgb20.ValidateGatewayEndpoint(c.Rgb20.TransportGateway, c.Rgb20.AllowInsecureGatewayHTTP); err != nil {
+		return fmt.Errorf("neutrino.rgb20.%w", err)
+	}
+	if err := rgb20.ValidateConsignmentPublishEndpoint(c.Rgb20.ConsignmentPublish.URL, c.Rgb20.AllowInsecureGatewayHTTP); err != nil {
+		return fmt.Errorf("neutrino.rgb20.%w", err)
+	}
+	if err := rgb20.ValidateSidecarAddr(c.Rgb20.SidecarAddr, c.Rgb20.AllowInsecureSidecarTCP); err != nil {
+		return fmt.Errorf("neutrino.rgb20.%w", err)
+	}
+	if c.Rgb20.WithdrawDeliveryMaxAttempts < 0 {
+		return fmt.Errorf("neutrino.rgb20.withdrawDeliveryMaxAttempts %d must not be negative",
+			c.Rgb20.WithdrawDeliveryMaxAttempts)
+	}
+	return nil
+}
+
 func (c config) getChainParams() chaincfg.Params {
 
 	params := ltypes.GetBtcChainParams(c.NetName)
@@ -511,6 +545,9 @@ func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error
 	// Validate before touching the database: an unsupported deposit source would otherwise let
 	// the bridge start while silently not discovering deposits.
 	if err := n.cfg.validateDepositConfig(); err != nil {
+		return err
+	}
+	if err := n.cfg.validateRgb20Config(); err != nil {
 		return err
 	}
 	// Reject a malformed wallet baseline at startup rather than discovering it when the wallet is

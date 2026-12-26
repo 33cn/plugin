@@ -98,7 +98,7 @@ func TestBumpWithdrawFee_ExecStoresAndLogs(t *testing.T) {
 
 	receipt, err := f.r.Exec_BumpWithdrawFee(f.request(20), signedTestTx("bump-1"), 3)
 	require.NoError(t, err)
-	require.Len(t, receipt.GetKV(), 3)
+	require.Len(t, receipt.GetKV(), 4) // dedup marker + latest + height-index item + per-height counter
 	applyStateKV(t, f.state, receipt.GetKV())
 
 	require.Len(t, receipt.GetLogs(), 1)
@@ -119,6 +119,15 @@ func TestBumpWithdrawFee_ExecStoresAndLogs(t *testing.T) {
 	indexed := &rtypes.BumpWithdrawFeeItem{}
 	require.NoError(t, readDB(f.state, formatHeightIndexKey(bumpWithdrawFeeRequestKeyPrefix, height, 0), indexed))
 	require.Equal(t, item.GetTxHash(), indexed.GetTxHash())
+
+	// An equivalent repeat (same withdrawal hash + fee rate) is idempotent: no new record.
+	dup, err := f.r.Exec_BumpWithdrawFee(f.request(20), signedTestTx("bump-dup"), 4)
+	require.NoError(t, err)
+	require.Empty(t, dup.GetKV())
+	require.Empty(t, dup.GetLogs())
+	bumpCount, err := f.r.heightIndexCount(bumpWithdrawFeeHeightCountKeyPrefix, height)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), bumpCount)
 
 	// A later request only has to beat the original rate: a lower rate than the previous bump
 	// is accepted, and the latest record is overwritten.
@@ -244,4 +253,14 @@ func TestBumpWithdrawFee_QueryUsesRegisteredName(t *testing.T) {
 	list, ok := msg.(*rtypes.BumpWithdrawFeeList)
 	require.True(t, ok)
 	require.Len(t, list.GetItems(), 1)
+}
+
+func TestBumpWithdrawFee_PerHeightLimit(t *testing.T) {
+	f := newBumpWithdrawFeeFixture(t)
+	height := int64(9)
+	f.r.SetEnv(height, 0, 0)
+	require.NoError(t, f.state.Set(formatHeightCountKey(bumpWithdrawFeeHeightCountKeyPrefix, height),
+		types.Encode(&types.Int64{Data: maxHeightIndexItems})))
+	_, err := f.r.Exec_BumpWithdrawFee(f.request(20), signedTestTx("bump-limit"), 0)
+	require.ErrorIs(t, err, ErrHeightIndexLimitReached)
 }

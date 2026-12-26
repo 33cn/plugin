@@ -93,20 +93,67 @@ func (a *Adapter) recoverOrphanedConsolidations(ctx context.Context, sc *Sidecar
 			continue
 		}
 		// Only a consolidation the sidecar actually abandoned had its seals unfinalized and its
-		// main-pool fee-input leases still held by this process. When released is false the
-		// consolidation was already finalized and its outbox entry may still be broadcast, so the
-		// fee inputs must stay leased.
+		// main-pool fee-input leases still held by this process.
 		if released {
 			a.releaseOrphanedConsolidationFeeInputs(o.psbt)
-		}
-		if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
-			log.Error("recoverOrphanedConsolidations delete built record failed",
-				"txid", string(o.key), "err", err)
+			if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
+				log.Error("recoverOrphanedConsolidations delete built record failed",
+					"txid", string(o.key), "err", err)
+				continue
+			}
+			log.Info("recoverOrphanedConsolidations abandoned a stale built consolidation",
+				"txid", string(o.key))
 			continue
 		}
-		log.Info("recoverOrphanedConsolidations abandoned a stale built consolidation",
-			"txid", string(o.key), "released", released)
+		// released=false means the sidecar already finalized this consolidation (its input seals
+		// are consumed). The built marker was upgraded to the signed PSBT before finalize, so if
+		// the finalized tx never reached the broadcast outbox (e.g. the outbox write failed) it can
+		// still be recovered here and broadcast instead of being silently lost. The fee inputs
+		// stay leased: the finalized tx spends them.
+		txid, rawTx, ok := finalizedConsolidationFromMarker(o.psbt)
+		if !ok {
+			// A legacy/unsigned marker carries no broadcastable transaction; drop it as before.
+			if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
+				log.Error("recoverOrphanedConsolidations delete stale built record failed",
+					"txid", string(o.key), "err", err)
+				continue
+			}
+			log.Info("recoverOrphanedConsolidations removed a stale built consolidation marker",
+				"txid", string(o.key))
+			continue
+		}
+		if err := a.store.Put(consolidationPendingBucket, []byte(txid), rawTx); err != nil {
+			log.Warn("recoverOrphanedConsolidations persist finalized tx into outbox failed; keeping marker for retry",
+				"btcTxid", txid, "err", err)
+			continue
+		}
+		if err := a.store.Delete(consolidationBuiltBucket, o.key); err != nil {
+			log.Error("recoverOrphanedConsolidations delete built marker after recovering finalized tx failed",
+				"btcTxid", txid, "err", err)
+			continue
+		}
+		log.Info("recoverOrphanedConsolidations recovered a finalized consolidation into the broadcast outbox",
+			"btcTxid", txid)
 	}
+}
+
+// finalizedConsolidationFromMarker extracts the raw transaction from a built marker that was
+// upgraded to the finalized signed PSBT before FinalizeConsolidation. It returns ok=false when
+// the stored bytes are not a completed PSBT (e.g. an unsigned built marker).
+func finalizedConsolidationFromMarker(psbtBytes []byte) (txid string, rawTx []byte, ok bool) {
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	if err != nil || p.UnsignedTx == nil || !p.IsComplete() {
+		return "", nil, false
+	}
+	tx, err := psbt.Extract(p)
+	if err != nil {
+		return "", nil, false
+	}
+	var buf bytes.Buffer
+	if err := tx.Serialize(&buf); err != nil {
+		return "", nil, false
+	}
+	return tx.TxHash().String(), buf.Bytes(), true
 }
 
 // releaseOrphanedConsolidationFeeInputs releases the main-pool (TSS) fee-input leases held for an
@@ -169,7 +216,7 @@ func (a *Adapter) releaseOrphanedConsolidationFeeInputs(psbtBytes []byte) {
 
 // flushPendingConsolidations 重播已定稿但上次广播失败的合并交易（幂等；成功的删除）。
 func (a *Adapter) flushPendingConsolidations() {
-	if a == nil || a.bridge == nil {
+	if a == nil || a.bridge == nil || a.store == nil {
 		return
 	}
 	type entry struct{ txid, raw []byte }
@@ -398,6 +445,14 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if err != nil {
 		return nil, fmt.Errorf("sign consolidation: %w", err)
 	}
+	// Upgrade the durable built marker to the signed (finalized) PSBT BEFORE finalize: after
+	// FinalizeConsolidation the sidecar has consumed the input seals, so if the finalize
+	// response cannot be written to the outbox the recovery path must still be able to extract
+	// and broadcast the exact signed transaction from this marker. Failure here abandons the
+	// build (defer below) and never finalizes.
+	if perr := a.store.Put(consolidationBuiltBucket, builtKey, signed); perr != nil {
+		return nil, fmt.Errorf("persist signed consolidation psbt: %w", perr)
+	}
 	fin, err := sc.FinalizeConsolidation(ctx, &pb.FinalizeConsolidationRequest{PsbtSigned: signed})
 	if err != nil {
 		return nil, fmt.Errorf("sidecar FinalizeConsolidation: %w", err)
@@ -408,9 +463,17 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	finalized = true
 	// Persist before broadcasting: after FinalizeConsolidation the sidecar has consumed the input
 	// seals, so a broadcast that never happens must still be retried on a later tick.
+	// Outbox first, broadcast second: if the durable record cannot be written we must NOT
+	// broadcast (otherwise a node crash could forget an already-finalized tx and the sidecar
+	// seals would stay consumed without a relayable transaction). Return the error so the next
+	// tick retries; the signed built marker (written before finalize) lets recovery extract the
+	// finalized transaction and hand it to the outbox. The used fee candidates stay leased
+	// because the finalized tx spends them.
 	if err := a.store.Put(consolidationPendingBucket, []byte(fin.GetTxid()), fin.GetRawTx()); err != nil {
-		log.Error("consolidation finalized but the broadcast outbox write failed; broadcasting now anyway",
+		keptCandidates = nil
+		log.Error("consolidation finalized but the broadcast outbox write failed; withholding broadcast",
 			"btcTxid", fin.GetTxid(), "err", err)
+		return nil, fmt.Errorf("persist consolidation broadcast outbox %s: %w", fin.GetTxid(), err)
 	}
 	// The consolidation is finalized now (not an orphan); clear the built marker after the outbox
 	// write so a later restart never abandons a finalized consolidation.
@@ -582,6 +645,11 @@ func (a *Adapter) ResolveConsolidateAssetSymbol(psbtBytes []byte) (string, error
 //  5. 本地 seal 索引必须认识每个输入 seal：未知 seal、seal 间资产不一致、或声明的资产符号
 //     与本地索引解析出的实际资产符号不一致（规范化后比较；空符号拒绝）一律拒绝；面额合计
 //     必须等于声明的 Amount（面额未知的条目跳过合计核对）。
+//
+// 关于 synced-height 门控：与 ValidateWithdrawPsbt 不同，合并没有需要按区块高度验证的链上
+// 证明（无 merkle/确认数/SPV 输入），输入是本地 SealIndex 里已登记的桥自有 seal，构建由侧车
+// 基于其自身同步账本完成，因此这里不存在"引用了侧车尚未同步到的高度"的判据，无需
+// MinSyncedHeight 字段。
 func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error {
 	if req == nil || len(req.Psbt) == 0 {
 		return fmt.Errorf("invalid consolidation validate request")

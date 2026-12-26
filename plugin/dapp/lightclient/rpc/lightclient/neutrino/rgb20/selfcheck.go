@@ -66,7 +66,7 @@ func (a *Adapter) runGatewaySelfCheck() {
 		log.Warn("rgb20 gateway self-check skipped: invalid transportGateway", "err", err)
 		return
 	}
-	client := &http.Client{Timeout: gatewaySelfCheckTimeout}
+	client := newGatewayHTTPClient(gatewaySelfCheckTimeout)
 	tc, err := NewTransportClient(a.cfg.TransportGateway, client)
 	if err != nil {
 		log.Warn("rgb20 gateway self-check skipped: invalid transportGateway", "err", err)

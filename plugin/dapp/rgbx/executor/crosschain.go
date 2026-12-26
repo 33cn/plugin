@@ -32,9 +32,24 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 	symbol := formatSymbol(commit.GetAssetSymbol())
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	txHash := hex.EncodeToString(tx.Hash())
+	// Pin the BTC network name deterministically from the DKG address HRP. The first CommitDKG
+	// fixes it in consensus state; later commits/rotations with a different network fail closed.
+	netName, err := btcNetNameForAddress(commit.GetDkgAddress())
+	if err != nil {
+		elog.Error("Exec_CommitDKG unknown btc network", "txHash", txHash, "symbol", symbol,
+			"dkgAddr", commit.DkgAddress, "err", err)
+		return nil, ErrInvalidDkgAddress
+	}
+	netKVs, err := pinBtcNetName(r.GetStateDB(), netName)
+	if err != nil {
+		elog.Error("Exec_CommitDKG pin btc network", "txHash", txHash, "symbol", symbol,
+			"dkgAddr", commit.DkgAddress, "netName", netName, "err", err)
+		return nil, err
+	}
+	receipt.KV = append(receipt.KV, netKVs...)
 	commitAddr := tx.From()
 	rec := &dkgConfirmations{}
-	err := readDkgConfirmations(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commit.DkgAddress), rec)
+	err = readDkgConfirmations(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commit.DkgAddress), rec)
 	if err != nil && !errors.Is(err, types.ErrNotFound) {
 		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "dkgAddr", commit.DkgAddress, "readDB err", err)
 		return nil, ErrGetDkgConfirmations
@@ -457,34 +472,46 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 		Key:   formatPayloadKey(txHash),
 		Value: types.Encode(withdrawPayload),
 	})
+	pendingTx := &rtypes.PendingTx{
+		ActionType:    rtypes.TyWithdrawAsset,
+		Timestamp:     r.GetBlockTime(),
+		TxBlockHeight: r.GetHeight(),
+		TxIndex:       int64(index),
+		TxHash:        txHash,
+		FromAddress:   tx.From(),
+		AssetSymbol:   canonical,
+		TargetAddress: withdraw.GetDestinationAddr(),
+		Amount:        withdraw.GetAmount(),
+		FeeRate:       withdraw.GetFeeRate(),
+		Generation:    info.GetGeneration(),
+	}
+	receipt.KV = append(receipt.KV, &types.KeyValue{
+		Key:   formatPendingTxStateKey(txHash),
+		Value: types.Encode(pendingTx),
+	})
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
-		Ty: rtypes.TyPendingTxLog,
-		Log: types.Encode(&rtypes.PendingTx{
-			ActionType:    rtypes.TyWithdrawAsset,
-			Timestamp:     r.GetBlockTime(),
-			TxBlockHeight: r.GetHeight(),
-			TxIndex:       int64(index),
-			TxHash:        txHash,
-			FromAddress:   tx.From(),
-			AssetSymbol:   canonical,
-			TargetAddress: withdraw.GetDestinationAddr(),
-			Amount:        withdraw.GetAmount(),
-			FeeRate:       withdraw.GetFeeRate(),
-			Generation:    info.GetGeneration(),
-		}),
+		Ty:  rtypes.TyPendingTxLog,
+		Log: types.Encode(pendingTx),
 	})
 	return receipt, nil
 }
 
-func (r *rgbx) getGuardianNodeAddress(title string) (string, error) {
+// paraNodeGroupStatusKeyPrefix is paracross's consensus-state key for a node group status
+// record (plugin/dapp/paracross/executor/kv.go: paraNodeGroupStatusAddrs + title).
+const paraNodeGroupStatusKeyPrefix = "mavl-paracross-nodegroup-apply-title-"
 
-	params := &paratypes.ReqParacrossNodeInfo{Title: title}
-	resp, err := r.GetAPI().Query(paratypes.ParaX, "GetNodeGroupStatus", params)
-	if err != nil {
-		elog.Error("getGuardianNodeAddress", "title", title, "err", err)
+// getGuardianNodeAddress reads the guardian node group from the executing block's statedb.
+//
+// The previous implementation called GetAPI().Query(ParaX, "GetNodeGroupStatus"), which does
+// not set StateHash and therefore answers from the node's current tip state; DKG-commit
+// authorization and cross-chain-meta admission then depended on the tip rather than on the
+// block being validated (not replay-stable). Reading the consensus-state key directly binds
+// admission to the executing state; a missing record fails closed.
+func (r *rgbx) getGuardianNodeAddress(title string) (string, error) {
+	status := &paratypes.ParaNodeGroupStatus{}
+	if err := readDB(r.GetStateDB(), []byte(paraNodeGroupStatusKeyPrefix+title), status); err != nil {
+		elog.Error("getGuardianNodeAddress read executing statedb", "title", title, "err", err)
 		return "", err
 	}
-
-	status := resp.(*paratypes.ParaNodeGroupStatus)
-	return status.TargetAddrs, nil
+	return status.GetTargetAddrs(), nil
 }

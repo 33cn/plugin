@@ -34,7 +34,7 @@ func TestEventRecorderPostsAndClearsOutbox(t *testing.T) {
 
 	store := newMemStore()
 	cfg := Config{TransportGateway: srv.URL + "/0.2/json-rpc", GatewayToken: "token-0123456789"}
-	r := newEventRecorder(cfg, store)
+	r := newEventRecorder(cfg, store, nil)
 	if r == nil {
 		t.Fatal("recorder is nil with gateway configured")
 	}
@@ -82,7 +82,7 @@ func TestEventRecorderKeepsEventWhenGatewayFails(t *testing.T) {
 	defer srv.Close()
 
 	store := newMemStore()
-	r := newEventRecorder(Config{TransportGateway: srv.URL, GatewayToken: "token-0123456789"}, store)
+	r := newEventRecorder(Config{TransportGateway: srv.URL, GatewayToken: "token-0123456789"}, store, nil)
 	if r == nil {
 		t.Fatal("recorder is nil")
 	}
@@ -119,7 +119,7 @@ func TestEventRecorderKeepsEventWhenGatewayFails(t *testing.T) {
 }
 
 func TestEventRecorderDisabledWithoutGateway(t *testing.T) {
-	if r := newEventRecorder(Config{}, newMemStore()); r != nil {
+	if r := newEventRecorder(Config{}, newMemStore(), nil); r != nil {
 		t.Fatal("recorder must be nil without a gateway")
 	}
 	// A nil recorder is a safe no-op.

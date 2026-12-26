@@ -79,7 +79,7 @@ func newAssetIdentitySubmitAdapter(t *testing.T, bridge Chain33Bridge, assetID s
 func newAssetIdentitySubmitAdapterWithStore(t *testing.T, bridge Chain33Bridge, assetID string, store KVStore) *Adapter {
 	t.Helper()
 	adapter, err := NewAdapter(Config{
-		SidecarAddr: "test-no-sidecar",
+		SidecarAddr: "127.0.0.1:1",
 		Contracts: []Contract{
 			{Symbol: "RGB20_USDT", AssetID: assetID, MinDeposit: 100, MinWithdraw: 100},
 		},

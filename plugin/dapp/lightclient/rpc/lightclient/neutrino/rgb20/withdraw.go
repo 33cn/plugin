@@ -700,9 +700,15 @@ func unsignedWithdrawTxid(psbtBytes []byte) string {
 //
 // **副作用（拒绝发生在链上锁定之后，务必知悉）**：用户提交提现时 chain33 的 Exec_Withdraw 已经把
 // 该笔金额从用户余额转进了**锁定地址**（rgbx/executor/crosschain.go 的 accDB.Transfer(tx.From(),
-// lockAddr, amount)），而锁定地址出来的路目前**只有结算时 Burn 这一条**。因此被拒的这笔提现会一直
-// 躺在锁定地址里，直到「解锁」路径落地（独立任务，见 WITHDRAW_LOCK_MODEL.md）。桥**不做**自动退款，
-// 也不会替这笔提现换一个金额放款 —— 放款金额只有一个来源：链上 pending 与用户自己在发票里写的金额。
+// lockAddr, amount)）。锁定额度只有两个出口：结算时 Burn（Confirm）或解锁退回（Unlock）。
+//
+// 放款不一致（mismatch）本身**不**归类为不可恢复错误：它取决于桥侧可改的手续费配置，桥会按调度
+// 重试重新构建（不签名、不广播），运维改对配置后即可正常结算；同时 `withdrawBreaker` 在多笔不同
+// burn 被同一原因拒后会暂停本节点的新提现签名，提示排查配置。若该笔 burn 确定不需要再结算，可走
+// **手工放弃路径**（AbandonWithdraw，白名单运营者提案 → TSS 组签 UnlockAsset → Exec_Unlock 把
+// 锁定额度退回台账登记的 owner）。只有**明确判为永久不可恢复**（侧车 permanent 错误等）且尚未
+// 产生任何付款签名的 burn，桥才会**自动**请求 Unlock（见 neutrino/unlock.go 的
+// handleUnrecoverableRgb20Withdraw）。详见 WITHDRAW_LOCK_MODEL.md。
 type WithdrawPayoutMismatchError struct {
 	// Payout 本笔转移实际发给用户的资产金额（PSBT/consignment 里离开桥控制的资产）。
 	Payout int64
@@ -816,9 +822,18 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 		}
 	}
 
+	// 侧车的 expected_amount 是「本 consignment 交付给收款人的资产额」，不是链上 locked 的
+	// pending 总额：提现手续费（若有）已经从 pending 里扣掉，收款人打开的输出 seal 只带
+	// payout（见 ExpectedPayout）。传 pending 会让每一笔 fee>0 的提现都在侧车侧被拒
+	// （"no opened seal ... matches expected amount"）。旧直接调用方未填 payout 时退回到
+	// 已校验为正且等于 invoice 声明金额的 ExpectedInvoiceAmount。
+	expectedDelivery := req.ExpectedPayout
+	if expectedDelivery <= 0 {
+		expectedDelivery = req.ExpectedInvoiceAmount
+	}
 	v, err := a.sidecar.Load().ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
 		Consignment:           req.Consignment,
-		ExpectedAmount:        req.ExpectedAmount,
+		ExpectedAmount:        expectedDelivery,
 		ExpectedRecipientSeal: req.ExpectedRecipientSeal,
 		ExpectedClosedSeals:   req.ExpectedClosedSeals,
 	})

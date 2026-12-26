@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/33cn/chain33/common/db"
-	manager "github.com/33cn/chain33/system/dapp/manage/types"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/golang/protobuf/proto"
@@ -25,9 +24,10 @@ import (
  *     validated with the same rules as CommitDKG (compressed pubkey, hash160 == pkScript[2:]).
  *     The apply id is the deterministic sha256 of the payload; once all guardians have
  *     confirmed, the rotation becomes a pending record.
- *  2. thresholdRotationApprove: asks the on-chain autonomy executor whether (itemId, applyId)
- *     was approved, re-validates the rotation against current state and appends the generation
- *     to the asset record. The generation becomes effective at activationHeight.
+ *  2. thresholdRotationApprove: checks the autonomy proposal item in the executing statedb for
+ *     an approved (itemId, applyId) pair, re-validates the rotation against current state and
+ *     appends the generation to the asset record. The generation becomes effective at
+ *     activationHeight.
  *
  * Invariants enforced in CheckTx and Exec:
  *   - only the next sequential generation can be registered (no skipping, no overwrite);
@@ -198,7 +198,7 @@ func (r *rgbx) validateRotationApplyState(txHash string, apply *rtypes.Threshold
 			"symbol", symbol, "generation", apply.GetGeneration(), "expect", next)
 		return nil, ErrThresholdRotationInvalidGeneration
 	}
-	if err = r.validateDkgKeyMaterial(txHash, symbol, apply.GetTssAddress(), apply.GetPkScript(), apply.GetPubkey()); err != nil {
+	if err = r.validateDkgKeyMaterial(txHash, symbol, apply.GetTssAddress(), apply.GetPkScript(), apply.GetPubkey(), false); err != nil {
 		return nil, err
 	}
 	// Refuse to reuse any existing key material: two generations with the same address would
@@ -256,7 +256,7 @@ func (r *rgbx) checkThresholdRotationApply(txHash, fromAddr string, apply *rtype
 }
 
 // checkThresholdRotationApprove is the cheap CheckTx gate for the approval step. The autonomy
-// query stays in Exec (it reads chain state that may change before block execution).
+// approval state check stays in Exec (it reads state that may change before block execution).
 func (r *rgbx) checkThresholdRotationApprove(txHash string, approve *rtypes.ThresholdRotationApprove) error {
 	if approve == nil || approve.GetApplyId() == "" || approve.GetAutonomyItemId() == "" {
 		return ErrInvalidThresholdRotation
@@ -416,18 +416,10 @@ func (r *rgbx) Exec_ThresholdRotationApprove(approve *rtypes.ThresholdRotationAp
 	if err != nil {
 		return nil, err
 	}
-	cfg := r.GetAPI().GetConfig()
-	autonomyExec := types.ConfSub(cfg, manager.ManageX).GStr(types.AutonomyCfgKey)
-	if autonomyExec == "" {
-		elog.Error("Exec_ThresholdRotationApprove autonomy exec not configured", "applyId", id)
-		return nil, types.ErrNotFound
-	}
-	if _, err = r.GetAPI().QueryChain(&types.ChainExecutor{
-		Driver:   autonomyExec,
-		FuncName: "IsAutonomyApprovedItem",
-		Param:    types.Encode(&types.ReqMultiStrings{Datas: []string{approve.GetAutonomyItemId(), id}}),
-	}); err != nil {
-		elog.Error("Exec_ThresholdRotationApprove autonomy query", "applyId", id,
+	// Read the autonomy approval from the executing block's statedb: QueryChain resolves
+	// against the node tip, so block validity would depend on when a node validates.
+	if err = checkAutonomyApprovedItem(r.GetStateDB(), approve.GetAutonomyItemId(), id); err != nil {
+		elog.Error("Exec_ThresholdRotationApprove autonomy approval", "applyId", id,
 			"itemId", approve.GetAutonomyItemId(), "err", err)
 		return nil, err
 	}

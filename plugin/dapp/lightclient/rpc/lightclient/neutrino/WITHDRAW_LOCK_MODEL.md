@@ -57,7 +57,7 @@
 - **RGB20 提现**：`retryRgb20Withdraw`（`bitcoin.go:617-633`）→ `rgb20.Withdraw`（`rgb20/withdraw.go:255-391`）
   - `BuildWithdrawal`（侧车）→ `ValidateWithdrawPsbt` 交叉核对 → `persistStickySeal`（`rgb20/withdraw.go:330`）→ `SignPsbt`（TSS）→ `FinalizeWithdrawal` → txid↔pending 映射 → `BroadcastTx`（`rgb20/withdraw.go:380`）
   - `BroadcastTx` 成功后落盘 `withdrawStatusSent`（`rgb20withdraw.go:198-203`）
-- **不可恢复的失败**：`retryRgb20Withdraw` 把 `withdrawStatusUnrecoverable` 落盘并**停止重试**（`bitcoin.go:623-630`）。注释明确写死："链上 pending 不动 —— 桥不做自动退款，已锁仓资产如何处置属产品决策"（`bitcoin.go:615-616`；`rgb20/withdraw.go:110-112` 同义）。没有解锁路径时，这笔资产只能永久留在锁定地址。
+- **不可恢复的失败**：`retryRgb20Withdraw` 经 `rgb20.IsUnrecoverableWithdraw` 判为永久（侧车 permanent 错误等）后走 `handleUnrecoverableRgb20Withdraw`（`unlock.go`）：若该 burn **尚未产生任何付款签名**，自动落盘 `withdrawStatusUnlockPending` 并请求 TSS 组签 `UnlockAsset`（`tryUnlockWithdraw`）；若已有付款签名，只能继续重试结算，绝不解锁（防双付）。
 - 桥本地状态桶（全部在 `n.neutrinoCfg.Database`，即 `neutrino.db`，`bitcoin.go:434`）：
   - `rgbx-withdraw-state`：`broadcasted` / `confirmed` / `unrecoverable`（`bitcoin.go:419-425`）
   - `rgbx-withdraw-sticky-utxo`（`bitcoin.go:426`）
@@ -160,7 +160,7 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 
 - 群公钥存在共识状态：`Exec_CommitDKG` 写 `CrossChainInfo.Pubkey`（`crosschain.go:52-64`，字段在 `:59`）。
 - **所有 symbol 都强制带公钥**，包括 BTC：`checkCommitDKG` 的注释与实现明确写死（`checktx.go:296-302`：*"所有 symbol（含 BTC/XBTC）都必须提交 TSS 组公钥，并校验 hash160(pubkey) == pkScript[2:]，… 原 RGB20 分支 BL-1 提升为全局"*），实现见 `checktx.go:304-313`（`ParseDepositTssPubKey` + `pkScript[2:]` 逐字节比对，无 symbol 分支）。
-- 消息口径是 `sha256(types.Encode(X{thresholdSig: nil}))`（`threshold.go:20-29`），桥侧同形实现见 `tss.go:839-846`。
+- 消息口径是 `sha256("rgbx/deposit/v1" || 0x00 || types.Encode(DepositAsset{thresholdSig: nil}))`（`rtypes.DepositSignDigest`），桥侧同形实现见 `tss.go:1123-1126`。
 
 **所以「放弃证书」可以直接复用这条路径**：链上按同一套口径算消息、用同一把公钥验签。BTC 与 RGB20 两条提现路径都能用。
 
@@ -175,7 +175,7 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
        bytes  threshold_sig      = 4;  // 门限组对 (1)(2)(3) 的签名；进消息原像时置空
    }
    ```
-   消息原像口径与充值同形：`sha256(types.Encode(&UnlockAsset{..., ThresholdSig: nil}))`。
+   消息原像口径与充值同形（带各自 domain）：`sha256("rgbx/unlock/v1" || 0x00 || types.Encode(&UnlockAsset{..., unlockSig: nil}))`（`rtypes.UnlockSignDigest`）。
 
 2. 一个 action 类型 `TyUnlockAsset` + `NameUnlockAssetAction = "Unlock"` + `ActionName` 映射（现表在 `types/rgbx.go:26-62`，`GetActionName` 在 `:116-134`）。
 
@@ -287,6 +287,44 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 **分界线**：第 1–9 项是**先验可判**的 —— 它们全部依赖"提交时就能拿到的信息"。链上覆盖第 1–4、7–9 项；
 **第 5、6 项是缺口**（见 §7-Q4）。第 10–12 项走解锁路径；第 16–18 项明确不自动退款。
 
+### 5.1 Payout mismatch 与 Unlock/Abandon 的关系
+
+`WithdrawPayoutMismatchError`（发票金额 ≠ 链上 pending − 配置手续费）发生在**链上锁定之后、签名之前**。
+它**不**被归为不可恢复错误（`IsUnrecoverableWithdraw` 返回 false）：原因取决于桥侧可改的手续费配置，
+桥按调度重试重新构建 PSBT（不签名、不广播），运维改对配置后同一笔 burn 可正常结算。为了不让一次
+配置错误持续背书错误金额，本节点的 `withdrawBreaker` 在累计 N 笔不同 burn 因 mismatch 被拒后会暂停
+新提现签名（需排查后重启恢复）。
+
+被 mismatch 卡住的 burn 若要释放锁定额度，走以下路径：
+1. **手工放弃**：白名单运营者提交 `AbandonWithdraw` 提案 → 各节点 `evaluateAbandonProposal` 核对
+   （白名单、burn 台账 owner、非终态、无付款签名）→ `abandonWorker` 发起 TSS 组签 `UnlockAsset` →
+   提交 `Exec_Unlock`，锁定额度按台账 `rec.Amount` 退回 `rec.Owner`（不受 mismatch 金额影响）。
+2. **自动解锁**：仅当失败被明确判为 permanent（如侧车 `asset-contract-mismatch`）且无付款签名时，
+   `handleUnrecoverableRgb20Withdraw` 自动请求 unlock；mismatch 不在此列。
+
+Unlock 成功后链上终态键为 `released`（`Query_GetWithdrawFinalState` 可查），`burned` 不变，
+后续 Confirm 被 `ErrWithdrawAlreadyConfirmed` 拒。
+
+### 5.2 多节点 breaker 协调与重启恢复
+
+`withdrawBreaker` 是**节点本地**状态（内存，不写链、不跨节点共享）：每个节点独立累计自己拒绝的
+不同 burn 哈希，达到阈值（默认 3，可配 `safety.maxPayoutMismatchBurns`，负值禁用）后只停**本节点**
+的新提现签名。多节点场景下，先遇到 mismatch 的节点可能先熔断，其余节点仍在签名并可能因同一配置
+继续失败各自熔断；无需跨节点协调——所有节点应读同一份链上治理手续费配置，修复配置后逐个重启即可
+恢复。重启会清空内存计数并重新放开签名（这是有意的：熔断的用途是提示运维排查，而不是持久封禁）。
+注意：已广播提现的确认流程不受 breaker 影响。
+
+### 5.3 桥付款不得落到用户 P2WSH 的执行点
+
+桥自有付款（提现放款、找零、合并）若付给已发放的用户 P2WSH 充值脚本，收款用户可拿同一笔 BTC
+付款当充值证明再铸一次。三层执行点：
+1. **提现收款输出**：`btcWallet.buildWithdrawTx` 用 `isWatchedDepositScript` 拒绝已登记的用户充值脚本
+   （`TestBuildWithdrawTx_refusesUserDepositScript`）；链上执行器另有 E15-a 拒发起人自己的充值脚本。
+2. **提现找零**：`buildTransactionForPool` 的找零输出固定走 `poolScript`（TSS/主池脚本），不取自用户
+   输入；`ValidateWithdrawPsbt` 只允许 TSS 输出、tapret host 与 invoice 收款输出。
+3. **合并**：`ValidateConsolidatePsbt` 只允许 shared seal 脚本与主池脚本输出，其他脚本（包括用户
+   P2WSH 充值脚本）一律拒绝；输入侧也排除 BTC 充值脚本。
+
 ---
 
 ## 6. E2E 用例
@@ -335,4 +373,4 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 - 解锁金额取台账记录的 `rec.Amount`，接收方取 `rec.Owner`（= burn 的 `tx.From()`），**不接受调用方指定地址**（见 §4.2-C7）。
 - **解锁不改 `burned`**（从未销毁），不改 `minted`，不改台账记录本身（不可变原则，`operation.go:16-20`）；只新增终态键。
 - `OperationRecord.Settled`（`query.go:228-234` 补算）保持"已结算放款"的既有 bool 语义，released 用**新增字段/新查询**表达，不复用 `Settled`。
-- 「放弃证书」的消息原像口径与充值同形（`sha256(types.Encode(X{sig:nil}))`，对标 `threshold.go:20-29`），复用 `verifyThresholdSig` 的 btcec 路径（`threshold.go:33-58`），禁用 chain33 `VerifyBytes`（双重哈希陷阱，`threshold.go:31`）。
+- 「放弃证书」的消息原像口径与充值同形但做 domain separation：充值用 `DepositSignDigest`（`"rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil})`），放弃用 `UnlockSignDigest`（`"rgbx/unlock/v1" || 0x00 || Encode(UnlockAsset{unlockSig:nil})`），两类签名不可互换；复用 btcec 验签路径，禁用 chain33 `VerifyBytes`（双重哈希陷阱）。

@@ -216,3 +216,23 @@ func Test_WithdrawValidate_RequiresBurnCommitment(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "withdrawal commitment")
 }
+
+// Test_WithdrawValidate_ChangeOutputCannotBeUserDepositScript verifies the change output cannot
+// be redirected to a user P2WSH deposit script: every non-TSS output must be the tapret host or
+// the invoice recipient output.
+func Test_WithdrawValidate_ChangeOutputCannotBeUserDepositScript(t *testing.T) {
+	userID, _, witnessScript, pkScript := loadP2WSHVector(t)
+	psbtBytes := buildWithdrawPSBTWithWitnessScript(t, coverageSealOutpoint, pkScript, 5000, witnessScript)
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	require.NoError(t, err)
+	p.UnsignedTx.TxOut[2].PkScript = pkScript // change redirected to the user deposit script
+	var buf bytes.Buffer
+	require.NoError(t, p.Serialize(&buf))
+	psbtBytes = buf.Bytes()
+
+	adapter, cleanup := p2wshWithdrawAdapter(t, psbtBytes, pkScript, userID, true)
+	defer cleanup()
+	err = adapter.ValidateWithdrawPsbt(p2wshWithdrawRequest(psbtBytes))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "non-TSS output")
+}

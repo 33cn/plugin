@@ -13,6 +13,12 @@ import (
 // configuration is wrong and every further signature risks paying the wrong amount. Once
 // tripped, this node stops signing new withdrawals until it is restarted (the trip is
 // intentionally not self-clearing: an operator must look at why it happened).
+//
+// Multi-node coordination & restart recovery: the breaker is pure in-memory node-local state.
+// It is NOT shared, persisted, or consensus: each node counts the distinct burns *it* refused
+// and trips independently when it reaches the threshold. Fix the shared on-chain governance
+// fee config and restart the nodes; a restart clears the counters and re-enables signing on
+// that node. Confirmations of already-broadcast withdrawals are never affected by the trip.
 type withdrawBreaker struct {
 	mu        sync.Mutex
 	threshold int // negative disables the breaker

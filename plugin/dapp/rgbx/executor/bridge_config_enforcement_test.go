@@ -22,6 +22,7 @@ func Test_checkWithdraw_rgb20AmountMustExceedFee(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	r.SetAPI(api)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, nil)
@@ -59,6 +60,7 @@ func Test_checkWithdraw_governanceFeeRateCap(t *testing.T) {
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetAPI(api)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 
 	user := newP2WSHDepositFixture(t, frozenVectorA)
 	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision, user.tssPub)
@@ -94,6 +96,7 @@ func TestExecWithdraw_Rgb20FeeRules(t *testing.T) {
 		api.On("GetConfig").Return(testCfg)
 		r.SetAPI(api)
 		r.SetStateDB(state)
+		setBtcNetNameForTest(t, state, "testnet3")
 
 		setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 			rtypes.MaxPrecision, nil)
@@ -138,6 +141,7 @@ func TestExecWithdraw_BtcFeeRateRules(t *testing.T) {
 		api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 		r.SetAPI(api)
 		r.SetStateDB(state)
+		setBtcNetNameForTest(t, state, "testnet3")
 
 		setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc,
 			rtypes.BTCChainPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)

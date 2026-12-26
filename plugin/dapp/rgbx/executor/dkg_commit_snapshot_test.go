@@ -7,7 +7,6 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -27,10 +26,10 @@ func Test_CommitDKG_rejectsMismatchedSubsequentCommits(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: addrA + "," + addrB}, nil)
 	r.SetAPI(api)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
+	setGuardianStatusForTest(t, state, addrA+","+addrB)
 
 	txA := &types.Transaction{}
 	txA.Sign(types.SECP256K1, privA)

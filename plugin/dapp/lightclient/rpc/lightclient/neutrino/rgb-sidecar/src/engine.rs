@@ -2219,9 +2219,9 @@ impl RgbEngine {
 
     /// Deterministic consignment validation (no wallet / private-key state).
     ///
-    /// `expected_amount` is the amount the caller is settling (the bridge's
-    /// `ValidateConsignmentRequest::expected_amount`); when given, an opened seal carrying exactly
-    /// that amount is preferred — see [`Self::inspect_opened_seals`].
+    /// `expected_amount` is the amount the caller expects this consignment to deliver (the
+    /// bridge's `ValidateConsignmentRequest::expected_amount`); when given, an opened seal carrying
+    /// exactly that amount is **required** — see [`Self::inspect_opened_seals`].
     ///
     /// `expected_seal_script`, when the caller knows the expected recipient output script (a
     /// receive's invoice script or a withdrawal's recipient script), pins the recipient output to
@@ -2240,14 +2240,7 @@ impl RgbEngine {
             &resolver,
             self.claim_resolver.as_deref(),
         );
-        match validated {
-            Ok(_) => inspection.valid = true,
-            Err(e) => {
-                inspection.valid = false;
-                inspection.error = Some(format!("{e}"));
-                inspection.opened_seals.clear();
-            }
-        }
+        apply_consignment_validation(&mut inspection, validated.map(|_| ()), expected_amount);
         Ok(inspection)
     }
 
@@ -4301,6 +4294,41 @@ pub(crate) fn validate_consignment_with<const TRANSFER: bool>(
     Ok(pending.finalize())
 }
 
+/// Apply the consensus-validation outcome and the caller's expected delivery amount to a
+/// structural inspection. Shared by the full engine and the validator profile so both report
+/// identical `valid` / `error` semantics (an expected amount that no opened seal in the last
+/// bundle matches always invalidates the consignment).
+pub(crate) fn apply_consignment_validation(
+    inspection: &mut ConsignmentInspection,
+    validated: Result<(), anyhow::Error>,
+    expected_amount: Option<i64>,
+) {
+    match validated {
+        Ok(()) => {
+            // An explicitly expected delivery amount must be matched by an opened seal; the
+            // inspection no longer falls back to an arbitrary script match.
+            if let Some(expected) = expected_amount {
+                if inspection.recipient_seal.is_none() || inspection.recipient_amount != expected {
+                    inspection.valid = false;
+                    inspection.recipient_amount = 0;
+                    inspection.recipient_seal = None;
+                    inspection.recipient_seal_script = None;
+                    inspection.error = Some(format!(
+                        "no opened seal in the last bundle matches expected amount {expected}"
+                    ));
+                    return;
+                }
+            }
+            inspection.valid = true;
+        }
+        Err(e) => {
+            inspection.valid = false;
+            inspection.error = Some(format!("{e}"));
+            inspection.opened_seals.clear();
+        }
+    }
+}
+
 /// Extract the structural inspection of a consignment (no consensus check).
 pub(crate) fn inspect_consignment<V: SealScriptView + ?Sized>(
     view: &V,
@@ -4369,10 +4397,9 @@ pub(crate) fn resolve_closed_seals(
 /// maximal element. Scanning all bundles would report a historical deposit (same contract, same
 /// TSS script) as this delivery's amount.
 ///
-/// When `expected_amount` is known, an opened seal carrying exactly that amount is preferred, so
-/// history cannot answer for the delivery. If none in the last bundle carries it, the first
-/// accepted seal there is reported instead: on a withdrawal the TSS output is the change output
-/// (`input - withdrawn`), which the bridge reads as "the consignment covers the withdrawal".
+/// When `expected_amount` is known, only an opened seal carrying exactly that amount is accepted
+/// as the delivery (so history/change cannot answer for it); if none matches, no recipient is
+/// reported and validation fails the expected-amount check.
 ///
 /// Without `expected_amount`, only the last bundle is considered; a consignment that opens no seal
 /// there is reported as having no recipient rather than silently falling back to a historical one.
@@ -4411,16 +4438,18 @@ fn inspect_opened_seals<V: SealScriptView + ?Sized>(
     let mut recipient_script: Option<Vec<u8>> = None;
     let mut recipient_amount = 0i64;
     if let Some(bundle) = bundles.last() {
-        let delivery = expected_amount
-            .and_then(|expected| {
-                receipt_in_bundle(
-                    view,
-                    bundle,
-                    |amount| amount == expected,
-                    expected_seal_script,
-                )
-            })
-            .or_else(|| receipt_in_bundle(view, bundle, |_| true, expected_seal_script));
+        // When the caller specifies an expected amount, only an opened seal with exactly that
+        // amount may answer for the delivery. Falling back to an arbitrary script match would
+        // let historical/handover outputs (e.g. a change seal) masquerade as the delivery.
+        let delivery = match expected_amount {
+            Some(expected) => receipt_in_bundle(
+                view,
+                bundle,
+                |amount| amount == expected,
+                expected_seal_script,
+            ),
+            None => receipt_in_bundle(view, bundle, |_| true, expected_seal_script),
+        };
         if let Some((outpoint, amount, script)) = delivery {
             recipient = Some(outpoint);
             recipient_amount = amount;

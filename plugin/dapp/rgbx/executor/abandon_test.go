@@ -96,7 +96,7 @@ func TestAbandon_ExecStoresAndLogs(t *testing.T) {
 	req := f.request()
 	receipt, err := f.r.Exec_Abandon(req, signedTestTx("abandon-1"), 3)
 	require.NoError(t, err)
-	require.Len(t, receipt.GetKV(), 2)
+	require.Len(t, receipt.GetKV(), 3) // dedup marker + height-index item + per-height counter
 	applyStateKV(t, f.state, receipt.GetKV())
 
 	require.Len(t, receipt.GetLogs(), 1)
@@ -109,11 +109,26 @@ func TestAbandon_ExecStoresAndLogs(t *testing.T) {
 	require.Equal(t, height, item.GetHeight())
 	require.Equal(t, int32(3), item.GetIndex())
 
-	// A second proposal for the same burn is allowed (the first valid one wins off-chain).
-	require.NoError(t, f.r.checkAbandon("tx", f.request()))
-	receipt2, err := f.r.Exec_Abandon(f.request(), signedTestTx("abandon-2"), 4)
+	// An equivalent repeat (same burn/owner/reason) is idempotent: no new record or counter.
+	receiptDup, err := f.r.Exec_Abandon(f.request(), signedTestTx("abandon-dup"), 4)
 	require.NoError(t, err)
+	require.Empty(t, receiptDup.GetKV())
+	require.Empty(t, receiptDup.GetLogs())
+	count, err := f.r.abandonHeightCount(height)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+
+	// A different proposal (different reason) for the same burn is still allowed.
+	other := f.request()
+	other.Reason = "stuck again"
+	require.NoError(t, f.r.checkAbandon("tx", other))
+	receipt2, err := f.r.Exec_Abandon(other, signedTestTx("abandon-2"), 4)
+	require.NoError(t, err)
+	require.Len(t, receipt2.GetKV(), 3)
 	applyStateKV(t, f.state, receipt2.GetKV())
+	count, err = f.r.abandonHeightCount(height)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
 }
 
 func TestAbandon_QueryFiltersByHeight(t *testing.T) {
@@ -126,7 +141,9 @@ func TestAbandon_QueryFiltersByHeight(t *testing.T) {
 	applyStateKV(t, f.state, recA.GetKV())
 
 	f.r.SetEnv(heightB, 0, 0)
-	recB, err := f.r.Exec_Abandon(f.request(), signedTestTx("abandon-b"), 2)
+	reqB := f.request()
+	reqB.Reason = "stuck at height B"
+	recB, err := f.r.Exec_Abandon(reqB, signedTestTx("abandon-b"), 2)
 	require.NoError(t, err)
 	applyStateKV(t, f.state, recB.GetKV())
 
@@ -177,7 +194,13 @@ func TestAbandon_QueryUsesRegisteredName(t *testing.T) {
 	list, ok := msg.(*rtypes.AbandonWithdrawList)
 	require.True(t, ok)
 	require.Len(t, list.GetItems(), 1)
-	require.Equal(t, hex.EncodeToString(rec.GetKV()[0].GetKey()), hex.EncodeToString(formatAbandonRequestKey(1, 0)))
+	var indexedKey string
+	for _, kv := range rec.GetKV() {
+		if string(kv.GetKey()) == string(formatAbandonRequestKey(1, 0)) {
+			indexedKey = hex.EncodeToString(kv.GetKey())
+		}
+	}
+	require.Equal(t, hex.EncodeToString(formatAbandonRequestKey(1, 0)), indexedKey)
 }
 
 func TestAbandon_ExecDispatch(t *testing.T) {
@@ -195,4 +218,14 @@ func TestAbandon_ExecDispatch(t *testing.T) {
 func TestAbandon_KeyOrdering(t *testing.T) {
 	require.Less(t, string(formatAbandonRequestKey(1, 100)), string(formatAbandonRequestKey(2, 0)))
 	require.Equal(t, dapp.HeightIndexStr(3, 4), string(formatAbandonRequestKey(3, 4)[len(abandonRequestKeyPrefix):]))
+}
+
+func TestAbandon_PerHeightLimit(t *testing.T) {
+	f := newAbandonFixture(t)
+	height := int64(9)
+	f.r.SetEnv(height, 0, 0)
+	require.NoError(t, f.state.Set(formatAbandonHeightCountKey(height),
+		types.Encode(&types.Int64{Data: maxHeightIndexItems})))
+	_, err := f.r.Exec_Abandon(f.request(), signedTestTx("abandon-limit"), 0)
+	require.ErrorIs(t, err, ErrHeightIndexLimitReached)
 }

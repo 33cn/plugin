@@ -2,7 +2,6 @@ package executor
 
 import (
 	"encoding/hex"
-	"errors"
 	"strings"
 	"testing"
 
@@ -23,11 +22,9 @@ import (
  *   - with no config at all nothing changes (unlimited).
  */
 
-// bridgeConfigTestChainCfg enables the manage-side autonomy executor, which is where the
-// bridge reads the autonomy executor name from (mirroring chain33's manage executor).
+// bridgeConfigTestChainCfg returns a config for the bridge governance tests.
 func bridgeConfigTestChainCfg() *types.Chain33Config {
-	cfgStr := strings.Replace(types.GetDefaultCfgstring(), `autonomyExec=""`, `autonomyExec="autonomy"`, 1)
-	return types.NewChain33Config(cfgStr)
+	return types.NewChain33Config(strings.Replace(types.GetDefaultCfgstring(), `autonomyExec=""`, `autonomyExec="autonomy"`, 1))
 }
 
 func newBridgeConfigTestExec(t *testing.T, cfg *types.Chain33Config) (*rgbx, db.DB, *mocks.QueueProtocolAPI) {
@@ -40,6 +37,7 @@ func newBridgeConfigTestExec(t *testing.T, cfg *types.Chain33Config) (*rgbx, db.
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setBtcNetNameForTest(t, state, "testnet3")
 	return r, state, api
 }
 
@@ -100,10 +98,9 @@ func TestBridgeConfig_ApplyApprove(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, msg.(*rtypes.BridgeConfigApply).GetPauseDeposit())
 
-	// Approve without autonomy approval is rejected by the autonomy query and the record
-	// stays pending.
-	rejectExec, rejectState, rejectAPI := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
-	rejectAPI.On("QueryChain", mock.Anything).Return(nil, errors.New("not approved"))
+	// Approve without an approved autonomy item in consensus state is rejected and the
+	// record stays pending.
+	rejectExec, rejectState, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
 	rejectReceipt, err := rejectExec.Exec_BridgeConfigApply(global, globalTx, 0)
 	require.NoError(t, err)
 	applyStateKV(t, rejectState, rejectReceipt.GetKV())
@@ -115,7 +112,8 @@ func TestBridgeConfig_ApplyApprove(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, msg.(*rtypes.BridgeConfigApply).GetPauseDeposit())
 
-	// Approve with autonomy approval promotes the snapshot.
+	// Approve with autonomy approval in consensus state promotes the snapshot.
+	setAutonomyApprovedItemForTest(t, state, "item-1", hex.EncodeToString(globalTx.Hash()))
 	approveReceipt, err := r.Exec_BridgeConfigApprove(&rtypes.BridgeConfigApprove{
 		ApplyConfigId: hex.EncodeToString(globalTx.Hash()), AutonomyItemId: "item-1",
 	}, signedTestTx("approve-global"), 0)
@@ -141,6 +139,7 @@ func TestBridgeConfig_ApplyApprove(t *testing.T) {
 	assetReceipt, err := r.Exec_BridgeConfigApply(asset, assetTx, 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, assetReceipt.GetKV())
+	setAutonomyApprovedItemForTest(t, state, "item-2", hex.EncodeToString(assetTx.Hash()))
 	assetApproveReceipt, err := r.Exec_BridgeConfigApprove(&rtypes.BridgeConfigApprove{
 		ApplyConfigId: hex.EncodeToString(assetTx.Hash()), AutonomyItemId: "item-2",
 	}, signedTestTx("approve-asset"), 0)
@@ -171,17 +170,28 @@ func TestBridgeConfig_ApplyValidation(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestBridgeConfig_ApproveWithoutAutonomyConfigured(t *testing.T) {
-	// The default config leaves autonomyExec empty: approval must fail closed.
+func TestBridgeConfig_ApproveUsesConsensusStateOnly(t *testing.T) {
+	// Approval acceptance must depend only on the autonomy item in consensus state, never on
+	// node-local config (the default config leaves autonomyExec empty).
 	r, state, _ := newBridgeConfigTestExec(t, types.NewChain33Config(types.GetDefaultCfgstring()))
 	applyTx := signedTestTx("apply-no-autonomy")
 	receipt, err := r.Exec_BridgeConfigApply(&rtypes.BridgeConfigApply{PauseWithdraw: true}, applyTx, 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, receipt.GetKV())
+
+	// No approved item in state: fail closed.
 	_, err = r.Exec_BridgeConfigApprove(&rtypes.BridgeConfigApprove{
 		ApplyConfigId: hex.EncodeToString(applyTx.Hash()), AutonomyItemId: "item",
 	}, signedTestTx("approve"), 0)
 	require.ErrorIs(t, err, types.ErrNotFound)
+
+	// Approved item in state: succeeds even without autonomyExec configured.
+	setAutonomyApprovedItemForTest(t, state, "item", hex.EncodeToString(applyTx.Hash()))
+	approveReceipt, err := r.Exec_BridgeConfigApprove(&rtypes.BridgeConfigApprove{
+		ApplyConfigId: hex.EncodeToString(applyTx.Hash()), AutonomyItemId: "item",
+	}, signedTestTx("approve-2"), 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, approveReceipt.GetKV())
 }
 
 func TestBridgeConfig_WithdrawLimits(t *testing.T) {
@@ -417,6 +427,7 @@ func TestBridgeConfig_ActionDispatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, applyReceipt.GetKV(), 1)
 	applyStateKV(t, state, applyReceipt.GetKV())
+	setAutonomyApprovedItemForTest(t, state, "item", hex.EncodeToString(applyTx.Hash()))
 
 	approve := &rtypes.BridgeConfigApprove{
 		ApplyConfigId:  hex.EncodeToString(applyTx.Hash()),
@@ -477,6 +488,7 @@ func applyAndApproveBridgeConfig(t *testing.T, r *rgbx, state kvSetter,
 	applyReceipt, err := r.Exec_BridgeConfigApply(cfg, applyTx, 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, applyReceipt.GetKV())
+	setAutonomyApprovedItemForTest(t, state, "item-"+label, hex.EncodeToString(applyTx.Hash()))
 
 	approveReceipt, err := r.Exec_BridgeConfigApprove(&rtypes.BridgeConfigApprove{
 		ApplyConfigId:  hex.EncodeToString(applyTx.Hash()),

@@ -28,6 +28,9 @@ const (
 	KeyPrefixLocalDB = "LODB-rgbx-"
 
 	dkgConfirmationsKeyPrefix = KeyPrefixStateDB + "dkg-confirmations-"
+	// btcNetNameKeyPrefix pins the BTC network name (derived from the first CommitDKG
+	// address HRP) in rgbx consensus state.
+	btcNetNameKeyPrefix = KeyPrefixStateDB + "btc-netname"
 	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress + "-" + amount。
 	depositUsedTxIDKeyPrefix = KeyPrefixStateDB + "deposited-txid-"
 	// withdrawFinalKeyPrefix indexes the terminal state of a withdrawal burn (S3).
@@ -39,6 +42,10 @@ const (
 	withdrawFinalKeyPrefix = KeyPrefixStateDB + "withdraw-final-"
 	// confirmUsedKeyPrefix Confirm 结算（mint / transfer 两类 utxo 花费确认）已消费集合前缀（E14）。
 	confirmUsedKeyPrefix = KeyPrefixStateDB + "confirm-used-"
+	// pendingTxStateKeyPrefix 待确认交易的共识状态记录前缀（按被确认交易的 chain33 哈希索引）。
+	// 与 LocalDB 里的 pendtx 记录内容相同，但落在 stateDB 上，所以 checkConfirm 不再依赖
+	// 节点私有且可能与共识状态不同步的 LocalDB。LocalDB 记录保留作查询/诊断用。
+	pendingTxStateKeyPrefix = KeyPrefixStateDB + "pendtx-"
 	// withdrawConsignmentKeyPrefix indexes the RGB20 consignment hash registered by a withdrawal
 	// Confirm (RGB20 payouts only). key = prefix + sha256(burnTxHash), value = the 32-byte sha256
 	// of the consignment bytes the bridge delivered. Same fixed-length shape as
@@ -320,6 +327,12 @@ func formatPendingTxHashKey(txHash []byte) []byte {
 
 func formatPendingTxFromKey(fromAddr string) []byte {
 	return append([]byte(pendingTxByFromPrefix), address.FormatAddrKey(fromAddr)...)
+}
+
+// formatPendingTxStateKey 按被确认交易的 chain33 交易哈希索引共识状态里的 PendingTx 记录。
+// txHash 是交易哈希的原始字节（与 formatPayloadKey / formatConfirmUsedKey 的输入口径一致）。
+func formatPendingTxStateKey(txHash []byte) []byte {
+	return append([]byte(pendingTxStateKeyPrefix), txHash...)
 }
 
 const confirmedHeightKey = KeyPrefixLocalDB + "confirmed-height"

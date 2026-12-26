@@ -66,6 +66,17 @@ type Config struct {
 	//
 	// 0 = 未配置（等价于"头链不保留深度"，只影响门控的保守程度，不影响链上校验）。
 	HeaderRelayConfirmations uint32
+	// AllowInsecureTransports 仅测试/本地：允许用户 invoice 携带 http/rpc transport 并放行
+	// 内网/loopback 目标（默认 false：只允许 https/rpcs 且拒绝 loopback/私有/metadata IP）。
+	AllowInsecureTransports bool
+	// AllowInsecureGatewayHTTP 显式允许 transportGateway 与 consignmentPublish.url 使用明文
+	// http/rpc（默认 false）。
+	AllowInsecureGatewayHTTP bool
+	// AllowInsecureSidecarTCP 显式允许对非 loopback TCP 侧车地址使用明文 gRPC（默认 false）。
+	// unix socket 与 loopback 始终允许。
+	AllowInsecureSidecarTCP bool
+	// WithdrawDeliveryMaxAttempts 单次提现 consignment 交付的最大总尝试次数（默认 5）。
+	WithdrawDeliveryMaxAttempts int
 	// TestSignPsbt 是否允许"无提现上下文的 PSBT 签名"（E2E 的 sign-psbt 测试端点用）。
 	//
 	// 该能力等于"用 TSS 组私钥签任意 PSBT"：签名节点无法对被签内容做任何提现核对，因此
@@ -413,6 +424,15 @@ func NewAdapter(cfg Config, store KVStore) (*Adapter, error) {
 	if cfg.SidecarAddr == "" {
 		return nil, fmt.Errorf("rgb20 sidecar addr empty")
 	}
+	if err := ValidateGatewayEndpoint(cfg.TransportGateway, cfg.AllowInsecureGatewayHTTP); err != nil {
+		return nil, err
+	}
+	if err := ValidateConsignmentPublishEndpoint(cfg.ConsignmentPublish.URL, cfg.AllowInsecureGatewayHTTP); err != nil {
+		return nil, err
+	}
+	if err := ValidateSidecarAddr(cfg.SidecarAddr, cfg.AllowInsecureSidecarTCP); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &Adapter{
 		cfg:          cfg,
@@ -425,13 +445,16 @@ func NewAdapter(cfg Config, store KVStore) (*Adapter, error) {
 		depositNotes: newDepositNoteOnce(),
 		metrics:      newBridgeMetricCounters(),
 		startedAt:    time.Now(),
-		// 上传是旁路：客户端只服务 consignment 交付，超时按配置（默认 10s）。
-		publishClient: &http.Client{Timeout: cfg.ConsignmentPublish.timeout()},
+		// 上传是旁路：客户端只服务 consignment 交付，超时按配置（默认 10s）；复用
+		// 网关共享客户端（不跟随重定向、连接/响应头有界），避免 bearer token 被重定向转发。
+		publishClient: newGatewayHTTPClient(cfg.ConsignmentPublish.timeout()),
 	}
-	// 已签充值的落盘产物：与 receive/seal 共用同一个 KVStore（不引入新存储引擎）。
-	a.depositSigs = newDepositSignatureStore(store)
+	// 已签充值的落盘产物：与 receive/seal 共用同一个 KVStore（不引入新存储引擎）。metrics
+	// 必须在 load() 之前传入，否则启动时被隔离的坏条目不会计入 quarantine 指标。
+	a.depositSigs = newDepositSignatureStore(store, a.metrics)
 	// 审计事件投递：与充值轮询共用 gateway 配置；未配置网关时为空，记录全部变成空操作。
-	a.events = newEventRecorder(cfg, store)
+	// metrics 在后台 goroutine 启动前传入，避免首轮 drain 与赋值竞态。
+	a.events = newEventRecorder(cfg, store, a.metrics)
 	a.breaker = newWithdrawBreaker(cfg.Safety.MaxPayoutMismatchBurns)
 	return a, nil
 }
@@ -454,7 +477,11 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sc, err := NewSidecar(ctx, SidecarConfig{Addr: a.cfg.SidecarAddr, AuthToken: a.cfg.SidecarAuthToken})
+	sc, err := NewSidecar(ctx, SidecarConfig{
+		Addr:             a.cfg.SidecarAddr,
+		AuthToken:        a.cfg.SidecarAuthToken,
+		AllowInsecureTCP: a.cfg.AllowInsecureSidecarTCP,
+	})
 	if err != nil {
 		return err
 	}

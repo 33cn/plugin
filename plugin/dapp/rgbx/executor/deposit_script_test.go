@@ -358,7 +358,7 @@ func TestCommitDKG_RecordsBtcDepositScriptVersion(t *testing.T) {
 		t.Run(tc.symbol, func(t *testing.T) {
 			r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
 			tx := signedTestTx("commit-dkg-" + tc.symbol)
-			r.SetAPI(mockGuardianAPI(t, tx.From()))
+			r.SetAPI(mockGuardianAPI(t, state, tx.From()))
 
 			dkgAddr, validPk, validPub := newTestnetWitnessAddrAndPub(t)
 			commit := &rtypes.CommitDKG{

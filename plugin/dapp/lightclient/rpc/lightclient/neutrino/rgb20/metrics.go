@@ -49,6 +49,7 @@ const (
 	metricWithdrawBumped      = "withdraw.bumped"
 	metricSweepCompleted      = "sweep.completed"
 	metricPayoutMismatch      = "payout_mismatch"
+	metricRecordQuarantined   = "record.quarantined"
 )
 
 // bridgeMetricCounterNames is the fixed counter set reported in every snapshot. It is listed
@@ -66,6 +67,7 @@ var bridgeMetricCounterNames = []string{
 	metricWithdrawBumped,
 	metricSweepCompleted,
 	metricPayoutMismatch,
+	metricRecordQuarantined,
 }
 
 // bridgeMetricCounters holds process-lifetime event counters. The map is built once and never
@@ -188,7 +190,7 @@ func (a *Adapter) runMetricsPusher(interval time.Duration) {
 		return
 	}
 	endpoint := base + "/bridge/metrics"
-	client := &http.Client{Timeout: gatewayMetricsPostTimeout}
+	client := newGatewayHTTPClient(gatewayMetricsPostTimeout)
 	log.Info("rgb20 metrics pusher started", "url", endpoint, "interval", interval)
 
 	ticker := time.NewTicker(interval)

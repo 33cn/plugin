@@ -80,9 +80,9 @@ func (r *rgbx) depositScriptHeightCount(height int64) (int64, error) {
 }
 
 // checkRegisterDepositScript is the cheap CheckTx gate. The expensive part (deriving the
-// pkScript and the bech32 address, which needs the lightclient network name) is left to
-// Exec. The group pubkey must exist and be a valid compressed key: without it no user
-// address can be derived, so accepting the transaction would only fail later.
+// pkScript and the bech32 address, which needs the BTC network name pinned in consensus state)
+// is left to Exec. The group pubkey must exist and be a valid compressed key: without it no
+// user address can be derived, so accepting the transaction would only fail later.
 func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
 	if userID == "" {
 		elog.Error("checkRegisterDepositScript empty user id", "txHash", txHash)

@@ -244,3 +244,54 @@ maxUtxoRescanTime=24
 	// 4) 起点只由内置锚点推出，与老配置里写的 800000 无关。
 	require.Equal(t, uint64(810001), btcHeaderStartHeight(subCfg.NetName))
 }
+
+func TestValidateRgb20Config(t *testing.T) {
+	// Defaults: insecure gateway HTTP and non-loopback sidecar TCP are rejected at startup.
+	c := config{Rgb20: rgb20Config{TransportGateway: "http://gw:8080/0.2/json-rpc", SidecarAddr: "rgb-sidecar:50061"}}
+	err := c.validateRgb20Config()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "allowInsecureGatewayHTTP")
+
+	// Enabling gateway HTTP exposes the next failure: the sidecar TCP address.
+	c.Rgb20.AllowInsecureGatewayHTTP = true
+	err = c.validateRgb20Config()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "allowInsecureSidecarTCP")
+
+	// Both explicit opt-ins pass.
+	c.Rgb20.AllowInsecureSidecarTCP = true
+	require.NoError(t, c.validateRgb20Config())
+
+	// Secure schemes, unix socket and loopback pass with defaults.
+	c = config{Rgb20: rgb20Config{
+		TransportGateway: "https://gw.example.com/0.2/json-rpc",
+		SidecarAddr:      "127.0.0.1:50061",
+	}}
+	require.NoError(t, c.validateRgb20Config())
+	c = config{Rgb20: rgb20Config{
+		TransportGateway: "rpcs://gw.example.com/0.2/json-rpc",
+		SidecarAddr:      "/run/rgb-sidecar.sock",
+	}}
+	require.NoError(t, c.validateRgb20Config())
+
+	c = config{Rgb20: rgb20Config{
+		SidecarAddr:        "/run/rgb-sidecar.sock",
+		ConsignmentPublish: consignmentPublishConfig{URL: "http://consignment.internal/ingest"},
+	}}
+	err = c.validateRgb20Config()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "consignmentPublish.url")
+	c.Rgb20.AllowInsecureGatewayHTTP = true
+	require.NoError(t, c.validateRgb20Config())
+
+	c = config{Rgb20: rgb20Config{WithdrawDeliveryMaxAttempts: -1}}
+	require.Error(t, c.validateRgb20Config())
+}
+
+func TestValidateBridgeGuardianTitle(t *testing.T) {
+	require.NoError(t, validateBridgeGuardianTitle("user.p.rgbx.", "user.p.rgbx."))
+	require.NoError(t, validateBridgeGuardianTitle(" user.p.rgbx. ", "user.p.rgbx."))
+	err := validateBridgeGuardianTitle("local", "user.p.rgbx.")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "guardianParachainTitle")
+}

@@ -18,7 +18,7 @@ var (
 	ErrBtcHeaderUnknownAncestor = errors.New("ErrBtcHeaderUnknownAncestor")
 	// ErrBtcReorgTooDeep 分叉点比当前 tip 旧超过 maxBtcReorgDepth，超出允许回退的深度
 	ErrBtcReorgTooDeep = errors.New("ErrBtcReorgTooDeep")
-	// ErrBtcHeaderContextMissing 挂载点在 canonical 链上，但拿不到它的完整头（localdb 缺数据），无法校验
+	// ErrBtcHeaderContextMissing 挂载点/祖先在共识状态的头表里缺失或不一致，无法完成 context 校验（fail-closed）
 	ErrBtcHeaderContextMissing = errors.New("ErrBtcHeaderContextMissing")
 	// ErrBtcHeaderNotCanonical localdb 里该高度的头与 statedb canonical 窗口里的节点不一致
 	// （读 localdb 做共识判定的交叉校验失败，见 btc_index_guard.go）

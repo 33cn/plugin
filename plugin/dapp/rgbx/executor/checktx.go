@@ -32,7 +32,15 @@ var (
 	// the pending tx it confirms. The payload bytes can decode as more than one action message,
 	// so dispatching on the attacker-supplied Confirm.ActionType alone would settle a pending
 	// tx as a different action than the one it was created for.
-	ErrConfirmActionTypeMismatch        = errors.New("confirm action type mismatch")
+	ErrConfirmActionTypeMismatch = errors.New("confirm action type mismatch")
+	// ErrConfirmPendingPositionMismatch Confirm's (TxBlockHeight, TxIndex) disagrees with the
+	// position recorded on the consensus pending record for confirm.TxHash. The pending identity
+	// is its tx hash; pinning the position stops replaying the same confirm against a fabricated
+	// block position.
+	ErrConfirmPendingPositionMismatch = errors.New("confirm pending position mismatch")
+	// ErrConfirmOutputIndexOutOfRange the certified BTC tx has no output at opRetOutputIdx+1,
+	// which is the default owner/change output for mint/transfer settlement.
+	ErrConfirmOutputIndexOutOfRange     = errors.New("confirm owner/change output missing")
 	ErrConfirmPayloadNotExist           = errors.New("confirm payload not exist")
 	ErrTxAlreadyConfirmed               = errors.New("tx already confirmed")
 	ErrConfirmedHashNotEqual            = errors.New("confirmed hash not equal")
@@ -95,6 +103,8 @@ var (
 	// implemented; failing closed keeps a future scheme from being used with the wrong script.
 	ErrUnsupportedBtcDepositScriptVersion = errors.New("unsupported btc deposit script version")
 	ErrInvalidWithdrawFeeRate             = errors.New("invalid withdraw fee rate")
+	// ErrHeightIndexLimitReached a per-height request list (bump/abandon) reached its bound.
+	ErrHeightIndexLimitReached = errors.New("per-height request list limit reached")
 	// ErrRgb20WithdrawFeeRateNotAllowed RGB20 提现不接受用户自带的矿工费率：费率由桥
 	// 按 estimatesmartfee 估算并夹到治理上限后决定，链上这个字段只允许是 0。
 	ErrRgb20WithdrawFeeRateNotAllowed   = errors.New("rgb20 withdraw must not set a fee rate")
@@ -111,9 +121,8 @@ var (
 	ErrNewAccountDB                     = errors.New("new account db error")
 	ErrGetCrossChainInfo                = errors.New("get cross chain info error")
 	// ErrDuplicateDepositProof 充值证明的 btc-txid 已被用于铸造（E1 去重）。
-	// 文案保留 "duplicate deposit proof" 子串：桥侧按它把重发视为"链上已认过这笔付款交易"，
-	// 进而把该笔充值按已铸造处理（neutrino rgb20/deposit.go 的 depositAlreadyConsumedMarker）。
-	ErrDuplicateDepositProof    = errors.New("duplicate deposit proof")
+	// 定义在 rtypes 以便桥侧用 errors.Is 做 typed 匹配（neutrino rgb20/deposit.go）。
+	ErrDuplicateDepositProof    = rtypes.ErrDuplicateDepositProof
 	ErrInvalidGuardianCommitter = errors.New("invalid guardian committer")
 	ErrDuplicateDKGCommit       = errors.New("duplicate dkg commit")
 	ErrGetGuardianNodeAddress   = errors.New("get guardian node address error")
@@ -132,8 +141,7 @@ var (
 	// （neutrino commitWithdrawConfirm 对含 "already confirmed" 的错误不再重试）。
 	ErrWithdrawAlreadyConfirmed = errors.New("withdraw already confirmed")
 	// ErrMintAlreadyConfirmed 同一笔 mint 确认已在共识状态里结算过（E14）。
-	// 与提现侧 S3 对称：真正的判据是 stateDB 的 formatConfirmUsedKey，不是 localdb 的
-	// pendingTx.Confirmed（那条只是辅助，见 checkConfirm）。
+	// 与提现侧 S3 对称：判据是 stateDB 的 formatConfirmUsedKey（见 checkConfirmNotUsed）。
 	// 文案同样保留 "already confirmed" 子串：桥侧 commitPendingTx 按该子串把重复提交视为幂等成功。
 	ErrMintAlreadyConfirmed = errors.New("mint already confirmed")
 	// ErrTransferAlreadyConfirmed 同一笔 transfer 确认已在共识状态里结算过（E14，与 mint 侧对称）。
@@ -208,6 +216,15 @@ var (
 	// rate. Monotonicity against the last rate actually applied to the BTC transaction is a
 	// bridge-side decision; the chain does not anchor to previous bump requests.
 	ErrBumpWithdrawFeeRateNotHigher = errors.New("bump withdraw fee rate not higher")
+	// ErrInvalidBumpWithdrawFeeRecord the stored latest-bump record is corrupt or does not
+	// match the withdrawal it is indexed by (fail-closed on the withdrawal fee bound).
+	ErrInvalidBumpWithdrawFeeRecord = errors.New("invalid bump withdraw fee record")
+	// ErrBtcNetNameNotPinned the BTC network name has not been pinned in consensus state yet,
+	// or the pinned record is corrupt (fail-closed).
+	ErrBtcNetNameNotPinned = errors.New("btc net name not pinned")
+	// ErrBtcNetNameMismatch the BTC address/network being validated disagrees with the network
+	// name pinned in consensus state.
+	ErrBtcNetNameMismatch = errors.New("btc net name mismatch")
 	// ErrNoActiveCrossChainGeneration no registered generation has activated yet at the
 	// queried height (fail-closed: nothing may use the asset's key material).
 	ErrNoActiveCrossChainGeneration = errors.New("no active cross chain generation")
@@ -442,7 +459,7 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 			"assetKind", kind.String(), "precision", commitDKG.GetPrecision(), "err", err)
 		return err
 	}
-	if err := r.validateDkgKeyMaterial(txHash, symbol, commitDKG.GetDkgAddress(), commitDKG.GetPkScript(), commitDKG.GetPubkey()); err != nil {
+	if err := r.validateDkgKeyMaterial(txHash, symbol, commitDKG.GetDkgAddress(), commitDKG.GetPkScript(), commitDKG.GetPubkey(), true); err != nil {
 		return err
 	}
 	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
@@ -469,8 +486,34 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 // validateDkgKeyMaterial validates the DKG commitment fields shared by CommitDKG and
 // thresholdRotationApply: the tssAddress must decode to pkScript and the compressed group
 // pubkey must hash160 to pkScript[2:] (same semantics as the original DKG commitment check).
-func (r *rgbx) validateDkgKeyMaterial(txHash, symbol, dkgAddress string, pkScript, pubkey []byte) error {
-	decoded, err := r.decodeBtcAddressScript(dkgAddress)
+//
+// The BTC network name is derived deterministically from the address HRP. First-pin paths
+// (CommitDKG) may run before the name is pinned in state and require the derived name to
+// match state once pinned; pinned-only paths (rotation) fail closed when state has no pin.
+func (r *rgbx) validateDkgKeyMaterial(txHash, symbol, dkgAddress string, pkScript, pubkey []byte, allowFirstPin bool) error {
+	derivedNet, err := btcNetNameForAddress(dkgAddress)
+	if err != nil {
+		elog.Error("validateDkgKeyMaterial unknown btc network", "txHash", txHash,
+			"symbol", symbol, "dkgAddress", dkgAddress, "err", err)
+		return ErrInvalidDkgAddress
+	}
+	pinned, ok, perr := readPinnedBtcNetName(r.GetStateDB())
+	if perr != nil {
+		elog.Error("validateDkgKeyMaterial read pinned net name", "txHash", txHash, "err", perr)
+		return perr
+	}
+	if ok && pinned != derivedNet {
+		elog.Error("validateDkgKeyMaterial network mismatch", "txHash", txHash,
+			"symbol", symbol, "dkgAddress", dkgAddress,
+			"derivedNet", derivedNet, "pinnedNet", pinned)
+		return ErrBtcNetNameMismatch
+	}
+	if !ok && !allowFirstPin {
+		elog.Error("validateDkgKeyMaterial btc network not pinned", "txHash", txHash,
+			"symbol", symbol, "dkgAddress", dkgAddress)
+		return ErrBtcNetNameNotPinned
+	}
+	decoded, err := decodeBtcAddressScriptForNet(dkgAddress, derivedNet)
 	if err != nil || !bytes.Equal(decoded, pkScript) {
 		elog.Error("validateDkgKeyMaterial decode btc address script", "txHash", txHash,
 			"symbol", symbol, "dkgAddress", dkgAddress,
@@ -1025,7 +1068,7 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 		return ErrGetCrossChainInfo
 	}
 	// RGB20 分支：跳过链上 OP_RETURN 承诺与链上金额校验（RGB 金额在 consignment 内，由侧车验证），
-	// 改验 TSS 阈值签名 thresholdSig（btcec 直验 C=sha256(Encode(DepositAsset{thresholdSig:nil}))）。
+	// 改验 TSS 阈值签名 thresholdSig（btcec 直验 C=sha256("rgbx/deposit/v1"||0x00||Encode(DepositAsset{thresholdSig:nil}))）。
 	if rtypes.IsRgb20CrossChainAsset(info) {
 		// Fail closed until the asset identity (contract / schema / seal-script version) has been
 		// recorded, and require the beneficiary seal to be this user's dedicated RGB seal script.
@@ -1110,32 +1153,25 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrInvalidCommitAddress
 	}
 
+	// The pending record lives in consensus state (written by Exec_Mint / Exec_Transfer /
+	// Exec_Withdraw alongside the payload), indexed by the confirmed transaction hash. Reading
+	// it from stateDB — never from the node-local LocalDB — keeps block validity identical on
+	// every node even when LocalDB is missing, stale or disabled. Settlement dedup is checked
+	// against the consensus-state keys (formatConfirmUsedKey / formatWithdrawFinalKey) in
+	// checkConfirmNotUsed and checkWithdrawConfirm.
 	pendingTx := &rtypes.PendingTx{}
-	err := readDB(r.GetLocalDB(), formatPendingTxKey(confirm.TxBlockHeight, confirm.TxIndex), pendingTx)
+	err := readDB(r.GetStateDB(), formatPendingTxStateKey(confirm.GetTxHash()), pendingTx)
 	if err != nil {
 		elog.Error("checkConfirm read pending tx", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
 			"height", confirm.TxBlockHeight, "index", confirm.TxIndex, "err", err)
 		return ErrPendingTxNotExist
 	}
-	// 注意（E14）：这条 **不是** 去重的权威判据。Confirmed 由非共识路径的 ExecLocal_Confirm
-	// 写进节点私有的 LocalDB —— 该写可被 exec.disableExecLocal 整块跳过、
-	// localdb 与 stateDB 又是两次独立提交（存在崩溃窗口），因此它可能"陈旧"（该为 true 却为 false）。
-	// 真正的共识权威判据是下面 checkConfirmNotUsed 查的 stateDB 键（Exec_Confirm 结算成功时
-	// 随回执 KV 写入）。这条保留作纵深防御（早退、少一次 stateDB 读、错误码更贴近旧行为），
-	// 但**去重不能依赖它**。
-	if pendingTx.Confirmed {
-		elog.Error("checkConfirm tx already confirmed", "action", action,
-			"txHash", txHash, "confirmTxHash", confirmTxHash)
-		return ErrTxAlreadyConfirmed
-	}
 
 	// A2: bind Confirm.ActionType to the action that actually created the pending tx. The same
 	// payload bytes can decode as both MintAsset and TransferAsset (proto keeps mismatched
 	// wire-type fields as unknown), so dispatching on Confirm.ActionType alone would let a
 	// confirm settle a pending mint as a transfer (or vice versa).
-	// 放在 pendingTx.Confirmed 之后：已结算 pending 的 tombstone 由 ExecLocal_Confirm 写入，
-	// 不带原始 ActionType（为 0），必须先走 "already confirmed" 诊断，不能报成类型不匹配。
 	if confirm.GetActionType() != pendingTx.GetActionType() {
 		elog.Error("checkConfirm action type mismatch", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
@@ -1155,6 +1191,16 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
 			"expectConfirmHash", hex.EncodeToString(pendingTx.GetTxHash()))
 		return ErrConfirmedHashNotEqual
+	}
+	// Pin the confirm to the block position recorded when the pending tx was executed. Without
+	// this check the same pending tx could be replayed with a different (height, index) pair.
+	if confirm.GetTxBlockHeight() != pendingTx.GetTxBlockHeight() ||
+		confirm.GetTxIndex() != pendingTx.GetTxIndex() {
+		elog.Error("checkConfirm pending position mismatch", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash,
+			"confirmHeight", confirm.GetTxBlockHeight(), "confirmIndex", confirm.GetTxIndex(),
+			"pendingHeight", pendingTx.GetTxBlockHeight(), "pendingIndex", pendingTx.GetTxIndex())
+		return ErrConfirmPendingPositionMismatch
 	}
 
 	if confirm.GetActionType() == rtypes.TyWithdrawAsset {
@@ -1224,6 +1270,27 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 			"action", action, "txHash", txHash,
 			"confirmTxHash", confirmTxHash)
 		return nil
+	}
+
+	// Mirror Exec_Confirm's deterministic owner/change output check: a mint (or a transfer
+	// without an explicit ChangeAddr) needs an output at opRetIdx+1, so reject it at mempool
+	// admission with the same error instead of letting a block fail at execution time.
+	nextOutIdx := opRetOutIdx + 1
+	if nextOutIdx >= len(btcTx.TxOut) {
+		needsOwnerOutput := confirm.GetActionType() == rtypes.TyMintAction
+		if confirm.GetActionType() == rtypes.TyTransferAction {
+			transferPayload := &rtypes.TransferAsset{}
+			if terr := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), transferPayload); terr == nil &&
+				transferPayload.GetChangeAddr() == "" {
+				needsOwnerOutput = true
+			}
+		}
+		if needsOwnerOutput {
+			elog.Error("checkConfirm owner/change output missing", "action", action,
+				"txHash", txHash, "confirmTxHash", confirmTxHash,
+				"opRetOutIdx", opRetOutIdx, "txOutLen", len(btcTx.TxOut))
+			return ErrConfirmOutputIndexOutOfRange
+		}
 	}
 
 	return nil

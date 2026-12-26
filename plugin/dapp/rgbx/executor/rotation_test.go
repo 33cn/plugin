@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
@@ -13,7 +12,6 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
@@ -46,8 +44,8 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 	f.guards = f.addrA + "," + f.addrB
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: f.guards}, nil)
+	setBtcNetNameForTest(t, state, "testnet3")
+	setGuardianStatusForTest(t, state, f.guards)
 	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
 	setCrossChainInfoForTest(t, state, rtypes.BTCSymbol, rtypes.CrossChainAssetBtc,
 		rtypes.BTCChainPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
@@ -91,6 +89,7 @@ func (f *rotationFixture) rotate(t *testing.T, activation int64) *rtypes.Thresho
 	require.Len(t, recB.KV, 3, "second guardian completes the quorum, stores the pending apply and indexes it")
 	applyStateKV(t, f.state, recB.KV)
 	f.applyKey = thresholdRotationApplyID(apply)
+	setAutonomyApprovedItemForTest(t, f.state, "item-1", f.applyKey)
 	approveTx := &types.Transaction{Payload: []byte("approve")}
 	approveTx.Sign(types.SECP256K1, f.privC)
 	rec, err := f.r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
@@ -181,23 +180,14 @@ func Test_ThresholdRotation_GovernanceValidationAndActivation(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, raw.GetGenerations())
 
-	// Autonomy refusal keeps the rotation pending.
-	rejectAPI := &mocks.QueueProtocolAPI{}
-	rejectAPI.On("GetConfig").Return(bridgeConfigTestChainCfg())
-	rejectAPI.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
-		Return(&types.ReplyString{Data: "testnet3"}, nil)
-	rejectAPI.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: f.guards}, nil)
-	rejectAPI.On("QueryChain", mock.Anything).Return(nil, errors.New("not approved"))
-	savedAPI := f.r.GetAPI()
-	f.r.SetAPI(rejectAPI)
+	// Missing autonomy approval in consensus state keeps the rotation pending.
 	_, err = f.r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
 		ApplyId: thresholdRotationApplyID(apply), AutonomyItemId: "item-1",
 	}, approveTx, 0)
 	require.Error(t, err)
-	f.r.SetAPI(savedAPI)
 
 	// Approval appends generation 1.
+	setAutonomyApprovedItemForTest(t, f.state, "item-1", thresholdRotationApplyID(apply))
 	recApprove, err := f.r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
 		ApplyId: thresholdRotationApplyID(apply), AutonomyItemId: "item-1",
 	}, approveTx, 0)
@@ -454,21 +444,15 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 	equalRoot, err := chainhash.NewHash(merkle.GetMerkleRoot(equalLeaves))
 	require.NoError(t, err)
 
-	f.api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(msg types.Message) bool {
-		req, ok := msg.(*ltypes.ReqGetBtcHeader)
-		return ok && req.GetHeight() == 100
-	})).Return(&ltypes.BtcHeader{
+	setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-block", Height: 100, MerkleRoot: rootHash.String(),
-	}, nil)
-	f.api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.MatchedBy(func(msg types.Message) bool {
-		req, ok := msg.(*ltypes.ReqGetBtcHeader)
-		return ok && req.GetHeight() == 101
-	})).Return(&ltypes.BtcHeader{
+	})
+	setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-equal-block", Height: 101, MerkleRoot: equalRoot.String(),
-	}, nil)
-	f.api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	})
+	setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-tip", Height: 101 + uint64(defaultMinBtcConfirmations) - 1,
-	}, nil)
+	})
 
 	proof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
@@ -521,8 +505,8 @@ func Test_ThresholdRotation_Rgb20MetaBackfilledAfterApproval(t *testing.T) {
 	guardianAddr, guardianPriv := util.Genaddress()
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).
-		Return(&paratypes.ParaNodeGroupStatus{TargetAddrs: guardianAddr}, nil)
+	setBtcNetNameForTest(t, state, "testnet3")
+	setGuardianStatusForTest(t, state, guardianAddr)
 	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
 
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
@@ -543,6 +527,7 @@ func Test_ThresholdRotation_Rgb20MetaBackfilledAfterApproval(t *testing.T) {
 	recApply, err := r.Exec_ThresholdRotationApply(apply, signedTxBy(t, guardianPriv, "rgb20-rotate-apply"), 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, recApply.KV)
+	setAutonomyApprovedItemForTest(t, state, "item-1", rtypes.ThresholdRotationApplyID(apply))
 
 	recApprove, err := r.Exec_ThresholdRotationApprove(&rtypes.ThresholdRotationApprove{
 		ApplyId: rtypes.ThresholdRotationApplyID(apply), AutonomyItemId: "item-1",
@@ -612,10 +597,10 @@ func Test_validateWithdrawTxContent_usesWithdrawalGeneration(t *testing.T) {
 	})))
 
 	destAddr, destScript := newTestnetWitnessAddr(t)
-	pendingGen1 := &rtypes.PendingTx{AssetSymbol: "btc", TargetAddress: destAddr, Amount: 50000, Generation: 1}
+	pendingGen1 := &rtypes.PendingTx{AssetSymbol: "btc", TargetAddress: destAddr, Amount: 50000, FeeRate: 10, Generation: 1}
 	txGen1 := &wire.MsgTx{}
 	txGen1.TxOut = append(txGen1.TxOut,
-		wire.NewTxOut(40000, destScript),
+		wire.NewTxOut(49460, destScript),
 		wire.NewTxOut(10000, tss1),
 	)
 	require.NoError(t, r.validateWithdrawTxContent("h1", pendingGen1, txGen1))
@@ -623,7 +608,7 @@ func Test_validateWithdrawTxContent_usesWithdrawalGeneration(t *testing.T) {
 	// The frame must pay the generation recorded at lock time, not the current one.
 	txGen0 := &wire.MsgTx{}
 	txGen0.TxOut = append(txGen0.TxOut,
-		wire.NewTxOut(40000, destScript),
+		wire.NewTxOut(49460, destScript),
 		wire.NewTxOut(10000, tss0),
 	)
 	require.Equal(t, ErrInvalidWithdrawDestinationScript,
@@ -635,7 +620,7 @@ func Test_validateWithdrawTxContent_usesWithdrawalGeneration(t *testing.T) {
 		AssetSymbol: "btc", Generation: 0,
 	})))
 	pendingWithHash := &rtypes.PendingTx{
-		AssetSymbol: "btc", TargetAddress: destAddr, Amount: 50000,
+		AssetSymbol: "btc", TargetAddress: destAddr, Amount: 50000, FeeRate: 10,
 		TxHash: burnHash, Generation: 1,
 	}
 	require.NoError(t, r.validateWithdrawTxContent("h1", pendingWithHash, txGen0))

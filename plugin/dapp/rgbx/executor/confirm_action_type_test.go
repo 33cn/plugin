@@ -11,7 +11,6 @@ import (
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -64,15 +63,16 @@ func TestConfirmActionTypeMismatchRejected(t *testing.T) {
 			ErrConfirmActionTypeMismatch)
 	})
 
-	t.Run("confirmed tombstone returns already confirmed before mismatch", func(t *testing.T) {
+	t.Run("stale localdb tombstone does not affect check", func(t *testing.T) {
 		for _, tombstoneAction := range []int32{0, rtypes.TyDepositAsset, rtypes.TyConfirmAction} {
 			f := newE14ConfirmFixture(t, "legalmint3", rtypes.TyMintAction)
+			f.setPayload(t, &rtypes.MintAsset{Symbol: "legalmint3", TotalAmount: 7})
 			require.NoError(t, f.local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{
 				ActionType: tombstoneAction,
 				Confirmed:  true,
 			})))
-			require.ErrorIsf(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
-				ErrTxAlreadyConfirmed, "tombstone actionType=%d", tombstoneAction)
+			require.NoErrorf(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
+				"stale localdb tombstone actionType=%d must be ignored", tombstoneAction)
 		}
 	})
 
@@ -139,11 +139,10 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		require.NoError(t, btcTx.SerializeNoWitness(&buf))
 		txid := btcTx.TxHash()
 
-		api := mockGuardianAPI(t, testCommitAddr)
-		api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(
-			&ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()}, nil)
 		dir, state, local := util.CreateTestDB()
 		defer util.CloseTestDB(dir, state)
+		api := mockGuardianAPI(t, state, testCommitAddr)
+		setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 		r.SetAPI(api)
 		r.SetStateDB(state)
 		r.SetLocalDB(local)
@@ -152,13 +151,15 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 			rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 		require.NoError(t, state.Set(formatPayloadKey(burnTxHash), types.Encode(withdraw)))
-		require.NoError(t, local.Set(formatPendingTxKey(3, 0), types.Encode(&rtypes.PendingTx{
+		pending := &rtypes.PendingTx{
 			ActionType:    rtypes.TyWithdrawAsset,
 			TxBlockHeight: 3,
 			TxIndex:       0,
 			TxHash:        burnTxHash,
 			AssetSymbol:   rtypes.RGB20USDTSymbol,
-		})))
+		}
+		// Leave LocalDB empty on purpose: the consensus pending record in stateDB must suffice.
+		require.NoError(t, state.Set(formatPendingTxStateKey(burnTxHash), types.Encode(pending)))
 		recordBurnForTest(t, r, state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burnTxHash)
 		mintForTest(t, r, state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "legal")
 

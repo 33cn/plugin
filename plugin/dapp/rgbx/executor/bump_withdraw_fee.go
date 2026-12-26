@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strconv"
 
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -39,13 +40,49 @@ const (
 	// shape is stored here and in the per-height index; this key gives readers the current
 	// request for a burn without walking its whole history. It does not gate later requests.
 	bumpWithdrawFeeLatestKeyPrefix = KeyPrefixStateDB + "bump-latest-"
+	// bumpWithdrawFeeDedupKeyPrefix indexes equivalent bump requests: sha256(withdrawalTxHash
+	// || feeRate). An identical repeat is idempotent (no new height-index record or count).
+	bumpWithdrawFeeDedupKeyPrefix = KeyPrefixStateDB + "bump-dedup-"
 )
+
+func formatBumpWithdrawFeeDedupKey(withdrawalTxHash []byte, feeRate int64) []byte {
+	h := sha256.New()
+	h.Write(withdrawalTxHash)
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(feeRate, 10)))
+	return append([]byte(bumpWithdrawFeeDedupKeyPrefix), h.Sum(nil)...)
+}
 
 // formatBumpWithdrawFeeLatestKey indexes the latest bump of a withdrawal by its burn hash.
 // Fixed length: hash first, then concatenate (same shape as formatWithdrawFinalKey).
 func formatBumpWithdrawFeeLatestKey(withdrawalTxHash []byte) []byte {
 	hash := sha256.Sum256(withdrawalTxHash)
 	return append([]byte(bumpWithdrawFeeLatestKeyPrefix), hash[:]...)
+}
+
+// latestAcceptedBumpFeeRate returns the fee rate of the latest accepted bump record for a
+// withdrawal burn hash, or 0 when no bump has been accepted. A corrupt or mismatched record
+// fails closed with ErrInvalidBumpWithdrawFeeRecord.
+func (r *rgbx) latestAcceptedBumpFeeRate(withdrawalTxHash []byte) (int64, error) {
+	if len(withdrawalTxHash) == 0 {
+		return 0, nil
+	}
+	item := &rtypes.BumpWithdrawFeeItem{}
+	err := readDB(r.GetStateDB(), formatBumpWithdrawFeeLatestKey(withdrawalTxHash), item)
+	if errors.Is(err, types.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		elog.Error("latestAcceptedBumpFeeRate decode", "withdrawalTxHash", hex.EncodeToString(withdrawalTxHash), "err", err)
+		return 0, ErrInvalidBumpWithdrawFeeRecord
+	}
+	if !bytes.Equal(item.GetWithdrawalTxHash(), withdrawalTxHash) ||
+		item.GetFeeRate() <= 0 || item.GetFeeRate() > maxBtcFeeRate {
+		elog.Error("latestAcceptedBumpFeeRate invalid record", "withdrawalTxHash", hex.EncodeToString(withdrawalTxHash),
+			"recordHash", hex.EncodeToString(item.GetWithdrawalTxHash()), "feeRate", item.GetFeeRate())
+		return 0, ErrInvalidBumpWithdrawFeeRecord
+	}
+	return item.GetFeeRate(), nil
 }
 
 // checkBumpWithdrawFee is the CheckTx entry point. Exec repeats the same validation (Exec may
@@ -165,10 +202,23 @@ func (r *rgbx) Exec_BumpWithdrawFee(bump *rtypes.BumpWithdrawFee, tx *types.Tran
 	if err != nil {
 		return nil, err
 	}
+	dedupKey := formatBumpWithdrawFeeDedupKey(bump.GetWithdrawalTxHash(), bump.GetFeeRate())
+	if _, derr := r.GetStateDB().Get(dedupKey); derr == nil {
+		elog.Info("Exec_BumpWithdrawFee duplicate equivalent request; idempotent no-op", "txHash", txHash,
+			"withdrawalTxHash", hex.EncodeToString(bump.GetWithdrawalTxHash()), "feeRate", bump.GetFeeRate())
+		return &types.Receipt{Ty: types.ExecOk}, nil
+	} else if !errors.Is(derr, types.ErrNotFound) {
+		return nil, derr
+	}
 	height := r.GetHeight()
 	sequence, err := r.heightIndexCount(bumpWithdrawFeeHeightCountKeyPrefix, height)
 	if err != nil {
 		return nil, err
+	}
+	if sequence >= maxHeightIndexItems {
+		elog.Error("Exec_BumpWithdrawFee per-height request limit reached", "height", height,
+			"limit", maxHeightIndexItems)
+		return nil, ErrHeightIndexLimitReached
 	}
 	item := &rtypes.BumpWithdrawFeeItem{
 		TxHash:           tx.Hash(),
@@ -181,6 +231,7 @@ func (r *rgbx) Exec_BumpWithdrawFee(bump *rtypes.BumpWithdrawFee, tx *types.Tran
 	}
 	kvs := []*types.KeyValue{
 		{Key: formatBumpWithdrawFeeLatestKey(bump.GetWithdrawalTxHash()), Value: types.Encode(item)},
+		{Key: dedupKey, Value: []byte("1")},
 	}
 	kvs = append(kvs, r.heightIndexKVs(bumpWithdrawFeeRequestKeyPrefix,
 		bumpWithdrawFeeHeightCountKeyPrefix, height, sequence, item)...)

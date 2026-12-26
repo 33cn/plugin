@@ -445,28 +445,34 @@ func TestBtcReorgRejectedByCheckTx(t *testing.T) {
 	})
 }
 
-// TestBtcChainStateLegacyRebuild 历史数据兼容：statedb 里只有 btc-lastheader（B3/B4 之前的布局），
-// 窗口要用 localdb 的逐高度头回溯重建，升级后第一个批头不能被"父块不在窗口里"卡死。
-func TestBtcChainStateLegacyRebuild(t *testing.T) {
+// TestBtcChainStateRebuildFromHeaderTable loadBtcChainState rebuilds the work-selection window
+// from consensus-state data (btc-lastheader + per-height header table) when btc-chainstate is
+// absent, so the largest batch after such state was written can still extend the chain.
+// Pre-launch chains only contain consensus-state headers; state that exists solely in the old
+// node-private localdb is not supported (upgrading requires fresh chain state or a re-sync).
+func TestBtcChainStateRebuildFromHeaderTable(t *testing.T) {
 	e := newBtcReorgTester(t)
 
 	chainA := e.mineBootstrapChain(1, 5)
-	// 只写 tip + localdb 的逐高度头（老版本的写入方式），不写 btc-chainstate
+	// Seed tip + per-height consensus headers without a btc-chainstate window.
 	require.NoError(t, e.stateDB.Set(btcLastHeaderKey(), types.Encode(chainA[4])))
-	applyKV(t, e.localDB, appendBtcHeadersKV(nil, chainA))
+	for _, h := range chainA {
+		require.NoError(t, e.stateDB.Set(btcHeaderStateKey(h.GetHeight()), types.Encode(h)))
+	}
 
 	next := mineBtcHeader(t, chainA[4], 6, btcTestBits, e.nextTimestamp())
 	_, log, err := e.submit([]*ltypes.BtcHeader{next})
-	require.NoError(t, err, "老数据必须能继续扩展，否则升级即卡死")
+	require.NoError(t, err)
 	require.True(t, log.GetCanonicalSwitched())
 	require.EqualValues(t, 5, log.GetForkHeight())
 
-	// 重建出来的窗口覆盖 localdb 能回溯到的高度（1..6）
+	// The rebuilt window covers the heights recoverable from the statedb header table (1..6).
 	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6}, chainHeights(e.chainState()))
 	require.Equal(t, next.GetHash(), e.tip().GetHash())
 }
 
-// TestBtcChainStateRebuildStopsAtGap localdb 断链时重建必须停下；退化成"只有 tip"时扩展仍可用、回退被拒。
+// TestBtcChainStateRebuildStopsAtGap rebuilding stops at a gap in the consensus-state header
+// table; when the window degrades to "tip only", extending still works and rolling back is rejected.
 func TestBtcChainStateRebuildStopsAtGap(t *testing.T) {
 	e := newBtcReorgTester(t)
 
@@ -474,11 +480,11 @@ func TestBtcChainStateRebuildStopsAtGap(t *testing.T) {
 	h2 := mineBtcHeader(t, h1, 2, btcTestBits, e.nextTimestamp())
 	h3 := mineBtcHeader(t, h2, 3, btcTestBits, e.nextTimestamp())
 
-	// localdb 只留 h3（缺 h2/h1）
-	require.NoError(t, e.localDB.Set(btcHeaderKey(h3.GetHeight()), types.Encode(h3)))
+	// statedb 头表只留 h3（缺 h2/h1）
+	require.NoError(t, e.stateDB.Set(btcHeaderStateKey(h3.GetHeight()), types.Encode(h3)))
 	require.NoError(t, e.stateDB.Set(btcLastHeaderKey(), types.Encode(h3)))
 
-	state, err := loadBtcChainState(e.stateDB, e.localDB)
+	state, err := loadBtcChainState(e.stateDB)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{3}, chainHeights(state))
 
@@ -494,8 +500,10 @@ func TestBtcChainStateRebuildStopsAtGap(t *testing.T) {
 	require.Equal(t, ErrBtcHeaderUnknownAncestor, err)
 }
 
-// TestBtcExecLocalLegacyLog 历史区块重放：老回执日志里没有 B3/B4 字段，
-// ExecLocal 必须沿用旧行为（按高度写入本批头），不能按"未切换"处理而漏写。
+// TestBtcExecLocalLegacyLog covers ExecLocal handling of a receipt log without B3/B4 fields
+// (field zero values): it writes the batch headers by height instead of treating the batch as
+// not switched. Pre-launch chains contain only new-format logs, so this is error tolerance for
+// missing fields, not old-state migration.
 func TestBtcExecLocalLegacyLog(t *testing.T) {
 	e := newBtcReorgTester(t)
 

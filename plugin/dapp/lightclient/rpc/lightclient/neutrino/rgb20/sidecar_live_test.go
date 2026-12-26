@@ -187,14 +187,20 @@ func Test_SidecarLive_GenesisOnlyWithdrawal(t *testing.T) {
 	require.NotEmpty(t, build.Psbt)
 	require.NotEmpty(t, build.Consignment)
 
-	// 侧车对这份"锚定 tx 尚在本地"的 consignment 做只读校验：amount 必须是桥侧被打开 seal 的
-	// 面额（提现找零），而不是 0。
+	// 与生产桥 ValidateWithdrawPsbt 同口径：expected_amount 是发票收款金额（payout），
+	// expected_seal_script 是发票的收款脚本（收款方脚本不在桥的 watch set 里时，仅靠脚本
+	// 过滤找不到它；生产调用会显式传这个脚本）。
+	parsed, err := sc.ParseInvoice(ctx, &pb.ParseInvoiceRequest{Invoice: invoice})
+	require.NoError(t, err, "ParseInvoice must succeed")
+	require.Equal(t, amount, parsed.GetAmount(), "test invoice amount must match the requested withdrawal")
+	require.NotEmpty(t, parsed.GetWitnessScript(), "test invoice must carry a witness recipient script")
 	v, err := sc.ValidateConsignment(ctx, &pb.ValidateConsignmentRequest{
-		Consignment:    build.Consignment,
-		ExpectedAmount: amount,
+		Consignment:           build.Consignment,
+		ExpectedAmount:        parsed.GetAmount(),
+		ExpectedRecipientSeal: parsed.GetWitnessScript(),
 	})
 	require.NoError(t, err, "ValidateConsignment must succeed")
-	require.True(t, v.Valid, "genesis-only withdrawal consignment must validate: %s", v.ErrorMessage)
+	require.True(t, v.Valid, "genesis-only withdrawal consignment must validate: %s (v=%+v)", v.ErrorMessage, v)
 	t.Logf("consignment: amount=%d asset_id=%s opened_seals=%d closed_seals=%d synced_height=%d",
 		v.Amount, v.AssetId, len(v.OpenedSeals), len(v.ClosedSeals), v.SyncedHeight)
 

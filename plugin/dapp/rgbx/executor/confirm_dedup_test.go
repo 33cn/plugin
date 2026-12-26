@@ -14,24 +14,18 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
-// 本文件覆盖 E14：Exec_Confirm 的 UtxoProof 结算分支（mint / transfer）在 stateDB 里没有
-// "已消费"键，去重只依赖非共识路径 ExecLocal_Confirm 写的 localdb pendingTx.Confirmed。
-//
-// 关键复现前提（本文件的 fixture 就按它搭）：pendingTx.Confirmed 由 **非共识** 的
-// ExecLocal_Confirm 写入节点私有 LocalDB —— 它可以被 exec.disableExecLocal 整块跳过，
-// 且 LocalDB 与 stateDB 是两次独立提交（存在崩溃窗口），因此它完全可能"陈旧"
-//（该为 true 却为 false）。此时旧守卫不会拦下重复确认 ⇒ mint 被二次结算（二次铸币），
-// 该块与其余节点的状态哈希不符 ⇒ 分叉/停链。
-//
-// 修复后的权威判据是 stateDB 的 formatConfirmUsedKey(confirm.GetTxHash())：
+// 本文件覆盖 E14：Exec_Confirm 的 UtxoProof 结算分支（mint / transfer）的去重判据是
+// stateDB 的 formatConfirmUsedKey(confirm.GetTxHash())：
 //   - Exec_Confirm 结算成功时随回执 KV 写入（随 stateDB 一起回滚，不误伤重放）；
 //   - checkConfirm 先查该键，命中即拒（ErrMintAlreadyConfirmed / ErrTransferAlreadyConfirmed）；
-//   - localdb 那条 pendingTx.Confirmed 保留作纵深防御，但不再是去重依据。
+//   - 节点私有 localdb 的 pendingTx.Confirmed 不参与共识判定（陈旧或不一致都不影响结论）。
+//
+// 本文件的 fixture 里 localdb 的 pending.Confirmed 保持 false（陈旧），验证 stateDB 键
+// 单独就能拦住重复结算。
 
 // e14ConfirmFixture 一笔 mint / transfer 确认的最小可用环境：
 // statedb payload + statedb 去重键读写的 stateDB + localdb pendingTx + 一份规范编码、且带
@@ -99,9 +93,9 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e14-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
-	}, nil)
+	})
 
 	f.pendingUtxo = rtypes.FormatUtxo(prevHash.String(), 0)
 	f.ownerUtxo = rtypes.FormatUtxo(spendTx.TxHash().String(), 1)
@@ -120,14 +114,17 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 		},
 	}
 
-	// localdb 里的 pendingTx：**未确认**（Confirmed = false），即"陈旧 localdb"的复现前提。
-	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{
+	pendingTx := &rtypes.PendingTx{
 		ActionType:    actionType,
 		TxBlockHeight: 0,
 		TxIndex:       0,
 		TxHash:        f.txHash,
 		Utxo:          &rtypes.OutPoint{Hash: prevHash.String(), Index: 0},
-	})))
+	}
+	// Consensus pending record (checkConfirm reads this) and a stale, unconfirmed localdb
+	// mirror (the old guard's input, which must not be required).
+	require.NoError(t, state.Set(formatPendingTxStateKey(f.txHash), types.Encode(pendingTx)))
+	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(pendingTx)))
 	return f
 }
 
@@ -158,7 +155,7 @@ func (f *e14ConfirmFixture) assertPendingNotConfirmed(t *testing.T) {
 
 // Test_rgbx_confirmDedup_mint E14 ① + ②：
 //   - 首次 mint 确认成功结算，且"已消费"键随回执 KV 写进 stateDB；
-//   - 同一笔确认再来一次（localdb 陈旧、旧守卫放行）⇒ 被 stateDB 键拒绝（ErrMintAlreadyConfirmed）。
+//   - 同一笔确认再来一次（localdb 陈旧也不参与判定）⇒ 被 stateDB 键拒绝（ErrMintAlreadyConfirmed）。
 func Test_rgbx_confirmDedup_mint(t *testing.T) {
 	const symbol = "e14mint"
 	f := newE14ConfirmFixture(t, symbol, rtypes.TyMintAction)
@@ -181,18 +178,18 @@ func Test_rgbx_confirmDedup_mint(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(7), acc.LoadAccount(f.ownerUtxo).Balance)
 
-	// 重复确认同一笔：localdb 陈旧（旧守卫不拦），必须由 stateDB 键拦下
+	// 重复确认同一笔：localdb 陈旧也不参与判定，必须由 stateDB 键拦下
 	f.assertPendingNotConfirmed(t)
 	err = f.r.checkConfirm(testCommitAddr, "txH2", f.confirm)
 	require.Equal(t, ErrMintAlreadyConfirmed, err)
-	// 必须是 stateDB 键的新错误码，而不是 localdb 那条 —— 否则本用例没证明新守卫生效
+	// 必须是 stateDB 键的错误码，而不是旧的 localdb tombstone 错误码
 	require.NotEqual(t, ErrTxAlreadyConfirmed, err)
 	// 桥侧重试语义依赖该子串（neutrino commitPendingTx 视其为幂等成功）
 	require.Contains(t, err.Error(), "already confirmed")
 }
 
 // Test_rgbx_confirmDedup_transfer E14（transfer 分支，与 mint 对称）：
-// transfer 同样只有 localdb 守卫；结算成功写键，重复结算被 ErrTransferAlreadyConfirmed 拒。
+// 结算成功写 stateDB 键，重复结算被 ErrTransferAlreadyConfirmed 拒。
 func Test_rgbx_confirmDedup_transfer(t *testing.T) {
 	const symbol = "e14xfer"
 	addr, _ := util.Genaddress()
@@ -298,9 +295,9 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e14-multi-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
-	}, nil)
+	})
 
 	btcProof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
@@ -324,10 +321,12 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	}
 
 	require.NoError(t, state.Set(formatPayloadKey(mintHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 5})))
-	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(&rtypes.PendingTx{
+	mintPending := &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxHash: mintHash,
 		Utxo: &rtypes.OutPoint{Hash: prevA.String(), Index: 0},
-	})))
+	}
+	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(mintPending)))
+	require.NoError(t, state.Set(formatPendingTxStateKey(mintHash), types.Encode(mintPending)))
 	// transfer 的账户 id 与被花费的 btc utxo 对齐（prevB:0）
 	require.NoError(t, state.Set(formatPayloadKey(transferHash),
 		types.Encode(&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: rtypes.FormatUtxo(prevB.String(), 0), To: addr})))
@@ -335,10 +334,13 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	require.NoError(t, err)
 	_, err = acc.Mint(rtypes.FormatUtxo(prevB.String(), 0), 5)
 	require.NoError(t, err)
-	require.NoError(t, local.Set(formatPendingTxKey(1, 0), types.Encode(&rtypes.PendingTx{
+	transferPending := &rtypes.PendingTx{
 		ActionType: rtypes.TyTransferAction, TxHash: transferHash,
+		TxBlockHeight: 1, TxIndex: 0,
 		Utxo: &rtypes.OutPoint{Hash: prevB.String(), Index: 0},
-	})))
+	}
+	require.NoError(t, local.Set(formatPendingTxKey(1, 0), types.Encode(transferPending)))
+	require.NoError(t, state.Set(formatPendingTxStateKey(transferHash), types.Encode(transferPending)))
 
 	// 第一笔：mint（输入 0 / OP_RETURN 输出 0）—— 放行并结算，键登记在 mintHash 上
 	require.NoError(t, r.checkConfirm(testCommitAddr, "txH1", mintConfirm()))

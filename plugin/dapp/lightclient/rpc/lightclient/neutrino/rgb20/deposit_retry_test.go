@@ -3,6 +3,7 @@ package rgb20
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 
@@ -70,7 +71,7 @@ func newDepositTestAdapter(t *testing.T, bridge Chain33Bridge, store KVStore) *A
 		store = NewMemStore()
 	}
 	adapter, err := NewAdapter(Config{
-		SidecarAddr: "test-no-sidecar", Contracts: []Contract{
+		SidecarAddr: "127.0.0.1:1", Contracts: []Contract{
 			// assetId 与 seedSettledReceive 登记的 seal 一致（合约身份强校验，见 mockSidecarAssetID）。
 			{Symbol: "RGB20_USDT", AssetID: mockSidecarAssetID, MinDeposit: 100, MinWithdraw: 100},
 		},
@@ -269,8 +270,8 @@ func TestSubmitDeposit_DuplicateProofTreatedAsMinted(t *testing.T) {
 	adapter := newDepositTestAdapter(t, bridge, nil)
 	rec := seedSettledReceive(t, adapter, "recv-dup", testDepositTxid, 1000)
 	bridge.setDepth(testRequiredBest+10, testRgbxConfs)
-	// rgbx 执行器 checkDeposit 的 ErrDuplicateDepositProof 文案。
-	bridge.setSubmitErr(errors.New("send tx failed: duplicate deposit proof"))
+	// rgbx 执行器 checkDeposit 的 ErrDuplicateDepositProof（typed sentinel，可被包装传递）。
+	bridge.setSubmitErr(fmt.Errorf("send tx failed: %w", rtypes.ErrDuplicateDepositProof))
 
 	require.NoError(t, adapter.submitDeposit(rec))
 	require.Equal(t, ReceiveStatusMinted, mustReceiveStatus(t, adapter, rec.ReceiveID))
@@ -282,7 +283,7 @@ func TestSubmitDeposit_DuplicateProofTreatedAsMinted(t *testing.T) {
 // 时，重试会**重新签名一轮**并成功提交 —— 这条记录能自愈。
 //
 // 场景：签名成功、产物落盘，提交失败；随后进程重启且数据目录被清 / 从旧快照恢复 —— 本地只剩一条
-// settled 的 receive，产物没了。重签之所以安全：签的是 C = sha256(Encode(DepositAsset{thresholdSig:nil}))，
+// settled 的 receive，产物没了。重签之所以安全：签的是 C = sha256("rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil}))，
 // 内容只有金额/目标地址/资产符号/sealScript + SPV 证明，没有 nonce、时间戳或 UTXO 选择 —— 同一笔充值每次重签
 // 得到的 C 逐字节相同，链上还按 txid 去重（formatDepositUsedTxIDKey）兜底。
 func TestSubmitDeposit_ResignsWhenArtifactLost(t *testing.T) {
@@ -353,7 +354,7 @@ func TestRequiredSubmitHeight(t *testing.T) {
 // TestDepositSignatureStore_RoundTrip ③的存储层：落盘后再读（新实例）内容一致、可删除。
 func TestDepositSignatureStore_RoundTrip(t *testing.T) {
 	store := NewMemStore()
-	s1 := newDepositSignatureStore(store)
+	s1 := newDepositSignatureStore(store, nil)
 	dep := &rtypes.DepositAsset{
 		Amount: 1000, DepositAddress: "addr", AssetSymbol: "RGB20_USDT",
 		ThresholdSig: []byte("sig"), TxProof: &rtypes.BtcTxProof{TxData: []byte("tx"), BlockHeight: 100},
@@ -361,7 +362,7 @@ func TestDepositSignatureStore_RoundTrip(t *testing.T) {
 	require.NoError(t, s1.Put(&SignedDepositArtifact{Txid: testDepositTxid, ReceiveID: "r", Height: 100, Deposit: dep}))
 	require.Equal(t, 1, s1.Len())
 
-	s2 := newDepositSignatureStore(store)
+	s2 := newDepositSignatureStore(store, nil)
 	art, err := s2.Get(testDepositTxid)
 	require.NoError(t, err)
 	require.NotNil(t, art)
@@ -371,7 +372,7 @@ func TestDepositSignatureStore_RoundTrip(t *testing.T) {
 
 	require.NoError(t, s2.Delete(testDepositTxid))
 	require.Equal(t, 0, s2.Len())
-	got, err := newDepositSignatureStore(store).Get(testDepositTxid)
+	got, err := newDepositSignatureStore(store, nil).Get(testDepositTxid)
 	require.NoError(t, err)
 	require.Nil(t, got)
 }

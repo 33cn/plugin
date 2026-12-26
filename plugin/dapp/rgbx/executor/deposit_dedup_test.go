@@ -68,16 +68,17 @@ func newE1DepositFixture(t *testing.T) *e1DepositFixture {
 	_, f.branch = merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e1-block", Height: 100, MerkleRoot: rootHash.String(),
-	}, nil)
+	})
 	// B8：链上最小确认数校验读 canonical tip（statedb）。这里给足深度（>= 100 + 6 - 1），
 	// 本文件只关心 txid 口径，深度是否满足由 btc_confirm_test.go 覆盖。
-	api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e1-tip", Height: 100 + uint64(defaultMinBtcConfirmations) - 1,
-	}, nil)
+	})
 
 	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(user.crossChainInfo(f.pkScript))))
+	setBtcNetNameForTest(t, state, "testnet3")
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
 	setDepositScriptRegisteredForTest(t, f.r, state, f.depositAddr)
@@ -224,12 +225,13 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
 
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "two-users-block", Height: 100, MerkleRoot: rootHash.String(),
-	}, nil)
-	api.On("Query", ltypes.LightclientX, "GetBtcLastHeader", mock.Anything).Return(&ltypes.BtcHeader{
+	})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "two-users-tip", Height: 100 + uint64(defaultMinBtcConfirmations) - 1,
-	}, nil)
+	})
+	setBtcNetNameForTest(t, state, "testnet3")
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).
 		Return(&types.ReplyString{Data: "testnet3"}, nil)
 

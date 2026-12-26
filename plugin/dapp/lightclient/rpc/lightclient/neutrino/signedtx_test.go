@@ -369,9 +369,14 @@ func TestBroadcastErrorIsAlreadyKnown(t *testing.T) {
 	}{
 		{nil, false},
 		{errors.New("sendrawtransaction: txn-already-known"), true},
+		{errors.New("sendrawtransaction: txn-already-in-mempool"), true},
+		{errors.New("sendrawtransaction: Transaction already exists"), true},
+		{errors.New("sendrawtransaction: txn already in mempool: already have transaction"), true},
 		{errors.New("Transaction already in the mempool"), true},
 		{errors.New("missing inputs"), false},
 		{errors.New("connection reset by peer"), false},
+		{errors.New("account already exists"), false}, // generic "already" must not match
+		{errors.New("transaction already rejected"), false},
 	}
 	for _, tc := range cases {
 		require.Equal(t, tc.want, broadcastErrorIsAlreadyKnown(tc.err), "err=%v", tc.err)

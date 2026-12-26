@@ -22,6 +22,11 @@ import (
 // StartHeight.
 const maxHeightScan = int64(maxListCount)
 
+// maxHeightIndexItems bounds how many request records one height may hold (dedup happens
+// before this check). Requests beyond the bound are rejected instead of growing state
+// unboundedly.
+const maxHeightIndexItems = int64(maxListCount)
+
 // heightIndexedItem is the shape every stored list item shares: it knows its own height and
 // block transaction index, which is what the paging code filters and orders by. Generated
 // protobuf item pointers satisfy it through their GetHeight / GetIndex getters.

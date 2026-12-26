@@ -46,6 +46,7 @@ func newOperationLedgerFixture(t *testing.T) *operationLedgerFixture {
 	f.r = newRgbx().(*rgbx)
 	f.r.SetAPI(api)
 	f.r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 	// 真实链上必然有这条记录：桥提交 DKG 后才有跨链资产，之后充值/提现才有意义
 	// （执行器按**登记的类别**决定门禁分支，记录缺失一律 fail-closed）。
 	setCrossChainInfoForTest(t, state, "btc", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
@@ -437,11 +438,10 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	txid := btcTx.TxHash()
 
-	api := mockGuardianAPI(t, testCommitAddr)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(
-		&ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()}, nil)
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
+	api := mockGuardianAPI(t, state, testCommitAddr)
+	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -452,7 +452,7 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	// RGB20 分支：链上不核 invoice/金额（只有 OP_RETURN 承诺，已在 btcTx 里），判据只剩台账这一层。
 	require.NoError(t, state.Set(formatPayloadKey(burnTxHash), types.Encode(withdraw)))
-	require.NoError(t, local.Set(formatPendingTxKey(3, 0), types.Encode(&rtypes.PendingTx{
+	require.NoError(t, state.Set(formatPendingTxStateKey(burnTxHash), types.Encode(&rtypes.PendingTx{
 		ActionType:    rtypes.TyWithdrawAsset,
 		TxBlockHeight: 3,
 		TxIndex:       0,

@@ -331,7 +331,7 @@ type bumpWithdrawFeeHandlerDeps struct {
 	getState         func([]byte) []byte
 	getSticky        func([]byte) *UTXO
 	getSignedTx      func([]byte) ([]byte, bool, error)
-	getAppliedRate   func([]byte) (btcutil.Amount, bool)
+	getAppliedRate   func([]byte) (btcutil.Amount, bool, error)
 	loadInputAmounts func([]byte) ([]int64, bool)
 	process          func(*withdrawRequest) error
 	recordEvent      func(kind, key string, payload map[string]any)
@@ -377,7 +377,11 @@ func (h *bumpWithdrawFeeHandler) handle(item *rtypes.BumpWithdrawFeeItem) error 
 		return fmt.Errorf("withdraw %s has no bound sticky input yet", hex.EncodeToString(burnTxHash))
 	}
 	applied := btcutil.Amount(pending.GetFeeRate())
-	if stored, ok := h.deps.getAppliedRate(burnTxHash); ok && stored > applied {
+	stored, ok, err := h.deps.getAppliedRate(burnTxHash)
+	if err != nil {
+		return err
+	}
+	if ok && stored > applied {
 		applied = stored
 	}
 	requested := btcutil.Amount(item.GetFeeRate())
