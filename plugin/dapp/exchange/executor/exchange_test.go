@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"math"
 	"testing"
 
 	"github.com/33cn/chain33/common/db"
@@ -16,6 +17,7 @@ import (
 	"github.com/33cn/chain33/queue"
 	et "github.com/33cn/plugin/plugin/dapp/exchange/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type execEnv struct {
@@ -715,6 +717,10 @@ func CreateRevokeOrder(orderID int64, privKey string) (tx *types.Transaction, er
 func Exec_Block(t *testing.T, stateDB db.DB, kvdb db.KVDB, env *execEnv, txs ...*types.Transaction) error {
 	cfg := types.NewChain33Config(et.GetDefaultCfgstring())
 	cfg.SetTitleOnlyForTest("chain33")
+	return execBlockWithConfig(t, cfg, stateDB, kvdb, env, txs...)
+}
+
+func execBlockWithConfig(t *testing.T, cfg *types.Chain33Config, stateDB db.DB, kvdb db.KVDB, env *execEnv, txs ...*types.Transaction) error {
 	exec := NewExchange()
 	q := queue.New("channel")
 	q.SetConfig(cfg)
@@ -886,8 +892,102 @@ func TestKV(t *testing.T) {
 	t.Log(a.Key, a.Value)
 }
 
+const legacyBuyAmount int64 = 28999941890838049
+
 func TestSafeMul(t *testing.T) {
-	t.Log(SafeMul(1e8, 1e7, types.DefaultCoinPrecision))
-	t.Log(SafeMul(1e10, 1e16, types.DefaultCoinPrecision))
-	t.Log(SafeMul(1e7, 1e6, types.DefaultCoinPrecision))
+	for _, tc := range []struct {
+		x, y, precision, want int64
+		err                   error
+	}{
+		{1e8, 1e7, 1e8, 1e7, nil}, {1e10, 1e16, 1e8, 1e18, nil}, {1e7, 1e6, 1e8, 1e5, nil},
+		{math.MaxInt64, 1, 1, math.MaxInt64, nil}, {math.MinInt64, 1, 1, math.MinInt64, nil},
+		{1 << 62, 2, 1, math.MinInt64, et.ErrOverflow}, {legacyBuyAmount, 1e16, 1e8, 256, et.ErrOverflow},
+	} {
+		v, err := SafeMul(tc.x, tc.y, tc.precision)
+		assert.Equal(t, tc.err, err)
+		assert.Equal(t, tc.want, v)
+	}
+}
+
+func TestExchangeOverflowFork(t *testing.T) {
+	cfg := types.NewChain33Config(et.GetDefaultCfgstring())
+	cfg.SetTitleOnlyForTest("chain33")
+	cfg.SetDappFork(et.ExchangeX, et.ForkFixSafeMulOverflow, 100)
+	InitExecType()
+	for _, tc := range []struct {
+		name         string
+		height, sell int64
+	}{
+		{"revokeBefore", 99, 0}, {"revokeAfter", 100, 0}, {"matchBefore", 99, 1e9}, {"amountLimit", 100, 1e9}, {"overflow", 100, 1e11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, state, local := util.CreateTestDB()
+			defer util.CloseTestDB(dir, state)
+			addr := address.ExecAddress(et.ExchangeX)
+			quote, err := account.NewAccountDB(cfg, "token", "CCNY", state)
+			require.NoError(t, err)
+			base, err := account.NewAccountDB(cfg, "coins", "bty", state)
+			require.NoError(t, err)
+			quote.SaveExecAccount(addr, &types.Account{Addr: Nodes[0], Balance: 1000})
+			quote.SaveExecAccount(addr, &types.Account{Addr: Nodes[2], Balance: tc.sell})
+			base.SaveExecAccount(addr, &types.Account{Addr: Nodes[1], Balance: tc.sell})
+			limit := func(op int32, amount, price int64, key string) *types.Transaction {
+				tx, err := CreateLimitOrder(&et.LimitOrder{LeftAsset: &et.Asset{Execer: "coins", Symbol: "bty"}, RightAsset: &et.Asset{Execer: "token", Symbol: "CCNY"}, Op: op, Amount: amount, Price: price}, key)
+				require.NoError(t, err)
+				return tx
+			}
+			env := &execEnv{blockHeight: tc.height - 2}
+			run := func(txs ...*types.Transaction) error { return execBlockWithConfig(t, cfg, state, local, env, txs...) }
+			orders := []*types.Transaction{limit(et.OpBuy, legacyBuyAmount, 1e16, PrivKeyA)}
+			if tc.sell > 0 {
+				orders = append(orders, limit(et.OpBuy, tc.sell, 1e8, PrivKeyC))
+			}
+			require.NoError(t, run(orders...))
+			require.Equal(t, int64(256), quote.LoadExecAccount(Nodes[0], addr).Frozen)
+			id := env.blockHeight * types.MaxTxsPerBlock * 1e4
+			if tc.sell > 0 {
+				err = run(limit(et.OpSell, tc.sell, 1e8, PrivKeyB))
+				if tc.height < 100 {
+					require.ErrorIs(t, err, types.ErrAmount)
+					return
+				}
+				require.NoError(t, err)
+				normal, err := findOrderByOrderID(state, local, id+1e4)
+				require.NoError(t, err)
+				require.Equal(t, int32(et.Completed), normal.Status)
+				require.Equal(t, int64(256), quote.LoadExecAccount(Nodes[0], addr).Frozen)
+			}
+			revoke, err := CreateRevokeOrder(id, PrivKeyA)
+			require.NoError(t, err)
+			require.NoError(t, run(revoke))
+			acc := quote.LoadExecAccount(Nodes[0], addr)
+			require.Zero(t, acc.Frozen)
+			require.Equal(t, int64(1000), acc.Balance)
+			require.ErrorIs(t, run(limit(et.OpBuy, legacyBuyAmount, 1e16, PrivKeyA)), et.ErrOverflow)
+		})
+	}
+}
+
+func TestExchangeAVGPriceFork(t *testing.T) {
+	cfg := types.NewChain33Config(et.GetDefaultCfgstring())
+	cfg.SetTitleOnlyForTest("chain33")
+	cfg.SetDappFork(et.ExchangeX, et.ForkFixSafeMulOverflow, 100)
+	q := queue.New("channel")
+	defer q.Close()
+	q.SetConfig(cfg)
+	api, err := client.New(q.Client(), nil)
+	require.NoError(t, err)
+	a := &Action{api: api, height: 99}
+	order := &et.Order{Value: &et.Order_LimitOrder{LimitOrder: &et.LimitOrder{Amount: 3}}, Balance: 1, AVGPrice: 10}
+	avg, err := caclAVGPrice(order, 16, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(12), avg)
+	// 有效成交的加权均价不会溢出，用异常历史权重覆盖防御性分支。
+	order.Balance = 4
+	avg, err = a.caclAVGPriceWithFork(order, math.MaxInt64, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(-12), avg)
+	a.height = 100
+	_, err = a.caclAVGPriceWithFork(order, math.MaxInt64, 2)
+	require.ErrorIs(t, err, et.ErrOverflow)
 }
