@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/*.rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # The consignment gateway's /metrics endpoint (task #85 aggregation: bridge snapshots,
+  # gateway ledger counters, consignment queue). Edit the target for the deployment.
+  # When Prometheus runs in this compose file, host.docker.internal reaches the host.
+  - job_name: rgb-consignment-gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8099"]
+        labels:
+          component: gateway
+
+  # Short-lived reconcile runs push their latest result here. honor_labels keeps the
+  # asset/check labels from the pushed body.
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+        labels:
+          component: reconcile

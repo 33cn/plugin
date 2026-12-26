@@ -3,10 +3,13 @@ package executor
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 
+	dbm "github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/chaincfg"
 )
 
 // CheckTx 实现自定义检验交易接口，供框架调用
@@ -32,42 +35,106 @@ func (l *lightclient) CheckTx(tx *types.Transaction, index int) error {
 	return err
 }
 
+// maxBtcHeadersPerTx 单笔交易允许提交的最大 BTC 头数量。
+// 中继（neutrino submitBitcoinHeaders）的 batchSize 正好等于这个值（64：mainnet 追平 10 万头需要的
+// 提交速度，见 neutrino/btc_header_sync.go），因此这里是**硬边界**：调小会把中继的正常批次拒掉，
+// 调大等于放宽"一笔交易把区块/mempool 灌满"的成本上限——原先只校验 >= 1，没有上界。
+const maxBtcHeadersPerTx = 64
+
 func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.BtcHeaders) error {
 
-	if lightCfg.CommitAddress != "" && tx.From() != lightCfg.CommitAddress {
+	// commitAddress 为空时一律拒绝。启动期校验（见 initCfg）已保证正常部署不会留空，
+	// 这里是 fail-closed 兜底：留空意味着"任何人可写头链"，绝不能靠配置疏漏把它打开。
+	if lightCfg.CommitAddress == "" {
+		elog.Error("checkBtcHeaders", "err", "commitAddress not configured, refuse to write btc header chain")
+		return ErrIllegalCommitAddress
+	}
+	if tx.From() != lightCfg.CommitAddress {
 
 		elog.Error("checkBtcHeaders", "from", tx.From(), "configAddress", lightCfg.CommitAddress)
 		return ErrIllegalCommitAddress
 	}
 
-	prevHeader, err := getBtcLastHeader(l.GetStateDB())
+	state, err := loadBtcChainState(l.GetStateDB())
+	if err != nil {
+		elog.Error("checkBtcHeaders", "loadBtcChainState err", err)
+		return ErrBtcGetLastHeader
+	}
+	tipHeader, err := getBtcLastHeader(l.GetStateDB())
 	if err != nil {
 		elog.Error("checkBtcHeaders", "getBtcLastHeader err", err)
 		return ErrBtcGetLastHeader
 	}
 
-	if len(headers.GetHeaders()) < 1 {
+	list := headers.GetHeaders()
+	if len(list) < 1 {
 		elog.Error("checkBtcHeaders", "err", "commit empty headers")
 		return types.ErrInvalidParam
+	}
+	if len(list) > maxBtcHeadersPerTx {
+		elog.Error("checkBtcHeaders", "err", "too many headers in one tx", "count", len(list), "max", maxBtcHeadersPerTx)
+		return ErrBtcHeadersTooMany
+	}
+	// 批内高度必须"逐个 +1"：同一高度重复提交（重放/灌水）与跳高都在这里挡住。
+	// 首个头的高度不在此约束（bootstrap 允许从任意高度起，其合法性由 checkBootstrapAnchor 负责）。
+	for i, h := range list {
+		if h.GetHash() == "" {
+			elog.Error("checkBtcHeaders nil header", "index", i)
+			return types.ErrInvalidParam
+		}
+		if i > 0 && h.GetHeight() != list[i-1].GetHeight()+1 {
+			elog.Error("checkBtcHeaders", "err", "header heights are not strictly increasing by 1",
+				"prevHeight", list[i-1].GetHeight(), "height", h.GetHeight(), "index", i)
+			return ErrBtcHeaderDuplicateHeight
+		}
 	}
 
 	params := ltypes.GetBtcChainParams(lightCfg.BtcNetName)
 	chainCtx := newBtcChainContext(params)
 	timeSource := blockchain.NewMedianTime()
-	isBootstrap := prevHeader == nil || prevHeader.GetHash() == ""
-	var prevCtx blockchain.HeaderCtx
-	if !isBootstrap {
-		prevCtx = newBtcHeaderContext(prevHeader, nil, l.GetLocalDB())
+	anchorHeight, err := btcTrustedAnchorHeight(l.GetStateDB(), params)
+	if err != nil {
+		elog.Error("checkBtcHeaders get context anchor err", err)
+		return ErrBtcGetLastHeader
 	}
 
-	for _, h := range headers.GetHeaders() {
+	// B3/B4：本批必须挂到 canonical 链最近窗口里的某个节点上（分叉点可回退但深度受限），
+	// 且挂载/选链决策与 Exec 同源（见 planBtcHeaders）。超深度的分叉在这里就被拒（fail-closed）。
+	if _, err = planBtcHeaders(state, list); err != nil {
+		elog.Error("checkBtcHeaders planBtcHeaders reject", "firstHeight", list[0].GetHeight(),
+			"firstHash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
+		return err
+	}
 
-		if h.GetHash() == "" {
-			elog.Error("checkBtcHeaders nil header")
-			return types.ErrInvalidParam
+	// isBootstrap：链上还没有任何 BTC 头，首个头必须锚定到该网络的真实链
+	// （父块为创世或命中内置 checkpoint 表），否则任何人都能自造一条短链作为头链起点
+	// （见 checkBootstrapAnchor）。旧布局只存在 localdb 的头链不受支持（未上线，无兼容迁移）。
+	isBootstrap := len(state.GetNodes()) == 0
+	var prevCtx blockchain.HeaderCtx
+	var prevHeader *ltypes.BtcHeader
+	if !isBootstrap {
+		attach, err := findBtcAttachNode(state, list[0])
+		if err != nil {
+			elog.Error("checkBtcHeaders findBtcAttachNode reject", "height", list[0].GetHeight(),
+				"hash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
+			return err
 		}
-		// 首次提交也要保证本批 headers 内部严格连续；仅首个header允许无前置锚点。
-		if prevHeader.GetHash() != "" && (prevHeader.Height+1 != h.GetHeight() || prevHeader.Hash != h.PreviousHash) {
+		// 挂载点的完整头：校验难度调整与时间需要它的 bits/时间戳/祖先链。
+		prevHeader, err = resolveBtcAttachHeader(attach, tipHeader, l.GetStateDB())
+		if err != nil {
+			return err
+		}
+		prevCtx = newBtcHeaderContext(prevHeader, nil, l.GetStateDB(), params)
+	} else if err = checkBootstrapAnchor(list[0], params); err != nil {
+		elog.Error("checkBtcHeaders bootstrap anchor reject", "height", list[0].GetHeight(),
+			"hash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
+		return err
+	}
+
+	for _, h := range list {
+
+		// 本批与挂载点（首个头）以及批内头之间必须严格连续：高度逐个 +1 且 prevHash 对得上。
+		if prevHeader != nil && (prevHeader.Height+1 != h.GetHeight() || prevHeader.Hash != h.PreviousHash) {
 			elog.Error("checkBtcHeaders", "prevHeight", prevHeader.Height, "prevHash", prevHeader.Hash,
 				"commitHeight", h.GetHeight(), "commitPrevHash", h.GetPreviousHash())
 			return ErrBtcHeaderDisorder
@@ -88,15 +155,30 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 			elog.Error("checkBtcHeaders CheckBlockHeaderSanity", "height", h.GetHeight(), "hash", h.GetHash(), "err", err)
 			return mapBtcHeaderVerifyErr(err)
 		}
-		// 首次提交时(prevCtx=nil)无法获取前置上下文，仅首个header跳过context校验。
+		// 锚点表是所有节点共享的共识常量，任何情况下都强制校验（不依赖 localdb / 历史上下文）。
+		chainCtx.setCheckHeight(int32(h.GetHeight()))
+		if !chainCtx.VerifyCheckpoint(int32(h.GetHeight()), &hash) {
+			elog.Error("checkBtcHeaders checkpoint mismatch", "height", h.GetHeight(), "hash", h.GetHash())
+			return ErrBtcHeaderVerify
+		}
+		// 首次提交时(prevCtx=nil)没有前置上下文，仅首个 header 跳过 context 校验。
 		if prevCtx != nil {
-			// 首次导入且刚好在难度调整点，如果缺少历史祖先，则仅校验sanity与顺序。
-			if isBootstrap && !canValidateHeaderContext(prevCtx, chainCtx) {
+			canValidate, ctxErr := canValidateHeaderContext(prevCtx, chainCtx, anchorHeight)
+			if ctxErr != nil {
+				elog.Error("checkBtcHeaders header context unavailable", "height", h.GetHeight(),
+					"hash", h.GetHash(), "err", ctxErr)
+				return ctxErr
+			}
+			if !canValidate {
+				// 只在受信任锚点（创世/checkpoint）的固定边界窗口内跳过 context：所需祖先落在锚点
+				// 之下，任何节点都不可能从共识状态重建出完整样本，判定必须与节点状态无关。
+				// sanity（PoW/顺序/锚点）已校验；这是确定性取舍，不是"缺数据就少采样"。
 				prevHeader = h
-				prevCtx = newBtcHeaderContext(h, prevCtx, l.GetLocalDB())
+				prevCtx = newBtcHeaderContext(h, prevCtx, l.GetStateDB(), params)
 				continue
 			}
-			if err = blockchain.CheckBlockHeaderContext(btcHeader, prevCtx, blockchain.BFNone, chainCtx, true); err != nil {
+			// skipCheckpoint=false：启用锚点表校验（见 btcChainContext.VerifyCheckpoint）。
+			if err = blockchain.CheckBlockHeaderContext(btcHeader, prevCtx, blockchain.BFNone, chainCtx, false); err != nil {
 				// regtest 批量导入场景下，连续快速挖块可能出现同秒时间戳。
 				err = mapBtcHeaderVerifyErr(err)
 				if !(lightCfg.AllowRegtestTimeWarp && lightCfg.BtcNetName == "regtest" && err == ErrBtcHeaderTimeTooOld) {
@@ -106,7 +188,7 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 			}
 		}
 		prevHeader = h
-		prevCtx = newBtcHeaderContext(h, prevCtx, l.GetLocalDB())
+		prevCtx = newBtcHeaderContext(h, prevCtx, l.GetStateDB(), params)
 
 	}
 
@@ -131,12 +213,62 @@ func mapBtcHeaderVerifyErr(err error) error {
 	return ErrBtcHeaderVerify
 }
 
-func canValidateHeaderContext(prevCtx blockchain.HeaderCtx, chainCtx *btcChainContext) bool {
+// btcMedianTimeWindow 是 btcd CalcPastMedianTime 使用的样本数（medianTimeBlocks）。
+const btcMedianTimeWindow = 11
+
+// btcTrustedAnchorHeight returns the height below which header context is not part of
+// consensus state: the persisted bootstrap anchor if present, else the network's highest
+// checkpoint (0 for networks without checkpoints).
+func btcTrustedAnchorHeight(sdb dbm.KV, params *chaincfg.Params) (uint64, error) {
+	anchor, ok, err := getBtcContextAnchor(sdb)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return anchor, nil
+	}
+	if height, _, ok := highestCheckpoint(btcCheckpointTable[params.Net]); ok {
+		return height, nil
+	}
+	return 0, nil
+}
+
+// canValidateHeaderContext decides whether btcd's context validation (difficulty + MTP) has
+// the complete ancestor set available from consensus state + candidate batch.
+//
+// It never degrades to a truncated MTP sample set: if the required ancestors are inside the
+// consensus header chain but missing (corruption/gap), it fails closed. The only skip is the
+// deterministic trusted-anchor boundary (genesis/checkpoint), where the required ancestor
+// heights lie at or below the anchor whose header fields are not part of consensus state.
+func canValidateHeaderContext(prevCtx blockchain.HeaderCtx, chainCtx *btcChainContext, anchorHeight uint64) (bool, error) {
 	if prevCtx == nil {
-		return false
+		return false, nil
 	}
-	if (prevCtx.Height()+1)%chainCtx.BlocksPerRetarget() != 0 {
-		return true
+	parentHeight := int64(prevCtx.Height())
+	blocksPerRetarget := chainCtx.BlocksPerRetarget()
+	if (parentHeight+1)%int64(blocksPerRetarget) == 0 {
+		if prevCtx.RelativeAncestorCtx(blocksPerRetarget-1) == nil {
+			firstNodeHeight := parentHeight - int64(blocksPerRetarget-1)
+			// Genesis (height 0) is synthesized from chaincfg, so only a checkpoint anchor
+			// (height > 0, whose header is not in consensus state) may skip this boundary.
+			if anchorHeight > 0 && firstNodeHeight <= int64(anchorHeight) {
+				return false, nil
+			}
+			return false, fmt.Errorf("%w: retarget ancestor height %d unavailable (parent %d)",
+				ErrBtcHeaderContextMissing, firstNodeHeight, parentHeight)
+		}
 	}
-	return prevCtx.RelativeAncestorCtx(chainCtx.BlocksPerRetarget()-1) != nil
+	need := int32(btcMedianTimeWindow - 1)
+	if parentHeight < int64(need) {
+		need = int32(parentHeight)
+	}
+	if need > 0 && prevCtx.RelativeAncestorCtx(need) == nil {
+		oldest := parentHeight - int64(btcMedianTimeWindow-1)
+		if anchorHeight > 0 && oldest <= int64(anchorHeight) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: median-time-past ancestor height %d unavailable (parent %d)",
+			ErrBtcHeaderContextMissing, oldest, parentHeight)
+	}
+	return true, nil
 }

@@ -92,4 +92,13 @@ type EVMStateDB interface {
 	TokenBalance(from common.Address, execer string, symbol string) (int64, error)
 	//查询代币总量
 	TokenSupply(tokensymbol string) (int64, error)
+
+	// rgbx 跨链资产映射写入授权，token 预编译 0x...200003 使用
+	RgbxTokenSymbol(contract string) (string, error)
+	RgbxWrapperOf(symbol string) (string, error)
+	RgbxRegisterToken(contract, symbol string) (bool, error)
+	RgbxBalance(account common.Address, symbol string) (int64, error)
+	RgbxDecimals(symbol string) (uint32, error)
+	RgbxTotalSupply(symbol string) (int64, error)
+	RgbxTransfer(from, to common.Address, symbol string, amount int64) (bool, error)
 }

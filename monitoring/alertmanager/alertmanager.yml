@@ -1,0 +1,25 @@
+# Alertmanager routing. Replace the default receiver with a real one before enabling
+# paging: webhook_configs, email_configs, slack_configs, pagerduty_configs, ...
+#
+# Every alert carries a `runbook` label pointing at monitoring/runbooks/<AlertName>.md.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    # Example (disabled):
+    # webhook_configs:
+    #   - url: http://notify.example.internal/rgbx
+    #     send_resolved: true

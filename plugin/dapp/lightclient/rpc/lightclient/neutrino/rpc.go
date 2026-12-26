@@ -4,15 +4,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
-	"github.com/33cn/chain33/system/crypto/secp256k1"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"google.golang.org/grpc/status"
 )
 
-func (n *neutrinoClient) getCrossChainInfo() *rtypes.CrossChainInfo {
-
-	req := &types.ReqString{Data: "btc"}
+func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo {
+	if symbol == "" {
+		symbol = rtypes.BTCSymbol
+	}
+	req := &types.ReqString{Data: symbol}
 	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "GetCrossChainInfo",
@@ -33,6 +36,15 @@ func (n *neutrinoClient) getCrossChainInfo() *rtypes.CrossChainInfo {
 	}
 
 	return msg
+}
+
+// getCrossChainInfoForDKG waits for the main-chain rgbx fork before querying, so the DKG
+// startup loop does not log query errors while the rgbx executor is not loaded yet.
+func (n *neutrinoClient) getCrossChainInfoForDKG() *rtypes.CrossChainInfo {
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return nil
+	}
+	return n.getCrossChainInfo(rtypes.BTCSymbol)
 }
 
 func (n *neutrinoClient) createTx(exec, action string, payload []byte) (*types.Transaction, error) {
@@ -65,12 +77,44 @@ func (n *neutrinoClient) getProperFeeRate() int64 {
 }
 
 func (n *neutrinoClient) sendTx2MainChain(tx *types.Transaction) error {
+	// Defense in depth: every production caller goes through submitMainChainTx, which gates
+	// before building/signing. Guard again at broadcast for any future direct caller.
+	if err := n.requireMainChainForkActiveForExec(string(tx.GetExecer())); err != nil {
+		return err
+	}
 
 	reply, err := n.mainChainGrpc.SendTransaction(n.ctx, tx)
 	if err == nil && !reply.GetIsOk() {
-		err = errors.New(string(reply.GetMsg()))
+		msg := string(reply.GetMsg())
+		if isDuplicateDepositProofMessage(msg) {
+			return rtypes.ErrDuplicateDepositProof
+		}
+		err = errors.New(msg)
+	} else if err != nil {
+		// Keep an already-wrapped sentinel intact so callers using errors.Is still see it and
+		// the original context is preserved.
+		if errors.Is(err, rtypes.ErrDuplicateDepositProof) {
+			return err
+		}
+		// chain33 SendTransaction over gRPC surfaces the executor error as a gRPC status
+		// ("rpc error: code = Unknown desc = duplicate deposit proof"), so the bare string
+		// comparison below never matched and minted deposits retried forever.
+		if isDuplicateDepositProofMessage(status.Convert(err).Message()) ||
+			isDuplicateDepositProofMessage(err.Error()) {
+			return rtypes.ErrDuplicateDepositProof
+		}
 	}
 	return err
+}
+
+func isDuplicateDepositProofMessage(msg string) bool {
+	target := rtypes.ErrDuplicateDepositProof.Error()
+	msg = strings.TrimSpace(msg)
+	if msg == target {
+		return true
+	}
+	// Fallback for status framing or executor wrappers around the exact message.
+	return strings.HasSuffix(msg, "desc = "+target) || strings.HasSuffix(msg, ": "+target)
 }
 
 func (n *neutrinoClient) getRgbxConfirmedHeight() *types.Int64 {
@@ -131,7 +175,7 @@ func (n *neutrinoClient) getRgbxWithdrawAsset(txHash []byte) (*rtypes.WithdrawAs
 		log.Error("getRgbxWithdrawAsset decode action", "txHash", fmt.Sprintf("%x", txHash), "err", err)
 		return nil, err
 	}
-	if action.Ty != rtypes.TyWithDrawAsset {
+	if action.Ty != rtypes.TyWithdrawAsset {
 		log.Error("getRgbxWithdrawAsset invalid action", "txHash", fmt.Sprintf("%x", txHash), "action", action.String())
 		return nil, fmt.Errorf("withdraw action not found")
 	}
@@ -173,39 +217,39 @@ func (n *neutrinoClient) getRgbxPendingTxByHash(txHash []byte) (*rtypes.PendingT
 	return n.getRgbxPendingTx(detail.GetHeight(), detail.GetIndex())
 }
 
-func (n *neutrinoClient) submitMainchainTx(exec string, action string, payload types.Message) (string, error) {
+func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload types.Message) (string, error) {
+	// Central fork-activation gate: check before creating, signing, or broadcasting anything
+	// so a waiting bridge never builds or signs a transaction that chain33 would reject.
+	if err := n.requireMainChainForkActiveForExec(exec); err != nil {
+		return "", err
+	}
 	tx, err := n.createTx(exec, action, types.Encode(payload))
 	if err != nil {
-		log.Error("submitMainchainTx", "createTx err", err)
+		log.Error("submitMainChainTx", "createTx err", err)
 		return "", err
 	}
 	txHash := hex.EncodeToString(tx.Hash())
-	tx.Fee, err = tx.GetRealFee(n.getProperFeeRate())
+	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
 	if err != nil {
-		log.Error("submitMainchainTx", "txHash", txHash, "GetRealFee err", err)
+		log.Error("submitMainChainTx", "txHash", txHash, "EstimateFee err", err)
 		return "", err
 	}
-	tx.Sign(types.EncodeSignID(secp256k1.ID, n.commitAddressType), n.getCommitKey())
+	if err = n.commitSigner.Sign(tx); err != nil {
+		log.Error("submitMainChainTx", "txHash", txHash, "sign err", err)
+		return "", err
+	}
 	err = n.sendTx2MainChain(tx)
 	if err != nil {
-		log.Error("submitMainchainTx", "txHash", txHash, "sendTx2MainChain err", err)
+		log.Error("submitMainChainTx", "txHash", txHash, "sendTx2MainChain err", err)
 		return "", err
 	}
 	return txHash, nil
 }
 
-func (n *neutrinoClient) submitMainchainTxUntilSuccess(exec string, action string, payload types.Message) {
-
-	n.waitUntilDone("submitMainchainTxUntilSuccess", func() bool {
-		_, err := n.submitMainchainTx(exec, action, payload)
-		return err == nil
-	}, 0)
-}
-
-func (n *neutrinoClient) getMainchainHeight() int64 {
+func (n *neutrinoClient) getMainChainHeight() int64 {
 	reply, err := n.mainChainGrpc.GetLastHeader(n.ctx, &types.ReqNil{})
 	if err != nil {
-		log.Error("getMainchainHeight", "query err", err)
+		log.Error("getMainChainHeight", "query err", err)
 		return 0
 	}
 	return reply.GetHeight()

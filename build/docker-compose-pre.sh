@@ -72,7 +72,15 @@ function run_dapp() {
             exit 1
         fi
     elif [ "$test" == "$TESTCASEFILE" ]; then
-        if ! ./${DOCKER_COMPOSE_SH} "${PROJ}" "${app}" "${EXTRA}"; then
+        # Two calling conventions live in this repo: most dapps take the compose project as the
+        # first argument and default to "run", while the rgbx script requires an explicit action
+        # because running the full e2e by accident is expensive. Detect the latter rather than
+        # keeping a per-dapp table, so `make docker-compose dapp=<x>` works for both.
+        if grep -q '^ACTION=""' "${DOCKER_COMPOSE_SH}"; then
+            if ! ./${DOCKER_COMPOSE_SH} run "${PROJ}" "${app}" "${EXTRA}"; then
+                exit 1
+            fi
+        elif ! ./${DOCKER_COMPOSE_SH} "${PROJ}" "${app}" "${EXTRA}"; then
             exit 1
         fi
     fi

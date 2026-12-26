@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RGB / BTC 跨链桥 — 测试控制台</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="page-title">RGB / BTC 跨链桥 — 测试控制台</h1>
+    <div class="warn" id="env-warn">仅限测试环境（TEST ENVIRONMENT ONLY）· 测试密钥 · 禁止用于生产</div>
+  </div>
+  <div class="header-right">
+    <a class="grafana-link" id="grafana-link" href="https://127.0.0.1:23000" target="_blank" rel="noopener noreferrer">监控看板（Grafana）</a>
+    <div class="env" id="env-line">正在加载配置…</div>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-tab="user">用户</button>
+  <button class="tab" data-tab="evm">EVM 钱包</button>
+  <button class="tab" data-tab="gov">治理</button>
+  <button class="tab" data-tab="dev">开发者集成</button>
+</nav>
+
+<section class="status" id="status-grid"></section>
+
+<!-- ============================ USER ============================ -->
+<div id="tab-user" class="tab-panel active">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来演练一笔完整的跨链流程——BTC 充值成 XBTC、USDT 充值成 XRGB20_USDT，以及反向提现。你会看到当前用户的地址、余额、充值地址、发票校验结果和操作历史。下一步：先选择一个演示用户并刷新余额；首次充值 BTC 前先点“注册充值地址”，其余按卡片中标注的 1、2 步操作。</p>
+
+  <section class="account card">
+    <div class="row">
+      <label>演示用户（demo user）
+        <select id="user-select"></select>
+      </label>
+      <button id="refresh-all">刷新余额</button>
+    </div>
+    <div class="account-line">
+      <span>chain33 地址（address）：<code id="account-address">—</code></span>
+      <span class="balance">XBTC 余额：<strong id="bal-xbtc">—</strong></span>
+      <span class="balance">XRGB20_USDT 余额：<strong id="bal-rgb20">—</strong></span>
+    </div>
+  </section>
+
+  <section class="card" id="faucet-panel">
+    <h2>领取测试币</h2>
+    <p class="hint">仅测试环境。这里有纯 BTC 链测试水龙头和 chain33 原生币 BTY（gas / fuel）测试水龙头；它们不会注册充值脚本、申请发票、经过跨链桥或自动铸币。完整充值流程在下方对应卡片中。</p>
+    <p class="hint">当前选中的演示用户 chain33 地址：<code id="faucet-target-user">—</code>。EVM 钱包 <code>0x</code> 地址的 BTY / XBTC 测试水龙头在“EVM 钱包”页签。</p>
+
+    <h3>测试 BTC（纯 BTC 链水龙头）</h3>
+    <div class="row">
+      <label>BTC 地址<input id="faucet-btc-address" placeholder="bcrt1… / tb1… / 1…" title="默认填入当前演示用户已注册的 BTC 充值地址；也可填写任意测试 BTC 地址"></label>
+      <label>数量（聪）<input id="faucet-btc-sats" type="number" min="1" max="10000000" value="10000" title="以聪为单位，1 BTC = 100,000,000 聪；单次上限 10,000,000 聪"></label>
+      <button id="faucet-btc-send">领取测试币</button>
+    </div>
+    <p class="hint">BTC 地址默认为当前演示用户已注册的 BTC 充值地址（如尚未注册则为空，可手动填写任意测试 BTC 地址）。本地 regtest 会从配置的测试水龙头钱包直接发送并自动挖矿确认；signet / testnet 等网络不直接发送，请使用外部水龙头链接。</p>
+    <div id="faucet-btc-external" hidden>
+      外部 BTC 水龙头链接：<a id="faucet-btc-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+    </div>
+    <p class="hint" id="faucet-btc-hint"></p>
+    <div class="result" id="faucet-btc-status"></div>
+
+    <h3>测试 BTY（chain33 原生币，gas / fuel）</h3>
+    <div class="row">
+      <label>chain33 地址<input id="faucet-bty-address" placeholder="14… / 0x…" title="chain33 的 BTC 格式地址或 eth 格式 0x 地址；默认为当前演示用户地址"></label>
+      <label>数量（BTY）<input id="faucet-bty-amount" type="number" min="0.00000001" max="1000" step="0.00000001" value="100" title="以 BTY 计，单次上限 1000 BTY；默认 100 BTY"></label>
+      <button id="faucet-bty-send">领取 BTY</button>
+    </div>
+    <p class="hint">默认发给当前选中的演示用户地址（也可改为任意 chain33 地址），用于测试 gas / fuel；不会经过跨链桥或铸币。</p>
+    <p class="hint" id="faucet-bty-hint"></p>
+    <div class="result" id="faucet-bty-status"></div>
+
+    <p class="hint">USDT 没有独立水龙头：请先在下方“USDT 充值 / 提现”卡片生成发票，再使用其中的“模拟支付”（仅测试环境）或真实钱包支付。</p>
+  </section>
+
+  <main class="columns">
+    <section class="card">
+      <h2>BTC 充值 / 提现</h2>
+
+      <h3>BTC 充值</h3>
+      <p class="hint">在链上为该用户注册一个 P2WSH（Pay-to-Witness-Script-Hash，隔离见证脚本地址）充值地址，然后向它支付 BTC。链上达到所需确认数（confirmations）后，桥会铸造 XBTC。</p>
+      <button id="btc-register">1. 注册充值地址</button>
+      <div class="result" id="btc-register-result"></div>
+
+      <div id="btc-address-box" hidden>
+        <div class="qr" id="btc-qr"></div>
+        <div class="copy-row">
+          <code id="btc-address" class="mono"></code>
+          <button id="btc-copy">复制</button>
+        </div>
+        <div id="btc-address-meta"></div>
+      </div>
+
+      <div class="row">
+        <label>发送金额（聪）<input id="btc-deposit-sats" type="number" min="1" value="2500" title="以聪为单位，1 BTC = 100,000,000 聪"></label>
+        <button id="btc-send-deposit">2. BTC 充值</button>
+      </div>
+      <p class="hint">使用配置中的测试水龙头（faucet）WIF（Wallet Import Format，钱包导入格式私钥）。真实钱包也可以直接向上面的地址付款。</p>
+      <div class="result" id="btc-deposit-status"></div>
+
+      <h3>BTC 提现</h3>
+      <div class="row">
+        <label>数量（聪）<input id="btc-withdraw-sats" type="number" min="1" value="2000"></label>
+        <label>费率（sat/vB）<input id="btc-withdraw-feerate" type="number" min="1" value="1" title="每虚拟字节支付的聪数；费率越高，确认通常越快"></label>
+      </div>
+      <label>BTC 收款地址<input id="btc-withdraw-dest" placeholder="tb1…"></label>
+      <button id="btc-withdraw-submit">BTC 提现</button>
+      <div class="result" id="btc-withdraw-status"></div>
+    </section>
+
+    <section class="card">
+      <h2>USDT 充值 / 提现</h2>
+
+      <h3>USDT 充值</h3>
+      <div class="row">
+        <label>数量（最小单位）<input id="rgb-deposit-amount" type="number" min="1" value="100000" title="以资产最小单位计；精度为 8 时，1 USDT = 100,000,000 最小单位"></label>
+        <label>发票模式
+          <select id="rgb-deposit-mode">
+            <option value="api">API 模式（网关充值请求）</option>
+            <option value="local">本地计算模式（浏览器 / 本地解析器校验）</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="rgb-api-controls">
+        <button id="rgb-request-invoice">1. 申请充值发票</button>
+        <div class="result" id="rgb-request-status"></div>
+      </div>
+
+      <div id="rgb-local-controls" hidden>
+        <label>粘贴 RGB 发票<textarea id="rgb-local-invoice" rows="3" placeholder="rgb:…"></textarea></label>
+        <button id="rgb-local-verify">校验粘贴的发票</button>
+        <div class="result" id="rgb-local-status"></div>
+      </div>
+
+      <div id="rgb-invoice-box" hidden>
+        <h4>已通过校验的发票</h4>
+        <div class="verify" id="rgb-verify-result"></div>
+        <div class="qr" id="rgb-qr"></div>
+        <div class="copy-row">
+          <textarea id="rgb-invoice" rows="3" readonly></textarea>
+          <button id="rgb-copy">复制</button>
+        </div>
+        <button id="rgb-pay-test">模拟支付（仅测试）</button>
+        <div class="result" id="rgb-pay-status"></div>
+      </div>
+
+      <div class="result" id="rgb-deposit-status"></div>
+
+      <h3>USDT 提现</h3>
+      <div class="row">
+        <label>数量（最小单位）<input id="rgb-withdraw-amount" type="number" min="1" value="50000"></label>
+        <span class="hint">矿工费率由桥自动选择；USDT 提现不接受用户指定的费率。</span>
+      </div>
+      <div class="result" id="rgb-fee-info">正在读取提现手续费…</div>
+      <label>收款发票（到账金额需等于提现数量减去手续费）
+        <textarea id="rgb-withdraw-invoice" rows="3" placeholder="rgb:…" title="这里填写或生成一张收款发票；发票金额需等于提现数量减手续费"></textarea>
+      </label>
+      <div class="row">
+        <button id="rgb-gen-invoice">生成测试发票</button>
+        <button id="rgb-withdraw-verify">校验发票</button>
+      </div>
+      <div class="verify" id="rgb-withdraw-verify-result"></div>
+      <button id="rgb-withdraw-submit" disabled>USDT 提现</button>
+      <div class="result" id="rgb-withdraw-status"></div>
+
+      <div id="verification-panel" style="margin-top:16px">
+    <h3>发票校验（强制）</h3>
+    <p class="hint">
+      只有当发票的收款脚本、合约（contract）与金额都与本环境读到的期望值一致时，发票才会显示。
+      期望的封存来源（seal source）：<code id="seal-source">—</code>。
+      #104 之后，期望的收款方是该用户专属的 RGB 封存（seal）脚本
+      （<code>GetDepositAddress.rgbPkScript</code>），它由链上 TSS（Threshold Signature Scheme，门限签名）公钥通过
+      <code>DeriveRgbSealPkScript</code> 独立重新推导。旧的共享
+      <code>CrossChainInfo.pkScript</code> 仅作为有文档记录的兼容回退（legacy fallback），默认关闭。
+    </p>
+    <label class="checkbox">
+      <input type="checkbox" id="prefer-wasm" checked>
+      如果已加载 <code>window.RGBInvoiceParser</code>，优先使用浏览器 WASM 解析器
+    </label>
+    <div class="result" id="parser-status"></div>
+    <div class="verify" id="verify-details"></div>
+  </div>
+    </section>
+  </main>
+
+  <section class="card" id="rgbx-transfer-panel">
+    <h2>RGBX 资产转账</h2>
+    <p class="hint">在 chain33 账户之间转账已映射的跨链资产（XBTC / XRGB20_USDT，直接写入 rgbx 账户库）。发送方是当前选中的演示用户（chain33 地址 <code id="rgbx-transfer-from">—</code>）；收款地址支持 BTC 格式（<code>1…</code> / <code>14…</code>）和 <code>0x</code> eth 格式。EVM 钱包内的 ERC20 转账在“EVM 钱包”页签。</p>
+    <div class="row">
+      <label>资产<select id="rgbx-transfer-symbol"></select></label>
+      <label>收款地址<input id="rgbx-transfer-to" placeholder="1… / 14… / 0x…" title="chain33 的 BTC 格式地址或 eth 格式 0x 地址"></label>
+      <label>数量（最小单位）<input id="rgbx-transfer-amount" type="number" min="1" step="1" value="100000" title="以资产最小单位计；精度为 8 时 1 个资产 = 100,000,000 最小单位"></label>
+    </div>
+    <p class="hint" id="rgbx-transfer-hint"></p>
+    <button id="rgbx-transfer-submit">发送 RGBX 转账</button>
+    <div class="result" id="rgbx-transfer-status"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <h2>历史 / 状态</h2>
+      <button id="user-history-refresh">刷新历史</button>
+    </div>
+    <p class="hint">链上铸币 / 销毁操作记录、待处理提现，以及能关联到该用户的网关（gateway）审计事件。</p>
+    <div id="user-history"></div>
+  </section>
+</div>
+
+<!-- ========================= EVM WALLET ========================= -->
+<div id="tab-evm" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这是独立的 EVM 钱包页签：选择并连接浏览器注入的 EIP-1193 钱包（MetaMask / OKX 等），查看包装资产（Wrapped RGBX ERC20）余额并做 ERC20 <code>transfer</code>。EVM 测试水龙头只向当前连接的钱包 <code>0x</code> 地址发放测试 BTY / XBTC，是测试用捷径，不经过跨链桥，也不是真实的充值流程；真实 BTC / USDT 充值与提现请到“用户”页签（给选中的演示用户操作）。</p>
+
+  <section class="card" id="evm-network-info">
+    <h2>MetaMask/外部钱包配置</h2>
+    <p class="hint">手动添加网络或核对钱包配置时使用以下网络信息（chainName、chainId、RPC URL、原生币符号与精度）；每项都带“复制”按钮。包装合约地址与 decimals 在下方资产表中查看/复制。</p>
+    <h3>网络配置</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>项目</th><th>值</th><th>复制</th></tr></thead>
+        <tbody id="evm-network-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="evm-panel">
+    <h2>EVM 钱包 / 包装 ERC20（Wrapped RGBX）</h2>
+    <p class="hint">选择并连接浏览器注入的 EIP-1193 钱包（MetaMask / OKX 等，支持多钱包选择），查看已配置的包装资产（wrapper）余额并做 ERC20 <code>transfer</code>。这里只做已有余额的钱包间转账，不发起 BTC/RGB 提现。</p>
+    <div id="evm-wallet-picker" hidden>
+      <span class="hint">选择钱包（wallet provider）：</span>
+      <div class="row" id="evm-wallet-buttons"></div>
+    </div>
+    <div class="row">
+      <button id="evm-connect">连接钱包</button>
+      <button id="evm-switch-chain" class="secondary">切换 / 添加网络</button>
+      <button id="evm-refresh" class="secondary">刷新 EVM 余额</button>
+    </div>
+    <div class="account-line">
+      <span>钱包地址（account）：<code id="evm-account">—</code></span>
+      <span>钱包 chainId：<code id="evm-chain">—</code></span>
+      <span>期望网络：<code id="evm-expected">—</code></span>
+      <span class="balance"><span id="evm-native-symbol">BTY</span> 余额：<strong id="evm-bty-balance">—</strong></span>
+    </div>
+    <div class="result" id="evm-wallet-status"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>资产（symbol）</th><th>包装合约（wrapper）</th><th>精度（decimals）</th><th>总供给（totalSupply）</th><th>钱包余额（balanceOf）</th></tr>
+        </thead>
+        <tbody id="evm-asset-rows"></tbody>
+      </table>
+    </div>
+
+    <h3>EVM 测试水龙头（仅测试环境）</h3>
+    <p class="hint">目标地址：<code id="evm-faucet-target">连接钱包后显示</code>（只发给当前连接的钱包 <code>0x</code> 地址）。这些按钮是测试用捷径，不经过跨链桥，也不是真实充值流程。</p>
+    <div class="row">
+      <button id="evm-faucet" hidden>领取测试 BTY</button>
+      <button id="evm-asset-faucet" class="secondary" hidden>领取测试 XBTC</button>
+    </div>
+    <div class="result" id="evm-faucet-status"></div>
+    <div class="result" id="evm-asset-faucet-status"></div>
+
+    <h3>包装资产转账（wrapper.transfer）</h3>
+    <div class="row">
+      <label>资产（asset）<select id="evm-transfer-asset"></select></label>
+      <label>接收地址（recipient 0x…）<input id="evm-transfer-to" placeholder="0x…" title="接收方的 chain33 EVM 0x 地址（eth 格式）"></label>
+      <label>数量（最小单位 / minimum units）<input id="evm-transfer-amount" type="number" min="1" step="1" placeholder="100000" title="以资产最小单位计；度量为 decimals 时 1 个资产 = 10^decimals 最小单位"></label>
+    </div>
+    <p class="hint" id="evm-transfer-hint"></p>
+    <button id="evm-transfer-submit">发送 EVM 转账</button>
+    <div class="result" id="evm-transfer-status"></div>
+  </section>
+</div>
+
+<!-- ========================= GOVERNANCE ========================= -->
+<div id="tab-gov" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来提交桥的治理（governance）配置变更——例如暂停充值 / 提现、限额与提现手续费。你会看到申请（apply）、批准（approve）和交易回执（receipt）的即时结果。下一步：先在“申请 BridgeConfig”里填写变更并提交 BridgeConfigApply，再用返回的配置 id 与自治提案 id 提交 BridgeConfigApprove，最后用交易哈希检查回执。生效中的配置与运行状况等只读视图已移到 Grafana 监控看板。</p>
+
+  <section class="card">
+    <h2>申请 BridgeConfig（会提交真实交易）</h2>
+    <p class="hint">这里会构建并发送一笔 <code>BridgeConfigApply</code>。在自治提案（autonomy proposal）批准并且 <code>BridgeConfigApprove</code> 执行之前，它只是一份待生效快照。空的 <code>fields</code> 表示整份替换；否则只更新列出的字段。全局配置（资产符号留空）必须把数值限额保持为 0。</p>
+    <div class="row">
+      <label>签名用户（signing user）<select class="gov-user" id="gov-apply-user"></select></label>
+      <label>资产符号（asset symbol，留空 = 全局）<input id="gov-apply-asset" placeholder="RGB20_USDT"></label>
+    </div>
+    <label>字段掩码（fields，逗号分隔，例如 pauseWithdraw,rgb20WithdrawFee）<input id="gov-apply-fields" title="只更新列出的字段；留空表示整份替换"></label>
+    <div class="form-grid">
+      <label class="checkbox"><input type="checkbox" id="gov-apply-limits"> limitsEnabled（启用限额）</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-deposit"> pauseDeposit（暂停充值）</label>
+      <label class="checkbox"><input type="checkbox" id="gov-apply-pause-withdraw"> pauseWithdraw（暂停提现）</label>
+      <label>maxPerTx（单笔上限，最小单位）<input id="gov-apply-max-per-tx" type="number" value="0"></label>
+      <label>maxPerWindow1h（1 小时窗口上限，最小单位）<input id="gov-apply-max-1h" type="number" value="0"></label>
+      <label>maxPerWindow24h（24 小时窗口上限，最小单位）<input id="gov-apply-max-24h" type="number" value="0"></label>
+      <label>maxMintPerWindow（窗口内铸币上限，最小单位）<input id="gov-apply-max-mint" type="number" value="0"></label>
+      <label>largeDepositThreshold（大额充值阈值，最小单位）<input id="gov-apply-large-threshold" type="number" value="0"></label>
+      <label>largeDepositExtraConfirmations（大额充值额外确认数）<input id="gov-apply-large-extra" type="number" value="0"></label>
+      <label>withdrawMaxFeeRateSatPerVbyte（提现最高费率，sat/vB）<input id="gov-apply-max-fee-rate" type="number" value="0"></label>
+      <label>rgb20WithdrawFeeLockVbytes（RGB20 提现费锁定的 vbytes）<input id="gov-apply-lock-vbytes" type="number" value="0"></label>
+    </div>
+    <label>rgb20WithdrawFee（SYMBOL=AMOUNT，逗号分隔）<input id="gov-apply-fees" placeholder="RGB20_USDT=1000"></label>
+    <button id="gov-apply-submit">提交 BridgeConfigApply</button>
+    <div class="result" id="gov-apply-result"></div>
+  </section>
+
+  <section class="card">
+    <h2>批准（需要自治提案 item id）</h2>
+    <p class="hint">发送 <code>BridgeConfigApprove</code>。如果自治模块不存在或该提案未获批准，交易会以 <code>ExecErr</code> 执行，配置不会生效；下面的回执检查会显示真实结果。</p>
+    <div class="row">
+      <label>签名用户（signing user）<select class="gov-user" id="gov-approve-user"></select></label>
+      <label>applyConfigId <input id="gov-approve-apply-id" placeholder="0x…" title="BridgeConfigApply 交易返回的配置 ID"></label>
+      <label>autonomyItemId <input id="gov-approve-item-id" placeholder="提案 ID（item id）" title="自治提案的 item id；批准后执行器据此放行"></label>
+    </div>
+    <button id="gov-approve-submit">提交 BridgeConfigApprove</button>
+    <div class="result" id="gov-approve-result"></div>
+    <div class="row">
+      <label>检查交易回执（receipt）<input id="gov-tx-check-hash" placeholder="0x…" title="要查询回执的 chain33 交易哈希"></label>
+      <button id="gov-tx-check">检查</button>
+    </div>
+    <div class="result" id="gov-tx-check-result"></div>
+  </section>
+</div>
+
+<!-- ==================== DEVELOPER / INTEGRATION ==================== -->
+<div id="tab-dev" class="tab-panel">
+  <p class="hint tab-intro"><strong>说明：</strong>这个页面用来给开发和集成人员直接调试底层接口——解析 / 校验发票（invoice）、调用白名单内的链 / 侧车（sidecar）/ 网关 / BTC 查询、观察网关充值请求的 SSE（Server-Sent Events，服务器推送）流，以及查看网关事件账本和推导 TSS 公钥 / 封存脚本（seal script）。你会看到原始 JSON 结果与解析来源标注。下一步：选择目标与查询后点“运行”；发票相关操作先用输入框粘贴一张发票。</p>
+
+  <section class="card">
+    <h2>发票解析 / 校验试验台</h2>
+    <p class="hint">使用侧车（sidecar）解析器和链上期望值。“本地计算”会先尝试 <code>window.RGBInvoiceParser</code>，在允许时回退到本地侧车；解析来源会标注在结果里。</p>
+    <label>发票（invoice）<textarea id="dev-invoice" rows="4" placeholder="rgb:…"></textarea></label>
+    <div class="row">
+      <label>数量（最小单位 / minimum units）<input id="dev-invoice-amount" type="number" min="1" value="100000"></label>
+      <label>模式
+        <select id="dev-invoice-mode">
+          <option value="api">API / 侧车（sidecar）</option>
+          <option value="local">本地计算（local-compute）</option>
+        </select>
+      </label>
+      <button id="dev-invoice-verify">解析并校验</button>
+    </div>
+    <div class="verify" id="dev-invoice-result"></div>
+    <details><summary>解析结果 / 期望值 JSON</summary><pre id="dev-invoice-json" class="result-pre"></pre></details>
+  </section>
+
+  <section class="card">
+    <h2>API 浏览器（白名单）</h2>
+    <p class="hint">只能访问后端预定义的查询；浏览器永远不提供 URL。</p>
+    <div class="row">
+      <label>目标（target）
+        <select id="dev-query-target">
+          <option value="chain">chain33 链</option>
+          <option value="sidecar">侧车（sidecar）</option>
+          <option value="gateway">网关（gateway）</option>
+          <option value="btc">BTC 节点</option>
+        </select>
+      </label>
+      <label>查询（query）<select id="dev-query-name"></select></label>
+      <button id="dev-query-run">运行</button>
+    </div>
+    <label>参数 JSON<textarea id="dev-query-params" rows="4" title="传给查询的参数，必须是合法 JSON">{"symbol":"RGB20_USDT"}</textarea></label>
+    <pre id="dev-query-result" class="result-pre"></pre>
+  </section>
+
+  <section class="card">
+    <h2>网关充值请求 SSE 流</h2>
+    <p class="hint">通过后端代理网关的 <code>/bridge/deposit/requests/stream</code>，并使用桥令牌（bridge token）。需要配置 <code>gateway.bridgeToken</code>。</p>
+    <div class="row">
+      <button id="dev-sse-start">连接</button>
+      <button id="dev-sse-stop" class="secondary">停止</button>
+    </div>
+    <pre id="dev-sse-log" class="result-pre"></pre>
+  </section>
+
+  <section class="card">
+    <h2>事件账本（event ledger）</h2>
+    <div class="row">
+      <label>类型过滤（type）<input id="dev-events-type" placeholder="withdraw.settled" title="精确匹配事件类型，例如 withdraw.settled"></label>
+      <label>包含内容（contains）<input id="dev-events-contains" placeholder="地址 / 交易哈希（txid）" title="在事件载荷中做子串匹配"></label>
+      <label>数量上限（limit）<input id="dev-events-limit" type="number" value="100" min="1" max="1000" title="最多返回多少条匹配事件（1–1000）"></label>
+      <button id="dev-events-load">加载事件</button>
+    </div>
+    <p class="hint">来自网关只追加事件账本的最近事件（从旧到新；显示匹配过滤条件的最后 <code>limit</code> 条）。需要配置 <code>gateway.eventsToken</code> 或 <code>gateway.bridgeToken</code>。</p>
+    <div id="dev-events-meta"></div>
+    <div id="dev-events-table" class="table-wrap"></div>
+  </section>
+
+  <section class="card">
+    <h2>TSS 公钥 / 封存脚本（seal script）推导</h2>
+    <div class="row">
+      <label>符号（symbol）<select id="dev-seal-symbol"></select></label>
+      <label>chain33 用户（用于推导每用户 P2WSH 脚本）<input id="dev-seal-user" title="chain33 用户地址；留空则只显示 TSS 信息"></label>
+      <button id="dev-seal-load">推导</button>
+    </div>
+    <div id="dev-seal-result"></div>
+  </section>
+</div>
+
+<footer>
+  <p>仅测试用控制台。后端密钥永远不会到达浏览器。API 列表、配置键、令牌要求与本地计算解析器契约见 <code>README.md</code>。</p>
+</footer>
+
+<script src="/assets/qrcode.min.js"></script>
+<script src="/app.js"></script>
+<script src="/assets/rgb-invoice-parser.loader.js"></script>
+</body>
+</html>

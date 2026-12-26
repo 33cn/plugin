@@ -109,6 +109,8 @@ ForkEVMSuicidePayer=0
 ForkEVMTransferRevert=-1
 # Ethereum EVM compatibility set (opcodes/gas/CREATE); -1 keeps it off
 ForkEVMCompat=-1
+# rgbx cross-chain asset EVM mapping precompile; -1 keeps it off (resolved to MaxHeight)
+ForkEVMRgbxMapping=-1
 
 
 [fork.sub.evmxgo]
