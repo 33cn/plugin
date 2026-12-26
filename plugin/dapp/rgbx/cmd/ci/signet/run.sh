@@ -131,7 +131,10 @@ SIGNET_BTC_DEPOSIT_SATS="${SIGNET_BTC_DEPOSIT_SATS:-1500}"
 SIGNET_BTC_WITHDRAW_SATS="${SIGNET_BTC_WITHDRAW_SATS:-1000}"
 SIGNET_BTC_MIN_FEE_SATS="${SIGNET_BTC_MIN_FEE_SATS:-500}"
 SIGNET_BTC_WITHDRAW_FEE_RATE="${SIGNET_BTC_WITHDRAW_FEE_RATE:-1}"
-SIGNET_TSS_FUND_OUTPUTS="${SIGNET_TSS_FUND_OUTPUTS:-3000,3000}"
+# Two TSS funding outputs (RGB genesis seal + plain BTC fee pool). The phase2/phase3 carrier
+# withdrawals spend several fee UTXOs, so 3000 sats per output leaves the pool short; 10000
+# matches .env.example.
+SIGNET_TSS_FUND_OUTPUTS="${SIGNET_TSS_FUND_OUTPUTS:-10000,10000}"
 SIGNET_RGB_DEPOSIT_UNITS="${SIGNET_RGB_DEPOSIT_UNITS:-100000}"
 SIGNET_RGB_WITHDRAW_UNITS="${SIGNET_RGB_WITHDRAW_UNITS:-50000}"
 # Signet blocks average ten minutes but gaps over twenty are normal; a shorter wait turns a
