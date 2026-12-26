@@ -37,8 +37,9 @@ import (
  *   - B7（单笔 ≤ maxBtcHeadersPerTx=64 头、批内高度必须逐个 +1）：本批区间由 btcHeaderBatchRange
  *     连续生成，批大小固定 64 —— 正好等于执行器上限，天然满足但**不得再调大**（见 btcHeaderBatchSize）；
  *   - B5（bootstrap 锚点）：链上还没有任何头时，起点必须正好是"本网络最高锚点 + 1"（否则首个头
- *     无法锚定到真实链，见执行器 checkBootstrapAnchor）；这个值由中继本地推出（btcHeaderStartHeight，
- *     与执行器共用 ltypes.GetBtcChainParams），不是配置项 —— 不能由本地头视图推出来；
+ *     无法锚定到真实链，见执行器 checkBootstrapAnchor）；这个值由中继从生效锚点表推出
+ *     （btcHeaderStartHeight，chaincfg 内置 + [exec.sub.lightclient] 部署期配置的锚点，与执行器
+ *     同源），不能由本地头视图推出来；
  *   - B3/B4（回退深度 24 + 按累积工作量选链）：本文件只负责"从一致点重发"，选链与深度判定仍在执行器。
  */
 
@@ -108,8 +109,7 @@ type btcLocalHeaderView interface {
 type btcHeaderReconciler struct {
 	chain btcChainHeaderView
 	local btcLocalHeaderView
-	// startHeight 链上还没有任何头时的提交起点（= 本网络最高锚点 + 1，由 btcd 内置锚点本地推出，
-	// 见 btcHeaderStartHeight）。
+	// startHeight 链上还没有任何头时的提交起点（= 生效锚点表最高锚点 + 1，见 btcHeaderStartHeight）。
 	startHeight uint64
 	// maxDepth 允许的最大回退深度，必须与执行器 maxBtcReorgDepth 一致。
 	maxDepth uint64
@@ -203,11 +203,12 @@ func (r *btcHeaderReconciler) plan(localTipHeight uint64) (*btcHeaderSyncPlan, e
 // btcBootstrapAnchorGuard 中继的 bootstrap 起点断言（L2）：把"本地推出的起点与链上锚点不配套"
 // 从运行期的 ErrBtcHeaderNoAnchor（执行器 checkBootstrapAnchor 拒收）提前成中继启动期的显式 ERROR。
 //
-// 比较的两个值是**同一个信任根的两次独立求值**：起点由中继从 ltypes.GetBtcChainParams 的 chaincfg
-// checkpoint 表推出（btcHeaderStartHeight），锚点由链上执行器从它自己那张 btcCheckpointTable 给出
-// （同源，但允许追加编译期扩展层 extraBtcCheckpoints）。两边对不上，说明**中继与执行器不是同一个
-// build（或不是同一版 btcd）**—— 锚点集合随 btcd 版本变化，这类"不同源"的典型症状就是头链走到某个
-// 高度后静默停滞 / bootstrap 的批被确定性拒收，所以必须在源头显式断开。
+// 比较的两个值是**同一个信任根的两次独立求值**：起点由中继从它生效的 checkpoint 表（chaincfg 内置
+// + [exec.sub.lightclient] 的 btcCheckpointHeight/hash）推出（btcHeaderStartHeight），锚点由链上
+// 执行器从它自己那张 btcCheckpointTable（同一份节点配置 + chaincfg + 编译期扩展层）给出。两边对不上，
+// 说明**各节点配置不一致 / 中继与执行器不是同一个 build（或不是同一版 btcd）** —— 锚点集合随 btcd
+// 版本变化，这类"不同源"的典型症状就是头链走到某个高度后静默停滞 / bootstrap 的批被确定性拒收，
+// 所以必须在源头显式断开。
 //
 // 背景：bootstrap（链上还没有任何 BTC 头）时首个头必须锚定到真实链，执行器只接受"首个头的父块 ==
 // 本网络锚点"。中继无法靠 chain33 之外的任何信息知道执行器用的是哪张表，于是不同源时表现为：每个
@@ -266,9 +267,10 @@ func (g *btcBootstrapAnchorGuard) check(chain btcChainHeaderView, startHeight ui
 	if g.report.allow(fmt.Sprintf("mismatch:%d:%d", g.anchorHeight, startHeight)) {
 		log.Error("submitBitcoinHeaders the locally derived bootstrap start height does not match the on-chain "+
 			"btc checkpoint, refusing to submit btc headers (fail-closed): the relay and the lightclient "+
-			"executor are not built against the same btc checkpoint table (upgrade btcd on both sides, or drop "+
-			"the compile-time extra checkpoints). The first bootstrap header's parent must be a known anchor, "+
-			"otherwise the main chain rejects every batch with ErrBtcHeaderNoAnchor",
+			"executor do not share the same btc checkpoint table (set identical btcCheckpointHeight/"+
+			"btcCheckpointHash in [exec.sub.lightclient] on every node, use the same btcd build on both sides, "+
+			"or drop the compile-time extra checkpoints). The first bootstrap header's parent must be a known "+
+			"anchor, otherwise the main chain rejects every batch with ErrBtcHeaderNoAnchor",
 			"localStartHeight", startHeight, "onChainAnchorHeight", g.anchorHeight,
 			"onChainExpectedLocalStartHeight", g.anchorHeight+1)
 	}
@@ -331,6 +333,10 @@ var btcHeaderRejectedErrs = []string{
 func classifyBtcHeaderSubmitErr(err error) btcHeaderSubmitResult {
 	if err == nil {
 		return btcHeaderSubmitAccepted
+	}
+	// Waiting for fork activation is a normal wait, never a rejection or a permanent halt.
+	if IsWaitingForMainChainForkActivation(err) {
+		return btcHeaderSubmitTransient
 	}
 	msg := err.Error()
 	// ErrDupTx：同一笔交易已经在 mempool 里（chain33 system/mempool/check.go），

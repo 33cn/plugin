@@ -17,27 +17,30 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/walletdb"
 )
 
-// btcHeaderStartHeight 头链 bootstrap 的提交起点：**本网络最高锚点 + 1**；没有内置锚点的网络
-// （regtest/testnet4/signet/simnet）→ 1（创世之后第一个块）。
+// btcHeaderStartHeight 头链 bootstrap 的提交起点：**生效锚点表里的最高锚点 + 1**；没有锚点的网络
+// → 1（创世之后第一个块）。
 //
-// 为什么本地推导而不是配置项：锚点是 btcd chaincfg 里的编译期常量，中继与执行器**共用同一份**
-// net→params 映射（ltypes.GetBtcChainParams：中继的 neutrino.Config.ChainParams 与执行器的
-// btcCheckpointTable 都从它来），因此两边能各自算出同一个值 —— 配置项只是在复述一个双方都能算出来
-// 的常量，却多出一条"填错了要等启动期断言（L2）才发现"的路径。
+// 生效锚点表 = btcd chaincfg 内置锚点 + [exec.sub.lightclient] 的 btcCheckpointHeight/hash（见
+// config.getChainParamsWithConfig；与执行器 btcCheckpointTable 同源同一份配置），因此中继与执行器
+// 在节点配置一致时推出同一个值。起点与执行器锚点不配套时由启动期断言（btcBootstrapAnchorGuard）
+// 显式断开（fail-closed）。
 //
 // 为什么起点有意义（不是"随便挑一个高度"）：bootstrap（链上还没有任何头）时，执行器要求首个头必须
 // 锚定到真实链（父块 == 本网络某个锚点，见 executor 的 checkBootstrapAnchor），所以起点必须正好是
 // 最高锚点 + 1；从锚点之前起会连一条链上无法证明的分叉。
-func btcHeaderStartHeight(netName string) uint64 {
+func btcHeaderStartHeight(params *chaincfg.Params) uint64 {
 	top := uint64(0)
-	for _, cp := range ltypes.GetBtcChainParams(netName).Checkpoints {
-		if cp.Height > 0 && uint64(cp.Height) > top {
-			top = uint64(cp.Height)
+	if params != nil {
+		for _, cp := range params.Checkpoints {
+			if cp.Height > 0 && uint64(cp.Height) > top {
+				top = uint64(cp.Height)
+			}
 		}
 	}
 	return top + 1
@@ -52,10 +55,25 @@ func btcHeaderStartHeight(netName string) uint64 {
  * btc_header_sync.go。
  */
 func (n *neutrinoClient) submitBitcoinHeaders() {
+	// Wait for the main-chain lightclient executor fork before touching the main chain.
+	// Local P2P header/filter sync runs in its own goroutine and is not gated here.
+	n.waitUntilDone("wait lightclient fork active", func() bool {
+		return n.mainChainForkStatus(mainChainForkLightclient).Active
+	}, 0)
 
-	// 起点是本网络最高锚点 + 1（由 btcd 内置锚点推出，见 btcHeaderStartHeight）。
+	// Resolve the effective anchor now that the executor is available. This matters when the
+	// runtime started before activation (local P2P sync ran with local checkpoints only): the
+	// relay must use the main-chain anchor for its bootstrap start height and fail closed on a
+	// local/main-chain mismatch (height or hash).
+	baseParams := ltypes.GetBtcChainParams(n.cfg.NetName)
+	var report btcHeaderReportLimiter
+	effectiveParams := n.resolveRelayAnchorOrFail(n.ctx, baseParams, &report)
+	if effectiveParams == nil {
+		return
+	}
+	// 起点是生效锚点表（chaincfg 内置 + 部署期配置的锚点）最高锚点 + 1，见 btcHeaderStartHeight。
 	// 只在链上还没有任何头（tip==0）时被用到；头链一旦长起来，起点由对账得出。
-	startHeight := btcHeaderStartHeight(n.cfg.NetName)
+	startHeight := btcHeaderStartHeight(effectiveParams)
 	reconciler := &btcHeaderReconciler{
 		chain:       &chain33BtcHeaderView{n: n},
 		local:       &neutrinoBtcHeaderView{n: n},
@@ -135,6 +153,11 @@ func (n *neutrinoClient) buildBtcHeaderBatch(from, to, bestHeight uint64) []*lty
 // （链上明确拒收、回退深度超限、起点与锚点不配套）显式报错并停在那个状态，同一个状态只报一次。
 // 同一批在途时不会每个 tick 都重发（见 btcHeaderSyncState）。
 func (n *neutrinoClient) submitBtcHeadersOnce(r *btcHeaderReconciler, st *btcHeaderSyncState, localTip uint64) {
+	// Do not reconcile or submit anything until the main-chain lightclient fork is active;
+	// the gate logs the waiting/disabled state with rate limiting and touches no sync state.
+	if err := n.requireMainChainForkActiveForExec(ltypes.LightclientX); err != nil {
+		return
+	}
 
 	plan, err := r.plan(localTip)
 	if err != nil {
@@ -241,7 +264,12 @@ func (n *neutrinoClient) depositWatcher() {
 			retryList = retryList[:0]
 			for _, pendingTx := range temp {
 				if err := n.commitDepositTx(pendingTx); err != nil {
-					log.Error("depositWatcher commitDepositTx retry", "txHash", pendingTx.txHash.String(), "err", err)
+					if IsWaitingForMainChainForkActivation(err) {
+						log.Debug("depositWatcher waiting for main-chain fork activation, retry later",
+							"txHash", pendingTx.txHash.String())
+					} else {
+						log.Error("depositWatcher commitDepositTx retry", "txHash", pendingTx.txHash.String(), "err", err)
+					}
 					retryList = append(retryList, pendingTx)
 				}
 			}
@@ -259,7 +287,12 @@ func (n *neutrinoClient) depositWatcher() {
 			}
 
 			if err := n.commitDepositTx(pendingTx); err != nil {
-				log.Error("depositWatcher commitDepositTx", "txHash", pendingTx.txHash.String(), "err", err)
+				if IsWaitingForMainChainForkActivation(err) {
+					log.Debug("depositWatcher waiting for main-chain fork activation, retry later",
+						"txHash", pendingTx.txHash.String())
+				} else {
+					log.Error("depositWatcher commitDepositTx", "txHash", pendingTx.txHash.String(), "err", err)
+				}
 				retryList = append(retryList, pendingTx)
 			}
 		}
@@ -318,6 +351,10 @@ func classifyDepositSubmitErr(err error) depositSubmitResult {
 	if err == nil {
 		return depositSubmitAccepted
 	}
+	// Waiting for fork activation must stay retryable and must never mark the deposit rejected.
+	if IsWaitingForMainChainForkActivation(err) {
+		return depositSubmitTransient
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "duplicate") {
 		return depositSubmitDuplicateAccepted
@@ -343,6 +380,10 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 	if n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(pendingTx.txHash.String()) {
 		log.Debug("commitDepositTx skip known rgb tx", "txHash", pendingTx.txHash.String())
 		return nil
+	}
+	// Wait for the main-chain rgbx executor fork before building the SPV proof or submitting.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return err
 	}
 	spv, err := n.bw.buildTxExistenceProof(pendingTx)
 	if err != nil {
@@ -467,6 +508,11 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 				"txHash", txHash)
 			return nil
 		}
+	}
+	// Only build/sign/broadcast after the main-chain rgbx executor fork is active. Returns the
+	// waiting sentinel before any wallet input reservation or signing round; nothing is released.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return err
 	}
 
 	tx, inputAmounts, lockedUTXOs, err := n.bw.buildWithdrawTx(req)
@@ -834,6 +880,9 @@ func (n *neutrinoClient) retryRgb20Withdraw(p *rtypes.PendingTx, logMsg string) 
 	if err == nil {
 		return false
 	}
+	if IsWaitingForMainChainForkActivation(err) {
+		return true
+	}
 	txHash := hex.EncodeToString(p.GetTxHash())
 	if class, unrecoverable := rgb20.IsUnrecoverableWithdraw(err); unrecoverable {
 		return n.handleUnrecoverableRgb20Withdraw(p, class, err)
@@ -944,7 +993,12 @@ func (n *neutrinoClient) withdrawalProcessor() {
 				}
 				log.Debug("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()))
 				if err := n.tryUnlockWithdraw(pending); err != nil {
-					log.Error("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()), "err", err)
+					if IsWaitingForMainChainForkActivation(err) {
+						log.Debug("withdrawalProcessor waiting for main-chain fork activation before retrying unlock",
+							"txHash", hex.EncodeToString(pending.GetTxHash()))
+					} else {
+						log.Error("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()), "err", err)
+					}
 				}
 				continue
 			}
@@ -1045,6 +1099,12 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 		return true
 	}
 
+	// Wait for the main-chain rgbx executor fork before querying pending/confirm data or
+	// building a Confirm tx; keep the confirm queued for retry.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return false
+	}
+
 	if confirm.pendingTxBlockIndex == nil {
 		confirm.pendingTxBlockIndex = n.getPendingTxBlockIndex(confirm.btcPending.chain33WithdrawTxHash)
 	}
@@ -1069,7 +1129,12 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 
 	txHash, err := n.commitWithdrawConfirm(confirm.confirmTx, confirmHash)
 	if err != nil {
-		log.Error("processWithdrawConfirm commitWithdrawConfirm", "txHash", txHash, "confirmHash", confirmHash, "err", err)
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("processWithdrawConfirm waiting for main-chain fork activation, retry later",
+				"confirmHash", confirmHash)
+		} else {
+			log.Error("processWithdrawConfirm commitWithdrawConfirm", "txHash", txHash, "confirmHash", confirmHash, "err", err)
+		}
 		return false
 	}
 	n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))

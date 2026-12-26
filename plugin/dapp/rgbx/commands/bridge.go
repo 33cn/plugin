@@ -471,7 +471,8 @@ func bumpWithdrawFeeCMD() *cobra.Command {
 	}
 	cmd.Flags().String("withdrawal-tx-hash", "",
 		"chain33 hash of the Withdraw (burn/lock) transaction, hex (0x prefix tolerated)")
-	cmd.Flags().Int64("fee-rate", 0, "new BTC miner fee rate in sat/vB, must be above the original rate")
+	cmd.Flags().Int64("fee-rate", 0, "new BTC miner fee rate in sat/vB; must be higher than max(original "+
+		"withdrawal rate, latest accepted bump rate) (repeating the latest accepted rate is idempotent)")
 	markRequired(cmd, "withdrawal-tx-hash", "fee-rate")
 	return cmd
 }

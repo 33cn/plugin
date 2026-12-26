@@ -95,6 +95,25 @@ func (p *bumpWithdrawFeeProcessor) enqueueRetry(item *rtypes.BumpWithdrawFeeItem
 	})
 }
 
+// enqueueWaiting keeps a request that is waiting for main-chain fork activation in the retry
+// set without advancing its failure/backoff counter.
+func (p *bumpWithdrawFeeProcessor) enqueueWaiting(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
+	if item == nil {
+		return
+	}
+	key := string(item.GetTxHash())
+	for _, retry := range p.retrying {
+		if string(retry.item.GetTxHash()) == key {
+			retry.nextRetry = now.Add(bumpWithdrawFeePollInterval)
+			return
+		}
+	}
+	p.retrying = append(p.retrying, &bumpWithdrawFeeRetry{
+		item:      item,
+		nextRetry: now.Add(bumpWithdrawFeePollInterval),
+	})
+}
+
 // bumpWithdrawFeeRetryDelay 指数退避，上限 bumpWithdrawFeeRetryMaxDelay。
 func bumpWithdrawFeeRetryDelay(attempts int) time.Duration {
 	if attempts <= 1 {
@@ -113,6 +132,13 @@ func bumpWithdrawFeeRetryDelay(attempts int) time.Duration {
 // handleItem 处理一条请求；失败进入重试集合，不影响同批其余条目。
 func (p *bumpWithdrawFeeProcessor) handleItem(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
 	if err := p.handle(item); err != nil {
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("bumpWithdrawFee waiting for main-chain fork activation",
+				"bumpRequestTxHash", hex.EncodeToString(item.GetTxHash()),
+				"withdrawalTxHash", hex.EncodeToString(item.GetWithdrawalTxHash()))
+			p.enqueueWaiting(item, now)
+			return
+		}
 		log.Warn("bumpWithdrawFee request failed, will retry with backoff",
 			"bumpRequestTxHash", hex.EncodeToString(item.GetTxHash()),
 			"withdrawalTxHash", hex.EncodeToString(item.GetWithdrawalTxHash()), "err", err)
@@ -132,6 +158,13 @@ func (p *bumpWithdrawFeeProcessor) retryPending(now time.Time) {
 			continue
 		}
 		if err := p.handle(retry.item); err != nil {
+			if IsWaitingForMainChainForkActivation(err) {
+				log.Debug("bumpWithdrawFee retry waiting for main-chain fork activation",
+					"bumpRequestTxHash", hex.EncodeToString(retry.item.GetTxHash()))
+				retry.nextRetry = now.Add(bumpWithdrawFeePollInterval)
+				kept = append(kept, retry)
+				continue
+			}
 			retry.attempts++
 			retry.nextRetry = now.Add(bumpWithdrawFeeRetryDelay(retry.attempts))
 			log.Warn("bumpWithdrawFee retry still failing",
@@ -495,7 +528,9 @@ func (n *neutrinoClient) bumpWithdrawFeeWorker() {
 		case now := <-timer.C:
 			p.retryPending(now)
 			ok := false
-			if endHeight := n.getMainChainHeight(); endHeight > 0 {
+			if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+				// Waiting for the main-chain rgbx executor fork: retry the poll later.
+			} else if endHeight := n.getMainChainHeight(); endHeight > 0 {
 				prevHeight, prevIndex := p.nextHeight, p.nextIndex
 				ok = p.pollOnce(endHeight, now)
 				if p.nextHeight != prevHeight || p.nextIndex != prevIndex {

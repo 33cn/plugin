@@ -534,10 +534,49 @@ func (c *config) validateRgb20Config() error {
 	return nil
 }
 
+// getChainParams returns the base chaincfg params for NetName without any deploy-time checkpoint.
 func (c config) getChainParams() chaincfg.Params {
 
 	params := ltypes.GetBtcChainParams(c.NetName)
 	return *params
+}
+
+// getChainParamsWithConfig returns chaincfg params whose Checkpoints include the deploy-time BTC
+// checkpoint configured in the same node's [exec.sub.lightclient] sub-config. The lightclient
+// executor reads the same keys from the same section, so relay and executor share one value.
+// Missing sub-config = no configured checkpoint (built-in chaincfg checkpoints only).
+func (c config) getChainParamsWithConfig(chainCfg *types.Chain33Config) (chaincfg.Params, error) {
+	params, _, err := c.chainParamsWithConfiguredCheckpoint(chainCfg)
+	return params, err
+}
+
+// chainParamsWithConfiguredCheckpoint resolves netName + raw [exec.sub.lightclient] sub-config
+// bytes into base chaincfg params plus the locally configured checkpoint (nil when absent).
+func (c config) chainParamsWithConfiguredCheckpoint(chainCfg *types.Chain33Config) (chaincfg.Params, *chaincfg.Checkpoint, error) {
+	var sub []byte
+	if chainCfg != nil {
+		if sc := chainCfg.GetSubConfig(); sc != nil {
+			sub = sc.Exec[ltypes.LightclientX]
+		}
+	}
+	cp, err := ltypes.ParseBtcCheckpointConfig(sub, c.NetName)
+	if err != nil {
+		return chaincfg.Params{}, nil, err
+	}
+	params, err := ltypes.BtcChainParamsWithCheckpoint(ltypes.GetBtcChainParams(c.NetName), cp)
+	if err != nil {
+		return chaincfg.Params{}, nil, err
+	}
+	return *params, cp, nil
+}
+
+// chainParamsWithSub is the raw sub-config variant used by unit tests.
+func (c config) chainParamsWithSub(sub []byte) (chaincfg.Params, error) {
+	params, err := ltypes.BtcChainParamsWithConfiguredCheckpoint(sub, c.NetName)
+	if err != nil {
+		return chaincfg.Params{}, err
+	}
+	return *params, nil
 }
 
 func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error {
@@ -555,6 +594,16 @@ func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error
 	if _, _, err := n.cfg.configuredWalletBirthday(); err != nil {
 		return err
 	}
+	// Resolve the base BTC chain params (built-ins + local [exec.sub.lightclient] checkpoint, if
+	// any) before touching the database; invalid config fails startup closed. The official relay
+	// additionally aligns its effective checkpoint with the main-chain executor before starting
+	// the chain service (see initOfficialNeutrinoRuntime).
+	chainParams, localCheckpoint, err := n.cfg.chainParamsWithConfiguredCheckpoint(chainCfg)
+	if err != nil {
+		log.Error("initNeutrinoConfig btc checkpoint config error", "err", err)
+		return err
+	}
+	n.localBtcCheckpoint = localCheckpoint
 
 	if n.cfg.BlockCacheSize < 1024*1024 {
 		n.cfg.BlockCacheSize = defaultBlockCacheSize
@@ -593,7 +642,7 @@ func (n *neutrinoClient) initNeutrinoConfig(chainCfg *types.Chain33Config) error
 	n.neutrinoCfg = neutrino.Config{
 		DataDir:      dbPath,
 		Database:     db,
-		ChainParams:  n.cfg.getChainParams(),
+		ChainParams:  chainParams,
 		ConnectPeers: n.cfg.ConnectPeers,
 		AddPeers:     n.cfg.AddPeers,
 		//BlockCache:         lru.NewCache[wire.InvVect, *neutrino.CacheableBlock](clientCfg.BlockCacheSize),

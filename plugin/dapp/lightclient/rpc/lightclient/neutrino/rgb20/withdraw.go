@@ -373,6 +373,13 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if a.bridge == nil {
 		return nil, fmt.Errorf("chain33 bridge not set")
 	}
+	// Do not build, sign, or broadcast a withdrawal before the main-chain rgbx executor fork
+	// is active; return the retryable waiting sentinel without touching any reservation.
+	if gate, ok := a.bridge.(interface{ RgbxForkActivationError() error }); ok {
+		if gerr := gate.RgbxForkActivationError(); gerr != nil {
+			return nil, fmt.Errorf("withdraw: %w", gerr)
+		}
+	}
 	// 桥选费率：RGB20 提现不接受用户自带费率（链上要求为 0）。同一份值贯穿费输入预留、
 	// 侧车构建、交叉核对与签名载荷，协调者与签名节点核对的就是这一个数。
 	feeRate := a.bridge.Rgb20WithdrawFeeRate(req.AssetSymbol)

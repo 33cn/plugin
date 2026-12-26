@@ -48,6 +48,16 @@ const (
 	crossChainPrecisionStallRepeatLogs = 20
 )
 
+// crossChainPrecisionNow is injectable for tests that verify the stall timer does not count
+// fork-gate wait time.
+var crossChainPrecisionNow = time.Now
+
+// crossChainPrecisionWaitInterval is the sleep between fork-gate retries (injectable in tests).
+var crossChainPrecisionWaitInterval = crossChainPrecisionVerifyInterval
+
+// crossChainPrecisionRetryInterval is the sleep between verification passes (injectable in tests).
+var crossChainPrecisionRetryInterval = crossChainPrecisionVerifyInterval
+
 // errCrossChainPrecisionMismatchDetail 带具体分歧项的 mismatch 错误：
 // panic 出去的栈里只有它，运维要能照着看清楚"哪个符号、链上是什么、合约是什么"。
 type errCrossChainPrecisionMismatchDetail struct {
@@ -115,7 +125,8 @@ func (n *neutrinoClient) ensureCrossChainAssetPrecisionsWith(ctx context.Context
 
 	// submitted 按符号记录"本节点已经成功投递过一次回填"，避免每 3s 灌一份同样的载荷进 mempool。
 	submitted := make(map[string]bool, len(symbols))
-	start := time.Now()
+	start := crossChainPrecisionNow()
+	var waitedForFork bool
 	var reported string
 	var lastReportAt int
 
@@ -126,10 +137,31 @@ func (n *neutrinoClient) ensureCrossChainAssetPrecisionsWith(ctx context.Context
 			return
 		default:
 		}
+		// Wait for the main-chain rgbx executor fork before querying/submitting; the gate
+		// handles rate-limited logging and fails closed on RPC errors.
+		if n.mainChainGrpc != nil {
+			if gateErr := n.requireMainChainForkActiveForExec(rtypes.RgbxX); gateErr != nil {
+				waitedForFork = true
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(crossChainPrecisionWaitInterval):
+				}
+				continue
+			}
+		}
+		if waitedForFork {
+			// Fork wait is not a stall: restart the stall timer once the gate opens so the first
+			// normal post-activation pending/backfill state is not reported as an error.
+			waitedForFork = false
+			start = crossChainPrecisionNow()
+			reported, lastReportAt = "", 0
+		}
 
 		var waiting []string
 		var toBackfill []string
 		var mismatches []string
+		var forkWait bool
 		for _, symbol := range symbols {
 			asset := assets[symbol]
 			want := asset.Precision
@@ -211,6 +243,15 @@ func (n *neutrinoClient) ensureCrossChainAssetPrecisionsWith(ctx context.Context
 			}
 			hash, submitErr := submit(rtypes.RgbxX, rtypes.NameCrossChainMetaAction, meta)
 			if submitErr != nil {
+				if IsWaitingForMainChainForkActivation(submitErr) {
+					// Normal wait before fork activation (gate already logs rate-limited): do not
+					// treat it as a backfill failure or advance the stall timer.
+					forkWait = true
+					waitedForFork = true
+					log.Debug("cross chain asset meta backfill waiting for main-chain fork activation",
+						"symbol", symbol)
+					continue
+				}
 				waiting = append(waiting, fmt.Sprintf("%s (submit the asset meta backfill failed: %v)",
 					symbol, submitErr))
 				continue
@@ -224,14 +265,16 @@ func (n *neutrinoClient) ensureCrossChainAssetPrecisionsWith(ctx context.Context
 			waiting = append(waiting, fmt.Sprintf("%s (the asset meta backfill was submitted, waiting for "+
 				"the chain to record precision=%d and its RGB asset identity)", symbol, asset.Precision))
 		}
-		if len(waiting) == 0 {
+		if len(waiting) == 0 && !forkWait {
 			log.Info("ensureCrossChainAssetPrecisions on-chain asset meta matches the contracts",
 				"symbols", symbols, "elapsed", time.Since(start).String())
 			return
 		}
-		sort.Strings(waiting)
-		reportCrossChainPrecisionStall(&reported, &lastReportAt, attempt, start, strings.Join(waiting, "; "))
-		time.Sleep(crossChainPrecisionVerifyInterval)
+		if !forkWait {
+			sort.Strings(waiting)
+			reportCrossChainPrecisionStall(&reported, &lastReportAt, attempt, start, strings.Join(waiting, "; "))
+		}
+		time.Sleep(crossChainPrecisionRetryInterval)
 	}
 }
 
@@ -244,8 +287,9 @@ func reportCrossChainPrecisionStall(reported *string, lastReportAt *int, attempt
 		return
 	}
 	*reported, *lastReportAt = reason, attempt
-	args := []interface{}{"attempt", attempt, "reason", reason, "elapsed", time.Since(start).String()}
-	if time.Since(start) >= crossChainPrecisionStallErrorAfter {
+	elapsed := crossChainPrecisionNow().Sub(start)
+	args := []interface{}{"attempt", attempt, "reason", reason, "elapsed", elapsed.String()}
+	if elapsed >= crossChainPrecisionStallErrorAfter {
 		log.Error("cross chain asset precision not aligned with the contract yet: the chain's "+
 			"crossChainInfo.precision is what the frontend and the CLI scale amounts with, so it must "+
 			"carry the contract's value", args...)

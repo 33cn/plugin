@@ -478,6 +478,10 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 	if !isAbandoningState(state) {
 		return false
 	}
+	// Wait for the rgbx executor fork before querying/submitting unlock; keep the retry state.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return true
+	}
 
 	terminal, err := n.getWithdrawFinalState(burnTxHash)
 	if err != nil {
@@ -528,8 +532,13 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 	}
 
 	if err := n.tryUnlockWithdraw(pending); err != nil {
-		log.Error("abandon: unlock failed, will retry",
-			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("abandon: waiting for main-chain fork activation before retrying unlock",
+				"burnTxHash", hex.EncodeToString(burnTxHash))
+		} else {
+			log.Error("abandon: unlock failed, will retry",
+				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		}
 		return true
 	}
 	// Keep the burn in the retry set until the chain reports released/settled: a successful local

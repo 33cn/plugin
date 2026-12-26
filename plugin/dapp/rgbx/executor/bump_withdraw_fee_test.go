@@ -7,15 +7,17 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
 /*
  * Covers fee-bump requests for open withdrawals: only the original sender may submit one, the
- * burn must still be open, and the requested rate must be above the original withdrawal rate
- * and within the governance effective fee-rate cap (withdrawFeeRateCap, which falls back to
- * maxBtcFeeRate). The chain intentionally does not anchor the rate to a previous bump
- * request, so a later lower-but-still-higher-than-original request remains valid.
+ * burn must still be open, and the requested rate must be above the effective rate (the maximum
+ * of the original withdrawal rate and the latest accepted bump) and within the governance
+ * effective fee-rate cap (withdrawFeeRateCap, which falls back to maxBtcFeeRate). The latest
+ * bump is monotonic, so a later lower request cannot lower the fee bound used by confirm.
  */
 
 type bumpWithdrawFeeFixture struct {
@@ -129,18 +131,70 @@ func TestBumpWithdrawFee_ExecStoresAndLogs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), bumpCount)
 
-	// A later request only has to beat the original rate: a lower rate than the previous bump
-	// is accepted, and the latest record is overwritten.
+	// A later request must beat the latest accepted bump, not only the original rate: a lower
+	// rate is rejected and the latest record is left untouched.
 	f.r.SetEnv(height+2, 0, 0)
-	receipt2, err := f.r.Exec_BumpWithdrawFee(f.request(15), signedTestTx("bump-2"), 4)
+	_, err = f.r.Exec_BumpWithdrawFee(f.request(15), signedTestTx("bump-2"), 4)
+	require.ErrorIs(t, err, ErrBumpWithdrawFeeRateNotHigher)
+	require.NoError(t, readDB(f.state, formatBumpWithdrawFeeLatestKey(f.burnHash), latest))
+	require.Equal(t, int64(20), latest.GetFeeRate())
+
+	// A higher rate beats the latest bump; OldFeeRate records the effective old rate (20).
+	receipt2, err := f.r.Exec_BumpWithdrawFee(f.request(30), signedTestTx("bump-3"), 4)
 	require.NoError(t, err)
 	applyStateKV(t, f.state, receipt2.GetKV())
 	item2 := &rtypes.BumpWithdrawFeeItem{}
 	require.NoError(t, types.Decode(receipt2.GetLogs()[0].GetLog(), item2))
-	require.Equal(t, int64(15), item2.GetFeeRate())
-	require.Equal(t, int64(10), item2.GetOldFeeRate())
+	require.Equal(t, int64(30), item2.GetFeeRate())
+	require.Equal(t, int64(20), item2.GetOldFeeRate())
 	require.NoError(t, readDB(f.state, formatBumpWithdrawFeeLatestKey(f.burnHash), latest))
-	require.Equal(t, int64(15), latest.GetFeeRate())
+	require.Equal(t, int64(30), latest.GetFeeRate())
+}
+
+// TestBumpWithdrawFee_MonotonicKeepsConfirmBound: 30 is accepted, a later 15 is rejected, and a
+// confirm payout signed at the accepted 30 rate remains valid.
+func TestBumpWithdrawFee_MonotonicKeepsConfirmBound(t *testing.T) {
+	f := newBumpWithdrawFeeFixture(t)
+	f.r.SetEnv(5, 0, 0)
+	rec, err := f.r.Exec_BumpWithdrawFee(f.request(30), signedTestTx("bump-30"), 0)
+	require.NoError(t, err)
+	applyStateKV(t, f.state, rec.GetKV())
+
+	f.r.SetEnv(7, 0, 0)
+	_, err = f.r.Exec_BumpWithdrawFee(f.request(15), signedTestTx("bump-15"), 0)
+	require.ErrorIs(t, err, ErrBumpWithdrawFeeRateNotHigher)
+	latest, err := f.r.latestAcceptedBumpFeeRate(f.burnHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(30), latest)
+
+	// Confirm fee bound still uses the accepted 30 rate.
+	destAddr, destScript := newTestnetWitnessAddr(t)
+	tssScript := []byte{0x51, 0x20, 0xab, 0xcd}
+	require.NoError(t, f.state.Set(formatCrossChainInfoKey("btc"), types.Encode(&rtypes.CrossChainInfo{
+		AssetSymbol: "BTC", PkScript: tssScript,
+	})))
+	buildTx := func(destAmount int64) *wire.MsgTx {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: 0}, nil, nil))
+		opRet, opErr := txscript.NullDataScript([]byte("commit"))
+		require.NoError(t, opErr)
+		tx.AddTxOut(wire.NewTxOut(0, opRet))
+		tx.AddTxOut(wire.NewTxOut(destAmount, destScript))
+		tx.AddTxOut(wire.NewTxOut(1000, tssScript))
+		return tx
+	}
+	const amount int64 = 100000
+	baseTx := buildTx(1)
+	feeBaseSize := int64(baseTx.SerializeSizeStripped()) + int64(len(baseTx.TxIn))*btcWitnessEstimatePerInput
+	if signedSize := int64(baseTx.SerializeSize()); signedSize > feeBaseSize {
+		feeBaseSize = signedSize
+	}
+	pending := &rtypes.PendingTx{
+		AssetSymbol: "btc", TargetAddress: destAddr, Amount: amount, FeeRate: 10, TxHash: f.burnHash,
+	}
+	require.NoError(t, f.r.validateWithdrawTxContent("h", pending, buildTx(amount-(feeBaseSize*30+withdrawFeeToleranceSats))))
+	require.Equal(t, ErrInvalidWithdrawAmount,
+		f.r.validateWithdrawTxContent("h", pending, buildTx(amount-(feeBaseSize*30+withdrawFeeToleranceSats)-1)))
 }
 
 func TestBumpWithdrawFee_QueryFiltersByHeight(t *testing.T) {

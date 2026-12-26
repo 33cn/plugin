@@ -71,7 +71,8 @@ func newReleaseTestClient(t *testing.T, adapter *rgb20.Adapter, chain *typesmock
 		t.Skipf("walletdb/bdb unavailable: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, rgb20: adapter}
+	n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, rgb20: adapter,
+		mainChainForkGate: newTestActiveForkGate()}
 	n.neutrinoCfg.Database = db
 	return n
 }

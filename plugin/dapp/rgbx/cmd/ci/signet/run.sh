@@ -91,6 +91,17 @@ SIGNET_BTC_NETWORK="${SIGNET_BTC_NETWORK:-signet}"
 # btcwallet scan baseline (RFC3339). Production requires the unified deployment start time;
 # on signet each fresh stack is deployed when `up`/`render` runs, so default to that moment.
 SIGNET_BTC_WALLET_BIRTHDAY="${SIGNET_BTC_WALLET_BIRTHDAY:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+# Optional deploy-time config simulation (rendered into the main chain33.test.toml only).
+# BTC checkpoint anchor: both vars set together or both empty (empty omits the fields).
+SIGNET_BTC_CHECKPOINT_HEIGHT="${SIGNET_BTC_CHECKPOINT_HEIGHT:-}"
+SIGNET_BTC_CHECKPOINT_HASH="${SIGNET_BTC_CHECKPOINT_HASH:-}"
+# Main-chain fork activation height for rgbx/lightclient: empty or 0 renders no [fork.sub.*]
+# tables (current behavior); a positive height renders the fork block (see render_configs).
+SIGNET_MAIN_FORK_ENABLE_HEIGHT="${SIGNET_MAIN_FORK_ENABLE_HEIGHT:-}"
+# Pre-fork observation window (seconds; default 60, 0 disables): after the para restart the TSS
+# nodes must wait healthy on the fork gate before `up` nudges the solo main chain to the fork
+# height (see observe_para_prefork_wait).
+SIGNET_MAIN_FORK_HOLD_SECONDS="${SIGNET_MAIN_FORK_HOLD_SECONDS:-60}"
 SIGNET_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN:-}"
 RGB_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN}"
 SIGNET_BTC_RPC_CERT_IN_CONTAINER="${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}"
@@ -388,7 +399,18 @@ require_var() {
     [ -n "$val" ] || fail "required env $name is empty; set it in $ENV_DIR/.env (see .env.example)"
 }
 
+# The phase1 profile renders no [rpc.sub.light.neutrino.btcRPC] section (pure neutrino P2P
+# watch), so only depositSource=watch is valid there. addrindex needs that RPC section
+# (config.go validates it) and is supported by the rgb profile only. Fail fast instead of
+# rendering a node that cannot start.
+require_phase1_deposit_source() {
+    if ! rgb_enabled && [ "${SIGNET_DEPOSIT_SOURCE:-}" != "watch" ]; then
+        fail "SIGNET_PROFILE=phase1 requires SIGNET_DEPOSIT_SOURCE=watch (got '${SIGNET_DEPOSIT_SOURCE:-}'): phase1 renders pure P2P watch with no [rpc.sub.light.neutrino.btcRPC] section, and addrindex requires that RPC section (rgb profile only); leave SIGNET_DEPOSIT_SOURCE unset or set watch"
+    fi
+}
+
 preflight() {
+    require_phase1_deposit_source
     require_var SIGNET_BTC_RPC_CERT
     require_var SIGNET_BTC_RPC_HOST
     require_var SIGNET_BTC_RPC_DNS
@@ -553,16 +575,54 @@ tx_wait() {
 
 # ----- config rendering -----
 render_configs() {
+    require_phase1_deposit_source
     log "render chain33 configs (netName=${SIGNET_BTC_NETWORK})"
     local chain33_dir main_cfg
+    local cp_height cp_hash cp_block="" fork_height
+    cp_height="${SIGNET_BTC_CHECKPOINT_HEIGHT:-}"
+    cp_hash="${SIGNET_BTC_CHECKPOINT_HASH:-}"
+    if [ -n "$cp_height" ] || [ -n "$cp_hash" ]; then
+        if [ -z "$cp_height" ] || [ -z "$cp_hash" ]; then
+            fail "SIGNET_BTC_CHECKPOINT_HEIGHT and SIGNET_BTC_CHECKPOINT_HASH must both be set (or both unset)"
+        fi
+        [[ "$cp_height" =~ ^[0-9]+$ ]] && [ $((10#$cp_height)) -gt 0 ] ||
+            fail "SIGNET_BTC_CHECKPOINT_HEIGHT must be a positive integer (got '${cp_height}')"
+        [[ "$cp_hash" =~ ^[0-9a-fA-F]{64}$ ]] ||
+            fail "SIGNET_BTC_CHECKPOINT_HASH must be 64 hex characters (got '${cp_hash}')"
+        cp_height="$((10#$cp_height))"
+        cp_block="$(printf '\nbtcCheckpointHeight=%s\nbtcCheckpointHash="%s"' "$cp_height" "$cp_hash")"
+    fi
+    fork_height="${SIGNET_MAIN_FORK_ENABLE_HEIGHT:-}"
+    if [ -n "$fork_height" ]; then
+        [[ "$fork_height" =~ ^[0-9]+$ ]] ||
+            fail "SIGNET_MAIN_FORK_ENABLE_HEIGHT must be 0 or a positive integer (got '${fork_height}')"
+        fork_height="$((10#$fork_height))"
+        [ "$fork_height" -gt 0 ] || fork_height=""
+    fi
     chain33_dir="$(cd "$REPO_ROOT" && go list -m -f '{{.Dir}}' github.com/33cn/chain33)"
     [ -n "$chain33_dir" ] || fail "cannot locate the chain33 module (go list)"
     main_cfg="$ENV_DIR/chain33.test.toml"
     [ -f "$main_cfg" ] && chmod u+w "$main_cfg"
     cp "$chain33_dir/cmd/chain33/chain33.test.toml" "$main_cfg"
     chmod u+w "$main_cfg"
-    perl -i -pe 's/^Title=.*/Title="local"/' "$main_cfg"
+    # With fork simulation enabled the main title must NOT be "local": chain33's
+    # needSetForkZero() treats Title="local" as a unit-test chain, resets every fork to 0 via
+    # setLocalFork() and skips [fork] parsing entirely, which would silently ignore the
+    # [fork.sub.rgbx]/[fork.sub.lightclient] Enable=H tables. Title "chain33" makes chain33
+    # load [fork] normally; TestNet stays true. Default (no fork simulation) keeps Title="local".
+    local main_title="local"
+    if [ -n "$fork_height" ]; then main_title="chain33"; fi
+    perl -i -pe 's/^Title=.*/Title="'"${main_title}"'"/' "$main_cfg"
     perl -i -pe 's/^TestNet=.*/TestNet=true/' "$main_cfg"
+    if [ -n "$fork_height" ]; then
+        # A [fork] section makes chain33 require every registered fork to be declared (system and
+        # dapp, otherwise initForkConfig panics). DisableForkCheck=true skips only that panic;
+        # the declared fork values still take effect. It must be a top-level key before the first
+        # table header.
+        perl -i -0pe 's/^(TestNet=true\n)/$1DisableForkCheck=true\n/m' "$main_cfg"
+        grep -q '^DisableForkCheck=true$' "$main_cfg" ||
+            fail "chain33.test.toml: could not set top-level DisableForkCheck=true"
+    fi
     perl -i -pe 's/^jrpcBindAddr=.*/jrpcBindAddr="0.0.0.0:8801"/' "$main_cfg"
     perl -i -pe 's/^grpcBindAddr=.*/grpcBindAddr="0.0.0.0:8802"/' "$main_cfg"
     perl -i -pe 's/^whitelist=.*/whitelist=["*"]/' "$main_cfg"
@@ -573,8 +633,10 @@ render_configs() {
     perl -i -pe 's/^minTxFeeRate=.*/minTxFeeRate=0/' "$main_cfg"
     # rgbx (and therefore BridgeConfigApply/Approve) runs on the main chain: its fork is disabled
     # on the para nodes ([fork.sub.rgbx] Enable=-1) and neutrino reads the bridge config from main
-    # via mainChainGrpc. The bridge approval flow reads the autonomy executor name from
-    # [exec.sub.manage] autonomyExec, so the main chain must run autonomy and expose it there.
+    # via mainChainGrpc. The main chain must run autonomy so on-chain governance voting and its
+    # proposal item state exist; BridgeConfigApprove reads mavl-autonomy-item-<itemId> directly
+    # from the executing block's statedb (no QueryChain), so it does not depend on autonomyExec.
+    # Keep autonomyExec="autonomy" for the manage/autonomy governance config itself.
     if grep -q '^autonomyExec=' "$main_cfg"; then
         perl -i -pe 's/^autonomyExec=.*/autonomyExec="autonomy"/' "$main_cfg"
     else
@@ -591,7 +653,7 @@ render_configs() {
 [exec.sub.lightclient]
 btcNetName="${SIGNET_BTC_NETWORK}"
 commitAddress="${AUTH_ADDR1}"
-allowRegtestTimeWarp=${timewarp}
+allowRegtestTimeWarp=${timewarp}${cp_block}
 
 [exec.sub.rgbx]
 commitAddress="${AUTH_ADDR1}"
@@ -607,10 +669,12 @@ EOF
     # vote (step 1) and the total-vote account is funded with 2 votes. The deliberately low public
     # ratios let that single vote pass. The default item/board approve ratio of 50% lets the same
     # account pass an item as the only board member.
-    # Do NOT add any [fork.sub.*] table to the main config: chain33 treats their presence as an
-    # allow-list and resets types.AllowUserExec to only those dapps, which would reject rgbx,
-    # autonomy and every other user exec. The stock chain33.test.toml has none, so all registered
-    # dapps are allowed; the [mver.autonomy] table below does not trigger that reset.
+    # By default the main config adds NO [fork.*] table: chain33 treats [fork.sub.*] presence as
+    # an AllowUserExec allow-list and resets types.AllowUserExec to only those dapps, which would
+    # reject rgbx, autonomy and every other user exec. The stock chain33.test.toml has none, so
+    # all registered dapps are allowed; the [mver.autonomy] table below does not trigger that
+    # reset. The optional fork simulation block appended below lists every dapp the signet main
+    # chain uses, since its [fork.sub.*] tables reset AllowUserExec to that set (plus user.*).
     cat >>"$main_cfg" <<'EOF'
 
 [mver.autonomy]
@@ -649,6 +713,90 @@ EOF
     grep -q '^\[mver\.autonomy\]' "$main_cfg" ||
         fail "chain33.test.toml: [mver.autonomy] block missing after render"
 
+    # Optional main-chain fork-activation simulation (SIGNET_MAIN_FORK_ENABLE_HEIGHT=<H>).
+    # Required pieces (see the Title/DisableForkCheck edits above):
+    #   - Title="chain33" so needSetForkZero() no longer bypasses [fork] parsing;
+    #   - top-level DisableForkCheck=true so chain33 does not panic on the unlisted registered
+    #     forks (only checks are skipped; the listed values still apply);
+    #   - a complete [fork.system] with the setLocalFork() equivalent values (all registered
+    #     system forks from chain33.system.fork.toml = 0, ForkBlockHash=1, ForkRootHash=1),
+    #     keeping system-fork behavior identical to the default local-title config (e.g.
+    #     ForkStateDBSet=0) instead of falling back to mainnet/registered defaults; the two
+    #     blacklist forks enabled at 0 require empty [mver.blacklist.*] sections or chain33
+    #     panics on load;
+    #   - the 7 [fork.sub.*] tables below: they are also chain33's AllowUserExec allow-list, so
+    #     they must list every dapp the signet main chain uses (coins, manage, autonomy,
+    #     paracross, ticket, rgbx, lightclient; all register the "Enable" fork key). rgbx and
+    #     lightclient activate at H; the rest are active from height 0. paracross additionally
+    #     sets ForkParaSelfConsStages/ForkParaFullMinerHeight/ForkParaRootHash=0 because they
+    #     register MaxHeight by default while local-title setLocalFork() forces all to 0 (signet
+    #     main uses paracross). Other unlisted dapps (trade, evm, ...) keep their registered
+    #     defaults (some MaxHeight), so this simulation is no longer fully equivalent to
+    #     local-title for them; the signet main chain does not use them.
+    # main_cfg is re-copied from the stock template each render, so nothing accumulates.
+    if [ -n "$fork_height" ]; then
+        local system_fork_toml="$chain33_dir/cmd/chain33/chain33.system.fork.toml"
+        [ -f "$system_fork_toml" ] ||
+            fail "chain33.system.fork.toml not found in the chain33 module: $system_fork_toml"
+        local system_fork_keys
+        system_fork_keys="$(grep -E '^[A-Za-z][A-Za-z0-9_]*=' "$system_fork_toml" |
+            cut -d= -f1 | sort -u)"
+        [ -n "$system_fork_keys" ] || fail "chain33.system.fork.toml has no system fork keys"
+        cat >>"$main_cfg" <<EOF
+
+# Deploy-time fork simulation: rgbx/lightclient Enable=H means their executors reject txs before
+# main-chain height ${fork_height} (DKG/header-relay/bridge txs wait for activation).
+[fork.system]
+EOF
+        local fork_key
+        {
+            while IFS= read -r fork_key; do
+                [ -n "$fork_key" ] || continue
+                case "$fork_key" in
+                ForkBlockHash | ForkRootHash) echo "${fork_key}=1" ;;
+                *) echo "${fork_key}=0" ;;
+                esac
+            done <<<"$system_fork_keys"
+        } >>"$main_cfg"
+        cat >>"$main_cfg" <<EOF
+
+# chain33 requires an mver blacklist section for every blacklist fork enabled at >= 0; local
+# setLocalFork() has ForkAccountBlacklist/ForkAccountBlacklistV2 at 0 with no entries, so declare
+# the equivalent empty lists instead of disabling the forks with -1.
+[mver.blacklist.ForkAccountBlacklist]
+accountBlacklist=[]
+[mver.blacklist.ForkAccountBlacklistV2]
+accountBlacklist=[]
+
+[fork.sub.coins]
+Enable=0
+[fork.sub.manage]
+Enable=0
+[fork.sub.autonomy]
+Enable=0
+[fork.sub.paracross]
+Enable=0
+ForkParaSelfConsStages=0
+ForkParaFullMinerHeight=0
+ForkParaRootHash=0
+[fork.sub.ticket]
+Enable=0
+[fork.sub.rgbx]
+Enable=${fork_height}
+[fork.sub.lightclient]
+Enable=${fork_height}
+EOF
+        local fork_tables
+        fork_tables="$(grep -c '^\[fork\.sub\.' "$main_cfg")"
+        [ "$fork_tables" -eq 7 ] ||
+            fail "chain33.test.toml: expected 7 [fork.sub.*] tables, got ${fork_tables}"
+        grep -q '^\[fork\.system\]$' "$main_cfg" ||
+            fail "chain33.test.toml: [fork.system] block missing after render"
+        grep -q '^ForkBlockHash=1$' "$main_cfg" && grep -q '^ForkRootHash=1$' "$main_cfg" &&
+            grep -q '^ForkStateDBSet=0$' "$main_cfg" ||
+            fail "chain33.test.toml: [fork.system] does not match the local-fork values (ForkBlockHash/ForkRootHash/ForkStateDBSet)"
+    fi
+
     local i file rank official auth_addr
     for i in 1 2 3 4; do
         file="chain33.para${i}.toml"
@@ -678,7 +826,7 @@ EOF
         grep -q '^dbPath="paradatadir/parawallet"' "$ENV_DIR/$file" ||
             fail "$file: para wallet dbPath not relocated (chain33.para.toml changed?)"
 
-        local gateway_block="" abandon_block="" sweep_block="" rgb_block=""
+        local gateway_block="" abandon_block="" sweep_block="" rgb_block="" btc_rpc_block=""
         if [ "$official" = "true" ]; then
             if rgb_enabled; then
                 gateway_block='
@@ -706,6 +854,21 @@ minConfirmations=1'
         # phase1 profile: omit the whole rgb20 section so the node starts BTC-only and
         # initRgb20Adapter skips (SidecarAddr empty).
         if rgb_enabled; then
+            # The rgb profile needs the external btcd RPC for addrindex deposits, wallet
+            # queries and broadcasts. The phase1 profile renders no btcRPC section at all so
+            # the node runs in the production stage-one shape: pure neutrino P2P watch,
+            # no external Bitcoin node dependency (broadcast falls back to the neutrino
+            # chain client; the harness itself still uses the external node for faucet
+            # funding and block waits).
+            btc_rpc_block="
+
+[rpc.sub.light.neutrino.btcRPC]
+host=\"${SIGNET_BTC_RPC_HOST}\"
+user=\"${SIGNET_BTC_RPC_USER}\"
+pass=\"${SIGNET_BTC_RPC_PASS}\"
+mode=\"http\"
+disableTLS=false
+certFile=\"${SIGNET_BTC_RPC_CERT_IN_CONTAINER}\""
             rgb_block="
 
 [rpc.sub.light.neutrino.rgb20]
@@ -736,15 +899,7 @@ mainChainConfirmations=1
 btcWalletBirthday="${SIGNET_BTC_WALLET_BIRTHDAY}"
 depositSource="${SIGNET_DEPOSIT_SOURCE}"
 depositPollInterval="${SIGNET_DEPOSIT_POLL_INTERVAL}"
-maxUtxoRescanTime=60${abandon_block}${sweep_block}
-
-[rpc.sub.light.neutrino.btcRPC]
-host="${SIGNET_BTC_RPC_HOST}"
-user="${SIGNET_BTC_RPC_USER}"
-pass="${SIGNET_BTC_RPC_PASS}"
-mode="http"
-disableTLS=false
-certFile="${SIGNET_BTC_RPC_CERT_IN_CONTAINER}"
+maxUtxoRescanTime=60${abandon_block}${sweep_block}${btc_rpc_block}
 
 [rpc.sub.light.neutrino.tss]
 peers=[]
@@ -752,7 +907,13 @@ threshold=3
 rank=${rank}${rgb_block}
 EOF
     done
-    rl "configs rendered: profile=${SIGNET_PROFILE}, depositSource=${SIGNET_DEPOSIT_SOURCE}, netName=${SIGNET_BTC_NETWORK}, btcRPC=${SIGNET_BTC_RPC_HOST}, connectPeers=${SIGNET_BTC_P2P_HOST}, btcWalletBirthday=${SIGNET_BTC_WALLET_BIRTHDAY}, blockConfirmations=1"
+    local btc_rpc_desc="${SIGNET_BTC_RPC_HOST}"
+    if ! rgb_enabled; then btc_rpc_desc="omitted (pure P2P watch)"; fi
+    local checkpoint_desc="unset" fork_desc="none"
+    if [ -n "$cp_height" ]; then checkpoint_desc="${cp_height}:${cp_hash}"; fi
+    if [ -n "$fork_height" ]; then fork_desc="${fork_height} (rgbx/lightclient Enable=${fork_height}, others Enable=0)"; fi
+    log "configs: btcCheckpoint=${checkpoint_desc} mainForkEnableHeight=${fork_desc}"
+    rl "configs rendered: profile=${SIGNET_PROFILE}, depositSource=${SIGNET_DEPOSIT_SOURCE}, netName=${SIGNET_BTC_NETWORK}, btcRPC=${btc_rpc_desc}, connectPeers=${SIGNET_BTC_P2P_HOST}, btcWalletBirthday=${SIGNET_BTC_WALLET_BIRTHDAY}, blockConfirmations=1, btcCheckpoint=${checkpoint_desc}, mainForkEnableHeight=${fork_desc}"
 }
 
 rewrite_tss_peers_only() {
@@ -1097,9 +1258,16 @@ cmd_up() {
     setup_para_nodegroup_on_main
 
     log "restart para nodes so TSS init re-runs after nodegroup approval"
+    # Start of the pre-fork log window: the hold after the restart scans para logs from here so
+    # TSS startup errors are included.
+    PREFORK_LOG_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     restart_paras
     for i in 1 2 3 4; do wait_cli_ready "para_cli para$i" "signet-para$i"; done
     prepare_accounts
+    # Fork simulation (after the restart, before DKG): hold/observe the para fork gate while
+    # main is below H, then advance the solo main chain to H. No-op when the simulation is off
+    # or the main chain is already past H.
+    advance_main_to_fork_height
 
     wait_auto_dkg_commit
     rl "stack up: main height=$(main_cli block last_header | jq -r .height)"
@@ -1126,6 +1294,8 @@ cmd_phase0() {
                 fail "$pcfg: depositSource does not match SIGNET_DEPOSIT_SOURCE=${SIGNET_DEPOSIT_SOURCE}"
             ! grep -q '^\[rpc.sub.light.neutrino.rgb20\]' "$pcfg" ||
                 fail "$pcfg: phase1 profile must not render [rpc.sub.light.neutrino.rgb20]"
+            ! grep -q '^\[rpc\.sub\.light\.neutrino\.btcRPC\]' "$pcfg" ||
+                fail "$pcfg: phase1 profile must be pure P2P watch without a Bitcoin node (remove [rpc.sub.light.neutrino.btcRPC])"
             grep -q '^btcWalletBirthday="' "$pcfg" ||
                 fail "$pcfg: btcWalletBirthday missing (re-run ./run.sh up to render the configs)"
         done
@@ -1140,10 +1310,9 @@ cmd_phase0() {
         if container_running signet-rgb-sidecar; then
             fail "profile=phase1 must not have signet-rgb-sidecar running"
         fi
-        if [ "$SIGNET_DEPOSIT_SOURCE" != "watch" ]; then
-            log "WARN: profile=phase1 overrides the production watch default with depositSource=${SIGNET_DEPOSIT_SOURCE}"
-        fi
-        rl "profile check: BTC-only (no rgb20 config, no gateway/sidecar), official=para1, depositSource=${SIGNET_DEPOSIT_SOURCE}"
+        [ "$SIGNET_DEPOSIT_SOURCE" = "watch" ] ||
+            fail "profile=phase1 requires depositSource=watch (got ${SIGNET_DEPOSIT_SOURCE})"
+        rl "profile check: BTC-only (no rgb20/btcRPC config, no gateway/sidecar), official=para1, depositSource=${SIGNET_DEPOSIT_SOURCE}"
     fi
 
     # chain33 basics
@@ -2004,6 +2173,9 @@ cmd_phase1() {
     preflight
     # A recreated container has a locked wallet; the header relay and TSS sign through it.
     prepare_accounts
+    # Resume path: if the fork simulation is enabled and the main chain is still below H
+    # (e.g. resumed phase1 after an earlier `up` stopped short), advance it now.
+    advance_main_to_fork_height
     # The sidecar and the bridge wallet talk to the node directly; the header relay is only needed
     # for SPV proofs at deposit time. Wait for the local (neutrino) view first, then issue while the
     # relay keeps catching up in the background.
@@ -2082,9 +2254,11 @@ cmd_phase3_withdraw() {
 # is chain33's two-step governance mirror:
 #   1. bridge-config-apply stores a pending snapshot keyed by the apply tx hash;
 #   2. an autonomy board item referencing that hash is proposed and approved;
-#   3. bridge-config-approve asks autonomy whether (itemId, applyId) was approved and only then
-#      promotes the snapshot: immediately when it tightens, after bridgeConfigTimelockBlocks when
-#      it loosens.
+#   3. bridge-config-approve reads the autonomy proposal item state key directly from the
+#      executing block's statedb (mavl-autonomy-item-<itemId>) and checks that the item is for
+#      this applyId and passed the board vote; it never queries the autonomy executor via
+#      QueryChain. Only then it promotes the snapshot: immediately when it tightens, after
+#      bridgeConfigTimelockBlocks when it loosens.
 
 main_height() { main_cli block last_header | jq -r '.height'; }
 
@@ -2106,6 +2280,206 @@ wait_main_height() {
         main_cli send coins transfer -t "$USER_B_ADDR" -a 1 -k "$USER_MAIN_KEY" >/dev/null 2>&1 || true
         sleep 1
     done
+}
+
+# Positive main-chain fork simulation height (SIGNET_MAIN_FORK_ENABLE_HEIGHT), or empty when the
+# simulation is off (unset or 0).
+main_fork_height() {
+    local h="${SIGNET_MAIN_FORK_ENABLE_HEIGHT:-}"
+    if [ -n "$h" ]; then
+        [[ "$h" =~ ^[0-9]+$ ]] ||
+            fail "SIGNET_MAIN_FORK_ENABLE_HEIGHT must be 0 or a positive integer (got '${h}')"
+        h="$((10#$h))"
+        [ "$h" -gt 0 ] || h=""
+    fi
+    echo "$h"
+}
+
+# Pre-fork observation window length in seconds (SIGNET_MAIN_FORK_HOLD_SECONDS, default 60;
+# 0 disables the hold).
+main_fork_hold_seconds() {
+    local s="${SIGNET_MAIN_FORK_HOLD_SECONDS:-60}"
+    [[ "$s" =~ ^[0-9]+$ ]] ||
+        fail "SIGNET_MAIN_FORK_HOLD_SECONDS must be a non-negative integer (got '${s}')"
+    echo "$((10#$s))"
+}
+
+# observe_para_prefork_wait <fork-height>: hold the main chain below <fork-height> for the
+# pre-fork observation window while the restarted para TSS nodes wait on the main-chain fork
+# gate. Asserts, before the solo chain is nudged:
+#   - main height stays < H for the full window (nothing nudges the solo chain during the hold);
+#     if a transaction already in the mempool (e.g. the prepare_accounts transfer, when
+#     H == height+1) mines and activates the fork during the hold, the hold ends early without
+#     failure and the marker requirement is skipped (recorded as "ended early");
+#   - para1 logs the fork-gate wait marker (main_chain_fork_gate.go log.Info) within the window;
+#   - para1..4 containers do not restart (RestartCount unchanged) and their logs contain none of
+#     the fatal/error markers from neutrino's gate/TSS/abandon paths.
+# Logs the observation result (waited seconds, marker seen, no errors, start->end main height,
+# which is below the fork height unless the pre-existing-tx early exit fired).
+# Sets PREFORK_GATE_OBSERVED=yes|no|skipped and PREFORK_HOLD_WAITED=<seconds>. With
+# SIGNET_MAIN_FORK_HOLD_SECONDS=0 the hold is skipped and only a best-effort para1 marker
+# observation is recorded.
+observe_para_prefork_wait() {
+    local fork_h hold h h_start start deadline now p
+    local gate_marker gate_seen err_re marker_since since
+    local restarts_before="" restarts_now hits
+    fork_h="$1"
+    hold="$(main_fork_hold_seconds)"
+    PREFORK_HOLD_WAITED=0
+    gate_marker="waiting for main-chain fork activation before submitting bridge transactions"
+    if [ "$hold" -le 0 ]; then
+        gate_seen=no
+        if container_running signet-para1 &&
+            docker logs --tail 5000 signet-para1 2>&1 | grep -qF "$gate_marker"; then
+            gate_seen=yes
+        fi
+        PREFORK_GATE_OBSERVED="$gate_seen"
+        log "pre-fork hold disabled (SIGNET_MAIN_FORK_HOLD_SECONDS=0); para1 gate-wait log observed=${gate_seen}"
+        return 0
+    fi
+    h="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+    [[ "$h" =~ ^[0-9]+$ ]] || h=0
+    if [ "$h" -ge "$fork_h" ]; then
+        PREFORK_GATE_OBSERVED="skipped"
+        log "pre-fork hold skipped: main height=${h} already >= fork=${fork_h}"
+        return 0
+    fi
+
+    for p in 1 2 3 4; do
+        restarts_before+="$(docker inspect -f '{{.RestartCount}}' "signet-para$p" 2>/dev/null || echo missing) "
+    done
+    # Error markers taken from actual neutrino/gate log strings: Go panic/fatal, startup
+    # refusals, unrecoverable withdraw/unlock failures, chain rejections and key mismatches.
+    # Benign wait/rate-limit lines (the gate marker, "failing closed and waiting", abandon
+    # disabled) do not match these patterns.
+    err_re='panic:|fatal error:|UNRECOVERABLE|refuse to start|unlock failed|ALERT commitDepositTx|abandon proposal refused|different tss pubkey'
+    # Error scan window: PREFORK_LOG_SINCE (captured before restart_paras in `up`) so TSS
+    # startup errors are included; on the phase1 resume path, start at the hold start.
+    since="${PREFORK_LOG_SINCE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+    # Gate marker scan window: this container's start, so a resumed node's existing wait log
+    # counts as well.
+    marker_since="$(docker inspect -f '{{.State.StartedAt}}' signet-para1 2>/dev/null || true)"
+    [ -n "$marker_since" ] || marker_since="$since"
+
+    start=$(date +%s)
+    deadline=$((start + hold))
+    gate_seen=no
+    h_start="$h"
+    log "pre-fork hold: ${hold}s with main height=${h} < fork=${fork_h}; para TSS nodes must stay healthy while the fork gate waits"
+    while :; do
+        now=$(date +%s)
+        restarts_now=""
+        for p in 1 2 3 4; do
+            restarts_now+="$(docker inspect -f '{{.RestartCount}}' "signet-para$p" 2>/dev/null || echo missing) "
+        done
+        [ "$restarts_now" = "$restarts_before" ] ||
+            fail "pre-fork hold: a para container restarted while waiting for the fork gate (RestartCount before='${restarts_before}' now='${restarts_now}')"
+        h="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+        [[ "$h" =~ ^[0-9]+$ ]] || h=0
+        if [ "$gate_seen" = "no" ] && container_running signet-para1; then
+            if docker logs --since "$marker_since" --tail 5000 signet-para1 2>&1 | grep -qF "$gate_marker"; then
+                gate_seen=yes
+                log "pre-fork hold: fork-gate wait marker observed in signet-para1 logs after $((now - start))s"
+            fi
+        fi
+        for p in 1 2 3 4; do
+            hits="$(docker logs --since "$since" --tail 5000 "signet-para$p" 2>&1 |
+                grep -E "$err_re" || true)"
+            [ -z "$hits" ] ||
+                fail "pre-fork hold: unexpected error in signet-para$p logs: $(echo "$hits" | head -3 | tr '\n' '; ')"
+        done
+        if [ "$h" -ge "$fork_h" ]; then
+            # A transaction already in the mempool (e.g. the second prepare_accounts coins
+            # transfer, when H == height+1) can be mined during the hold and activate the fork
+            # without any harness nudge. That is not a failure: end the hold early, record it,
+            # and do not require the gate wait marker (para may never have waited).
+            PREFORK_HOLD_WAITED=$(( $(date +%s) - start ))
+            PREFORK_GATE_OBSERVED="$gate_seen"
+            log "pre-fork hold: main height reached ${h} >= fork ${fork_h} during the hold via a pre-existing mempool tx (no harness nudge); fork activated inside the hold, gate wait marker observed=${gate_seen}, skipping the remaining hold assertions"
+            rl "pre-fork hold ended early: fork activated during hold by a pre-existing mempool tx, waited=${PREFORK_HOLD_WAITED}s mainHeight=${h_start}->${h} forkHeight=${fork_h} gateMarkerSeen=${gate_seen}"
+            return 0
+        fi
+        [ "$now" -lt "$deadline" ] || break
+        sleep 5
+    done
+    PREFORK_HOLD_WAITED=$(( $(date +%s) - start ))
+    restarts_now=""
+    for p in 1 2 3 4; do
+        restarts_now+="$(docker inspect -f '{{.RestartCount}}' "signet-para$p" 2>/dev/null || echo missing) "
+    done
+    [ "$restarts_now" = "$restarts_before" ] ||
+        fail "pre-fork hold: a para container restarted during the hold (RestartCount before='${restarts_before}' now='${restarts_now}')"
+    [ "$gate_seen" = "yes" ] ||
+        fail "pre-fork hold: fork-gate wait marker not observed in signet-para1 logs within ${hold}s (marker: ${gate_marker}); the para TSS nodes did not wait on the main-chain fork gate"
+    PREFORK_GATE_OBSERVED=yes
+    log "pre-fork hold OK: waited ${PREFORK_HOLD_WAITED}s, main height=${h_start}->${h} < fork=${fork_h}, para1 gate wait marker seen, para1..4 no errors/panics/restarts"
+    rl "pre-fork hold ok: waited=${PREFORK_HOLD_WAITED}s mainHeight=${h_start}->${h} forkHeight=${fork_h} gateMarkerSeen=${gate_seen} paraRestarts=none paraErrors=none"
+}
+
+# advance_main_to_fork_height: when the fork simulation is enabled, observe the para fork gate
+# while the main chain is still below the activation height H, then nudge the solo main chain
+# until its height reaches H before anything waits on the fork gate. The main chain (solo) only
+# mines when the mempool has a transaction, so it never advances to H on its own. A transaction
+# is accepted once the last header height is >= H: chain33's Forks.IsFork is `height >= fork`
+# (types/fork.go) and mempool CheckTx loads the executor with the last-header height
+# (drivers.LoadDriver: `height >= driverHeight`, mempool/check.go), so the target is main height
+# >= H (the tx then lands in block H+1, which executes with height H+1 >= H). One small transfer
+# per iteration produces one block; ~H seconds at ~1s per block. Called on `up` (after the para
+# restart and before wait_auto_dkg_commit) and on `phase1` resume. No-op when the simulation is
+# off or the main chain is already past H.
+advance_main_to_fork_height() {
+    local fork_h h current progress timeout deadline
+    fork_h="$(main_fork_height)"
+    [ -n "$fork_h" ] || return 0
+    container_running signet-main ||
+        fail "signet-main disappeared while advancing the main chain to fork activation height ${fork_h}"
+    current="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    if [ "$current" -ge "$fork_h" ]; then
+        log "main-chain fork activation height already reached: main height=${current} fork=${fork_h}"
+        rl "main-chain fork activation height reached: mainHeight=${current} forkHeight=${fork_h} (already past)"
+        return 0
+    fi
+
+    # Pre-fork observation window: the restarted para TSS nodes must show a healthy wait on the
+    # fork gate before the solo chain is nudged to H (SIGNET_MAIN_FORK_HOLD_SECONDS, 0 disables).
+    PREFORK_GATE_OBSERVED="skipped"
+    PREFORK_HOLD_WAITED=0
+    observe_para_prefork_wait "$fork_h"
+
+    # The hold may have ended early because a pre-existing mempool tx already pushed main to
+    # >= H; re-read the height so no nudge is sent and the "reached" path is reported correctly.
+    current="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    if [ "$current" -ge "$fork_h" ]; then
+        log "main-chain fork activation height reached during pre-fork hold: main height=${current} fork=${fork_h} (no harness nudge)"
+        rl "main-chain fork activation height reached: mainHeight=${current} forkHeight=${fork_h} (via pre-fork hold, no nudge)"
+        return 0
+    fi
+
+    timeout=$(( fork_h * 5 + 300 ))
+    deadline=$(( $(date +%s) + timeout ))
+    progress="$current"
+    h="$current"
+    log "advancing solo main chain to fork activation height ${fork_h} from ${current} (~${fork_h}s at one block per nudge transfer)"
+    while [ "$h" -lt "$fork_h" ]; do
+        container_running signet-main ||
+            fail "signet-main disappeared while advancing the main chain to fork activation height ${fork_h} (current ${h})"
+        # Solo consensus only mines when the mempool has a transaction: one transfer = one block.
+        main_cli send coins transfer -t "$USER_B_ADDR" -a 1 -k "$USER_MAIN_KEY" >/dev/null 2>&1 || true
+        sleep 1
+        h="$(main_cli block last_header 2>/dev/null | jq -r '.height // 0' 2>/dev/null || echo 0)"
+        [[ "$h" =~ ^[0-9]+$ ]] || h=0
+        if [ "$h" -ge "$((${progress} + 20))" ]; then
+            log "main-chain fork height progress: main height=${h}/${fork_h}"
+            progress="$h"
+        fi
+        [ "$(date +%s)" -le "$deadline" ] ||
+            fail "main chain height did not reach the fork activation height ${fork_h} within ${timeout}s (current height ${h}); main-chain fork simulation cannot proceed"
+    done
+    log "main-chain fork activation height reached: main height=${h} fork=${fork_h}"
+    rl "main-chain fork activation height reached: mainHeight=${h} forkHeight=${fork_h}"
+    rl "fork simulation: preforkHold=${PREFORK_HOLD_WAITED}s para1GateObserved=${PREFORK_GATE_OBSERVED} before advancing main from ${current} to ${fork_h}"
 }
 
 # Base (coins) account balance in minimum units. `account balance` spans every execer; the

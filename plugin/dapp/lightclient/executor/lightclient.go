@@ -24,6 +24,11 @@ type config struct {
 	// 不一致时，查询默认 fail-closed 拒绝（见 btc_index_guard.go）。仅在确认要冷修（重建本地索引）时
 	// 临时打开；打开后不一致只报错、不拒绝。
 	AllowBtcIndexMismatch bool `json:"allowBtcIndexMismatch"`
+	// BtcCheckpointHeight / BtcCheckpointHash: deploy-time BTC checkpoint anchor under
+	// [exec.sub.lightclient]. Both must be set together (or both absent); 0/absent disables.
+	// Read from the same sub-config by the neutrino relay, so executor and relay share one value.
+	BtcCheckpointHeight int64  `json:"btcCheckpointHeight"`
+	BtcCheckpointHash   string `json:"btcCheckpointHash"`
 }
 
 var (
@@ -37,27 +42,50 @@ var driverName = ltypes.LightclientX
 
 // Init register dapp
 func Init(_ string, cfg *types.Chain33Config, sub []byte) {
-	initCfg(sub)
-	drivers.Register(cfg, GetName(), newLightclient, cfg.GetDappFork(driverName, "Enable"))
+	fork := cfg.GetDappFork(driverName, "Enable")
+	initCfg(sub, mainChainExecutorEnabled(fork))
+	drivers.Register(cfg, GetName(), newLightclient, fork)
 	InitExecType()
 }
 
-func initCfg(sub []byte) {
+// mainChainExecutorEnabled reports whether a configured dapp fork height enables the executor.
+// chain33 converts Enable=-1 and a missing key to types.MaxHeight; both must be treated as
+// disabled, so only a non-negative height strictly below MaxHeight counts as enabled.
+func mainChainExecutorEnabled(forkHeight int64) bool {
+	return forkHeight >= 0 && forkHeight < types.MaxHeight
+}
+
+func initCfg(sub []byte, execEnabled bool) {
 
 	cfgInitOnce.Do(func() {
-		types.MustDecode(sub, &lightCfg)
-		if lightCfg.BtcNetName == "" {
-			lightCfg.BtcNetName = "mainnet"
-		}
-		// sub 为空 = 本链没有 [exec.sub.lightclient] 段（例如平行链只跑 neutrino RPC、不提交
-		// BTC 头），执行器不会用来写头链，因此不做必填校验。
-		if len(sub) == 0 {
-			return
-		}
+		initCfgOnce(sub, execEnabled)
+	})
+}
+
+// initCfgOnce decodes and validates [exec.sub.lightclient] and rebuilds btcCheckpointTable with
+// the deploy-time checkpoint. Separated from initCfg so tests can exercise it without cfgInitOnce.
+func initCfgOnce(sub []byte, execEnabled bool) {
+	types.MustDecode(sub, &lightCfg)
+	if lightCfg.BtcNetName == "" {
+		lightCfg.BtcNetName = "mainnet"
+	}
+	// sub 为空 = 本链没有 [exec.sub.lightclient] 段（例如平行链只跑 neutrino RPC、不提交
+	// BTC 头），执行器不会用来写头链，因此不做必填校验。
+	if len(sub) == 0 {
+		return
+	}
+	// commitAddress only gates who may submit headers, so only require it when the executor is
+	// enabled. Para nodes carry the same [exec.sub.lightclient] section (btcNetName + checkpoint)
+	// for the neutrino relay while [fork.sub.lightclient] Enable=-1 (loaded by chain33 as
+	// types.MaxHeight), where mainChainExecutorEnabled reports disabled.
+	if execEnabled {
 		if err := validateCommitAddress(lightCfg.CommitAddress); err != nil {
 			panic(err)
 		}
-	})
+	}
+	if err := applyBtcCheckpointConfig(sub, lightCfg.BtcNetName); err != nil {
+		panic(err)
+	}
 }
 
 // validateCommitAddress 校验 [exec.sub.lightclient].commitAddress 是否已配置。

@@ -72,6 +72,24 @@ func newChainInfoMock(infos map[string]*rtypes.CrossChainInfo) *typesmocks.Chain
 	m := &typesmocks.Chain33Client{}
 	m.On("QueryChain", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+			if in.GetFuncName() == "GetCrossChainGenerations" {
+				req := &rtypes.ReqCrossChainGenerations{}
+				if err := types.Decode(in.GetParam(), req); err != nil {
+					return &types.Reply{IsOk: false, Msg: []byte(err.Error())}, nil
+				}
+				list := &rtypes.CrossChainGenerations{AssetSymbol: req.GetAssetSymbol()}
+				if info := infos[req.GetAssetSymbol()]; info != nil && info.GetTssAddress() != "" {
+					list.Items = append(list.Items, &rtypes.CrossChainGenerationInfo{
+						Generation:       info.GetGeneration(),
+						TssAddress:       info.GetTssAddress(),
+						PkScript:         info.GetPkScript(),
+						Pubkey:           info.GetPubkey(),
+						ActivationHeight: info.GetActivationHeight(),
+						Status:           "active",
+					})
+				}
+				return &types.Reply{IsOk: true, Msg: types.Encode(list)}, nil
+			}
 			req := &types.ReqString{}
 			if err := types.Decode(in.GetParam(), req); err != nil {
 				return &types.Reply{IsOk: false, Msg: []byte(err.Error())}, nil

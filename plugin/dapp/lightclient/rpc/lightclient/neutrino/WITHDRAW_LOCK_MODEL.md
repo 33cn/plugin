@@ -9,10 +9,10 @@
 ## 0. 锁定模型
 
 用户提交 `rgbx withdraw` 时，链上**不销毁**，而是把资产从 `tx.From()` **转进一个锁定地址**
-（`crosschain.go:166`，`accDB.Transfer(tx.From(), lockAddr, withdraw.GetAmount())`）。
+（`crosschain.go:416`，`accDB.Transfer(tx.From(), lockAddr, withdraw.GetAmount())`）。
 
 - 锁定地址是确定性的：`accDB.ExecAddress(RgbxX + "-crosschain-lock")`（`account.go:12-14`）。
-- 真正的销毁发生在**结算**时：桥提交 `Confirm` 之后，`confirmWithdrawSettlement` 从锁定地址 `Burn`（`exec.go:256-257`）。
+- 真正的销毁发生在**结算**时：桥提交 `Confirm` 之后，`confirmWithdrawSettlement` 从锁定地址 `Burn`（`exec.go:313`）。
 - 解锁走独立路径：门限组对 `UnlockAsset` 出具签名后，`Exec_Unlock` 把锁定额度转回台账登记的 owner。
 
 锁定地址的额度只能被 `Burn` 或 `Unlock` 消耗一次。状态机、防重放键、台账语义都围绕这条不变式设计：
@@ -27,24 +27,24 @@
 
 | 步骤 | 位置 | 做什么 | 落在哪 |
 |---|---|---|---|
-| ① 提交 | `checktx.go:335` `checkWithdraw` | 先验检查（见 §5 表） | 无 |
-| ② 锁定 | `crosschain.go:142` `Exec_Withdraw` | 派生 `BurnOperationID(symbol, chain33TxHash)`（`crosschain.go:154`） | — |
-| ③ 记台账 | `crosschain.go:160` → `operation.go:104-141` `recordBurnOperation` | 写不可变记录 + 下标 + 供应量索引（**不动 `burned`**，`operation.go:110-112`） | stateDB（共识） |
-| ④ 转账 | `crosschain.go:166` | `tx.From()` → 锁定地址 | stateDB（账户余额） |
-| ⑤ 存 payload | `crosschain.go:176-179` | `formatPayloadKey(txHash)` = 整笔 `WithdrawAsset` | stateDB（共识） |
-| ⑥ 发 pending 日志 | `crosschain.go:180-194` | `TyPendingTxLog` + `PendingTx{...}` | 回执 log |
-| ⑦ 落 pending | `exec_local.go:50-73` `ExecLocal_Withdraw` | 由 ⑥ 的 log 写 pendingTx + 按 from 建索引 | **LocalDB（节点私有）** |
+| ① 提交 | `checktx.go:678` `checkWithdraw` | 先验检查（见 §5 表） | 无 |
+| ② 锁定 | `crosschain.go:354` `Exec_Withdraw` | 派生 `BurnOperationID(symbol, chain33TxHash)`（`crosschain.go:404`） | — |
+| ③ 记台账 | `crosschain.go:410` → `operation.go:113-141` `recordBurnOperation` | 写不可变记录 + 下标 + 供应量索引（**不动 `burned`**，`operation.go:110-112`） | stateDB（共识） |
+| ④ 转账 | `crosschain.go:416` | `tx.From()` → 锁定地址 | stateDB（账户余额） |
+| ⑤ 存 payload | `crosschain.go:444-447` | `formatPayloadKey(txHash)` = 归一后的 `WithdrawAsset` | stateDB（共识） |
+| ⑥ 落 pending（共识）与发日志 | `crosschain.go:448-468` | `formatPendingTxStateKey(txHash)` 写 `PendingTx{...}` 到共识状态 + `TyPendingTxLog` | **stateDB（共识）** + 回执 log |
+| ⑦ 写 LocalDB 查询索引 | `exec_local.go:50-82` `ExecLocal_Withdraw` | 由 ⑥ 的 log 写 height/index、按 from、txhash→blockIndex 索引供 `Query_ListPendingTx` 桥轮询（**不是共识判据**） | LocalDB（节点私有，查询索引） |
 | ⑧ 桥拉取 | `rgbx.go:109-170` `pullPendingTx`（每 10s） | `Query_ListPendingTx` → `withdrawReqChan`（`rgbx.go:142-145`） | — |
 | ⑨ 桥构造+签名+广播 | 见 §1.2 | — | 桥本地 bolt（`neutrino.db`） |
-| ⑩ 桥提交确认 | `bitcoin.go:716-728` `commitWithdrawConfirm` | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}` | chain33 交易 |
-| ⑪ 确认校验 | `checktx.go:495` `checkConfirm` → `validate_proof.go:67` `checkWithdrawConfirm` | S3 去重 → SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → 确认深度 | — |
-| ⑫ 销毁 | `exec.go:221` `confirmWithdrawSettlement` | 复验台账（`exec.go:238-251`）→ **从锁定地址 Burn**（`exec.go:256-257`）→ 写已消费键（`exec.go:265-268`）→ `burned += amount`（`exec.go:271`） | stateDB（共识） |
+| ⑩ 桥提交确认 | `bitcoin.go:1040` `commitWithdrawConfirm` / `processWithdrawConfirm`（`bitcoin.go:1089`） | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}` | chain33 交易 |
+| ⑪ 确认校验 | `checktx.go:1135` `checkConfirm` → `validate_proof.go:71` `checkWithdrawConfirm` | 终态/去重键检查（`checktx.go:1156-1170`，在 pending 查询之前）→ 读共识 pending（`checktx.go:1172-1185`）→ SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → 确认深度 | — |
+| ⑫ 销毁 | `exec.go:274` `confirmWithdrawSettlement` | 复验台账（`exec.go:284-307`）→ **从锁定地址 Burn**（`exec.go:313`）→ 写终态键（`exec.go:321-324`）→ `burned += amount`（`exec.go:327-333`）→ 删除共识 pending（`exec.go:368-373`） | stateDB（共识） |
 
 关键点：
 
-- **⑤ 的 payload 存在共识状态**，⑫ 靠它拿到金额（`exec.go:222-226`）；`validate_proof.go:103-108` 也读同一份。所以「这笔提现的金额」在锁定时就被钉死，结算时不可篡改 —— 这是 `S2` 台账设计的原意（`operation.go:104-112`、`operation.go:162-174`）。
-- **⑦ 的 pendingTx 在 LocalDB**，`checkConfirm` 读的就是它（`checktx.go:508`）。**任何新的解锁判据都不能依赖它**（`validate_proof.go:68-72` 已确立这条原则：CheckTx 在出块执行阶段被每个节点重跑，读节点私有数据会让"区块是否合法"依赖各节点本地库）。
-- **⑪ 显式拒绝 `Timeout`**（`checktx.go:541-546`，错误码 `ErrWithdrawConfirmTimeoutNotAllowed`，`checktx.go:63`），且 `Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:142-144`）。也就是说**当前提现这条路上完全没有"超时即处理"的机制** —— 这正是问题所在：桥不推进，资产永远躺在锁定地址里。
+- **⑤ 的 payload 存在共识状态**，⑫ 靠它拿到金额（`exec.go:275-279`）；`validate_proof.go:135` 也读同一份。所以「这笔提现的金额」在锁定时就被钉死，结算时不可篡改 —— 这是 `S2` 台账设计的原意（`operation.go:104-112`、`operation.go:162-174`）。
+- **⑥ 的 pendingTx 存在共识 stateDB**（`formatPendingTxStateKey`，`crosschain.go:461-464`；mint/transfer 同理 `exec.go:42`、`exec.go:97`），`checkConfirm` 用 `readDB(r.GetStateDB(), ...)` 读取（`checktx.go:1172-1185`）；终态/去重键检查（`formatWithdrawFinalKey` / `formatConfirmUsedKey`）更早执行（`checktx.go:1156-1170`），Confirm 成功后删除共识 pending（`exec.go:259-270`、`exec.go:368-373`）。**⑦ 的 LocalDB 记录只是节点私有查询索引**（`exec_local.go:15-21,50-82`），不是确认判据；**任何新的解锁判据都不能依赖它或任何节点私有数据**（`validate_proof.go:82-85` 已确立这条原则：CheckTx 在出块执行阶段被每个节点重跑，读节点私有数据会让"区块是否合法"依赖各节点本地库；共识 pending 与终态键在 stateDB 才保证各节点同结论）。
+- **⑪ 显式拒绝 `Timeout`**（`checktx.go:1222-1227`，错误码 `ErrWithdrawConfirmTimeoutNotAllowed`，`checktx.go:113`），且 `Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:156-158`）。也就是说**当前提现这条路上完全没有"超时即处理"的机制** —— 这正是问题所在：桥不推进，资产永远躺在锁定地址里。
 
 ### 1.1.1 Confirm 的信任假设（RGB20）
 
@@ -111,15 +111,15 @@
 
 | from | to | 触发者 | 授权要求 | 链上判据 |
 |---|---|---|---|---|
-| — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:335-427` |
-| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:500-505`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
+| — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:678-...` |
+| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:1150-1154`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
 | `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 
 ### 2.3 禁止的迁移
 
 - `Settled → Released`、`Released → Settled`：两者互斥，必须由同一个终态键挡住（见 §4）。
 - `Locked → Locked`：同一 burn 哈希不可能被 `Exec_Withdraw` 执行两次（交易身份唯一）。
-- **`Locked → Released` 不得由「超时」单独触发**。`Confirm.Timeout` 这条路已经被显式关掉（`checktx.go:541-546`），解锁若复用"超时即退"等于把它从后门打开，而超时不等于未签名。
+- **`Locked → Released` 不得由「超时」单独触发**。`Confirm.Timeout` 这条路已经被显式关掉（`checktx.go:1222-1227`），解锁若复用"超时即退"等于把它从后门打开，而超时不等于未签名。
 
 ---
 
@@ -254,12 +254,12 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 
 **C5 —— 跨节点一致性**
 
-- 终态键在共识状态 ⇒ CheckTx 各节点读到同一结论（`validate_proof.go:68-72` 已确立）。
-- **解锁路径必须同样不读 LocalDB**，尤其不能读 `pendingTx`（那是节点私有的，`exec_local.go:50-73`）；金额与归属一律取共识状态里的台账记录（`operation.go:104-141`）与 payload（`crosschain.go:176`）。
+- 终态键在共识状态 ⇒ CheckTx 各节点读到同一结论（`validate_proof.go:82-85` 已确立）。
+- **解锁路径必须同样不读 LocalDB**，尤其不能读 `pendingTx` 的 LocalDB 查询索引（那是节点私有的，`exec_local.go:50-82`；共识 pending 在 stateDB 的 `formatPendingTxStateKey` 下）；金额与归属一律取共识状态里的台账记录（`operation.go:113-141`）与 payload（`crosschain.go:444-447`）。
 
 **C6 —— `Timeout` 路径不得复用**
 
-- `checkConfirm` 对 withdraw 显式拒绝 `Timeout`（`checktx.go:541-546`）；`Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:142-144`）。
+- `checkConfirm` 对 withdraw 显式拒绝 `Timeout`（`checktx.go:1222-1227`）；`Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:156-158`）。
 - 解锁**不能**挂在 `Confirm.Timeout` 上，否则等于从后门恢复"超时即退"，而超时不等于未签名。**结论：解锁必须是独立的 action。**
 
 **C7 —— 解锁金额与接收方**

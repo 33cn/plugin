@@ -256,10 +256,18 @@ func markConfirmUsed(confirmHash []byte, receipt *types.Receipt, err error) (*ty
 	if err != nil || receipt == nil {
 		return receipt, err
 	}
-	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatConfirmUsedKey(confirmHash),
-		Value: []byte("used"),
-	})
+	receipt.KV = append(receipt.KV,
+		&types.KeyValue{
+			Key:   formatConfirmUsedKey(confirmHash),
+			Value: []byte("used"),
+		},
+		// The pending record is terminal now; drop it so consensus state does not grow without
+		// bound. Dedup relies on the used/final keys above, not on this record.
+		&types.KeyValue{
+			Key:   formatPendingTxStateKey(confirmHash),
+			Value: nil,
+		},
+	)
 	return receipt, nil
 }
 
@@ -357,6 +365,12 @@ func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, conf
 			}),
 		})
 	}
+	// The pending record is terminal now; drop it so consensus state does not grow without
+	// bound. Dedup relies on formatWithdrawFinalKey, not on this record.
+	receipt.KV = append(receipt.KV, &types.KeyValue{
+		Key:   formatPendingTxStateKey(confirm.GetTxHash()),
+		Value: nil,
+	})
 	return receipt, nil
 }
 

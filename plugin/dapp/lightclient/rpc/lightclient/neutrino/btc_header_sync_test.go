@@ -464,6 +464,37 @@ func Test_btcBootstrapAnchorGuard_mismatchIsFailClosed(t *testing.T) {
 	require.True(t, g.check(chain, 810001))
 }
 
+// Test_btcBootstrapAnchorGuard_configuredCheckpoint 部署期配置的锚点：中继按同一份
+// [exec.sub.lightclient] 配置推出 configuredHeight+1，与链上执行器 Query_GetBtcCheckpoint 返回的
+// 锚点配套时放行；任一侧仍是默认锚点（配置没同步 / 漏配）则 fail-closed。
+func Test_btcBootstrapAnchorGuard_configuredCheckpoint(t *testing.T) {
+	const configuredHash = "0000000011111111111111111111111111111111111111111111111111111111"
+	sub := []byte(`{"btcCheckpointHeight":860000,"btcCheckpointHash":"` + configuredHash + `"}`)
+	params, err := (config{NetName: "mainnet"}).chainParamsWithSub(sub)
+	require.NoError(t, err)
+	start := btcHeaderStartHeight(&params)
+	require.Equal(t, uint64(860001), start)
+
+	// Executor side (same config) reports the configured checkpoint as its highest anchor.
+	chain := &fakeChainHeaderView{anchor: &ltypes.BtcHeader{Height: 860000, Hash: configuredHash}}
+	g := &btcBootstrapAnchorGuard{}
+	require.True(t, g.check(chain, start), "matching configured checkpoint passes")
+
+	// Relay missing the config (falls back to the built-in 810000 -> start 810001) while the
+	// executor has the configured anchor: mismatch must fail closed.
+	defaultStart := btcHeaderStartHeight(ltypes.GetBtcChainParams("mainnet"))
+	require.Equal(t, uint64(810001), defaultStart)
+	g = &btcBootstrapAnchorGuard{}
+	require.False(t, g.check(chain, defaultStart), "relay without the configured checkpoint is refused")
+
+	// Relay configured while the executor still reports the built-in anchor (810000): refused.
+	defaultAnchor := ltypes.GetBtcChainParams("mainnet").Checkpoints[len(ltypes.GetBtcChainParams("mainnet").Checkpoints)-1]
+	chainDefault := &fakeChainHeaderView{anchor: &ltypes.BtcHeader{
+		Height: uint64(defaultAnchor.Height), Hash: defaultAnchor.Hash.String()}}
+	g = &btcBootstrapAnchorGuard{}
+	require.False(t, g.check(chainDefault, start), "executor without the configured checkpoint is refused")
+}
+
 // Test_btcBootstrapAnchorGuard_unsupportedQueryDegrades 旧执行器没有该查询：WARN 一次后照常提交，
 // 不做硬依赖（升级主链后自动生效），且不重试风暴。
 func Test_btcBootstrapAnchorGuard_unsupportedQueryDegrades(t *testing.T) {

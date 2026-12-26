@@ -239,7 +239,7 @@ func TestQueryGetBtcCheckpoint(t *testing.T) {
 
 // TestCheckBootstrapAnchorRejectDetail 覆盖 L1：bootstrap 锚点被拒时，错误（与日志同源）必须带上
 // "照做就能过"的信息 —— 本网络已知锚点高度列表、首个头高度、中继本该推出的提交起点
-// （expectedRelayStartHeight，诊断值不是配置项），以及成因提示（两边 btcd 不同源）。
+// （expectedRelayStartHeight，诊断值），以及成因提示（两边 checkpoint 表不同源）。
 func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 	regtest := &chaincfg.RegressionNetParams
 	ts := types.Now().Add(-time.Hour)
@@ -258,9 +258,9 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 		require.Contains(t, msg, "knownCheckpointHeights=[]")
 		require.Contains(t, msg, "highestCheckpoint=none")
 		require.Contains(t, msg, "expectedRelayStartHeight=1")
-		// 提示必须把人引向"两边 btcd 同源"，而不是一个已经不存在的高度配置项。
-		require.Contains(t, msg, "not a config item")
-		require.Contains(t, msg, "sync-upgrade btcd on both sides")
+		// 提示必须把人引向"各节点配置一致 / 两边 checkpoint 表同源"。
+		require.Contains(t, msg, "btcCheckpointHeight/btcCheckpointHash")
+		require.Contains(t, msg, "extraBtcCheckpoints")
 	})
 
 	t.Run("net with anchors tells the operator the expected start height", func(t *testing.T) {
@@ -277,7 +277,7 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 		require.Contains(t, msg, "knownCheckpointHeights=[100 200]")
 		require.Contains(t, msg, "highestCheckpoint=200:"+cp200.Hash)
 		require.Contains(t, msg, "expectedRelayStartHeight=201")
-		require.Contains(t, msg, "not a config item")
+		require.Contains(t, msg, "btcCheckpointHeight/btcCheckpointHash")
 		require.Contains(t, msg, "firstHeight=5")
 	})
 

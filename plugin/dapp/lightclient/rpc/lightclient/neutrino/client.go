@@ -27,11 +27,13 @@ import (
 	"github.com/lightninglabs/neutrino/headerfs"
 
 	"github.com/33cn/chain33/common/log/log15"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcwallet/walletdb"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb"
@@ -101,6 +103,13 @@ type neutrinoClient struct {
 	// waitAndImportTSSAddress）。重复载入本身幂等，但会多触发一次 NotifyReceived ⇒ 一次 rescan，
 	// 所以轮询那边只在没人载入过时才补一次。
 	depositsLoaded atomic.Bool
+	// localBtcCheckpoint is the checkpoint explicitly configured in this node's
+	// [exec.sub.lightclient] (nil when absent). Used to detect divergence from the main-chain
+	// lightclient anchor before the relay starts.
+	localBtcCheckpoint *chaincfg.Checkpoint
+	// mainChainForkGate gates chain-submitting cross-chain actions on the main-chain
+	// rgbx/lightclient executor fork activation heights (see main_chain_fork_gate.go).
+	mainChainForkGate *mainChainForkGate
 }
 
 // Init init client context
@@ -131,6 +140,7 @@ func (n *neutrinoClient) Init(ctx context.Context, q queue.Queue, cfg *lightclie
 	if err != nil {
 		panic("init main chain grpc client err:" + err.Error())
 	}
+	n.mainChainForkGate = newMainChainForkGate(n.mainChainGrpc, defaultMainChainForkGateTTL)
 	// 链上桥配置（rgbx 治理）：费率上限与 RGB20 提现手续费都从这里读，见 bridgeconfig.go。
 	n.bridgeConfig = newBridgeConfigReader(n.queryBridgeConfig, defaultBridgeConfigTTL)
 	n.tss = newTssService(n)
@@ -154,22 +164,112 @@ func (n *neutrinoClient) Init(ctx context.Context, q queue.Queue, cfg *lightclie
 		return nil
 	}
 	n.withdrawReqChan = make(chan *rtypes.PendingTx, 256)
+	// The neutrino ChainService and btcwallet are created in Start, after the relay resolves the
+	// main-chain anchor (which may need to wait for the main chain to become ready).
+	return nil
+
+}
+
+// initOfficialNeutrinoRuntime resolves the relay's effective BTC checkpoints against the
+// main-chain lightclient executor anchor, then creates the neutrino chain service and btcwallet.
+// It runs at the start of Start for the official node; transient main-chain unavailability is
+// retried until a definitive fork status is available (never treated as "no anchor"), and a
+// local/main-chain checkpoint mismatch fails closed.
+func (n *neutrinoClient) initOfficialNeutrinoRuntime() error {
+	baseParams := ltypes.GetBtcChainParams(n.cfg.NetName)
+	var report btcHeaderReportLimiter
+	status, err := waitMainChainForkDecision(n.ctx, func() forkActivationStatus {
+		return n.mainChainForkStatus(mainChainForkLightclient)
+	}, btcAnchorResolveRetryInterval, &report)
+	if err != nil {
+		return err
+	}
+	effective, err := n.resolveInitialRelayAnchorParams(baseParams, status, &report)
+	if err != nil {
+		return err
+	}
+	log.Info("btc header anchor resolved for neutrino relay", "netName", n.cfg.NetName,
+		"checkpoints", len(effective.Checkpoints),
+		"startHeight", btcHeaderStartHeight(effective))
+	n.neutrinoCfg.ChainParams = *effective
 	cs, err := neutrino.NewChainService(n.neutrinoCfg)
 	if err != nil {
-		log.Error("Init", "NewChainService error", err)
+		log.Error("initOfficialNeutrinoRuntime NewChainService error", "err", err)
 		_ = n.neutrinoCfg.Database.Close()
 		return err
 	}
 	n.neutrinoCS = cs
 	bw, err := newBtcWallet(n)
 	if err != nil {
-		log.Error("Init", "newBtcWallet error", err)
+		log.Error("initOfficialNeutrinoRuntime newBtcWallet error", "err", err)
 		return err
 	}
 	n.bw = bw
 	n.rgbx = newRGBX()
 	return nil
+}
 
+// resolveInitialRelayAnchorParams picks the relay's initial effective params from a definitive
+// main-chain fork status. Inactive/disabled starts local P2P sync with the local effective
+// checkpoints; active resolves the main-chain executor anchor before creating the ChainService.
+func (n *neutrinoClient) resolveInitialRelayAnchorParams(baseParams *chaincfg.Params,
+	status forkActivationStatus, report *btcHeaderReportLimiter) (*chaincfg.Params, error) {
+	if !status.Active {
+		// Definitive inactive/disabled: before the lightclient executor fork activates the
+		// main-chain anchor query cannot succeed. Do not block local P2P neutrino sync on it:
+		// start with the local effective checkpoints and let the header relay wait for
+		// activation. Once active, the relay resolves the main-chain anchor and fails closed if
+		// the local config diverges.
+		effective, err := ltypes.BtcChainParamsWithCheckpoint(baseParams, n.localBtcCheckpoint)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("main-chain lightclient fork is not active yet; starting local btc p2p sync "+
+			"with local checkpoints, header relay will wait for activation",
+			"netName", n.cfg.NetName, "startHeight", btcHeaderStartHeight(effective),
+			"forkHeight", status.ForkHeight, "mainHeight", status.MainHeight, "disabled", status.Disabled)
+		return effective, nil
+	}
+	return resolveBtcAnchorWithRetry(n.ctx, n.fetchOnChainBtcCheckpoint,
+		baseParams, n.localBtcCheckpoint, btcAnchorResolveRetryInterval, func(retryErr error) {
+			if report == nil || report.allow("anchor-query") {
+				log.Warn("waiting for the main-chain lightclient btc checkpoint anchor; retrying",
+					"err", retryErr)
+			}
+		})
+}
+
+// waitMainChainForkDecision waits until the main-chain fork query returns a definitive status
+// (active, not yet active, or disabled). Transient RPC errors/timeouts are retried with
+// rate-limited warnings; only context cancellation returns an error.
+func waitMainChainForkDecision(ctx context.Context, check func() forkActivationStatus,
+	interval time.Duration, report *btcHeaderReportLimiter) (forkActivationStatus, error) {
+	if interval <= 0 {
+		interval = btcAnchorResolveRetryInterval
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		status := check()
+		if status.Err == nil {
+			return status, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return status, err
+		}
+		if report == nil || report.allow("fork-status") {
+			log.Warn("cannot query main-chain fork activation status; failing closed and waiting before "+
+				"resolving the btc checkpoint anchor", "fork", status.Fork, "err", status.Err)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return status, ctx.Err()
+		}
+	}
 }
 
 // defaultGatewayMetricsInterval 指标推送的默认间隔（配置项为空时）。
@@ -275,6 +375,9 @@ func (n *neutrinoClient) recheckBridgeGuardianTitle(interval time.Duration) {
 			return
 		case <-ticker.C:
 		}
+		if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+			continue
+		}
 		err := n.checkBridgeGuardianTitle()
 		if err == nil {
 			log.Info("bridge chain title / rgbx guardianParachainTitle verified")
@@ -358,6 +461,16 @@ func (n *neutrinoClient) initRgb20Adapter() error {
 // Start starting routine
 func (n *neutrinoClient) Start() {
 
+	if n.cfg.IsOfficialNode {
+		if err := n.initOfficialNeutrinoRuntime(); err != nil {
+			if errors.Is(err, context.Canceled) {
+				log.Info("Start neutrino runtime init cancelled", "err", err)
+				return
+			}
+			log.Error("Start initOfficialNeutrinoRuntime error", "err", err)
+			panic(err)
+		}
+	}
 	n.commitSigner.initWalletKey(n)
 	// TSS share ↔ 链上组公钥一致性自检（fail-closed，见 checkTssShareAgainstChain）。
 	// 放在 tss/rgbx 任何后台流程之前：不一致的节点一旦跑起来，就会以"能参与签名但产出无人认"
@@ -517,13 +630,19 @@ func (n *neutrinoClient) cleanUp() {
 		n.rgb20.Stop()
 	}
 	if n.cfg.IsOfficialNode {
-		if err := n.neutrinoCS.Stop(); err != nil {
-			log.Error("cleanUp Unable to stop neutrino server", "err", err)
+		if n.neutrinoCS != nil {
+			if err := n.neutrinoCS.Stop(); err != nil {
+				log.Error("cleanUp Unable to stop neutrino server", "err", err)
+			}
 		}
-		n.bw.stop()
+		if n.bw != nil {
+			n.bw.stop()
+		}
 	}
-	if err := n.neutrinoCfg.Database.Close(); err != nil {
-		log.Error("cleanUp Unable to close neutrino db", "err", err)
+	if n.neutrinoCfg.Database != nil {
+		if err := n.neutrinoCfg.Database.Close(); err != nil {
+			log.Error("cleanUp Unable to close neutrino db", "err", err)
+		}
 	}
 }
 

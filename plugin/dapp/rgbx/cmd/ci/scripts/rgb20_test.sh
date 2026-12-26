@@ -1302,7 +1302,7 @@ function scenario_rgb20_unlock_after_permanent_rejection() {
     echo "${replay_out}" | grep -q "withdraw already confirmed" ||
         fail "rgb20 unlock: settling a released burn was not rejected with the terminal-state error. out=$(echo "${replay_out}" | head -c 300)"
     logs=$(main_logs_since "${replay_started_at}" | perl -pe 's/\e\[[0-9;]*m//g')
-    echo "${logs}" | grep -q "checkWithdrawConfirm burn already used" ||
+    echo "${logs}" | grep -Eq "checkConfirm withdrawal already final|checkWithdrawConfirm burn already used" ||
         fail "rgb20 unlock: main node did not run the terminal-state guard on the Confirm replay"
 
     # 9. Exactly one unlock, no duplicate signing/retry of the same burn, and no payment broadcast.
@@ -2064,7 +2064,7 @@ function scenario_rgbx_manual_abandon_withdraw() {
     echo "${replay_out}" | grep -q "withdraw already confirmed" ||
         fail "abandon case: settling a released burn was not rejected with the terminal-state error. out=$(echo "${replay_out}" | head -c 300)"
     if ! main_logs_since "${replay_started_at}" | perl -pe 's/\e\[[0-9;]*m//g' |
-        grep -q "checkWithdrawConfirm burn already used"; then
+        grep -Eq "checkConfirm withdrawal already final|checkWithdrawConfirm burn already used"; then
         fail "abandon case: the main node did not run the terminal-state guard on the Confirm replay"
     fi
 

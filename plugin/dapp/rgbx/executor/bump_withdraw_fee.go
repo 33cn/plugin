@@ -24,13 +24,13 @@ import (
  *   - only the withdrawal's original sender may bump it (tx.From() == the burn ledger owner);
  *   - the burn must still be open: the payload exists and no terminal state (settled by
  *     Confirm, released by Unlock) has been recorded;
- *   - the requested rate is above the original withdrawal rate and within the governance
- *     effective fee-rate cap (withdrawFeeRateCap, which falls back to the hard cap).
+ *   - the requested rate is above the effective rate (the maximum of the original withdrawal
+ *     rate and the latest accepted bump) and within the governance effective fee-rate cap
+ *     (withdrawFeeRateCap, which falls back to the hard cap).
  *
- * The chain deliberately does NOT anchor the check to the previous bump request. A request the
- * bridge rejects off chain (for example a rate that would eat into the withdrawal amount) must
- * not occupy the slot and block a later, viable request. Monotonicity against the rate that is
- * actually applied is a bridge-side decision.
+ * Keeping the latest bump monotonic prevents a later lower request from lowering the fee bound
+ * used by validateWithdrawTxContent, which would otherwise reject a confirm already signed at a
+ * previously accepted higher rate. Repeating an identical accepted request stays idempotent.
  */
 
 const (
@@ -38,7 +38,7 @@ const (
 	bumpWithdrawFeeHeightCountKeyPrefix = KeyPrefixStateDB + "bump-count-"
 	// bumpWithdrawFeeLatestKeyPrefix indexes the latest accepted bump per burn. The same item
 	// shape is stored here and in the per-height index; this key gives readers the current
-	// request for a burn without walking its whole history. It does not gate later requests.
+	// request for a burn without walking its whole history and is the floor later bumps must beat.
 	bumpWithdrawFeeLatestKeyPrefix = KeyPrefixStateDB + "bump-latest-"
 	// bumpWithdrawFeeDedupKeyPrefix indexes equivalent bump requests: sha256(withdrawalTxHash
 	// || feeRate). An identical repeat is idempotent (no new height-index record or count).
@@ -92,9 +92,9 @@ func (r *rgbx) checkBumpWithdrawFee(fromAddr, txHash string, bump *rtypes.BumpWi
 	return err
 }
 
-// validateBumpWithdrawFee checks a bump request and returns the original withdrawal rate, which
-// is the floor the requested rate must beat. The returned rate is also what Exec records as
-// OldFeeRate.
+// validateBumpWithdrawFee checks a bump request and returns the effective old rate (the maximum
+// of the original withdrawal rate and the latest accepted bump), which is the floor the
+// requested rate must beat. The returned rate is also what Exec records as OldFeeRate.
 func (r *rgbx) validateBumpWithdrawFee(fromAddr, txHash string,
 	bump *rtypes.BumpWithdrawFee) (int64, error) {
 
@@ -183,13 +183,33 @@ func (r *rgbx) validateBumpWithdrawFee(fromAddr, txHash string,
 			"feeRate", feeRate, "feeCap", feeCap)
 		return 0, ErrInvalidWithdrawFeeRate
 	}
-	if feeRate <= withdraw.GetFeeRate() {
+	latestRate, err := r.latestAcceptedBumpFeeRate(withdrawalTxHash)
+	if err != nil {
+		elog.Error("checkBumpWithdrawFee read latest bump", "txHash", txHash,
+			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash), "err", err)
+		return 0, err
+	}
+	effectiveOldRate := withdraw.GetFeeRate()
+	if latestRate > effectiveOldRate {
+		effectiveOldRate = latestRate
+	}
+	if feeRate <= effectiveOldRate {
+		// An identical repeat of the latest accepted bump is an idempotent no-op (Exec checks the
+		// same dedup key and returns an empty receipt without recording a new item).
+		if feeRate == latestRate && latestRate > withdraw.GetFeeRate() {
+			if _, derr := r.GetStateDB().Get(formatBumpWithdrawFeeDedupKey(withdrawalTxHash, feeRate)); derr == nil {
+				return effectiveOldRate, nil
+			} else if !errors.Is(derr, types.ErrNotFound) {
+				return 0, derr
+			}
+		}
 		elog.Error("checkBumpWithdrawFee fee rate not higher", "txHash", txHash,
 			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash),
-			"feeRate", feeRate, "withdrawFeeRate", withdraw.GetFeeRate())
+			"feeRate", feeRate, "oldFeeRate", effectiveOldRate,
+			"withdrawFeeRate", withdraw.GetFeeRate(), "latestBumpRate", latestRate)
 		return 0, ErrBumpWithdrawFeeRateNotHigher
 	}
-	return withdraw.GetFeeRate(), nil
+	return effectiveOldRate, nil
 }
 
 // Exec_BumpWithdrawFee records a request: the latest-per-burn record, one entry in the

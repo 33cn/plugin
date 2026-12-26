@@ -32,9 +32,10 @@ func newWithdrawQueueTestClient(t *testing.T, db walletdb.DB, store signedWithdr
 	buildCalls *int) *neutrinoClient {
 	t.Helper()
 	n := &neutrinoClient{
-		neutrinoCfg: neutrino.Config{Database: db},
-		signedTxs:   store,
-		deposits:    newDepositScriptSet(),
+		neutrinoCfg:       neutrino.Config{Database: db},
+		mainChainForkGate: newTestActiveForkGate(),
+		signedTxs:         store,
+		deposits:          newDepositScriptSet(),
 	}
 	n.bw = &btcWallet{
 		client:      n,

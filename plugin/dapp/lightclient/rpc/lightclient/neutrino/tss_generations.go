@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/33cn/chain33/system/crypto/tss"
@@ -587,8 +588,11 @@ func (t *tssService) materialForP2WPKHScript(script []byte) *generationKeyMateri
 }
 
 // queryChainGenerations returns all on-chain generations for a symbol. It prefers the
-// GetCrossChainGenerations query (which includes generation 0); when that query is not
-// available it falls back to the effective GetCrossChainInfo record as a single generation.
+// GetCrossChainGenerations query (which includes generation 0); only when the chain reports
+// that query method is unsupported (legacy single-generation node) does it fall back to the
+// effective GetCrossChainInfo record as a single generation. Transient RPC/timeout/decode/
+// empty responses fail closed so callers retry instead of treating the window as single-generation
+// and rejecting old-generation RGB seals.
 func (n *neutrinoClient) queryChainGenerations(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
 	if n == nil || n.mainChainGrpc == nil {
 		return nil, fmt.Errorf("main chain client unavailable")
@@ -602,9 +606,20 @@ func (n *neutrinoClient) queryChainGenerations(symbol string) ([]*rtypes.CrossCh
 	})
 	if err == nil && reply.GetIsOk() {
 		list := &rtypes.CrossChainGenerations{}
-		if derr := types.Decode(reply.GetMsg(), list); derr == nil && len(list.GetItems()) > 0 {
-			return list.GetItems(), nil
+		if derr := types.Decode(reply.GetMsg(), list); derr != nil {
+			return nil, fmt.Errorf("decode GetCrossChainGenerations: %w", derr)
 		}
+		if len(list.GetItems()) == 0 {
+			return nil, fmt.Errorf("GetCrossChainGenerations returned no generations for %s", symbol)
+		}
+		return list.GetItems(), nil
+	}
+	if !generationQueryUnsupported(err, reply) {
+		if err != nil {
+			return nil, fmt.Errorf("query GetCrossChainGenerations: %w", err)
+		}
+		return nil, fmt.Errorf("query GetCrossChainGenerations failed for %s: %s",
+			symbol, string(reply.GetMsg()))
 	}
 	info, ferr := n.queryCrossChainInfoBounded(symbol)
 	if ferr != nil {
@@ -619,6 +634,17 @@ func (n *neutrinoClient) queryChainGenerations(symbol string) ([]*rtypes.CrossCh
 		ActivationHeight: info.GetActivationHeight(),
 		Status:           "active",
 	}}, nil
+}
+
+// generationQueryUnsupported reports whether the chain rejected GetCrossChainGenerations
+// because the query method does not exist (chain33 DriverBase.Query returns
+// types.ErrActionNotSupport for an unknown Query_ function).
+func generationQueryUnsupported(err error, reply *types.Reply) bool {
+	if err != nil {
+		return strings.Contains(err.Error(), types.ErrActionNotSupport.Error())
+	}
+	return reply != nil && !reply.GetIsOk() &&
+		strings.Contains(string(reply.GetMsg()), types.ErrActionNotSupport.Error())
 }
 
 // resolveMaterialGenerations maps local key material onto on-chain generation numbers by
@@ -760,7 +786,12 @@ func (t *tssService) submitRotationApplyForSymbols(mat *generationKeyMaterial, s
 		}
 		hash, err := submit(rtypes.RgbxX, rtypes.NameThresholdRotationApplyAction, payload)
 		if err != nil {
-			log.Error("submitRotationApply failed", "symbol", symbol, "generation", mat.Generation, "err", err)
+			if IsWaitingForMainChainForkActivation(err) {
+				log.Debug("submitRotationApply waiting for main-chain fork activation",
+					"symbol", symbol, "generation", mat.Generation)
+			} else {
+				log.Error("submitRotationApply failed", "symbol", symbol, "generation", mat.Generation, "err", err)
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("symbol %s: %w", symbol, err)
 			}
@@ -879,7 +910,11 @@ func (t *tssService) ensureLoadedGenerationsOnChain() {
 	submitted := make(map[string]bool)
 	if err := t.ensureLoadedGenerationsOnChainWith(t.client.shareCheckSymbols(),
 		t.client.queryChainGenerations, t.client.submitMainChainTx, submitted); err != nil {
-		log.Error("ensureLoadedGenerationsOnChain incomplete, retrying periodically", "err", err)
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("ensureLoadedGenerationsOnChain waiting for main-chain fork activation, retrying periodically")
+		} else {
+			log.Error("ensureLoadedGenerationsOnChain incomplete, retrying periodically", "err", err)
+		}
 		go t.retryEnsureLoadedGenerationsOnChain(submitted)
 	}
 }
@@ -903,6 +938,10 @@ func (t *tssService) retryEnsureLoadedGenerationsOnChain(submitted map[string]bo
 			log.Info("ensureLoadedGenerationsOnChain completed after retry")
 			return
 		}
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("ensureLoadedGenerationsOnChain retry waiting for main-chain fork activation")
+			continue
+		}
 		log.Error("ensureLoadedGenerationsOnChain retry failed", "err", err)
 	}
 }
@@ -917,13 +956,20 @@ func (t *tssService) ensureLoadedGenerationsOnChainWith(symbols []string,
 	if submitted == nil {
 		submitted = make(map[string]bool)
 	}
+	// Do not query or submit before the main-chain rgbx executor fork is active; return the
+	// retryable waiting sentinel so callers wait instead of logging query errors.
+	if t.client != nil && t.client.mainChainGrpc != nil {
+		if err := t.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+			return err
+		}
+	}
 	target := t.materialForGeneration(t.cfg.Generation)
 	if target == nil || target.PublicKey == nil {
 		log.Warn("ensureLoadedGenerationsOnChain no local material for configured generation",
 			"generation", t.cfg.Generation)
 		return nil
 	}
-	var failures []string
+	var failures []error
 	for _, symbol := range symbols {
 		items, err := query(symbol)
 		if err != nil {
@@ -934,7 +980,7 @@ func (t *tssService) ensureLoadedGenerationsOnChainWith(symbols []string,
 			}
 			log.Warn("ensureLoadedGenerationsOnChain query failed, will retry",
 				"symbol", symbol, "err", err)
-			failures = append(failures, fmt.Sprintf("%s: query: %v", symbol, err))
+			failures = append(failures, fmt.Errorf("%s: query: %w", symbol, err))
 			continue
 		}
 		if chainGenerationsContainTarget(items, target) {
@@ -956,9 +1002,14 @@ func (t *tssService) ensureLoadedGenerationsOnChainWith(symbols []string,
 			continue
 		}
 		if serr != nil {
-			log.Error("ensureLoadedGenerationsOnChain submit rotation apply failed, will retry",
-				"symbol", symbol, "generation", target.Generation, "err", serr)
-			failures = append(failures, fmt.Sprintf("%s: %v", symbol, serr))
+			if IsWaitingForMainChainForkActivation(serr) {
+				log.Debug("ensureLoadedGenerationsOnChain submit rotation apply waiting for main-chain fork activation",
+					"symbol", symbol, "generation", target.Generation)
+			} else {
+				log.Error("ensureLoadedGenerationsOnChain submit rotation apply failed, will retry",
+					"symbol", symbol, "generation", target.Generation, "err", serr)
+			}
+			failures = append(failures, fmt.Errorf("%s: %w", symbol, serr))
 			continue
 		}
 		submitted[symbol] = true
@@ -966,7 +1017,7 @@ func (t *tssService) ensureLoadedGenerationsOnChainWith(symbols []string,
 			"symbol", symbol, "generation", target.Generation)
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("rotation apply incomplete: %v", failures)
+		return fmt.Errorf("rotation apply incomplete: %w", errors.Join(failures...))
 	}
 	return nil
 }

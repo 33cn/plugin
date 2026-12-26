@@ -494,6 +494,21 @@ func TestRateLimit(t *testing.T) {
 	assert.Equal(t, "60", res.Header.Get("Retry-After"))
 }
 
+func TestRateLimitDepositRequestGet(t *testing.T) {
+	_, ts, _ := newTestServer(t, func(c *config) { c.rateLimit = 2 })
+	for i := 0; i < 2; i++ {
+		res, err := ts.Client().Get(ts.URL + "/deposit/requests/does-not-exist")
+		require.NoError(t, err)
+		res.Body.Close()
+		require.Equal(t, http.StatusNotFound, res.StatusCode)
+	}
+	res, err := ts.Client().Get(ts.URL + "/deposit/requests/does-not-exist")
+	require.NoError(t, err)
+	res.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, res.StatusCode)
+	assert.Equal(t, "60", res.Header.Get("Retry-After"))
+}
+
 func TestRateLimitTrustProxy(t *testing.T) {
 	_, ts, _ := newTestServer(t, func(c *config) {
 		c.rateLimit = 1

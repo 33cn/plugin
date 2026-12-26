@@ -398,6 +398,11 @@ func (g *gateway) handleDepositRequestGet(w http.ResponseWriter, r *http.Request
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !g.limiter.allow(clientIP(r, g.cfg.trustProxy)) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.Path, "/deposit/requests/")
 	parts := strings.Split(rest, "/")
 	switch {

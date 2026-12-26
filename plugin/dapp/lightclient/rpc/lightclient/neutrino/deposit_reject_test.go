@@ -70,6 +70,7 @@ func newDepositSubmitTestClient(t *testing.T, sendFn func(*rtypes.DepositAsset) 
 		}, nil)
 	chain.On("GetProperFee", mock.Anything, mock.Anything).Return(
 		&types.ReplyProperFee{ProperFee: 1000}, nil)
+	chain.On("GetFork", mock.Anything, mock.Anything).Return(&types.Int64{Data: 0}, nil)
 	chain.On("SendTransaction", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, tx *types.Transaction, _ ...grpc.CallOption) (*types.Reply, error) {
 			dep := &rtypes.DepositAsset{}

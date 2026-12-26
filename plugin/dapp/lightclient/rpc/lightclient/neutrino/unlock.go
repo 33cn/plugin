@@ -84,7 +84,11 @@ func (n *neutrinoClient) handleUnrecoverableRgb20Withdraw(p *rtypes.PendingTx, c
 	log.Error("withdrawalProcessor rgb20 withdraw UNRECOVERABLE, requesting unlock (refund)",
 		"txHash", txHash, "assetSymbol", p.GetAssetSymbol(), "class", class, "err", cause)
 	if err := n.tryUnlockWithdraw(p); err != nil {
-		log.Error("withdrawalProcessor unlock failed, will retry", "txHash", txHash, "err", err)
+		if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("withdrawalProcessor unlock waiting for main-chain fork activation", "txHash", txHash)
+		} else {
+			log.Error("withdrawalProcessor unlock failed, will retry", "txHash", txHash, "err", err)
+		}
 	}
 	return false
 }
@@ -153,6 +157,10 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	}
 	if p.GetConfirmed() {
 		return fmt.Errorf("unlock: withdraw %s already confirmed", hex.EncodeToString(p.GetTxHash()))
+	}
+	// Do not run a CGGMP signing round or submit anything before the rgbx fork is active.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return fmt.Errorf("unlock: %w", err)
 	}
 	// Final gate for every participant, including the coordinator's own local signing round:
 	// never co-sign an unlock for a burn this node already signed a payment for.

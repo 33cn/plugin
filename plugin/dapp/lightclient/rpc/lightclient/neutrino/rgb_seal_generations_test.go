@@ -3,6 +3,7 @@ package neutrino
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/33cn/chain33/types"
@@ -162,4 +163,108 @@ func derivedRgbSealForTest(t *testing.T, userID string, pub []byte) []byte {
 	script, err := rtypes.DeriveRgbSealPkScript(userID, pub)
 	require.NoError(t, err)
 	return script
+}
+
+func TestQueryChainGenerations(t *testing.T) {
+	const symbol = rtypes.BTCSymbol
+	active0 := &rtypes.CrossChainGenerationInfo{
+		Generation: 0, TssAddress: "addr0", PkScript: []byte{0x51}, Pubkey: []byte{1}, Status: "active",
+	}
+	active1 := &rtypes.CrossChainGenerationInfo{
+		Generation: 1, TssAddress: "addr1", PkScript: []byte{0x52}, Pubkey: []byte{2}, Status: "active",
+	}
+
+	t.Run("valid list returns all generations", func(t *testing.T) {
+		gens := []*rtypes.CrossChainGenerationInfo{
+			active0, active1,
+			{Generation: 2, Pubkey: []byte{3}, Status: "pending"},
+			{Generation: 3, Pubkey: []byte{4}, Status: "retired"},
+		}
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: newChainGenerationsMock(gens, nil)}
+		got, err := n.queryChainGenerations(symbol)
+		require.NoError(t, err)
+		require.Len(t, got, len(gens))
+		for i := range gens {
+			require.Equal(t, gens[i].GetGeneration(), got[i].GetGeneration())
+			require.Equal(t, gens[i].GetStatus(), got[i].GetStatus())
+			require.Equal(t, gens[i].GetPubkey(), got[i].GetPubkey())
+		}
+	})
+
+	t.Run("unsupported method falls back to single generation", func(t *testing.T) {
+		m := &typesmocks.Chain33Client{}
+		m.On("QueryChain", mock.Anything, mock.Anything).Return(
+			func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+				if in.GetFuncName() == "GetCrossChainGenerations" {
+					return nil, fmt.Errorf("query failed: %s", types.ErrActionNotSupport.Error())
+				}
+				return &types.Reply{IsOk: true, Msg: types.Encode(&rtypes.CrossChainInfo{
+					Generation: 3, TssAddress: "addr3", PkScript: []byte{0x53},
+					Pubkey: []byte{5}, ActivationHeight: 42,
+				})}, nil
+			}, nil)
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: m}
+		got, err := n.queryChainGenerations(symbol)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, uint64(3), got[0].GetGeneration())
+		require.Equal(t, "addr3", got[0].GetTssAddress())
+		require.Equal(t, []byte{5}, got[0].GetPubkey())
+		require.Equal(t, int64(42), got[0].GetActivationHeight())
+		require.Equal(t, "active", got[0].GetStatus())
+	})
+
+	t.Run("transient error does not fall back", func(t *testing.T) {
+		fallbackCalls := 0
+		m := &typesmocks.Chain33Client{}
+		m.On("QueryChain", mock.Anything, mock.Anything).Return(
+			func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+				if in.GetFuncName() == "GetCrossChainGenerations" {
+					return nil, errors.New("rpc timeout")
+				}
+				fallbackCalls++
+				return &types.Reply{IsOk: true, Msg: types.Encode(&rtypes.CrossChainInfo{
+					TssAddress: "corrupt-fallback", Pubkey: []byte{9},
+				})}, nil
+			}, nil)
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: m}
+		_, err := n.queryChainGenerations(symbol)
+		require.Error(t, err)
+		require.Equal(t, 0, fallbackCalls, "transient failures must fail closed, not fall back")
+	})
+
+	t.Run("decode error fails closed", func(t *testing.T) {
+		fallbackCalls := 0
+		m := &typesmocks.Chain33Client{}
+		m.On("QueryChain", mock.Anything, mock.Anything).Return(
+			func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+				if in.GetFuncName() == "GetCrossChainGenerations" {
+					return &types.Reply{IsOk: true, Msg: []byte{0xff, 0xff}}, nil
+				}
+				fallbackCalls++
+				return &types.Reply{IsOk: true, Msg: types.Encode(&rtypes.CrossChainInfo{
+					TssAddress: "corrupt-fallback", Pubkey: []byte{9},
+				})}, nil
+			}, nil)
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: m}
+		_, err := n.queryChainGenerations(symbol)
+		require.Error(t, err)
+		require.Equal(t, 0, fallbackCalls)
+	})
+
+	t.Run("empty list fails closed", func(t *testing.T) {
+		m := &typesmocks.Chain33Client{}
+		m.On("QueryChain", mock.Anything, mock.Anything).Return(
+			func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+				if in.GetFuncName() == "GetCrossChainGenerations" {
+					return &types.Reply{IsOk: true, Msg: types.Encode(&rtypes.CrossChainGenerations{})}, nil
+				}
+				return &types.Reply{IsOk: true, Msg: types.Encode(&rtypes.CrossChainInfo{
+					TssAddress: "corrupt-fallback", Pubkey: []byte{9},
+				})}, nil
+			}, nil)
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: m}
+		_, err := n.queryChainGenerations(symbol)
+		require.Error(t, err)
+	})
 }

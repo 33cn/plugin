@@ -38,6 +38,15 @@ func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo
 	return msg
 }
 
+// getCrossChainInfoForDKG waits for the main-chain rgbx fork before querying, so the DKG
+// startup loop does not log query errors while the rgbx executor is not loaded yet.
+func (n *neutrinoClient) getCrossChainInfoForDKG() *rtypes.CrossChainInfo {
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return nil
+	}
+	return n.getCrossChainInfo(rtypes.BTCSymbol)
+}
+
 func (n *neutrinoClient) createTx(exec, action string, payload []byte) (*types.Transaction, error) {
 
 	req := &types.CreateTxIn{
@@ -68,6 +77,11 @@ func (n *neutrinoClient) getProperFeeRate() int64 {
 }
 
 func (n *neutrinoClient) sendTx2MainChain(tx *types.Transaction) error {
+	// Defense in depth: every production caller goes through submitMainChainTx, which gates
+	// before building/signing. Guard again at broadcast for any future direct caller.
+	if err := n.requireMainChainForkActiveForExec(string(tx.GetExecer())); err != nil {
+		return err
+	}
 
 	reply, err := n.mainChainGrpc.SendTransaction(n.ctx, tx)
 	if err == nil && !reply.GetIsOk() {
@@ -204,6 +218,11 @@ func (n *neutrinoClient) getRgbxPendingTxByHash(txHash []byte) (*rtypes.PendingT
 }
 
 func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload types.Message) (string, error) {
+	// Central fork-activation gate: check before creating, signing, or broadcasting anything
+	// so a waiting bridge never builds or signs a transaction that chain33 would reject.
+	if err := n.requireMainChainForkActiveForExec(exec); err != nil {
+		return "", err
+	}
 	tx, err := n.createTx(exec, action, types.Encode(payload))
 	if err != nil {
 		log.Error("submitMainChainTx", "createTx err", err)

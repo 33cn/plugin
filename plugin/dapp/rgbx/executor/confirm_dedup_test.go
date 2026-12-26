@@ -172,6 +172,9 @@ func Test_rgbx_confirmDedup_mint(t *testing.T) {
 	used, err := f.state.Get(formatConfirmUsedKey(f.txHash))
 	require.NoError(t, err)
 	require.Equal(t, []byte("used"), used)
+	// The pending consensus record is removed once settled.
+	_, err = f.state.Get(formatPendingTxStateKey(f.txHash))
+	require.ErrorIs(t, err, types.ErrNotFound)
 
 	// 铸币生效（Normal 资产落在归属 utxo 的账户余额上）
 	acc, err := f.r.newAccount(symbol)
@@ -208,6 +211,8 @@ func Test_rgbx_confirmDedup_transfer(t *testing.T) {
 	used, err := f.state.Get(formatConfirmUsedKey(f.txHash))
 	require.NoError(t, err)
 	require.Equal(t, []byte("used"), used)
+	_, err = f.state.Get(formatPendingTxStateKey(f.txHash))
+	require.ErrorIs(t, err, types.ErrNotFound)
 
 	acc, err := f.r.newAccount(symbol)
 	require.NoError(t, err)

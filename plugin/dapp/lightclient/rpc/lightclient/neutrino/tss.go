@@ -337,12 +337,13 @@ func (t *tssService) init() {
 		return
 	}
 
-	// Wait for cross chain info to be available
-	info := t.client.getCrossChainInfo(rtypes.BTCSymbol)
+	// Wait for the rgbx executor fork and the cross chain info to be available. Checking the
+	// fork gate first avoids error spam while the main-chain executor is not loaded yet.
+	info := t.client.getCrossChainInfoForDKG()
 	for info == nil {
 		time.Sleep(3 * time.Second)
 		log.Debug("ensureDKG getCrossChainInfo wait 3 seconds...")
-		info = t.client.getCrossChainInfo(rtypes.BTCSymbol)
+		info = t.client.getCrossChainInfoForDKG()
 	}
 
 	if err := existingChainInfoBlocksDKG(info); err != nil {

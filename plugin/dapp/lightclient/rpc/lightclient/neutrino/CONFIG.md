@@ -27,16 +27,53 @@
 - `btcNetName`
   - 含义：BTC 网络类型
   - 常用值：`regtest`、`testnet`、`mainnet`
+- `btcCheckpointHeight` (int) / `btcCheckpointHash` (string)
+  - 含义：**部署期配置的 BTC 区块头锚点**（高度 + 该高度区块的 `getblockhash` 哈希，64 位十六进制，
+    输出统一小写，输入大小写均可）。不配置或两者都为空 = 关闭，只使用 btcd `chaincfg` 内置锚点。
+  - **生产上只需在主链节点配置这一处**（`[exec.sub.lightclient]`）：主链执行器把它作为共识信任根
+    `btcCheckpointTable` 的最高锚点（`Query_GetBtcCheckpoint` 返回它）；各 para 节点的 neutrino 中继
+    启动时向主链查询同一个锚点并自动采用（bootstrap 起点 = `height + 1`，写入自己的
+    `ChainParams.Checkpoints`），**para 节点通常不需要配置本段**。**不要**在
+    `[rpc.sub.light.neutrino]` 里配置这两个字段。
+  - **必须成对出现**：只配高度或只配哈希、高度 ≤ 0、非法 hex / 长度不为 64、或（网络有内置锚点时）
+    高度不严格高于内置最高锚点，都会让节点**启动失败**（fail-closed）。没有内置锚点的网络
+    （signet/testnet4/regtest/simnet）允许配置任意 `height > 0` + 合法哈希（供测试网使用）。
+  - **与内置锚点的关系**：配置的锚点必须是 synced 之后**最高**的锚点（严格高于 btcd 内置最高锚点；
+    mainnet 内置最高 `810000`、testnet3 `2344474`）。它会成为执行器的最高锚点（`Query_GetBtcCheckpoint`
+    返回它）和中继的 bootstrap 起点（`configuredHeight + 1`），因此不要填一个链上没有/深度不足的块。
+  - **para 节点可选本地配置（必须与主链一致）**：若某个节点（如 para）的 `[exec.sub.lightclient]`
+    也配了这两个字段，会在中继里与主链锚点比对（fork 已激活时在启动期比对，未激活时在激活后解析锚点时
+    比对）：**高度与哈希必须完全一致，否则节点 fail-closed 报错退出（不会静默覆盖）**。para 节点即使
+    `[fork.sub.lightclient] Enable=-1`，配了该段也不会被 `commitAddress` 校验拒绝（执行器仅在启用时要求
+    `commitAddress` 非空）。**前提**：`Enable=-1` 要真正生效，para 配置必须设置
+    `EnableParaFork=true` 或提供完整 `[fork.system]`（chain33 的 `needSetForkZero()` 在 `isPara()`
+    且无 `[fork.system]` 且未设 `EnableParaFork=true` 时会走 `setForkForParaZero()`，把
+    `[fork.sub.lightclient] Enable=-1` 静默压成 0；生产 `chain33.para.toml` 已满足该前提）。
+  - **主链配置是共识关键**：所有节点实际使用的锚点都来自主链配置（或主链的 btcd 内置锚点）。主链
+    `btcCheckpointHeight/Hash` 改动后，已有 BTC 头链不会回写历史；只能在**全新链/全新头链状态**下设置或
+    调整。bityuan 部署仓库模板只需用同一组变量写进主链 `chain33.toml`；para 配置无需复制该段。
+  - 示例：
+    ```toml
+    # 主链 chain33.toml
+    [exec.sub.lightclient]
+    btcNetName="mainnet"
+    commitAddress="..."
+    btcCheckpointHeight=<height>
+    btcCheckpointHash="<hash>"
+    ```
 - `commitAddress`
   - 含义：提交 BTC 区块头交易（等 lightclient 交易）的唯一授权地址
-  - **必填**：只要配置了 `[exec.sub.lightclient]` 段，`commitAddress` 为空将导致**节点启动失败**
-    （启动期直接报错退出），错误信息里会给出配置方法。
+  - **必填（执行器启用时）**：执行器启用且配置了 `[exec.sub.lightclient]` 段时，`commitAddress` 为空将
+    导致**节点启动失败**（启动期直接报错退出），错误信息里会给出配置方法；执行器禁用
+    （`[fork.sub.lightclient] Enable=-1`，且在 para 上需满足 `EnableParaFork=true` 或完整 `[fork.system]`
+    使 `-1` 不被 `needSetForkZero()` 压成 0，见上）且该段仅用于 neutrino 读取时不做必填校验。
   - 原因：BTC 头链是充值的信任根，链上没有任何原生锚点，"谁能写头链"完全由该地址决定；
     留空等于向全网开放 BTC 头写入权（任何人可提交任意头 → 可伪造充值）。因此启动期与
     运行期（`CheckTx`）都按 fail-closed 处理：留空即拒绝一切头部提交。
   - 要求：应为受控地址，且与运维密钥管理策略一致
   - 停用方式：确实不需要该执行器时，**删除 `[exec.sub.lightclient]` 段**并保持
-    `[fork.sub.lightclient] Enable=-1`（此时不做必填校验）。
+    `[fork.sub.lightclient] Enable=-1`（此时不做必填校验；para 上需同时满足 `EnableParaFork=true` 或完整
+    `[fork.system]`，否则 `-1` 会被 chain33 压成 0、执行器按启用处理并要求 `commitAddress`）。
   - 过渡说明：本校验是过渡兜底，待头链锚点/治理方案（B4）落地后 `commitAddress` 计划降级为可选。
 - `allowRegtestTimeWarp`
   - 含义：仅用于 regtest 测试场景的时间容错开关
@@ -79,33 +116,52 @@
 2. **命中已知锚点**：`previousHash` == 锚点表中高度 `height-1` 的区块 hash；
 3. **localDB 可回溯**：沿 `previousHash` 逐级回查本地已存的头，最终到达创世或某个锚点。
 
-锚点表定义在 `plugin/dapp/lightclient/executor/btcd_validate.go` 的 `btcCheckpointTable`，**不需要人工填表**：
+锚点表定义在 `plugin/dapp/lightclient/executor/btcd_validate.go` 的 `btcCheckpointTable`，来源为
+**btcd 内置 chaincfg checkpoint + 部署期配置的锚点**：
 
-- **来源 = btcd 内置的 chaincfg checkpoint**：格式仍是 `网络 → 高度 → 该高度区块的 hash`（`getblockhash`
+- **内置来源 = btcd 的 chaincfg checkpoint**：格式仍是 `网络 → 高度 → 该高度区块的 hash`（`getblockhash`
   口径），键为 btcd 的 `wire.BitcoinNet`，由 `init()` 按 `ltypes.GetBtcChainParams`（中继侧共用同一份
   net→params 映射）从 `chaincfg.*.Checkpoints` 生成。当前各网络最高锚点：**mainnet `810000`**、
   **testnet3 `2344474`**（regtest/testnet4/signet/simnet 无内置锚点）。
-- **锚点随 btcd 版本变化**：`TestBtcCheckpointTableGolden` 钉住了上面两个值，**升级 btcd 会让它变红**——
+- **部署期锚点 = `[exec.sub.lightclient]` 的 `btcCheckpointHeight` + `btcCheckpointHash`**（见 2.1）：
+  这是**主网上线推荐的更新鲜起点**做法，不需要改插件代码。配置在主链节点后：
+  - 执行器把它追加进 `btcCheckpointTable`（必须是最高锚点，`Query_GetBtcCheckpoint` 返回它）；
+  - neutrino 中继在启动时向主链查询 `Query_GetBtcCheckpoint`，把主链锚点追加进自己生效的
+    `chaincfg.Params.Checkpoints`，并据此推出 bootstrap 起点 `configuredHeight + 1`（见 4.1.1）。
+  - **生产只需主链配这一处**：para 节点无需复制 `[exec.sub.lightclient]`；若某节点本地也配了
+    `btcCheckpointHeight/Hash`，必须与主链锚点完全一致，否则在启动期或 fork 激活后的锚点解析阶段
+    按 fail-closed 报错退出（不静默覆盖）。
+  - 主链尚未就绪 / 查询失败时，中继启动会持续重试（不建 ChainService）、不下发任何 BTC 头；主链明确
+    返回无锚点（`height=0`）时，只有**无内置锚点网络**（signet/testnet4/regtest/simnet）按无 checkpoint
+    网络行为继续；有内置锚点网络（mainnet/testnet3）会判定为 mismatch 并按 fail-closed 报错退出。
+  配置的锚点要选**深度确认**的块（例如当前 tip 往前 1000+ 个块），且只在**全新链/全新头链状态**下设置；
+  已有 BTC 头链的节点不要更换锚点。获取方式：在可信的自有 Bitcoin 节点上对目标高度执行
+  `getblockhash <height>`（例如 `bitcoin-cli getblockhash <height>`），把输出（64 位 hex）填进
+  `btcCheckpointHash`。bityuan 部署仓库的 `chain33.toml` 模板只需用同一组变量写进主链配置，
+  para 节点无需复制（中继启动时自动跟随主链锚点）。
+- **锚点随 btcd 版本变化**：`TestBtcCheckpointTableGolden` 钉住了内置最高锚点，**升级 btcd 会让它变红**——
   那是一次显式事件：锚点集合同时影响执行器**和中继**（neutrino 把自己的头链硬锚在 btcd 的 checkpoint 上，
-  同步到该高度时 hash 必须相同，否则断 peer 并回滚头库），需要确认"所有节点同一个 build"（不同 build 的
-  锚点不同 → 头链走到该高度必然对不上 → **表现是中继自己不报错、链上头链静默停滞**）。
-- **头链提交起点 = 本网络最高锚点 + 1**（没有锚点的网络 → `1`）。这是**本地推导**出来的，不是配置项：
-  中继与执行器共用 `ltypes.GetBtcChainParams`，各自从同一份 chaincfg checkpoint 表算出同一个值
-  （见 4.1.1）。
-- **需要更新鲜的起点时，首选升级 btcd**（那样中继侧锚点一起前进，两边天然一致）；确实不能升级时，
-  才用编译期的扩展层 `extraBtcCheckpoints` 手加一条：必须**完整重述** chaincfg 的每一条锚点（同高度同
-  hash）、只允许新增**更高**的高度、且不给没有内置锚点的网络（regtest/testnet4/signet/simnet）扩展。
-  违反任一条 → 节点启动直接 panic、CI 单测同时变红（fail-closed，不允许带错表跑起来）。
+  同步到该高度时 hash 必须相同，否则断 peer 并回滚头库），需要确认所有节点配置一致（部署期锚点与 btcd
+  版本一致）。各节点/本地配置与主链锚点不一致时，中继启动或 fork 激活后解析锚点会按 fail-closed 报错退出
+  （panic），bootstrap 起点断言也会拒绝提交不配套的批；链上头链不再只有"静默停滞"一种表现。
+- **头链提交起点 = 生效锚点表最高锚点 + 1**（主链配置了部署期锚点时就是 `btcCheckpointHeight + 1`；
+  没有锚点的网络 → `1`）。中继启动时向主链执行器查询锚点后推出（见 4.1.1）。
+- **仍保留编译期扩展层 `extraBtcCheckpoints`**（主网上线用部署期配置即可，不必用它）：必须**完整重述**
+  chaincfg 的每一条锚点（同高度同 hash）、只允许新增**更高**的高度、且不给没有内置锚点的网络扩展。
+  违反任一条 → 节点启动直接 panic、CI 单测同时变红（fail-closed，不允许带错表跑起来）。若同时使用部署期配置，
+  配置锚点必须严格高于扩展层合并后的最高锚点（或与同高度同 hash 的已有锚点一致）。
 - 该表同时用于同步过程校验：链走到表中高度时头 hash 必须与表一致，否则整条链都不是真实链
   （报 `ErrBtcHeaderVerify`）。
-- **regtest 不要填**：regtest 链每次启动都会重建（btcd `removeRegressionDB`），chaincfg 对它没有锚点，
-  扩展层也拒绝给它加锚点。
+- **regtest 默认不要填**：regtest 链每次启动都会重建（btcd `removeRegressionDB`），chaincfg 对它没有锚点；
+  仅测试场景需要固定锚点时才配置（必须用全新状态）。signet/testnet4 无内置锚点，允许部署期配置，供测试网使用。
 
 bootstrap（链上还没有任何 BTC 头）时，首个头的父块必须正好是上表里的某个锚点（或能沿 `prevHash` 回溯到
 创世/锚点），否则报 `ErrBtcHeaderNoAnchor` 并拒收；**错误与日志会一并给出照做就能过的信息**：本网络已知
 锚点高度列表、首个头的高度、以及期望的中继提交起点（= 最高锚点 + 1）。注意执行器侧这条信息里的日志键名
-是 `expectedRelayStartHeight`（**它不是配置项**，见 4.1.1）——它给出的值应当与中继本地推出
-的起点一致；两边对不上说明中继与执行器**不是同一个 build**（或执行器额外加了编译期锚点，见 `extraBtcCheckpoints`）。
+是 `expectedRelayStartHeight`（诊断值，其来源是生效锚点表，见 4.1.1）——它给出的值应当与中继本地推出
+的起点一致；两边对不上说明中继与执行器的 checkpoint 集不同源（para 本地配置了与主链不同的
+`btcCheckpointHeight/Hash`、两边不是同一个 build，或执行器额外加了编译期锚点，见
+`extraBtcCheckpoints`）。
 
 此外，单笔交易（`BtcHeaders` action）允许提交的头数上限为 **64**，且同一笔交易内的头高度必须逐个 +1
 （重复高度或跳高都会被拒绝）。中继自身 `batchSize=64`——**正好用满**这个上限（mainnet 内置锚点只到
@@ -165,6 +221,50 @@ best >= H + B + N - 1          （等价于：提交后链上可见深度 >= N�
   轮询重新判断，直到 best 长够。
 - 头链本身落后（例如刚 bootstrap、或头链提交停滞）时本地判据可能偏乐观：那种情况下链上仍会按 B8
   拒绝，重试走"只重发"（见 4.4.2），代价可控。
+
+### 2.3 Main-chain executor fork activation gating
+
+The main-chain `rgbx` and `lightclient` executors are only loaded once their dapp fork height is
+reached:
+
+```toml
+# Main chain chain33.toml
+[fork.sub.rgbx]
+Enable=<height>          # -1 -> types.MaxHeight = disabled; omitting the key keeps default 0 (enabled)
+
+[fork.sub.lightclient]
+Enable=<height>
+```
+
+- Before activation (`currentHeight < Enable`), chain33 does not load the executor and rejects its
+  transactions. The para-side bridge therefore checks the main chain first: current height
+  (`GetLastHeader`) and fork heights (`GetFork` with keys `rgbx.Enable` / `lightclient.Enable`).
+- A fork is active when its height is not `types.MaxHeight` (and not `< 0`), and the main-chain
+  height is `>=` the fork height. `Enable=0` is active at height 0.
+- **Missing key semantics**: `Forks.GetFork` returns `types.MaxHeight` only for an **unregistered**
+  key. `rgbx.Enable` / `lightclient.Enable` are registered by the plugin init with compiled default
+  `0`, and `initForkConfig` does not overwrite an omitted key — so omitting `Enable` from toml yields
+  `0` (enabled from height 0), not disabled. To delay activation or disable the executor, set
+  `Enable=<height>` or `Enable=-1` explicitly in `[fork.sub.rgbx]` / `[fork.sub.lightclient]`
+  (`-1` is converted to `types.MaxHeight` on config load). With a `[fork]` section present, omitting
+  rgbx/lightclient entries makes chain33 fail its fork-declaration check at startup unless
+  `disableForkCheck=true`, in which case the compiled default `0` (enabled) applies.
+- While a fork is not active (height not reached, disabled via explicit `-1`, an unregistered key
+  reporting `MaxHeight`, or RPC error/timeout - fail-closed), chain-submitting actions return the
+  retryable waiting error (`ErrWaitingForMainChainForkActivation`) before building, signing, or
+  broadcasting anything, and rate-limited logs explain the wait/disabled state.
+- Gate scope:
+  - `lightclient.Enable`: BTC header relay submissions (`BtcHeaders`). Local P2P header/filter
+    sync, watch-set persistence and local address derivation are not gated.
+  - `rgbx.Enable`: every bridge main-chain transaction (DKG `CommitDKG`, deposit submit/confirm,
+    withdraw confirm, unlock/abandon, withdraw fee bump, cross-chain asset meta, rotation apply,
+    etc.).
+  - Waiting never marks a failure as permanent, never releases/abandons reservations, and never
+    advances error counters or the withdrawal circuit breaker; background loops retry.
+- EVM asset mapping uses a separate main-chain fork (`[fork.sub.evm] ForkEVMRgbxMapping`), not
+  `rgbx.Enable`/`lightclient.Enable`.
+- Queries are cached briefly (a few seconds) so bridge loops do not call the main-chain RPC on
+  every tick.
 
 ## 3. Chain33 平行链配置项
 
@@ -272,25 +372,35 @@ best >= H + B + N - 1          （等价于：提交后链上可见深度 >= N�
   - 含义：UTXO 重扫超时（单位：小时）
   - 特性：0 表示不超时；内部会转为秒
 
-#### 4.1.1 头链提交起点（无配置项）
+#### 4.1.1 头链提交起点（由生效锚点表推导）
 
 - 含义：链上头链还是空（`tip==0`）时，中继从哪个高度开始提交 BTC 头。头链长起来之后起点由"与链上对账"
   得出，这个起点就不再参与（见中继的对账逻辑）。
-- 取值：**本网络最高锚点 + 1**（锚点由 btcd 内置，见 2.1.1；mainnet 当前 `810000` → `810001`、
-  testnet3 `2344474` → `2344475`）；没有锚点的网络（regtest/testnet4/signet/simnet）→ `1`（创世之后
-  第一个块）。
-- **不需要配置，也没有对应的配置项**：中继与执行器共用 `ltypes.GetBtcChainParams`，各自从同一份 chaincfg
-  checkpoint 表算出同一个值。此前那个 `btcHeaderStartHeight` 配置项已删除；老 TOML 里留着它**无害**
-  （解析时被未知键忽略，也不影响起点推导），不必先清理配置文件。
+- 取值：**生效锚点表里的最高锚点 + 1**。生效锚点表 = btcd 内置 chaincfg checkpoint + 本节点
+  `[exec.sub.lightclient]` 配置的 `btcCheckpointHeight/Hash`（见 2.1 / 2.1.1）：
+  - 主链未配置部署期锚点时：mainnet `810000` → `810001`、testnet3 `2344474` → `2344475`；没有内置锚点的
+    网络（regtest/testnet4/signet/simnet）→ `1`（创世之后第一个块）；
+  - 主链配置了部署期锚点时：**`btcCheckpointHeight + 1`**（例如配置 `900000` → 起点 `900001`）。
+- **没有单独的 `rpc.sub.light.neutrino` 配置项**：中继启动时向主链执行器查询 `Query_GetBtcCheckpoint`
+  取其最高锚点（内置或主链 `[exec.sub.lightclient]` 部署期配置），据此构造本地
+  `ChainParams.Checkpoints` 并推出起点（见 2.1 / 2.1.1）。启动期主链查询失败（不可达/超时）会持续重试
+  直到拿到确定的 fork 状态，期间不建 ChainService、不下发头；不会把查询失败误当作「fork 未激活」或
+  「无锚点」从创世同步。此前那个 `btcHeaderStartHeight` 配置项已删除；老 TOML 里留着它**无害**（解析时被
+  未知键忽略，也不影响起点推导），不必先清理配置文件。
 - **启动期断言（L2）**：链上头链还是空时，中继会向主链查询本网络最高锚点，并断言"本地推出的起点 ==
   锚点高度 + 1"：
   - 一致 → 正常提交头；
-  - 不一致 → **限流 ERROR（同一状态只报一次）+ 不发交易（fail-closed）**。这说明中继与主链执行器
-    **不是同一个 build / 不是同一版 btcd**（两边的锚点表不同源）；日志里给出链上锚点与它期望的起点，
-    让两边同源（升级 btcd / 换同一个 build）后重启即恢复；
-  - 查询不被支持（主链是旧版执行器，`ErrActionNotSupport`）或查询失败 → WARN 一次后照常提交，
-    **不做硬依赖**（升级主链后自动生效）；
+  - 不一致 → **限流 ERROR（同一状态只报一次）+ 不发交易（fail-closed）**。这说明中继与主链执行器的
+    checkpoint 集不同源：该 para 节点本地又配了一份与主链不同的 `btcCheckpointHeight/Hash`（fork 激活后
+    解析主链锚点时若非 ctx 取消的不一致，节点会按 fail-closed 直接报错退出/panic，需修正配置后重启）、
+    两边不是同一个 build / 不是同一版 btcd，或执行器启用了 `extraBtcCheckpoints`；日志里给出链上锚点与
+    它期望的起点，让本地配置与主链一致 / 升级 btcd 同 build 后重启即恢复；
+  - 查询不被支持（主链是旧版执行器，`ErrActionNotSupport`）→ WARN，按本节点生效锚点表继续（兼容旧节点）；
+    查询失败（主链未就绪/网络抖动）→ 启动阶段持续重试、**不下发头**（不降级为无锚点）；
   - 本网络没有锚点 → 跳过断言（那种网络只能从创世起，由执行器的锚点校验兜底）。
+- **只在全新链/全新头链状态下设置/调整主链部署期锚点**：已有 BTC 头链已按旧锚点长起来，改配置不会回写
+  历史，只能使用全新状态。para 节点本地配了与主链不一致的锚点会在启动期或 fork 激活后解析锚点时按
+  fail-closed 报错退出（需修正配置后重启）。
 - **不是钱包重扫的下限**：钱包能看见哪些 BTC 交易由它自己的生日（= `btcWalletBirthday` 配置值；未配置时用
   `btcwallet.db` **创建时刻**；持久化时再减 48h，waddrmgr 的安全宽限）决定，与起点
   无关；中继的读/重放窗口是"有 watermark 用 watermark，没有就从钱包自己的最早点读起"，**不设最低高度**
@@ -546,14 +656,16 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
 
 #### 4.3.1 启动自检：share ↔ 链上组公钥一致性（无配置项，逃生阀见 4.3）
 
-- 含义：中继启动时（`client.Start()` 最开始，早于 TSS/RGBX 任何后台流程）读本地持久化的 DKG 结果
-  （`neutrino.db` 的 bucket `rgbx-tss` / key `cggmp-dkg-result`，即该节点的 share 对应的组公钥），
-  对每个已知 symbol（`BTC` + `[rpc.sub.light.neutrino.rgb20]` 里注册的每个 `contracts.symbol`）
-  查链上 `CrossChainInfo`，不一致即 **ERROR + 拒绝启动**（panic，节点退出）。
-- 为什么 fail-closed：链上 `CrossChainInfo` **每个 symbol 只有一份、且写死不可改**（re-DKG 换出的
-  新组公钥提交上去会被 `checkCommitDKG` 按 `duplicate` 拒掉，而中继把 `duplicate` 当作"已提交"放过，
-  见 `submitMainChainTxUntilSuccess`）。于是 share 与链上不一致的节点仍能"参与签名"，但产出的签名
-  链上/其他节点不认——**表现是静默失灵而不是报错**（提现卡住、充值签名无效），所以默认拒绝启动。
+- 含义：中继启动时（`client.Start()` 最开始，早于 TSS/RGBX 任何后台流程）读取本地持久化的**全部代次**
+  组公钥（`neutrino.db` bucket `rgbx-tss`：旧键 `cggmp-dkg-result` + 多代 keyring 索引
+  `cggmp-keyring-generations` 指向的 `cggmp-dkg-result-gen-<N>`，见 `tss_generations.go:28-47`、
+  `client.go:758-780`），对每个已知 symbol（`BTC` + `[rpc.sub.light.neutrino.rgb20]` 里注册的每个
+  `contracts.symbol`）查询链上代次列表 `GetCrossChainGenerations`；**任一本地代次公钥与链上任一代次
+  （active/history）匹配即通过**，全部本地代次都不匹配才 **ERROR + 拒绝启动**（panic，节点退出）。
+- 为什么 fail-closed：链上同一 symbol 的 `CommitDKG` 仍不可重复（`duplicate` 拒），但多代轮换通过
+  `ThresholdRotationApply`/代次历史记录在链上；本地 share 所属的所有代次若与链上任一代次都对不上，该
+  节点仍能"参与签名"，但产出的签名链上/其他节点不认——**表现是静默失灵而不是报错**
+  （提现卡住、充值签名无效），所以默认拒绝启动。
 - 典型成因：share 丢失后自动 re-DKG、换过钥、或从别的环境恢复过数据（`neutrino.db` 与链不是同一代）。
 - 比对口径：
   - **所有 symbol（含 `BTC` / `XBTC`）的正常路径都是比对压缩公钥逐字节相等**：`checkCommitDKG`
@@ -562,11 +674,13 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
   - 链上记录没有 pubkey 时（只可能是 `checkCommitDKG` 硬切前的历史记录）→ 退化为比对
     `hash160(本地组公钥) == pkScript[2:]`；新提交的记录一律带 pubkey，这条只剩防御意义；
   - 链上两者都没有 → 没有判据，不判定。
-- **三种情形不判定**（不把正常的当异常）：① 链上还没有该 symbol 的 `CrossChainInfo`（DKG 尚未
-  commit，或主链查询不可用/不支持）；② 本地还没有 DKG 结果（首次启动、DKG 还没跑）；③ 本地 DKG
-  记录读出来解不开（损坏）。
-- 查询有界：自检在主链 grpc 上带 8s 超时 + 最多 2 次尝试（只对传输层错误重试），**不会因为主链
-  `QueryChain` hang 而卡住启动**；查不到按"不判定"处理。
+- **不判定的情形**（不把正常的当异常）：① 链上该 symbol 还没有任何代次记录（DKG 尚未 commit），或
+  主链查询不可用/不支持（查询失败只跳过该 symbol，不判 mismatch）；② 本地还没有任何 DKG 结果
+  （首次启动、DKG 还没跑）；③ 本地 DKG 记录读出来解不开（损坏）。
+- 查询与回退：主查询 `GetCrossChainGenerations` 使用 8s 超时、**单次尝试**（不重试）；只有链上明确返回
+  `ErrActionNotSupport`（旧执行器不支持多代查询）才回退到 `GetCrossChainInfo` 单代路径，该回退查询才带
+  **8s 超时 + 最多 2 次尝试**（仅传输层错误重试，间隔 1s）。瞬时失败/超时/空列表一律 fail-closed（不降级
+  成单代结果），因此**不会因为主链 `QueryChain` hang 而卡住启动**；查不到按"不判定"处理。
 - 逃生阀：`tss.allowShareMismatch=true`（见 4.3）。打开后不一致只打一条 ERROR 日志、照常启动——
   **打开期间该节点"参与签名但不被认"，只是把静默失灵换成了可运行的静默失灵**，仅用于临时拉起来冷修。
 - 恢复办法（真出现不一致时）：把**与链上同一代**的 `neutrino.db` 还原回去（备份里有就还原），
@@ -575,15 +689,17 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
 
 #### 4.3.2 CGGMP 密钥材料的落盘、备份与"只许 refresh、不许 re-DKG"
 
-签名协议是 **CGGMP**（不再是 GG18），因此每个节点要持久化**两份**材料，都在
+签名协议是 **CGGMP**（不再是 GG18），每个节点要持久化**两份**材料（多代轮换时每代各一份），都在
 `neutrino.db` 的 bucket `rgbx-tss` 里（同一份数据库文件，按"整个数据目录"备份即可覆盖）：
 
 | key | 内容 | 敏感度 |
 |---|---|---|
-| `cggmp-dkg-result` | 群公钥、各节点 Birkhoff 参数、DKG rid、各节点 partial pubkey；**首次 refresh 成功落盘后本节点 share 被抹掉**（只留公开参数） | 抹 share 前**等同私钥 share**；抹掉后是公开参数 |
-| `cggmp-refresh-result` | refresh 后的 share、**本节点 Paillier 私钥素数**（`paillierP/Q`）、`ySecret`、各节点 Pedersen/ppk/y 参数 | **等同私钥 share**（Paillier 素数 + share 即可参与组签名） |
+| `cggmp-dkg-result` / `cggmp-dkg-result-gen-<N>` | 群公钥、各节点 Birkhoff 参数、DKG rid、各节点 partial pubkey；**首次 refresh 成功落盘后本节点 share 被抹掉**（只留公开参数）。旧键是当前活跃代的镜像，多代各自存于 `-gen-<N>`（索引 `cggmp-keyring-generations`，`tss_generations.go:43-47`） | 抹 share 前**等同私钥 share**；抹掉后是公开参数 |
+| `cggmp-refresh-result` / `cggmp-refresh-result-gen-<N>` | refresh 后的 share、**本节点 Paillier 私钥素数**（`paillierP/Q`）、`ySecret`、各节点 Pedersen/ppk/y 参数；旧键是当前活跃代的镜像，多代各自存于 `-gen-<N>` | **等同私钥 share**（Paillier 素数 + share 即可参与组签名） |
 
-- **备份范围必须同时包含两者**：只备份 `cggmp-dkg-result` 是不完整的。两条记录都是**明文 JSON**
+- **备份范围必须包含所有代次与索引**：只备份旧键 `cggmp-dkg-result` / `cggmp-refresh-result` 是不完整的
+  ——还要包含 `cggmp-keyring-generations`、所有 `cggmp-dkg-result-gen-<N>` /
+  `cggmp-refresh-result-gen-<N>`（按整个数据目录/DB 备份即可）。这些记录都是**明文 JSON**
   （与本地其它 TSS 材料一样不做额外加密），备份介质的机密性要求与私钥一致。
 - **refresh 是必经阶段，不是可选优化**：DKG 之后每把钥必须跑一次 refresh 才能签名（Paillier /
   Pedersen 材料由它一次性 provision），产物落盘后**每次签名复用**，不是每签一次跑一次。
@@ -1232,13 +1348,18 @@ peerblockfilters=1
     充值地址串。各节点取值不一致会让同一笔绑定交易写出不同的状态，直接造成状态不一致。
 - 主链 `guardianParachainTitle == 平行链 Title`
 - `commitAddress/commitAddr/authAccount` 与私钥管理匹配
-- 主链 `[exec.sub.lightclient].commitAddress` **非空**（留空节点起不来）
+- 主链 `[exec.sub.lightclient].commitAddress` **非空**（执行器启用时留空节点起不来；para 节点
+  `[fork.sub.lightclient] Enable=-1` 且只保留该段供 neutrino 读取时，不强制 `commitAddress`）
 - 主链 `[exec.sub.rgbx].commitAddress` **非空且为合法 chain33 地址**（留空或非法节点起不来，
   与 `[exec.sub.lightclient].commitAddress` 对齐）
-- **所有节点同一个 build**（锚点表由 btcd 内置，见 2.1.1；不同 build 的锚点集合不同，头链会在某个
-  高度静默停滞）
-- 头链提交起点 = 本网络最高锚点 + 1，由中继与执行器各自由同一份 checkpoint 表本地推出，**不需要配置**；
-  推导、启动期断言与不一致时的处置见 4.1.1
+- **所有节点同一个 build**（锚点表由 btcd 内置 + 部署期配置，见 2.1.1；不同 build 的锚点集合不同，
+  头链会在某个高度静默停滞）
+- **部署期 BTC 锚点（如启用）只需在主链配置**：主链 `[exec.sub.lightclient]` 配
+  `btcCheckpointHeight` + `btcCheckpointHash`；para 节点无需复制，中继启动时自动向主链查询并跟随。
+  若某 para 本地也配了，必须与主链锚点完全一致（否则启动失败）。不要在
+  `[rpc.sub.light.neutrino]` 重复配；bityuan 模板用同一组变量写进主链配置（见 2.1）
+- 头链提交起点 = 生效锚点表最高锚点 + 1（主链配置了部署期锚点时为 `btcCheckpointHeight + 1`），由主链
+  执行器锚点决定、中继启动时向主链查询后采用；推导、启动期断言与不一致时的处置见 4.1.1
 - `blockConfirmations` 符合环境安全要求（测试可低，生产应高）
 - `btcWalletBirthday` 已配置为**统一部署起始时间**（RFC3339，**生产必填**）：未配置时新建
   `btcwallet.db` 从"现在"开始扫，部署之前的充值看不到（启动会打 ALERT）
@@ -1259,6 +1380,10 @@ peerblockfilters=1
 btcNetName="regtest"
 commitAddress="1xxxxxxxxxxxxxxxx"
 allowRegtestTimeWarp=true
+# 可选（主网在主链配置填；必须成对；para 无需复制，中继自动跟随主链锚点。
+# 此处 regtest 示例留空 = 使用默认无锚点）
+# btcCheckpointHeight=<height>
+# btcCheckpointHash="<hash>"
 
 [exec.sub.rgbx]
 commitAddress="1xxxxxxxxxxxxxxxx"
@@ -1335,9 +1460,15 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - 首个 BTC 头被拒（`ErrBtcHeaderNoAnchor`）：bootstrap 起点既不是创世、也没命中锚点表；按 2.1.1 的锚点
   规则处置（错误信息已给出本网络已知锚点与期望的首个提交高度）
 - 启动期 ERROR "the locally derived bootstrap start height does not match the on-chain btc checkpoint,
-  refusing to submit btc headers"：中继本地推出的起点与主链执行器给出的锚点不配套，说明两者**不是
-  同一个 build / 不是同一版 btcd**（锚点表不同源），中继按 fail-closed 不发交易；让两边同源后重启即
-  恢复（见 4.1.1）。**没有**配置项可改
+  refusing to submit btc headers"：中继采用的起点与主链执行器给出的锚点不配套，说明两边 checkpoint
+  集不同源：检查 para 本地 `[exec.sub.lightclient]` 是否配了与主链不同的 `btcCheckpointHeight/Hash`、
+  是否同一个 build / 同一版 btcd、是否启用了 `extraBtcCheckpoints`；中继按 fail-closed 不发交易，配置
+  一致后重启即恢复（见 4.1.1）
+- 启动失败 `btc checkpoint mismatch: local [exec.sub.lightclient] configures ... but the main-chain
+  lightclient executor anchor is ...`：para 本地配置的锚点与主链不一致，按 fail-closed 拒绝启动；删除
+  para 本地该段（自动跟随主链）或改为主链同值后重启
+- `btcCheckpointHeight/Hash` 配错或只配一个：节点启动失败（校验见 2.1）；高度必须严格高于内置最高锚点、
+  哈希为 64 位 hex，且只在全新链/头链状态下设置
 - 读不到历史充值（重启后/换机后老充值不出现）：中继只重放钱包自己看得见的交易，而钱包能看见哪些由它的
   生日（`btcwallet.db` 创建时刻）决定 —— 全新节点首启、或 `btcwallet.db` 被清/重建，都看不到更早的充值，
   且**没有任何配置能改变这一点**（唯一恢复途径是从备份还原 `btcwallet.db`，见 4.1.2）

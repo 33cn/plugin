@@ -39,6 +39,15 @@ const (
 	commitDKGStallRepeatLogs = 20
 )
 
+// commitDKGNow is injectable for tests that verify the stall timer does not count fork-gate wait.
+var commitDKGNow = time.Now
+
+// commitDKGWaitInterval is the sleep between fork-gate retries (injectable in tests).
+var commitDKGWaitInterval = commitDKGVerifyInterval
+
+// commitDKGRetryInterval is the sleep between verification passes (injectable in tests).
+var commitDKGRetryInterval = commitDKGVerifyInterval
+
 // buildCommitDKGPayload 组装本节点要提交的 CommitDKG。
 //
 // 返回 nil 表示本地 DKG 结果还不完整（公钥或地址缺失），调用方跳过提交：宁可明说
@@ -110,11 +119,12 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 	}
 	symbol := payload.GetAssetSymbol()
 	localPub := payload.GetPubkey()
-	start := time.Now()
+	start := commitDKGNow()
 
 	// submitted 表示"本节点已成功投递过一次"：链上还没出现时不再重复投递（重复只会换来
 	// ErrDuplicateDKGCommit，或者更糟——把同一份载荷反复灌进 mempool），等出块即可。
 	var submitted bool
+	var waitedForFork bool
 	var reported string
 	var lastReportAt int
 
@@ -125,6 +135,28 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 				"symbol", symbol)
 			return nil
 		default:
+		}
+		// Wait for the main-chain rgbx executor fork before querying/submitting. The gate
+		// rate-limits its waiting/disabled log and fails closed on RPC errors.
+		if t.client != nil && t.client.mainChainGrpc != nil {
+			if gateErr := t.client.requireMainChainForkActiveForExec(rtypes.RgbxX); gateErr != nil {
+				waitedForFork = true
+				select {
+				case <-ctx.Done():
+					log.Warn("commitDKGToChain client shutting down while waiting for main-chain fork activation",
+						"symbol", symbol)
+					return nil
+				case <-time.After(commitDKGWaitInterval):
+				}
+				continue
+			}
+		}
+		if waitedForFork {
+			// Fork wait is not a stall: restart the stall timer once the gate opens so the first
+			// normal post-activation pending state is not reported as an error.
+			waitedForFork = false
+			start = commitDKGNow()
+			reported, lastReportAt = "", 0
 		}
 		info, err := query(symbol)
 		// 防御：执行器对**不存在**的 symbol 返回空记录 + nil error（既有契约，见 client.go 的
@@ -162,6 +194,11 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 			}
 			hash, submitErr := submit(rtypes.RgbxX, rtypes.NameCommitDKGAction, payload)
 			if submitErr != nil {
+				if IsWaitingForMainChainForkActivation(submitErr) {
+					// Normal wait before activation: the gate already logged with rate limiting;
+					// do not count it as a stall/failure.
+					break
+				}
 				reportCommitDKGStall(&reported, &lastReportAt, attempt, start,
 					"submit commitDKG failed", "symbol", symbol, "err", submitErr)
 				break
@@ -176,7 +213,7 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 			reportCommitDKGStall(&reported, &lastReportAt, attempt, start,
 				"cannot read the on-chain cross chain info", "symbol", symbol, "err", err)
 		}
-		time.Sleep(commitDKGVerifyInterval)
+		time.Sleep(commitDKGRetryInterval)
 	}
 }
 
@@ -193,9 +230,10 @@ func reportCommitDKGStall(reported *string, lastReportAt *int, attempt int, star
 		return
 	}
 	*reported, *lastReportAt = reason, attempt
+	elapsed := commitDKGNow().Sub(start)
 	args := append([]interface{}{
-		"attempt", attempt, "reason", reason, "elapsed", time.Since(start).String()}, kv...)
-	if time.Since(start) >= commitDKGStallErrorAfter {
+		"attempt", attempt, "reason", reason, "elapsed", elapsed.String()}, kv...)
+	if elapsed >= commitDKGStallErrorAfter {
 		log.Error("commitDKG not confirmed on chain, blocking on-chain deposit address derivation "+
 			"(the bridge must not hand out deposit addresses derived from a key the chain does not have)", args...)
 		return

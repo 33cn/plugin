@@ -104,16 +104,20 @@ What differs from the default `all` run:
 |---|---|---|
 | services started | main, para1..4, gateway, rgb-sidecar | main, para1..4 only; stale gateway/sidecar containers are removed |
 | `[rpc.sub.light.neutrino.rgb20]` | rendered (with the `allowInsecure*` test opt-ins for plaintext gateway/sidecar) | **omitted** (`initRgb20Adapter` skips) |
+| `[rpc.sub.light.neutrino.btcRPC]` | rendered (external signet node RPC, TLS cert + credentials) | **omitted** (pure neutrino P2P watch, no Bitcoin node dependency for the chain33/neutrino node) |
 | `depositSource` default | `addrindex` | `watch` (neutrino/btcwallet watch set) |
 | sidecar image build | yes | skipped |
 | phases run | up, phase0..4 | up, phase0, phase1 |
-| phase0 checks | chain33 basics, DKG, deposit address, sidecar gRPC health | same plus BTC-only profile assertions (no rgb20 config, no gateway/sidecar containers, official=para1, watch default) |
+| phase0 checks | chain33 basics, DKG, deposit address, sidecar gRPC health | same plus BTC-only profile assertions (no rgb20/btcRPC config, no gateway/sidecar containers, official=para1, watch default) |
 | phase1 asset issuance / RGB backup | yes | skipped; TSS funding, `wait_header_sync`, `seed_refresh`, BTC-only governance, `deposit_btc`, `withdraw_btc` kept |
 | phase1 governance | phase4 (limits, timelock, pause, RGB20 fee) | BTC-only governance before user flow: global limits + fee-rate cap, `XBTC` limits timelock and over-limit CheckTx rejection; the limit left enabled is at least 10x max(deposit, withdraw) (floor 10000 sats) and its tightened target is deterministic across reruns |
 | BTC withdrawal check | payout + balance | payout + balance + consensus terminal state `settled` |
 
-An explicit `SIGNET_DEPOSIT_SOURCE` (environment or `.env`) always overrides the profile
-default; phase0 logs a warning when a `phase1` run deviates from `watch`. In `watch` mode the
+An explicit `SIGNET_DEPOSIT_SOURCE` (environment or `.env`) overrides the profile default. The
+rgb profile accepts `addrindex` or `watch`; the phase1 profile only supports `watch` — any other
+value fails fast in `preflight`/`render_configs` (phase1 renders no
+`[rpc.sub.light.neutrino.btcRPC]` section, which `addrindex` requires; `addrindex` is rgb-profile
+only). In `watch` mode the
 official para1 node imports each registered deposit script into the btcwallet watch set
 (`watch set grown` in its logs) and deposits are discovered from the wallet notification stream
 once the neutrino filter view is current; the sidecar registry check in `deposit_btc` is
@@ -137,8 +141,12 @@ Signet-only differences that remain in the `phase1` profile (all documented as t
   `runtime.env`, so later re-renders/resumes keep the same value until `reset` (production must
   set the unified deployment start time); signet also cannot avoid the fresh-wallet-on-history
   alert because the public chain already has blocks.
-* The external signet node is reached over `btcRPC` (TLS cert + credentials); the harness also
-  uses it for broadcasts/confirmation waits. `watch` mode does not require `addrindex=1`.
+* The `phase1` profile omits `[rpc.sub.light.neutrino.btcRPC]` from every chain33 config: the
+  chain33/neutrino node runs pure P2P watch with no external Bitcoin node dependency. Withdrawals
+  broadcast through the neutrino chain client P2P, and deposit/confirmation detection falls back to
+  the wallet notification stream. The harness itself still uses the external signet node RPC
+  (`.env` `SIGNET_BTC_RPC_*`, TLS cert + credentials) for faucet/TSS funding, transaction/block
+  waits and test setup. `watch` mode does not require `addrindex=1`.
 * `allowRegtestTimeWarp` is rendered `false` in this profile (it only affects regtest anyway).
 
 Switching between profiles on the same volumes is not supported: the `phase1` and `rgb` runs
@@ -153,6 +161,84 @@ unchanged.
 
 Use `./run.sh render` with `SIGNET_PROFILE=phase1` to inspect the rendered configs without
 starting anything.
+
+### Deploy-time config simulation
+
+`render_configs` can reproduce two production deploy-time settings in the main
+`chain33.test.toml` from `.env`. Both are off by default and leave the configs unchanged.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIGNET_BTC_CHECKPOINT_HEIGHT` | empty | BTC checkpoint anchor height rendered into main `[exec.sub.lightclient]` as `btcCheckpointHeight`. Must be set together with `SIGNET_BTC_CHECKPOINT_HASH` (one set without the other fails the render). Recommended signet example: `336000`. |
+| `SIGNET_BTC_CHECKPOINT_HASH` | empty | 64-hex checkpoint hash rendered as `btcCheckpointHash`. Recommended signet example: `000000049e7e4599da37de93d119fe66a3bf28224330a06755916a6532fd6668`. |
+| `SIGNET_MAIN_FORK_ENABLE_HEIGHT` | empty / `0` | Empty or `0` renders no `[fork.sub.*]` tables. A positive height `H` appends the fork block (see below); recommended example: `100`. |
+| `SIGNET_MAIN_FORK_HOLD_SECONDS` | `60` | Pre-fork observation window used when the fork simulation is enabled; `0` disables the hold (see below). |
+
+The checkpoint belongs in the **main** config only: the para nodes' neutrino relay resolves the
+effective anchor from the main-chain lightclient executor (`GetBtcCheckpoint`) on chain, and a
+locally configured checkpoint on a para node must match that anchor.
+
+`SIGNET_MAIN_FORK_ENABLE_HEIGHT=H` turns the main config into a fork-simulating config. It is
+not enough to append `[fork.sub.rgbx]`/`[fork.sub.lightclient]` alone: chain33 ignores `[fork]`
+for the default `Title="local"` (`needSetForkZero()` resets every fork to 0 and skips
+`initForkConfig`), so the render also:
+
+* sets the main `Title="chain33"` (keeping `TestNet=true`) so `[fork]` is parsed;
+* adds top-level `DisableForkCheck=true` before the first table — with a `[fork]` section chain33
+  requires every registered system and dapp fork to be declared and panics otherwise;
+  `DisableForkCheck` skips only that check, the declared values still apply;
+* appends a complete `[fork.system]` generated from chain33's `chain33.system.fork.toml`: every
+  key `=0` except `ForkBlockHash=1` and `ForkRootHash=1`, matching the default local
+  `setLocalFork()` values (e.g. `ForkStateDBSet=0`); mainnet/registered defaults are not used.
+  Because `ForkAccountBlacklist`/`ForkAccountBlacklistV2` are enabled at 0, empty
+  `[mver.blacklist.ForkAccountBlacklist]` and `[mver.blacklist.ForkAccountBlacklistV2]` sections
+  (`accountBlacklist=[]`) are rendered too; chain33 panics on load if they are missing;
+* appends the seven `[fork.sub.*]` tables: `Enable=0` for `coins`, `manage`, `autonomy`,
+  `paracross`, `ticket`, and `Enable=<H>` for `rgbx` and `lightclient` (all seven register the
+  `Enable` fork key). `paracross` also sets `ForkParaSelfConsStages=0`,
+  `ForkParaFullMinerHeight=0`, `ForkParaRootHash=0` because those keys register `MaxHeight` by
+  default while local-title `setLocalFork()` forces every fork to 0 (signet main uses paracross).
+  Other unlisted dapps (`trade`, `evm`, ...) keep their registered defaults — some are
+  `MaxHeight` — so the simulation is no longer fully equivalent to local-title for them; the
+  signet main chain does not use them.
+
+Presence of `[fork.sub.*]` tables is also chain33's `AllowUserExec` allow-list: it resets allowed
+user execs to exactly those dapps (plus the `user.*` prefix), so the block must list every dapp
+the signet main chain uses. This simulates production activation waiting: before height `H` the
+main-chain `rgbx`/`lightclient` executors reject transactions, so DKG, header-relay and bridge
+transactions wait for the activation height.
+
+The main chain runs `solo` (it only mines when the mempool has a transaction), so it would never
+advance to `H` on its own. When `SIGNET_MAIN_FORK_ENABLE_HEIGHT` is positive, `up` runs this
+sequence after the para restart (when the main chain is still below `H`):
+para restart → pre-fork hold/observe → advance main chain to `>= H` → DKG commit wait
+(`wait_auto_dkg_commit`). The early `setup_para_nodegroup_on_main`/restart steps only use
+`coins`/`paracross`, whose forks are `Enable=0`, so they do not need `rgbx`/`lightclient`.
+
+The pre-fork hold lasts `SIGNET_MAIN_FORK_HOLD_SECONDS` (default 60; `0` disables the hold). It
+runs while the restarted para TSS nodes are waiting on the fork gate and asserts before the main
+chain is nudged:
+
+* main-chain height stays below the fork height `H` (transactions already in the mempool may
+  still be mined during the hold; if one activates the fork, i.e. height reaches `>= H`, that is
+  not a failure — the hold ends early, records the pre-existing-mempool-tx activation, and skips
+  the remaining assertions including the marker requirement);
+* para1 logs the fork-gate wait marker (`waiting for main-chain fork activation before submitting
+  bridge transactions`, from `main_chain_fork_gate.go`) within the window;
+* para1..4 containers do not restart (`RestartCount` unchanged) and their logs contain none of
+  the neutrino fatal/error markers (Go `panic:`/`fatal error:`, `UNRECOVERABLE`,
+  `refuse to start`, `unlock failed`, `ALERT commitDepositTx`, `abandon proposal refused`,
+  `different tss pubkey`).
+
+It logs and records in RUNLOG the result (waited seconds, marker seen, no errors, main height
+`<start>-><end>` below `H` — or the early pre-existing-tx activation), then `run.sh` advances
+the main chain to at least `H` automatically: one small
+`coins` transfer per block, with progress logged every ~20 blocks and a timeout failure if it
+stalls. This takes roughly `H` seconds at ~1s per block. `phase1` also runs the hold/advance
+after `prepare_accounts`, covering a resume where the main chain is still below `H`, and records
+the observation result in RUNLOG. Submission is accepted once the last header height is `>= H`
+(chain33 `Forks.IsFork` is `height >= fork`; mempool `CheckTx` loads the driver at the
+last-header height, so the tx lands in block `H+1`).
 
 ### Tunnel connectivity and outage tolerance
 
@@ -203,10 +289,16 @@ txids, asset ids and balances.
 `rgbx` runs on the **main chain** (`[fork.sub.rgbx] Enable=-1` on the para nodes); the neutrino
 bridge on the para nodes reads the bridge config from main over `mainChainGrpc`. Governance
 therefore runs on main: `render_configs` sets `[exec.sub.manage] autonomyExec="autonomy"` and a
-signet-only `[mver.autonomy]` block, which `BridgeConfigApprove` needs to query an approved
-`(itemId, applyId)` pair. The main config deliberately adds **no** `[fork.sub.*]` table: chain33
-treats their presence as an allow-list and would reset `AllowUserExec` to only those dapps,
-rejecting rgbx and autonomy themselves.
+signet-only `[mver.autonomy]` block so the on-chain autonomy governance can run and its proposal
+item state exists. `BridgeConfigApprove` does not query the autonomy executor: it reads the
+executing block's statedb entry `mavl-autonomy-item-<itemId>` directly and checks
+`ProposalID`/`ItemTxHash`/`TmintPropItem`/`BoardVoteRes.Pass` (no `QueryChain`, independent of
+`autonomyExec`). By default the main config adds **no** `[fork.*]` table: chain33
+treats `[fork.sub.*]` presence as an allow-list and would reset `AllowUserExec` to only those
+dapps, rejecting rgbx and autonomy themselves. The optional `SIGNET_MAIN_FORK_ENABLE_HEIGHT`
+block (see "Deploy-time config simulation") therefore switches `Title` to `chain33`, adds
+`DisableForkCheck` plus a complete `[fork.system]`, and lists every dapp the signet main chain
+uses in `[fork.sub.*]`.
 
 Phase 4 bootstraps a one-member autonomy board from the genesis account `USER_MAIN_ADDR`. The
 main chain runs `solo` (no genesis tickets), so the board's public vote needs ticket power: the

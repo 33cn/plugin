@@ -59,12 +59,13 @@ func Test_sendTx2MainChain_duplicateDepositProof(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			chain := &typesmocks.Chain33Client{}
+			chain.On("GetFork", mock.Anything, mock.Anything).Return(&types.Int64{Data: 0}, nil)
 			chain.On("SendTransaction", mock.Anything, mock.Anything).Return(
 				func(_ context.Context, _ *types.Transaction, _ ...grpc.CallOption) (*types.Reply, error) {
 					return tc.reply, tc.grpcErr
 				}, nil)
 			n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain}
-			err := n.sendTx2MainChain(&types.Transaction{})
+			err := n.sendTx2MainChain(&types.Transaction{Execer: []byte(rtypes.RgbxX)})
 			if tc.wantDup {
 				require.Error(t, err)
 				require.True(t, errors.Is(err, rtypes.ErrDuplicateDepositProof), "err=%v", err)

@@ -200,6 +200,12 @@ func Test_rgbx_confirmWithdrawSettlement_usedKey(t *testing.T) {
 	// 两笔待结算提现共用锁仓地址：A=100, B=150
 	require.NoError(t, state.Set(formatPayloadKey(burnA), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100})))
 	require.NoError(t, state.Set(formatPayloadKey(burnB), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 150})))
+	require.NoError(t, state.Set(formatPendingTxStateKey(burnA), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyWithdrawAsset, TxHash: burnA, AssetSymbol: "BTC",
+	})))
+	require.NoError(t, state.Set(formatPendingTxStateKey(burnB), types.Encode(&rtypes.PendingTx{
+		ActionType: rtypes.TyWithdrawAsset, TxHash: burnB, AssetSymbol: "BTC",
+	})))
 	// S2：两笔 burn 的台账记录（链上由 Exec_Withdraw 登记；本用例直接调结算函数，故显式补上）
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 100, burnA)
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 150, burnB)
@@ -219,6 +225,9 @@ func Test_rgbx_confirmWithdrawSettlement_usedKey(t *testing.T) {
 	used, err := state.Get(formatWithdrawFinalKey(burnA))
 	require.NoError(t, err)
 	require.Equal(t, withdrawFinalSettled, used)
+	// The pending consensus record is removed once settled; the final key remains.
+	_, err = state.Get(formatPendingTxStateKey(burnA))
+	require.ErrorIs(t, err, types.ErrNotFound)
 
 	// 守卫：同一 burn 被拒（明确错误码）；不同 burn 放行（继续走 SPV 校验）
 	err = r.(*rgbx).checkWithdrawConfirm("txA2", "cA2", &rtypes.ConfirmTx{TxHash: burnA}, &rtypes.PendingTx{AssetSymbol: "BTC"})

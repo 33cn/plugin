@@ -71,6 +71,9 @@ func (r *rgbx) start(cli *neutrinoClient) {
 	if cli.cfg.Rgb20.SidecarAddr == "" {
 		log.Debug("wait getRgbxConfirmedHeight")
 		cli.waitUntilDone("wait getRgbxConfirmedHeight", func() bool {
+			if cli.requireMainChainForkActiveForExec(rtypes.RgbxX) != nil {
+				return false
+			}
 			if height := cli.getRgbxConfirmedHeight(); height != nil {
 				r.pendingTxConfirmedHeight = height.GetData()
 				if r.pendingTxConfirmedHeight > 0 {
@@ -119,6 +122,9 @@ func (r *rgbx) pullPendingTx() {
 		case <-r.client.ctx.Done():
 			return
 		case <-ticker.C:
+			if err := r.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+				continue
+			}
 			req.EndHeight = r.client.getMainChainHeight() - r.requiredConfs + 1
 			if req.EndHeight < req.StartHeight {
 				continue
@@ -348,6 +354,9 @@ func (r *rgbx) createConfirmPayload(info *utxoSpendInfo, pendTx *rtypes.PendingT
 func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 
 	confirmHash := request.spendingInfo.pendingTxHash
+	if err := r.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return err
+	}
 	confirm, err := r.createConfirmPayload(request.spendingInfo, request.pendTx)
 	if err != nil {
 		log.Error("commitPendingTx createConfirmPayload", "confirmHash", confirmHash, "err", err)
@@ -355,6 +364,9 @@ func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 	}
 	txHash, err := r.client.submitMainChainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
 	if err != nil && !strings.Contains(err.Error(), "already confirmed") {
+		if IsWaitingForMainChainForkActivation(err) {
+			return err
+		}
 		log.Error("commitPendingTx submitMainChainTx", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return err
 	}
@@ -387,7 +399,12 @@ func (r *rgbx) handleCommitPendingTx() {
 			}
 			request := &confirmRequest{spendingInfo: info, pendTx: pendTx}
 			if err := r.commitPendingTx(request); err != nil {
-				log.Error("handleCommitPendingTx commitPendingTx", "confirmHash", info.pendingTxHash, "err", err)
+				if IsWaitingForMainChainForkActivation(err) {
+					log.Debug("handleCommitPendingTx waiting for main-chain fork activation,",
+						"confirmHash", info.pendingTxHash)
+				} else {
+					log.Error("handleCommitPendingTx commitPendingTx", "confirmHash", info.pendingTxHash, "err", err)
+				}
 				retryList = append(retryList, request)
 			}
 
@@ -396,7 +413,12 @@ func (r *rgbx) handleCommitPendingTx() {
 			retryList = retryList[:0]
 			for _, request := range tempRequests {
 				if err := r.commitPendingTx(request); err != nil {
-					log.Error("handleCommitPendingTx retry", "confirmHash", request.spendingInfo.pendingTxHash, "commitPendingTx err", err)
+					if IsWaitingForMainChainForkActivation(err) {
+						log.Debug("handleCommitPendingTx waiting for main-chain fork activation on retry",
+							"confirmHash", request.spendingInfo.pendingTxHash)
+					} else {
+						log.Error("handleCommitPendingTx retry", "confirmHash", request.spendingInfo.pendingTxHash, "commitPendingTx err", err)
+					}
 					retryList = append(retryList, request)
 				}
 			}

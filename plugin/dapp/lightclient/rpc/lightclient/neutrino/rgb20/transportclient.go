@@ -54,30 +54,32 @@ var ErrGatewayRedirect = errors.New("gateway redirect not allowed")
 
 // newGatewayHTTPClient builds the shared HTTP client for gateway/transport calls: no redirects,
 // bounded connect/idle/header wait, and an optional overall request timeout (0 for SSE streams).
+// It never uses an environment proxy: a misconfigured HTTP_PROXY must not reroute internal
+// operator-gateway traffic. The gateway is normally internal/private, so no public-IP dial
+// policy is applied.
 func newGatewayHTTPClient(timeout time.Duration) *http.Client {
 	return newGatewayHTTPClientWithHeaderTimeout(timeout, gatewayResponseHeaderTimeout)
 }
 
 func newGatewayHTTPClientWithHeaderTimeout(timeout, headerTimeout time.Duration) *http.Client {
-	return newGatewayHTTPClientWithPolicy(timeout, headerTimeout, nil, true)
+	return newGatewayHTTPClientWithPolicy(timeout, headerTimeout, nil)
 }
 
 // newUserEndpointHTTPClient builds the client for a user-supplied invoice transport endpoint.
-// Unlike the operator-configured gateway client it never uses an environment proxy (a proxy
-// would bypass the address policy and dial the target itself) and, unless insecure transports
-// are explicitly enabled for tests, enforces the disallowed-IP policy again at connect time
-// after DNS resolution (net.Dialer.Control), closing the DNS-rebinding gap left by the
-// pre-flight hostname check.
+// It never uses an environment proxy (a proxy would bypass the address policy and dial the
+// target itself) and, unless insecure transports are explicitly enabled for tests, enforces the
+// disallowed-IP policy again at connect time after DNS resolution (net.Dialer.Control), closing
+// the DNS-rebinding gap left by the pre-flight hostname check.
 func newUserEndpointHTTPClient(timeout time.Duration, allowInsecure bool) *http.Client {
 	var control func(string, string, syscall.RawConn) error
 	if !allowInsecure {
 		control = disallowPrivateIPDialControl
 	}
-	return newGatewayHTTPClientWithPolicy(timeout, gatewayResponseHeaderTimeout, control, false)
+	return newGatewayHTTPClientWithPolicy(timeout, gatewayResponseHeaderTimeout, control)
 }
 
 func newGatewayHTTPClientWithPolicy(timeout, headerTimeout time.Duration,
-	control func(string, string, syscall.RawConn) error, allowProxy bool) *http.Client {
+	control func(string, string, syscall.RawConn) error) *http.Client {
 	tr := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   gatewayDialTimeout,
@@ -88,9 +90,8 @@ func newGatewayHTTPClientWithPolicy(timeout, headerTimeout time.Duration,
 		IdleConnTimeout:       gatewayIdleConnTimeout,
 		TLSHandshakeTimeout:   gatewayDialTimeout,
 		ExpectContinueTimeout: time.Second,
-	}
-	if allowProxy {
-		tr.Proxy = http.ProxyFromEnvironment
+		// Proxy is intentionally left nil for every client: operator gateways are internal and
+		// user endpoints enforce their own address policy.
 	}
 	return &http.Client{
 		Transport: tr,

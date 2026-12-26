@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/33cn/chain33/queue"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -195,17 +197,39 @@ func Test_openWalletDB(t *testing.T) {
 	db2.Close()
 }
 
-// Test_btcHeaderStartHeight 头链 bootstrap 起点由 btcd 内置锚点本地推出（= 最高锚点 + 1），
-// 不是配置项：锚点是编译期常量，中继与执行器共用 ltypes.GetBtcChainParams，各自都能算出同一个值。
+// Test_btcHeaderStartHeight 头链 bootstrap 起点由生效锚点表（chaincfg 内置 + 可选部署期配置）
+// 推出（= 最高锚点 + 1）。
 func Test_btcHeaderStartHeight(t *testing.T) {
 	// 有内置锚点的网络（值来自 btcd chaincfg，与执行器 btcCheckpointTable 同源 —— 升级 btcd 会让
 	// 这两行变红，那是显式事件：锚点集合同时影响中继与执行器，两边必须同一个 build）。
-	require.Equal(t, uint64(810001), btcHeaderStartHeight("mainnet"))
-	require.Equal(t, uint64(2344475), btcHeaderStartHeight("testnet3"))
+	require.Equal(t, uint64(810001), btcHeaderStartHeight(ltypes.GetBtcChainParams("mainnet")))
+	require.Equal(t, uint64(2344475), btcHeaderStartHeight(ltypes.GetBtcChainParams("testnet3")))
 	// 没有内置锚点的网络：只能从创世之后第一个块起（chaincfg 对它们没有 checkpoint）。
 	for _, netName := range []string{"regtest", "testnet4", "signet", "simnet"} {
-		require.Equal(t, uint64(1), btcHeaderStartHeight(netName), netName)
+		require.Equal(t, uint64(1), btcHeaderStartHeight(ltypes.GetBtcChainParams(netName)), netName)
 	}
+}
+
+// TestBtcHeaderStartHeightWithConfiguredCheckpoint configured checkpoint becomes the relay bootstrap
+// anchor: the header chain starts at configuredHeight+1 (on mainnet and on a net with no built-ins).
+func TestBtcHeaderStartHeightWithConfiguredCheckpoint(t *testing.T) {
+	const configuredHash = "0000000011111111111111111111111111111111111111111111111111111111"
+	mainnetCfg := config{NetName: "mainnet"}
+	sub := []byte(`{"btcCheckpointHeight":860000,"btcCheckpointHash":"` + strings.ToUpper(configuredHash) + `"}`)
+	params, err := mainnetCfg.chainParamsWithSub(sub)
+	require.NoError(t, err)
+	require.Equal(t, uint64(860001), btcHeaderStartHeight(&params))
+	require.Equal(t, configuredHash, params.Checkpoints[len(params.Checkpoints)-1].Hash.String())
+	require.Len(t, params.Checkpoints, len(ltypes.GetBtcChainParams("mainnet").Checkpoints)+1)
+
+	signetCfg := config{NetName: "signet"}
+	signetSub := []byte(`{"btcCheckpointHeight":150000,"btcCheckpointHash":"` + configuredHash + `"}`)
+	signetParams, err := signetCfg.chainParamsWithSub(signetSub)
+	require.NoError(t, err)
+	require.Equal(t, uint64(150001), btcHeaderStartHeight(&signetParams))
+	require.Len(t, signetParams.Checkpoints, 1)
+	// signet without a configured checkpoint keeps the default start height 1.
+	require.Equal(t, uint64(1), btcHeaderStartHeight(ltypes.GetBtcChainParams("signet")))
 }
 
 // Test_legacyBtcHeaderStartHeightKeyIsIgnored 老 TOML 里留着的 btcHeaderStartHeight 键**无害**：
@@ -241,8 +265,70 @@ maxUtxoRescanTime=24
 	require.NoError(t, err)
 	require.NotContains(t, string(back), "btcHeaderStartHeight")
 
-	// 4) 起点只由内置锚点推出，与老配置里写的 800000 无关。
-	require.Equal(t, uint64(810001), btcHeaderStartHeight(subCfg.NetName))
+	// 4) 起点只由生效锚点表推出（此处没有 [exec.sub.lightclient] 配置），与老配置里写的 800000 无关。
+	require.Equal(t, uint64(810001), btcHeaderStartHeight(ltypes.GetBtcChainParams(subCfg.NetName)))
+}
+
+// TestGetChainParamsWithConfig reads the checkpoint from the same node's
+// [exec.sub.lightclient] sub-config (executor and relay share one section).
+func TestGetChainParamsWithConfig(t *testing.T) {
+	const hash = "0000000022222222222222222222222222222222222222222222222222222222"
+	tomlCfg := `
+[fork.sub.lightclient]
+Enable=-1
+
+[exec.sub.lightclient]
+btcNetName="mainnet"
+commitAddress="14KEKbYtKKQm4wMthSK9J4La4nAiidGozt"
+btcCheckpointHeight=900000
+btcCheckpointHash="` + strings.ToUpper(hash) + `"
+`
+	chainCfg := types.NewChain33Config(types.MergeCfg(types.GetDefaultCfgstring(), tomlCfg))
+	cfg := config{NetName: "mainnet"}
+	params, err := cfg.getChainParamsWithConfig(chainCfg)
+	require.NoError(t, err)
+	require.Len(t, params.Checkpoints, len(ltypes.GetBtcChainParams("mainnet").Checkpoints)+1)
+	last := params.Checkpoints[len(params.Checkpoints)-1]
+	require.EqualValues(t, 900000, last.Height)
+	require.Equal(t, hash, last.Hash.String(), "hash is normalized to lowercase")
+
+	// Without the section the relay keeps the built-in checkpoints (default behavior).
+	plainCfg := types.NewChain33Config(types.MergeCfg(types.GetDefaultCfgstring(), "[rpc.sub.light]\nclients=[\"neutrino\"]\n"))
+	params, err = cfg.getChainParamsWithConfig(plainCfg)
+	require.NoError(t, err)
+	require.Len(t, params.Checkpoints, len(ltypes.GetBtcChainParams("mainnet").Checkpoints))
+
+	// Signet/testnet4 have no built-in checkpoints: a configured checkpoint is allowed and becomes
+	// the bootstrap anchor.
+	signetSub := []byte(`{"btcCheckpointHeight":200000,"btcCheckpointHash":"` + hash + `"}`)
+	signetParams, err := (config{NetName: "signet"}).chainParamsWithSub(signetSub)
+	require.NoError(t, err)
+	require.Len(t, signetParams.Checkpoints, 1)
+	require.EqualValues(t, 200000, signetParams.Checkpoints[0].Height)
+}
+
+// TestGetChainParamsWithConfigRejectsInvalid fails startup closed on malformed or too-low checkpoints.
+func TestGetChainParamsWithConfigRejectsInvalid(t *testing.T) {
+	const hash = "0000000033333333333333333333333333333333333333333333333333333333"
+	cfg := config{NetName: "mainnet"}
+	cases := []struct {
+		name string
+		sub  string
+	}{
+		{"height only", `{"btcCheckpointHeight":900000}`},
+		{"hash only", `{"btcCheckpointHash":"` + hash + `"}`},
+		{"negative height", `{"btcCheckpointHeight":-1,"btcCheckpointHash":"` + hash + `"}`},
+		{"bad hex", `{"btcCheckpointHeight":900000,"btcCheckpointHash":"zz` + hash[2:] + `"}`},
+		{"short hash", `{"btcCheckpointHeight":900000,"btcCheckpointHash":"abcd"}`},
+		{"not above built-in", `{"btcCheckpointHeight":810000,"btcCheckpointHash":"` + hash + `"}`},
+		{"below built-in", `{"btcCheckpointHeight":800000,"btcCheckpointHash":"` + hash + `"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := cfg.chainParamsWithSub([]byte(tc.sub))
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestValidateRgb20Config(t *testing.T) {

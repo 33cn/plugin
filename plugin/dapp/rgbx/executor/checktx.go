@@ -212,9 +212,10 @@ var (
 	// ErrBumpWithdrawFeeNotOwner the submitter is not the withdrawal's original sender.
 	// Only that sender may ask the bridge to re-sign the withdrawal with a higher fee.
 	ErrBumpWithdrawFeeNotOwner = errors.New("bump withdraw fee not owner")
-	// ErrBumpWithdrawFeeRateNotHigher the requested rate is not above the original withdrawal
-	// rate. Monotonicity against the last rate actually applied to the BTC transaction is a
-	// bridge-side decision; the chain does not anchor to previous bump requests.
+	// ErrBumpWithdrawFeeRateNotHigher the requested rate is not higher than the effective old
+	// rate, defined as max(original withdrawal rate, latest accepted bump rate). Monotonicity is
+	// enforced on chain: a lower later request cannot lower the fee bound used to validate an
+	// already-signed confirm. Repeating the exact latest accepted bump rate is idempotent.
 	ErrBumpWithdrawFeeRateNotHigher = errors.New("bump withdraw fee rate not higher")
 	// ErrInvalidBumpWithdrawFeeRecord the stored latest-bump record is corrupt or does not
 	// match the withdrawal it is indexed by (fail-closed on the withdrawal fee bound).
@@ -1153,6 +1154,22 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrInvalidCommitAddress
 	}
 
+	// Settlement dedup/terminal guard comes before the pending-record lookup: a successful
+	// settlement deletes the pending record, so a duplicate confirm/replay must be recognized
+	// by the consensus-state used/final key instead of failing as "pending not exist".
+	if !confirm.Timeout {
+		if confirm.GetActionType() == rtypes.TyWithdrawAsset {
+			if _, err := r.GetStateDB().Get(formatWithdrawFinalKey(confirm.GetTxHash())); !errors.Is(err, types.ErrNotFound) {
+				elog.Error("checkConfirm withdrawal already final", "action", action,
+					"txHash", txHash, "confirmTxHash", confirmTxHash,
+					"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
+				return ErrWithdrawAlreadyConfirmed
+			}
+		} else if err := r.checkConfirmNotUsed(confirm, txHash, confirmTxHash); err != nil {
+			return err
+		}
+	}
+
 	// The pending record lives in consensus state (written by Exec_Mint / Exec_Transfer /
 	// Exec_Withdraw alongside the payload), indexed by the confirmed transaction hash. Reading
 	// it from stateDB — never from the node-local LocalDB — keeps block validity identical on
@@ -1218,11 +1235,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return nil
 	}
 
-	// E14：mint / transfer 的确认去重（共识判据）。放在 timeout 早退之后：timeout 确认不结算
-	// 任何资产（Exec_Confirm 直接返回空回执），其行为与本次修复前完全一致，不受影响。
-	if err = r.checkConfirmNotUsed(confirm, txHash, confirmTxHash); err != nil {
-		return err
-	}
+	// E14：mint / transfer 的确认去重已在上方（pending 记录读取之前）检查。
 
 	// 内容判据一律以 **merkle 认证过的** BtcTxProof.TxData 为准，不看 UtxoProof.SpendingTx
 	// 这份调用方自带的字节：后者与 merkle 证明之间没有绑定关系，改了它照样能过证明。

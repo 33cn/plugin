@@ -286,6 +286,13 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 	if a.bridge == nil {
 		return fmt.Errorf("chain33 bridge not set")
 	}
+	// Wait for the main-chain rgbx executor fork before building SPV proofs or running a
+	// CGGMP signing round. The bridge implements the optional gate check; sentinel is retryable.
+	if gate, ok := a.bridge.(interface{ RgbxForkActivationError() error }); ok {
+		if gerr := gate.RgbxForkActivationError(); gerr != nil {
+			return gerr
+		}
+	}
 	// 合约身份（#58）：本地登记的合约身份不对就到此为止 —— 省掉下面一整轮 CGGMP 签名。
 	if err := a.verifyReceiveContract(rec); err != nil {
 		return err
@@ -514,6 +521,10 @@ func (a *Adapter) submitSignedDeposit(rec *ReceiveRecord, art *SignedDepositArti
 				"receiveId", rec.ReceiveID, "txid", rec.Txid, "err", err)
 			return a.markDepositMinted(rec)
 		}
+		// Waiting for fork activation is not a rejection: do not advance rejection counters.
+		if errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation) {
+			return fmt.Errorf("submit deposit: %w", err)
+		}
 		// Audit note: the chain refused this mint. The event id is keyed by receive id, so a
 		// retry that fails the same way does not add duplicates.
 		a.RecordEvent("deposit.rejected", rec.ReceiveID, map[string]any{
@@ -572,7 +583,8 @@ var errDepositsDisabled = errors.New("deposits disabled by the local safety conf
 func isDepositRetryNote(err error) bool {
 	return errors.Is(err, errDepositDepthPending) ||
 		errors.Is(err, errDepositGateUnavailable) ||
-		errors.Is(err, errDepositsDisabled)
+		errors.Is(err, errDepositsDisabled) ||
+		errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation)
 }
 
 // --- 充值合约身份（#58）：settled/validated 的 asset_id 必须等于配置里该 symbol 声明的合约 ---

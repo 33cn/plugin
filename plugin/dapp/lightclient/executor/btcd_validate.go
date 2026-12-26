@@ -23,24 +23,28 @@ import (
 //  2. 同步校验：已同步的链走到表中高度时，头 hash 必须与表一致，否则整条链都不是真实链
 //     （见 btcChainContext.VerifyCheckpoint）。
 //
-// **表的来源（方案 A）**：不再手工维护，而是由 init() 按网络从 btcd chaincfg 的内置 Checkpoints
-// 直接生成（每个网络最后一条锚点见 TestBtcCheckpointTableGolden），运维要更新鲜的起点时优先**升级
-// btcd**；确实需要额外手加时走 extraBtcCheckpoints（只能比 chaincfg 最高锚点更高）。
+// **表的来源**：由 init() 按网络从 btcd chaincfg 的内置 Checkpoints 直接生成（每个网络最后一条锚点见
+// TestBtcCheckpointTableGolden），并在 initCfg 合入**部署期锚点** [exec.sub.lightclient] 的
+// btcCheckpointHeight/btcCheckpointHash（主网上线推荐；改配置不需重编译，见
+// lighttypes.ParseBtcCheckpointConfig，无内置锚点的网络如 signet/testnet4 也可配置）；仍保留编译期扩展层
+// extraBtcCheckpoints（只能比合并后的最高锚点更高）。
 //
 // 由此带来两条必须知道的运行约束：
 //   - **锚点集合随 btcd 版本变化**：升级 btcd = 同时改变执行器与中继（neutrino 把头链硬锚在
 //     btcd 的 checkpoint 上，见 blockmanager.findNextHeaderCheckpoint）的锚点集合；
-//   - **所有节点必须同一个 build**：不同 build 的锚点不同，头链走到某个高度时 hash 必然对不上，
-//     表现是"中继自己不报错、链上头链静默停滞"（执行器 VerifyCheckpoint 命中错锚点报
-//     ErrBadCheckpoint→ErrBtcHeaderVerify）。regtest 链每次启动都会重建，任何网络都不该给它填锚点
-//     （btcd 里 regtest 的 Net 就是 wire.TestNet，chaincfg 对它是 nil）。
+//   - **所有节点必须配置一致（并尽量同一个 build）**：各节点 `[exec.sub.lightclient]` 锚点/btcd 版本不同
+//     时，执行器 VerifyCheckpoint 会命中错锚点报 ErrBadCheckpoint→ErrBtcHeaderVerify。中继启动/fork
+//     激活时会查询主链 `Query_GetBtcCheckpoint` 并与本地配置比对，不一致按 fail-closed 报错退出（panic），
+//     bootstrap 起点断言也会拒绝提交不配套的批，而不再只有"静默停滞"一种表现。regtest 链每次启动都会重建，
+//     默认不要填锚点（仅测试需要固定锚点时用全新状态配置）；btcd 里 regtest 的 Net 是 wire.TestNet，
+//     chaincfg 对它是 nil。
 var btcCheckpointTable = map[wire.BitcoinNet]map[uint64]string{}
 
 // btcCheckpointNetNames 本执行器维护锚点的网络名，取值与 ltypes.GetBtcChainParams 一一对应。
 //
 // 这里用"网络名"而不是 wire.BitcoinNet 列表，是为了让锚点表与中继共用**同一个** net→params 映射
 // （中继的 neutrino.Config.ChainParams 与执行器都来自 ltypes.GetBtcChainParams）：两边锚点一旦不同源，
-// 就是文件头说的那类静默停滞。
+// 中继启动/激活时的锚点比对与 bootstrap 起点断言会按 fail-closed 报错（不再只有静默停滞）。
 var btcCheckpointNetNames = []string{"mainnet", "testnet3", "testnet4", "regtest", "simnet", "signet"}
 
 // extraBtcCheckpoints 可选的**编译期**扩展层：在 chaincfg 内置锚点之上追加更高的锚点。
@@ -50,18 +54,13 @@ var btcCheckpointNetNames = []string{"mainnet", "testnet3", "testnet4", "regtest
 //  2. 只允许新增**严格高于** chaincfg 最高锚点的高度；
 //  3. chaincfg 没有锚点的网络（regtest/testnet4/signet/simnet）不允许扩展。
 //
-// 用它做什么：主网需要"比 btcd 内置的最后一个锚点更新鲜"的起点时，**首选升级 btcd**（那样中继侧的
-// 锚点集合会一起前进，两边天然同源）；只有在不能马上升级 btcd、又必须把 mainnet 起点往前挪时才手加
-// 一条。
+// 当前主网上线应优先用部署期配置 [exec.sub.lightclient] 的 btcCheckpointHeight/btcCheckpointHash
+// （见 lighttypes.ParseBtcCheckpointConfig；改动不需要重新编译）。本编译期扩展层作为历史机制保留，
+// 中继启动时会向执行器查询 Query_GetBtcCheckpoint 并采用其最高锚点（因此扩展层/部署期配置都能被中继
+// 一致看到）。
 //
-// **启用它 ⇒ 中继与执行器必然不同源，头链会 fail-closed 停住（设计如此，不是 bug）**：中继的
-// bootstrap 起点只从 chaincfg 推导（neutrino 的 btcHeaderStartHeight），看不到本扩展层，于是本执行器
-// 给出的最高锚点会比中继推出的起点高出一条（见 Query_GetBtcCheckpoint）；中继启动期的 bootstrap 起点
-// 断言（neutrino 的 btcBootstrapAnchorGuard，比较的正是"本地推出的起点"与"链上这个锚点 + 1"）因此
-// 判定两边不同源，**拒发任何 bootstrap 批**——链上头链停在空链状态，这是刻意的 fail-closed（宁可停住
-// 也不让头链从一个中继没认可的起点长起来）。即：本扩展层只能与"中继侧同步获得同一个锚点"的改造配套
-// 使用，单独加会让中继停止推进头链。运维遇到中继报"起点与链上锚点不配套"时，正确动作是**同步升级
-// 两边的 btcd**（或去掉这里的额外锚点），而不是去找一个已经不存在的高度配置项。
+// 合并校验：配置锚点与扩展层都只能严格高于 chaincfg 最高锚点；配置锚点还必须在合并扩展层后的最高锚点
+// 之上（或与同高度同 hash 的已有锚点一致），冲突/过低会在启动时 panic（fail-closed）。
 //
 // 当前为空：所有网络的锚点都来自 chaincfg，不需要扩展。
 var extraBtcCheckpoints = map[wire.BitcoinNet]map[uint64]string{
@@ -83,18 +82,47 @@ func init() {
 }
 
 // reloadBtcCheckpointTable 按 btcCheckpointNetNames 重新生成 btcCheckpointTable。
-// 生产上只在 init() 调用一次（表是只读的编译期数据）；单测用它验证扩展层的注入路径，
-// 用完必须用 extraBtcCheckpoints 再调一次恢复原状。
+// 生产上 init() 调用一次（只含编译期扩展层）；initCfg 再调一次合入部署期配置的锚点；
+// 单测用它验证注入路径，用完必须用 extraBtcCheckpoints 再调一次恢复原状。
 func reloadBtcCheckpointTable(extra map[wire.BitcoinNet]map[uint64]string) error {
+	return reloadBtcCheckpointTableWithCheckpoint(extra, "", nil)
+}
+
+// reloadBtcCheckpointTableWithCheckpoint rebuilds btcCheckpointTable from chaincfg built-ins,
+// the compile-time extra layer and (when configured != nil) the deploy-time checkpoint for
+// netName. The full table is built before swapping so a validation error never leaves a
+// partially-updated global table behind.
+func reloadBtcCheckpointTableWithCheckpoint(extra map[wire.BitcoinNet]map[uint64]string,
+	netName string, configured *chaincfg.Checkpoint) error {
+	var configuredNet wire.BitcoinNet
+	if configured != nil {
+		configuredNet = ltypes.GetBtcChainParams(netName).Net
+	}
+	next := make(map[wire.BitcoinNet]map[uint64]string, len(btcCheckpointNetNames))
 	for _, name := range btcCheckpointNetNames {
 		params := ltypes.GetBtcChainParams(name)
-		checkpoints, err := buildBtcCheckpointTable(params, extra[params.Net])
+		var cp *chaincfg.Checkpoint
+		if configured != nil && params.Net == configuredNet {
+			cp = configured
+		}
+		checkpoints, err := buildBtcCheckpointTableWithConfig(params, extra[params.Net], cp)
 		if err != nil {
 			return err
 		}
-		btcCheckpointTable[params.Net] = checkpoints
+		next[params.Net] = checkpoints
 	}
+	btcCheckpointTable = next
 	return nil
+}
+
+// applyBtcCheckpointConfig validates the deploy-time checkpoint in the raw
+// [exec.sub.lightclient] sub-config and rebuilds btcCheckpointTable with it.
+func applyBtcCheckpointConfig(sub []byte, netName string) error {
+	cp, err := ltypes.ParseBtcCheckpointConfig(sub, netName)
+	if err != nil {
+		return err
+	}
+	return reloadBtcCheckpointTableWithCheckpoint(extraBtcCheckpoints, netName, cp)
 }
 
 // buildBtcCheckpointTable 把 chaincfg 的内置锚点与扩展层合并成本网络的有效锚点表，并执行扩展层断言。
@@ -102,6 +130,41 @@ func reloadBtcCheckpointTable(extra map[wire.BitcoinNet]map[uint64]string) error
 // 返回的表恒等于"chaincfg 的全部锚点 + extra 里更高的那些"；extra 与 chaincfg 冲突、少项、
 // 或试图加更低的高度时返回错误（调用方 init() 直接 panic）。纯函数，便于单测覆盖各类违反。
 func buildBtcCheckpointTable(params *chaincfg.Params, extra map[uint64]string) (map[uint64]string, error) {
+	return buildBtcCheckpointTableWithConfig(params, extra, nil)
+}
+
+// buildBtcCheckpointTableWithConfig additionally merges the deploy-time configured checkpoint.
+// The configured checkpoint must be strictly above every built-in and compile-time extra anchor
+// (or match an existing anchor with the same hash).
+func buildBtcCheckpointTableWithConfig(params *chaincfg.Params, extra map[uint64]string,
+	configured *chaincfg.Checkpoint) (map[uint64]string, error) {
+	table, err := buildBtcCheckpointTableBase(params, extra)
+	if err != nil || configured == nil {
+		return table, err
+	}
+	if configured.Hash == nil || configured.Height <= 0 {
+		return nil, fmt.Errorf("btc checkpoint: configured checkpoint for %s must have height > 0 and a non-nil hash",
+			params.Name)
+	}
+	height := uint64(configured.Height)
+	hash := configured.Hash.String()
+	if existing, ok := table[height]; ok {
+		if existing == hash {
+			return table, nil
+		}
+		return nil, fmt.Errorf("btc checkpoint: configured checkpoint for %s at height %d (%s) conflicts with "+
+			"existing anchor %s", params.Name, height, hash, existing)
+	}
+	maxHeight, _, _ := highestCheckpoint(table)
+	if height <= maxHeight {
+		return nil, fmt.Errorf("btc checkpoint: configured btcCheckpointHeight %d (%s) for %s must be strictly "+
+			"higher than the highest known anchor %d", height, hash, params.Name, maxHeight)
+	}
+	table[height] = hash
+	return table, nil
+}
+
+func buildBtcCheckpointTableBase(params *chaincfg.Params, extra map[uint64]string) (map[uint64]string, error) {
 	table := make(map[uint64]string, len(params.Checkpoints)+len(extra))
 	// maxHeight chaincfg 内置的最高锚点高度；没有内置锚点时保持 0。
 	var maxHeight uint64
@@ -372,10 +435,10 @@ func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) erro
 // anchorRejectDetail 组装 bootstrap 锚点被拒时的可操作信息（错误信息与日志同源）：
 // 本网络已知锚点高度列表、首个头的高度、以及中继本该推出的提交起点（= 最高锚点 + 1）。
 //
-// 起点那一项（expectedRelayStartHeight）是**诊断值、不是配置项**：中继自己从同一份 chaincfg 推出它
-// （neutrino 的 btcHeaderStartHeight），没有任何可改的键。给出它是为了在"两边对不上"时能直接看出根因
-// 是两边 btcd 的 checkpoint 表不同源（典型成因：两边 build 用了不同版本的 btcd，或本执行器用
-// extraBtcCheckpoints 加了中继没有的锚点），对应动作是同步升级两边的 btcd / 去掉额外锚点。
+// 起点那一项（expectedRelayStartHeight）是诊断值：中继从自己生效的 checkpoint 表（chaincfg 内置
+// + [exec.sub.lightclient] 的 btcCheckpointHeight/hash）推出它。给出它是为了在"两边对不上"时能直接
+// 看出根因是两边 checkpoint 集不同源（各节点配置不一致、两边 btcd 版本不同，或执行器用
+// extraBtcCheckpoints 加了中继没有的锚点）。
 func anchorRejectDetail(first *ltypes.BtcHeader, params *chaincfg.Params, checkpoints map[uint64]string) string {
 	heights := make([]uint64, 0, len(checkpoints))
 	for h := range checkpoints {
@@ -393,11 +456,13 @@ func anchorRejectDetail(first *ltypes.BtcHeader, params *chaincfg.Params, checkp
 	return detail + anchorMismatchHint
 }
 
-// anchorMismatchHint 拒绝信息末尾的成因说明（错误信息与日志同源）：提交起点不是可配置项，两边对不上
-// 时没有键可改，唯一成因是两边 btcd 的 checkpoint 表不同源（见 extraBtcCheckpoints 与
-// anchorRejectDetail 的说明）。
-const anchorMismatchHint = " (start height is derived by the relay from the same btcd chaincfg, it is not a config item: " +
-	"sync-upgrade btcd on both sides, or drop the extra compile-time anchors added via extraBtcCheckpoints)"
+// anchorMismatchHint explains the cause at the end of a rejection (error text and log share the
+// same source): the relay derives the start height from its effective btc checkpoint table, so a
+// mismatch means the relay and executor do not share the same checkpoint set (config keys differ
+// across nodes, different btcd builds, or extraBtcCheckpoints).
+const anchorMismatchHint = " (the relay follows the on-chain lightclient anchor: remove any conflicting local " +
+	"btcCheckpointHeight/btcCheckpointHash from [exec.sub.lightclient] on para nodes, use the same btcd build " +
+	"on both sides, or check the executor's extraBtcCheckpoints)"
 
 func toWireHeader(head *ltypes.BtcHeader) (*wire.BlockHeader, error) {
 	preHash, err := chainhash.NewHashFromStr(head.GetPreviousHash())

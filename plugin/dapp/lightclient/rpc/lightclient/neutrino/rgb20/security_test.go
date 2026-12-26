@@ -163,10 +163,13 @@ func TestGatewayHTTPClientResponseHeaderTimeout(t *testing.T) {
 }
 
 func TestGatewayHTTPClientDefaults(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	c := newGatewayHTTPClient(0)
 	require.Zero(t, c.Timeout, "SSE client must not set an overall body timeout")
 	tr, ok := c.Transport.(*http.Transport)
 	require.True(t, ok)
+	require.Nil(t, tr.Proxy, "operator gateway clients must not use environment proxies")
 	require.Equal(t, gatewayResponseHeaderTimeout, tr.ResponseHeaderTimeout)
 	require.NotNil(t, c.CheckRedirect)
 	require.ErrorIs(t, c.CheckRedirect(nil, nil), ErrGatewayRedirect)

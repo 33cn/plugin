@@ -153,6 +153,11 @@ func (n *neutrinoClient) sweepWorker() {
 // sweepOnce 发起一次扫集；"没有值得扫的"、"侧车未就绪"与"估算费率超上限"都只是静默返回
 // （超上限会打一条 INFO，说明估算值与上限）。
 func (n *neutrinoClient) sweepOnce(s sweepSettings) {
+	// Sweeping is bridge work; wait for the main-chain rgbx executor fork before building or
+	// broadcasting BTC sweep transactions.
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return
+	}
 	if n.rgb20 == nil || !n.rgb20.IsConnected() {
 		log.Debug("sweepOnce sidecar not connected, skip")
 		return
