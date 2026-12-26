@@ -318,7 +318,7 @@ func getFirstRootHash(cmd *cobra.Command, args []string) {
 	var params rpctypes.Query4Jrpc
 	params.Execer = zt.Zksync
 	req := &types.ReqAddrs{}
-	if (len(eth) == 0 && len(chain33) != 0) || (len(eth) == 0 && len(chain33) != 0) {
+	if (len(eth) == 0 && len(chain33) != 0) || (len(eth) != 0 && len(chain33) == 0) {
 		fmt.Fprintln(os.Stderr, "eth or layer2 addr nil")
 		return
 	}
