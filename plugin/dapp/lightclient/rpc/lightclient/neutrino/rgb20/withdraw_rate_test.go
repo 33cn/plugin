@@ -103,10 +103,11 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 		})
 	}
 
-	// fee 454 在 [1 sat/vB 下限, 50 sat/vB 上限] 内（该 PSBT 的下限基准 = 10+41+93+68 = 212）。
+	// fee 454 在 [1 sat/vB 下限, 50 sat/vB 上限] 内（该 PSBT 的下限基准 = 10+41+31*4+68+57 = 300）。
 	require.NoError(t, validate(t, 454, 2, 50))
 
-	// 低于 1 sat/vB 下限（该 PSBT 的下限基准 212，fee 100 < 212）。
+	// 低于 1 sat/vB 下限（该 PSBT 的下限基准 300，fee 100 < 300；实际签名后 vsize≈250，1 sat/vB
+	// 都不够，属于"真实 vsize 下费率不足 1 sat/vB"的形态）。
 	err := validate(t, 100, 1, 50)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "effective fee rate below 1 sat/vB")
@@ -118,13 +119,14 @@ func Test_ValidateWithdrawPsbt_EffectiveFeeRateBounds(t *testing.T) {
 	require.Contains(t, err.Error(), "effective fee rate above governance cap")
 }
 
-// Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel 回归：1 sat/vB 下限必须用侧车
-// 构费时的字节模型（10 + 41n + 31*3 + 68n），不能用实际序列化体积。
+// Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel 回归：1 sat/vB 下限必须镜像
+// 侧车 engine.rs build_transfer_to_script 的提现字节模型，而不是旧的 3 输出 OpretFirst 模型：
 //
-// 提现拼了 2 个输入时（seal 输入 + 桥预留的费输入），该下限 = 321；旧 `SerializeSize + 68n`
-// 口径会把侧车自己按合法费率构建的交易判成"低于 1 sat/vB"，提现永久重试。新提现布局的侧车
-// 字节模型更大（4/5 个输出 + burn OP_RETURN 57 字节，实际序列化体积不变），所以这个下限对
-// 侧车按桥选费率构建的交易仍然成立。
+//	10 + 41*n_inputs + 31*n_outputs + 68*n_inputs + extra_output_bytes
+//
+// 有 RGB change 的提现（5 个输出：host、收款、RGB change seal、普通找零、burn OP_RETURN）在
+// 2 个输入时下限 = 440；无 RGB change（4 个输出）时下限 = 409。旧模型 321 会放行低于新模型
+// 的矿工费，必须被拒。
 func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 	tss := (&fakeBridge{}).TSSPkScript()
 	sealOp, err := wire.NewOutPointFromString(coverageSealOutpoint)
@@ -132,34 +134,46 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 	feeOp, err := wire.NewOutPointFromString(strings.Repeat("22", 32) + ":0")
 	require.NoError(t, err)
 
-	// 下限模型：10 + 41*2 + 31*3 + 68*2 = 321 sat @ 1 sat/vB。
-	const sidecarModelFee = int64(321)
-	// 新提现布局（有 RGB change）侧车模型：10 + 41*2 + 31*5 + 68*2 + 57 = 440 sat @ 1 sat/vB。
+	// 旧 3 输出模型下限：10 + 41*2 + 31*3 + 68*2 = 321 sat @ 1 sat/vB。
+	const oldModelFee = int64(321)
+	// 有 RGB change 的新提现布局（5 个输出 + 57 字节 OP_RETURN）：
+	// 10 + 41*2 + 31*5 + 68*2 + 57 = 440 sat @ 1 sat/vB。
 	const newWithdrawModelFee = int64(440)
-	build := func(fee int64) []byte {
+	// 无 RGB change 的提现布局（4 个输出 + 57 字节 OP_RETURN）：
+	// 10 + 41*2 + 31*4 + 68*2 + 57 = 409 sat @ 1 sat/vB。
+	const noChangeModelFee = int64(409)
+	build := func(fee int64, withRgbChange bool) []byte {
 		tx := wire.NewMsgTx(wire.TxVersion)
 		tx.AddTxIn(wire.NewTxIn(sealOp, nil, nil))
 		tx.AddTxIn(wire.NewTxIn(feeOp, nil, nil))
 		tx.AddTxOut(tapretHostOut(546))
 		tx.AddTxOut(wire.NewTxOut(546, []byte{0x51}))
-		tx.AddTxOut(wire.NewTxOut(2*5000-546-546-fee, tss))
-		tx.AddTxOut(burnCommitmentOut(t, []byte("chain33-withdraw-hash")))
+		if withRgbChange {
+			tx.AddTxOut(wire.NewTxOut(546, tss)) // RGB change seal
+			tx.AddTxOut(wire.NewTxOut(2*5000-546*3-fee, tss))
+		} else {
+			tx.AddTxOut(wire.NewTxOut(2*5000-546*2-fee, tss))
+		}
+		tx.AddTxOut(burnCommitmentOut(t, bytes.Repeat([]byte{0x42}, 32)))
 		p, err := psbt.NewFromUnsignedTx(tx)
 		require.NoError(t, err)
 		for i := range p.Inputs {
 			p.Inputs[i].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: tss}
 		}
+		attachTapretHostMeta(t, p)
 		var buf bytes.Buffer
 		require.NoError(t, p.Serialize(&buf))
 		return buf.Bytes()
 	}
-	validate := func(fee int64) error {
-		psbtBytes := build(fee)
+	validate := func(fee int64, withRgbChange bool) error {
+		psbtBytes := build(fee, withRgbChange)
 		mock := NewMockSidecar()
+		anchored := []anchoredSeal{{vout: 1, amount: 1000}}
+		if withRgbChange {
+			anchored = append(anchored, anchoredSeal{vout: 2, amount: 200000})
+		}
 		mock.ValidateResp = []*pb.ConsignmentValidation{
-			anchoredConsignment(t, psbtBytes, 200000, []string{coverageSealOutpoint},
-				anchoredSeal{vout: 1, amount: 1000},
-				anchoredSeal{vout: 2, amount: 200000}),
+			anchoredConsignment(t, psbtBytes, 200000, []string{coverageSealOutpoint}, anchored...),
 		}
 		adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
 		defer cleanup()
@@ -176,7 +190,11 @@ func Test_ValidateWithdrawPsbt_FeeLowerBoundMatchesSidecarModel(t *testing.T) {
 		})
 	}
 
-	require.NoError(t, validate(sidecarModelFee), "the conservative 1 sat/vB floor must not be rejected")
-	require.NoError(t, validate(newWithdrawModelFee), "the new-withdrawal sidecar model fee must pass")
-	require.ErrorContains(t, validate(sidecarModelFee-1), "effective fee rate below 1 sat/vB")
+	require.NoError(t, validate(newWithdrawModelFee, true), "the exact sidecar model fee must pass")
+	require.NoError(t, validate(noChangeModelFee, false), "the no-RGB-change model fee must pass")
+	require.ErrorContains(t, validate(newWithdrawModelFee-1, true), "effective fee rate below 1 sat/vB")
+	require.ErrorContains(t, validate(noChangeModelFee-1, false), "effective fee rate below 1 sat/vB")
+	// 旧的 3 输出下限（321）在两种新布局下都必须被拒（正是 reviewer 指出的漏检场景）。
+	require.ErrorContains(t, validate(oldModelFee, true), "effective fee rate below 1 sat/vB")
+	require.ErrorContains(t, validate(oldModelFee, false), "effective fee rate below 1 sat/vB")
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -24,12 +26,47 @@ import (
 
 const coverageSealOutpoint = "1111111111111111111111111111111111111111111111111111111111111111:0"
 
-// tapretHostScript 提现交易 vout0 的 tapret host P2TR 脚本（OP_1 <32-byte output key>）。
-// 侧车用 NUMS 内部键 + tapret 叶子 tweak 重写它；测试只需形态符合 P2TR 且区别于收款脚本桩。
-var tapretHostScript = append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xab}, 32)...)
+// tapretHostScript 提现交易 vout0 的 tapret host P2TR 脚本：由侧车固定的 BIP341 NUMS 内部键
+// 加一个单叶子 tap tree（tapret 承诺叶子）tweak 得到，与真实侧车 rgb_commit 产物同形态。
+var (
+	tapretTestLeafScript = []byte{0x6a, 0x01, 0x00}
+	tapretHostTapTree    = func() []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x00) // depth 0: single leaf
+		buf.WriteByte(byte(txscript.BaseLeafVersion))
+		if err := wire.WriteVarBytes(&buf, 0, tapretTestLeafScript); err != nil {
+			panic(err)
+		}
+		return buf.Bytes()
+	}()
+	tapretHostScript = func() []byte {
+		root := txscript.NewTapLeaf(txscript.BaseLeafVersion, tapretTestLeafScript).TapHash()
+		nums, err := schnorr.ParsePubKey(rgb20TapretHostInternalKey)
+		if err != nil {
+			panic(err)
+		}
+		out := txscript.ComputeTaprootOutputKey(nums, root[:])
+		return append([]byte{txscript.OP_1, 0x20}, schnorr.SerializePubKey(out)...)
+	}()
+)
 
 func tapretHostOut(sats int64) *wire.TxOut {
 	return wire.NewTxOut(sats, tapretHostScript)
+}
+
+// attachTapretHostMeta 给测试 PSBT 里匹配 tapretHostScript 的输出附上侧车同款 BIP371 元数据
+// （tap_internal_key = NUMS，tap_tree = 单叶子 tapret 承诺），使其通过 host 身份核对。
+func attachTapretHostMeta(t *testing.T, p *psbt.Packet) {
+	t.Helper()
+	for i, out := range p.UnsignedTx.TxOut {
+		if i >= len(p.Outputs) {
+			break
+		}
+		if bytes.Equal(out.PkScript, tapretHostScript) {
+			p.Outputs[i].TaprootInternalKey = append([]byte(nil), rgb20TapretHostInternalKey...)
+			p.Outputs[i].TaprootTapTree = append([]byte(nil), tapretHostTapTree...)
+		}
+	}
 }
 
 // burnCommitmentOut 构造 `rgbx:withdraw:<burnHash>` OP_RETURN 输出（提现交易里唯一的 OP_RETURN）。
@@ -96,6 +133,7 @@ func buildWithdrawPSBT(t *testing.T, sealOutpoint string, inputScript []byte, in
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: inputValue, PkScript: inputScript}
+	attachTapretHostMeta(t, p)
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	return buf.Bytes()
@@ -407,11 +445,11 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 		require.Contains(t, err.Error(), "more than one non-TSS output")
 	})
 
-	t.Run("non-tss output above the dust cap", func(t *testing.T) {
+	t.Run("recipient output value not 546", func(t *testing.T) {
 		tss := (&fakeBridge{}).TSSPkScript()
 		psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, tss, 500000,
 			tapretHostOut(546),
-			wire.NewTxOut(rgb20RecipientDustCap+1, []byte{0x51}),
+			wire.NewTxOut(rgb20RecipientDust+1, []byte{0x51}),
 			wire.NewTxOut(4000, tss),
 			burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
 		)
@@ -429,7 +467,7 @@ func Test_WithdrawValidate_ExistingGuardsStillHold(t *testing.T) {
 			ExpectedInvoiceAmount: 500000,
 		})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "exceeds dust cap")
+		require.Contains(t, err.Error(), "recipient output value")
 	})
 }
 
@@ -495,10 +533,42 @@ func Test_WithdrawValidate_TapretHostLayout(t *testing.T) {
 			wantErr: "more than one tapret host",
 		},
 		{
+			name: "wrong tapret host NUMS internal key",
+			outputs: func() []*wire.TxOut {
+				// P2TR shape, but under an attacker-controlled internal key instead of NUMS.
+				wrongKey := append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xab}, 32)...)
+				return []*wire.TxOut{
+					wire.NewTxOut(546, wrongKey),
+					wire.NewTxOut(546, []byte{0x51}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "NUMS host key",
+		},
+		{
+			name: "tapret host script does not match committed tap tree tweak",
+			outputs: func() []*wire.TxOut {
+				// NUMS internal key metadata, but the output key is tweaked by a different tree.
+				otherLeaf := txscript.NewTapLeaf(txscript.BaseLeafVersion, []byte{0x6a, 0x01, 0x01})
+				root := otherLeaf.TapHash()
+				nums, _ := schnorr.ParsePubKey(rgb20TapretHostInternalKey)
+				out := txscript.ComputeTaprootOutputKey(nums, root[:])
+				script := append([]byte{0x51, 0x20}, schnorr.SerializePubKey(out)...)
+				return []*wire.TxOut{
+					wire.NewTxOut(546, script),
+					wire.NewTxOut(546, []byte{0x51}),
+					wire.NewTxOut(3000, tss),
+					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
+				}
+			},
+			wantErr: "NUMS key tweaked by the committed tap tree",
+		},
+		{
 			name: "tapret host above dust cap",
 			outputs: func() []*wire.TxOut {
 				return []*wire.TxOut{
-					tapretHostOut(rgb20RecipientDustCap + 1),
+					tapretHostOut(rgb20TapretHostDust + 1),
 					wire.NewTxOut(546, []byte{0x51}),
 					wire.NewTxOut(3000, tss),
 					burnCommitmentOut(t, []byte("chain33-withdraw-hash")),
@@ -522,6 +592,25 @@ func Test_WithdrawValidate_TapretHostLayout(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			psbtBytes := buildWithdrawPSBT(t, coverageSealOutpoint, tss, 5000, tc.outputs()...)
+			switch tc.name {
+			case "wrong tapret host NUMS internal key":
+				p, perr := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+				require.NoError(t, perr)
+				priv, keyErr := btcec.NewPrivateKey()
+				require.NoError(t, keyErr)
+				p.Outputs[0].TaprootInternalKey = schnorr.SerializePubKey(priv.PubKey())
+				var buf bytes.Buffer
+				require.NoError(t, p.Serialize(&buf))
+				psbtBytes = buf.Bytes()
+			case "tapret host script does not match committed tap tree tweak":
+				p, perr := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+				require.NoError(t, perr)
+				p.Outputs[0].TaprootInternalKey = append([]byte(nil), rgb20TapretHostInternalKey...)
+				p.Outputs[0].TaprootTapTree = append([]byte(nil), tapretHostTapTree...)
+				var buf bytes.Buffer
+				require.NoError(t, p.Serialize(&buf))
+				psbtBytes = buf.Bytes()
+			}
 			recipientVout := uint32(1)
 			if tc.name == "more than one tapret host" || tc.name == "missing tapret host" {
 				recipientVout = 2

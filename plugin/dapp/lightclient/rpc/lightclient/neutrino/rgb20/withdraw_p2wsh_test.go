@@ -88,6 +88,7 @@ func buildWithdrawPSBTWithWitnessScript(t *testing.T, sealOutpoint string, input
 	if len(witnessScript) > 0 {
 		p.Inputs[0].WitnessScript = witnessScript
 	}
+	attachTapretHostMeta(t, p)
 	// 走一遍线格式：PSBT_IN_WITNESS_SCRIPT 必须真的编码进去（签名节点看到的是字节，不是内存结构）。
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))

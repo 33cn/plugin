@@ -308,19 +308,24 @@ type Chain33Bridge interface {
 	// IsBtcDepositScript 判断某个输出脚本是否为已登记的 **BTC 充值**脚本（不含 RGB seal 脚本）。
 	// 扫集的输入只允许这类脚本：RGB seal 上的 UTXO 承载 RGB 状态，扫走它会直接丢状态。
 	IsBtcDepositScript(pkScript []byte) (string, bool)
-	// RgbSealPkScript 按 (userID, BTC TSS 群公钥) 派生该用户的 RGB seal pkScript
-	// （34 字节 v0 P2WSH program）。ValidateDepositConsignment 用它独立核对 consignment
-	// 的收款 seal；签名节点只用它做纯派生，不改动 watch 集。
+	// RgbSealPkScript 按 (userID, 本节点当前有效的 BTC TSS 群公钥) 派生该用户的 RGB seal
+	// pkScript（34 字节 v0 P2WSH program）。它就是开票（CreateReceive）命名的那份脚本。
 	//
 	// 实现方取自本节点的 TSS 群公钥；该公钥在启动自检时已与链上 BTC CrossChainInfo.pubkey
 	// 对齐（见 client.checkTssShareAgainstChain），因此与链上执行器的派生同源。
 	RgbSealPkScript(userID string) ([]byte, error)
-	// EnsureRgbSealScript 派生该用户的 RGB seal pkScript，并确保桥/侧车的 watch 集已经登记该
-	// 脚本（幂等）。CreateReceive 用它作为 invoice beneficiary：侧车只有扫描到这个脚本的 UTXO，
+	// RgbSealPkScripts 返回该用户在当前链上窗口内每一代（当前代 + 仍在换代过渡窗口内的历史代）
+	// 派生出的 RGB seal pkScript；当前代在前。已退休 / 未激活的代不返回。
+	//
+	// 充值路径用它核对 consignment 的收款 seal：链上按 activeGenerationsAt 接受过渡窗口内的任一
+	// 代，桥必须能核对并签名同一窗口内的老代 seal；窗口本身仍以链上为准。纯派生，不改动 watch 集。
+	RgbSealPkScripts(userID string) ([][]byte, error)
+	// EnsureRgbSealScript 派生该用户当前代的 RGB seal pkScript，并确保桥/侧车的 watch 集已经登记
+	// 该脚本（幂等）。CreateReceive 用它作为 invoice beneficiary：侧车只有扫描到这个脚本的 UTXO，
 	// 才能把充值 seal 从 pending-mint 推进到 minted（提现选 seal 的前提）。
 	//
 	// RGB20 充值不要求用户绑定 BTC 充值地址，所以登记由发 invoice 触发，而不是
-	// ensureUserDepositScript。签名节点继续用 RgbSealPkScript（纯派生），只有开票路径需要 watch。
+	// ensureUserDepositScript。开票始终使用当前代；只有充值兑现路径需要接受过渡窗口内的老代。
 	EnsureRgbSealScript(userID string) ([]byte, error)
 	// RgbSealScriptUser 按脚本反解出登记的 RGB seal 归属；未登记或类别不是 RGB seal 时 ok=false。
 	// 充值路径用它把侧车报的 recipient_seal_script 反查回 userID，再与 DepositAddress 绑定。

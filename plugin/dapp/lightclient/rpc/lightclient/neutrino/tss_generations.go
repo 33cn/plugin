@@ -34,7 +34,9 @@ import (
  *   - a BTC withdrawal/unlock uses the generation recorded on its chain33 PendingTx;
  *   - a PSBT input selects the generation from its own script (witnessScript's embedded
  *     <tssPub> for P2WSH user/seal scripts, or the P2WPKH pool script for fee inputs);
- *   - RGB20 deposits (no per-request generation) use the current active generation.
+ *   - RGB20 deposit invoices are issued on the current active generation, while a deposit's
+ *     signing generation is selected from the generation that derives its (active-window) RGB
+ *     seal script (see rgb_seal_generations.go); unknown/retired seals fail closed.
  */
 
 const (

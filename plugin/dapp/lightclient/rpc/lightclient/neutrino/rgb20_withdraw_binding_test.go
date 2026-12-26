@@ -47,6 +47,7 @@ func Test_validateRgb20WithdrawSign_RejectsAttackerRecipientScript(t *testing.T)
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: testRgb20TssScript}
+	attachTestRgb20TapretHostMeta(t, p)
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	psbtBytes := buf.Bytes()

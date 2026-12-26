@@ -420,6 +420,9 @@ impl Ledger {
         symbol: &'a str,
         need: i64,
     ) -> Result<(Vec<&'a SealTxOut>, i64)> {
+        if need <= 0 {
+            return Err(anyhow!("select_seals: amount must be positive, got {need}"));
+        }
         let mut candidates: Vec<&SealTxOut> = self
             .seals_for(symbol)
             .filter(|s| s.status == SealStatus::Minted && !self.is_seal_reserved(&s.outpoint))

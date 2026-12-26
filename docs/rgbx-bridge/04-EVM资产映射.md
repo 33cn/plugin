@@ -83,6 +83,13 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 2. **`from` 由包装合约填入 `msg.sender`**（`transferFrom` 在合约内校验 allowance 后填 `from`），
    预编译只接受已注册包装合约的调用，不接受外部地址直接指定转账方；预编译校验 `from`/`to`
    非零地址。
+   **信任假设（无法在预编译内精确强制）**：预编译运行时只能看到本次调用的直接调用者（已注册包装
+   合约的地址），看不到包装合约这一层 CALL 的 `msg.sender`，也没有可信的调用栈/原始调用者接口；
+   因此预编译无法独立核验 calldata 里的 `from` 是否等于最外层用户的 `msg.sender`。该不变量完全
+   由包装合约字节码保证：`transfer` 必须传 `from = msg.sender`，`transferFrom` 必须在合约内校验
+   allowance 后再传 `from`（`transferFrom` 的 `from != msg.sender` 是合法路径，所以不能用
+   `from == 直接调用者` 这类判据）。`ForkEVMRgbxMapping` 默认关闭（`MaxHeight`）；启用前必须审计/
+   核对每个已注册包装合约的源码与部署字节码，且包装合约只允许由 `superManager` 部署。
 3. **资产白名单**：只在 `CrossChainInfo` 中登记、`WrappedSymbol` 与登记符号一致、类别合法且
    精度可用的 symbol 可被映射；内部记账符号（`opsupply-`、`crosschain-info-` 等）不可暴露。
 4. **fork 门控**：

@@ -46,6 +46,21 @@
 - **⑦ 的 pendingTx 在 LocalDB**，`checkConfirm` 读的就是它（`checktx.go:508`）。**任何新的解锁判据都不能依赖它**（`validate_proof.go:68-72` 已确立这条原则：CheckTx 在出块执行阶段被每个节点重跑，读节点私有数据会让"区块是否合法"依赖各节点本地库）。
 - **⑪ 显式拒绝 `Timeout`**（`checktx.go:541-546`，错误码 `ErrWithdrawConfirmTimeoutNotAllowed`，`checktx.go:63`），且 `Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:142-144`）。也就是说**当前提现这条路上完全没有"超时即处理"的机制** —— 这正是问题所在：桥不推进，资产永远躺在锁定地址里。
 
+### 1.1.1 Confirm 的信任假设（RGB20）
+
+- 链上 `Confirm`（`checkWithdrawConfirm`，`validate_proof.go`）核对的是：提交者为 `commitAddress`、
+  SPV/merkle 证明有效、BTC 放款交易带 `rgbx:withdraw:<burn>` OP_RETURN 承诺、台账/供应量一致、
+  确认深度足够；非 RGB20 提现额外核对输出金额与收款脚本，**RGB20 提现有意不核对发票/交付内容**。
+- 因此 Confirm **不能证明用户确实收到了对应的 RGB 资产**（或 consignment 已被用户接受）；它只证明
+  「一笔绑定到本 burn 的 BTC 交易已上链并达到确认数」。
+- 链上依赖 `commitAddress` 的诚实性：它被信任为**只对已实际付款的提现**提交 `Confirm`（放款交易已
+  广播/确认且 RGB 资产已按 invoice 交付）。桥侧 fail-closed 流程（BuildWithdrawal → 签名节点
+  `ValidateWithdrawPsbt` 交叉核对 → 签名 → 广播 → 提交 Confirm）是这条假设的落地，而不是链上可验证
+  的约束；`commitAddress` 密钥泄露或被滥用即可在未付款时销毁锁定余额，故必须是受控地址。
+- 可选未来加固：`Confirm.ConsignmentHash` 字段已预留（目前只做 32 字节结构校验、仅 RGB20 携带，链上
+  不校验内容）；若未来要求提交并核对 consignment 摘要，可把「这份 consignment 与该笔 burn 的绑定」
+  变成可判定事实，但链上仍无法验证 consignment 内部交付内容。
+
 ### 1.2 桥侧（neutrino）
 
 - 主循环 `withdrawalProcessor`（`bitcoin.go:636-714`），三类队列（BTC 提现 / RGB20 提现 / confirm）在同一个 `retryTicker` 上重试（`bitcoin.go:650-671`）。

@@ -11,8 +11,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/psbt"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -144,16 +147,30 @@ type ValidateWithdrawRequest struct {
 	CheckSpentSeals func(spentSeals []string) error
 }
 
-// rgb20RecipientDustCap 提现交易中允许离开桥控制（非 TSS 脚本）的输出金额上限（sats）。
-// 提现布局有两个非 TSS 输出：vout 0 的 tapret host（NUMS 内部键的 P2TR，仅承载 RGB 承诺，
-// dust 不可花，无已知私钥）与 vout 1 的收款输出（侧车硬编码 546 sat）使接收方 UTXO 可花；
-// 其它 BTC 必须找零回 TSS。此上限防止"费输入"被用来向任意地址超付（extfiltrate）。
+// rgb20RecipientDustCap 合并（consolidation）共享 seal 输出的金额上限（sats）：合并把多个
+// minted seal 汇成一个共享 seal 输出，其金额只承载 dust，其余 BTC 找零回 TSS。
 const rgb20RecipientDustCap int64 = 100_000
+
+// rgb20RecipientDust 是提现交易 vout 1 收款输出必须携带的固定 dust（sats）。侧车
+// build_withdrawal_with_commitment 固定以 546 sat 支付收款输出（见 engine.rs），签名节点按
+// 精确值核对，防止协调者借收款输出把桥的费池转给用户之外的脚本/金额。
+const rgb20RecipientDust int64 = 546
 
 // rgb20TapretHostDust 是提现交易 vout 0 tapret host 输出必须携带的固定 dust（sats）。它与侧车
 // engine.rs 的 TAPRET_HOST_DUST 相同；签名节点按精确值核对，防止协调者借 host 输出把桥的费池
 // 转给任意 P2TR 脚本（即使金额在 dust 上限内）。
 const rgb20TapretHostDust int64 = 546
+
+// rgb20TapretHostInternalKey 是侧车 tapret host 输出使用的 BIP341 NUMS x-only 内部键，与
+// engine.rs 的 TAPRET_HOST_INTERNAL_KEY 逐字节相同（TapretFirst 关法下由 rgb_commit 用该内部键
+// 加 tapret 叶子的 merkle root tweak 出最终 P2TR 输出键）。签名节点必须核对 PSBT 输出的
+// tap_internal_key 就是它、且脚本输出键确实是该 NUMS 内部键按所提交 tap tree tweak 的结果，
+// 否则协调者可以把 host 输出换成任意 P2TR（有已知私钥）脚本，把 dust 转走。
+var rgb20TapretHostInternalKey = []byte{
+	0x50, 0x92, 0x9b, 0x74, 0xc1, 0xa0, 0x49, 0x54, 0xb7, 0x8b, 0x4b, 0x60, 0x35, 0xe9, 0x7a,
+	0x5e, 0x07, 0x8a, 0x5a, 0x0f, 0x28, 0xec, 0x96, 0xd5, 0x47, 0xbf, 0xee, 0x9a, 0xce, 0x80,
+	0x3a, 0xc0,
+}
 
 // withdrawCommitmentPrefix is the OP_RETURN commitment prefix shared with the rgbx executor
 // and the BTC withdrawal path: `rgbx:withdraw:<32-byte chain33 withdrawal tx hash>`.
@@ -969,14 +986,20 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if hostIdx != 0 {
 		return fmt.Errorf("tapret host output must be vout 0, got vout %d", hostIdx)
 	}
+	if hostIdx >= len(p.Outputs) {
+		return fmt.Errorf("tapret host output metadata missing in psbt")
+	}
+	if err := validateTapretHostOutput(&p.Outputs[hostIdx], p.UnsignedTx.TxOut[hostIdx].PkScript); err != nil {
+		return err
+	}
 	if hostVal != rgb20TapretHostDust {
 		return fmt.Errorf("tapret host output value %d must equal %d sats", hostVal, rgb20TapretHostDust)
 	}
 	if extIdx < 0 {
 		return fmt.Errorf("no recipient (non-TSS) output in psbt")
 	}
-	if extVal > rgb20RecipientDustCap {
-		return fmt.Errorf("non-TSS output value %d exceeds dust cap %d", extVal, rgb20RecipientDustCap)
+	if extVal != rgb20RecipientDust {
+		return fmt.Errorf("recipient output value %d must equal %d sats", extVal, rgb20RecipientDust)
 	}
 	// A1：唯一收款输出必须付给用户 invoice 指定的收款脚本，不能是攻击者脚本。
 	if !bytes.Equal(extScript, req.ExpectedRecipientSeal) {
@@ -989,21 +1012,38 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	// TSS 控制）≥ 离开桥控制的输出 + 手续费；手续费再给一个上下界，防止费输入被超收
 	// （fee < 0 即输出超过输入，等于把桥的 BTC 赔进去）。
 	var totalOutput int64
+	var tssOutputs int64
+	var opReturnBytes int64
 	for _, out := range p.UnsignedTx.TxOut {
 		totalOutput += out.Value
+		if isOpReturnScript(out.PkScript) {
+			// 与 engine.rs 的 extra_output_bytes 相同：value(8) + varint(1) + script。
+			opReturnBytes += int64(8 + 1 + len(out.PkScript))
+			continue
+		}
+		if bytes.Equal(out.PkScript, tssScript) {
+			tssOutputs++
+		}
 	}
 	fee := totalInput - totalOutput
 	baseSize := int64(p.UnsignedTx.SerializeSize())
 	inputs := int64(len(p.UnsignedTx.TxIn))
 	// 两个估算口径不同，不能混用：
-	//   - 费率下限沿用侧车基础字节模型 `10 + 41*n + 31*3 + 68*n`（3 个输出：承诺载体/收款/
-	//     找零；见 rgb-sidecar engine.rs build_transfer_to_script）。提现新布局（vout0 tapret
-	//     P2TR host + 收款 + RGB change seal + 普通找零 + burn OP_RETURN）侧车模型更大
-	//     （4/5 个输出 + 57 字节 OP_RETURN，实际序列化体积与旧 OpretFirst 布局相同），所以
-	//     这个下限对侧车按桥选费率构建的交易仍然成立、不会误判"低于 1 sat/vB"；
+	//   - 费率下限镜像侧车 engine.rs build_transfer_to_script 的提现字节模型：
+	//     `10 + 41*n_inputs + 31*n_outputs + 68*n_inputs + extra_output_bytes`。
+	//     提现布局：vout0 tapret host P2TR + 收款 546 + [有 RGB change 时：RGB change seal 546
+	//     + 普通找零] + burn OP_RETURN；侧车 n_outputs = (有 RGB change ? 4 : 3) + 1(tapret host)，
+	//     extra_output_bytes 是每个 OP_RETURN 的 `8+1+len(script)`（32 字节 burn 哈希时 57 字节）。
+	//     有 RGB change 的侧车交易有 2 个 TSS 输出（change seal + 普通找零），无 change 时 0/1 个；
+	//     据此还原 n_outputs，使下限与侧车实际计费模型一致：合法侧车交易不会被误拒，而
+	//     旧 3 输出模型漏掉的输出/OP_RETURN 字节对应的超低矿工费会被检出；
 	//   - 上界沿用实际序列化体积 + 108/输入的更大口径，只对费率上限做保守约束，不误拒侧车
 	//     会产生的合法矿工费。
-	feeLowerBound := 10 + 41*inputs + 31*3 + 68*inputs
+	nOutputs := int64(4) // 无 RGB change：base 3 个输出 + tapret host
+	if tssOutputs >= 2 {
+		nOutputs = 5 // 有 RGB change：base 4 个输出 + tapret host
+	}
+	feeLowerBound := 10 + 41*inputs + 31*nOutputs + 68*inputs + opReturnBytes
 	feeUpperBasis := baseSize + inputs*108
 	expectedFee := feeUpperBasis * req.FeeRate
 	if req.FeeRate > 0 {
@@ -1176,6 +1216,84 @@ func isOpReturnScript(script []byte) bool {
 // `rgbx:withdraw:<burn>` OP_RETURN 成为交易里唯一的 OP_RETURN（Bitcoin standardness 要求）。
 func isTapretHostScript(script []byte) bool {
 	return len(script) == 34 && script[0] == 0x51 && script[1] == 0x20
+}
+
+// validateTapretHostOutput 核对 tapret host 输出的身份：PSBT 输出元数据里的内部键必须是
+// 侧车固定的 BIP341 NUMS 键，且脚本输出键必须是该 NUMS 键按 PSBT 提交的 tap tree（TapretFirst
+// 的 tapret 叶子）tweak 后的结果。只判 P2TR 形态不够——协调者可以把 host 换成任意可控 P2TR
+// 脚本，把 dust 付给攻击者。
+func validateTapretHostOutput(out *psbt.POutput, pkScript []byte) error {
+	if out == nil {
+		return fmt.Errorf("tapret host output metadata missing in psbt")
+	}
+	if len(out.TaprootInternalKey) == 0 {
+		return fmt.Errorf("tapret host output missing taproot internal key")
+	}
+	if !bytes.Equal(out.TaprootInternalKey, rgb20TapretHostInternalKey) {
+		return fmt.Errorf("tapret host internal key %x is not the BIP341 NUMS host key", out.TaprootInternalKey)
+	}
+	if len(out.TaprootTapTree) == 0 {
+		return fmt.Errorf("tapret host output missing taproot tap tree commitment")
+	}
+	root, err := tapTreeRootHash(out.TaprootTapTree)
+	if err != nil {
+		return fmt.Errorf("tapret host tap tree invalid: %w", err)
+	}
+	internalKey, err := schnorr.ParsePubKey(rgb20TapretHostInternalKey)
+	if err != nil {
+		return fmt.Errorf("invalid NUMS internal key: %w", err)
+	}
+	outputKey := txscript.ComputeTaprootOutputKey(internalKey, root[:])
+	if !bytes.Equal(pkScript[2:], schnorr.SerializePubKey(outputKey)) {
+		return fmt.Errorf("tapret host output key %x is not the NUMS key tweaked by the committed tap tree", pkScript[2:])
+	}
+	return nil
+}
+
+// tapTreeRootHash 解析 BIP371 PSBT_OUT_TAP_TREE 编码（按 DFS 顺序排列的
+// `<depth><leaf_version><varint len><script>` 列表），返回单个 tap tree 的 merkle root。
+// 叶子在栈上按深度归并（同深度左右兄弟哈希成父节点，TapBranch 哈希内部按字典序排序）。
+func tapTreeRootHash(encoded []byte) (chainhash.Hash, error) {
+	type stackNode struct {
+		node  txscript.TapNode
+		depth int
+	}
+	r := bytes.NewReader(encoded)
+	var stack []stackNode
+	for r.Len() > 0 {
+		depthByte, err := r.ReadByte()
+		if err != nil {
+			return chainhash.Hash{}, err
+		}
+		ver, err := r.ReadByte()
+		if err != nil {
+			return chainhash.Hash{}, err
+		}
+		script, err := wire.ReadVarBytes(r, 0, 10000, "tap tree leaf script")
+		if err != nil {
+			return chainhash.Hash{}, err
+		}
+		cur := stackNode{
+			node:  txscript.NewTapLeaf(txscript.TapscriptLeafVersion(ver), script),
+			depth: int(depthByte),
+		}
+		for len(stack) > 0 && stack[len(stack)-1].depth == cur.depth {
+			if cur.depth == 0 {
+				return chainhash.Hash{}, fmt.Errorf("malformed tap tree: multiple leaves at depth 0")
+			}
+			sib := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			cur = stackNode{
+				node:  txscript.NewTapBranch(sib.node, cur.node),
+				depth: cur.depth - 1,
+			}
+		}
+		stack = append(stack, cur)
+	}
+	if len(stack) != 1 || stack[0].depth != 0 {
+		return chainhash.Hash{}, fmt.Errorf("malformed tap tree: %d root nodes", len(stack))
+	}
+	return stack[0].node.TapHash(), nil
 }
 
 // psbtInputOutpoints 提取 PSBT 输入 prevout outpoint 列表。

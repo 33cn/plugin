@@ -342,3 +342,13 @@ func Test_resolveAssetDecimals_AcceptsMappedBtcSymbol(t *testing.T) {
 	_, err = resolveAssetDecimals("XRGB20_USDT", &rtypes.CrossChainInfo{}, &rtypes.RgbxAsset{})
 	require.Error(t, err)
 }
+
+// Test_mintAssetCMD_RequiresExplicitPrecision mint 必须显式指定 -p：省略时不能静默按 8 位精度
+// 放大 totalAmount，否则最小单位解释与链上登记不符。
+func Test_mintAssetCMD_RequiresExplicitPrecision(t *testing.T) {
+	cmd := mintAssetCMD()
+	cmd.SetArgs([]string{"-s", "TEST", "-a", "1", "-o", "00:0:00"})
+	err := cmd.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "precision")
+}

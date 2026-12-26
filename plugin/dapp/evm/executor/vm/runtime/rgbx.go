@@ -182,6 +182,11 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 			err = fmt.Errorf("rgbx precompile: %s is not active", evmtypes.ForkEVMTransferRevert)
 			return []byte(err.Error()), suppliedGas, err
 		}
+		// Trust boundary: the precompile only sees this call's immediate caller (the registered
+		// wrapper contract); the wrapper's own EVM caller (msg.sender) is not observable here.
+		// calldata `from` is trusted only because registered wrappers are superManager-deployed
+		// and audited to pass from = msg.sender for transfer and to enforce allowance for
+		// transferFrom. ForkEVMRgbxMapping is disabled by default; audit wrappers before enabling.
 		from := common.BytesToAddress(input[4:36])
 		to := common.BytesToAddress(input[36:68])
 		if from.Big().Sign() == 0 || to.Big().Sign() == 0 {

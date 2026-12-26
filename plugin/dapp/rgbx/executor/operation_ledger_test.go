@@ -301,8 +301,8 @@ func Test_OperationLedger_depositThenWithdrawEndToEnd(t *testing.T) {
 		Amount:         1000,
 		DepositAddress: userAddr,
 		AssetSymbol:    "btc",
-		TxProof:        &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, "e2e-deposit", 1000)},
 	}
+	installValidDepositProof(t, f.r, f.state, deposit, "e2e-deposit", true)
 	depositTx, err := f.r.GetExecutorType().CreateTransaction(rtypes.NameDepositAssetAction, deposit)
 	require.NoError(t, err)
 	depositTx.Sign(types.SECP256K1, userPriv)

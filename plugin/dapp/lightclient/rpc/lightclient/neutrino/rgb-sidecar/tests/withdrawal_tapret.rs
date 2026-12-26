@@ -399,6 +399,35 @@ fn withdrawal_validation_matches_the_recipient_payout_not_the_pending_amount() -
     Ok(())
 }
 
+/// Non-positive withdrawal amounts must be rejected at the sidecar entry point before any ledger
+/// state is touched, so a bad request can never produce a zero/negative payout PSBT.
+#[test]
+fn withdrawal_rejects_non_positive_amount() -> Result<()> {
+    let (mut engine, dir, tss_addr, _genesis, fee, asset_id) = setup("tapret-non-positive")?;
+    let inv = invoice(&asset_id, 40_000_000)?;
+    for amount in [0i64, -1, i64::MIN] {
+        let err = engine
+            .build_withdrawal_with_commitment(
+                SYMBOL,
+                amount,
+                &inv,
+                &tss_addr,
+                FEE_RATE,
+                &[],
+                std::slice::from_ref(&fee),
+                &BURN,
+            )
+            .expect_err("non-positive withdrawal amount must be rejected");
+        assert!(
+            err.to_string()
+                .contains("withdrawal amount must be positive"),
+            "unexpected error for amount {amount}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sk = bitcoin::secp256k1::SecretKey::from_slice(secret)?;

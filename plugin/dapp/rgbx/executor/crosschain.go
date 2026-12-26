@@ -255,17 +255,15 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	txHash := tx.Hash()
-	// Defense in depth: the executor's CheckTx is only run by the mempool, so a block can
-	// carry transactions that were admitted before the config/counters changed. Re-check the
-	// pause flag and the mint window here so every node enforces the limit deterministically.
-	if err := r.checkDepositPaused(deposit); err != nil {
-		elog.Error("Exec_Deposit bridge config", "txHash", hex.EncodeToString(txHash),
+	// Block execution runs CheckTx before Exec, but Exec must not rely on that alone (internal
+	// callers and any future execution path may invoke Exec directly). Re-run the full consensus
+	// deposit validation at the entry point — pause/mint limits, amount/address, duplicate and
+	// proof/content checks, and the RGB20 branch checks — with reads only, before any state is
+	// written. This keeps BTC and RGB20 deposits on the same consensus gate and ensures a block
+	// cannot bypass checks by skipping CheckTx.
+	if err := r.checkDeposit(hex.EncodeToString(txHash), deposit); err != nil {
+		elog.Error("Exec_Deposit consensus validation", "txHash", hex.EncodeToString(txHash),
 			"symbol", deposit.GetAssetSymbol(), "err", err)
-		return nil, err
-	}
-	if err := r.checkDepositMintLimit(deposit); err != nil {
-		elog.Error("Exec_Deposit bridge mint limit", "txHash", hex.EncodeToString(txHash),
-			"symbol", deposit.GetAssetSymbol(), "amount", deposit.GetAmount(), "err", err)
 		return nil, err
 	}
 	// Exec re-decodes the original action and never relies on CheckTx having normalized it:
@@ -283,31 +281,6 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 	if err != nil {
 		elog.Error("Exec_Deposit getCrossChainInfo", "txHash", hex.EncodeToString(txHash), "symbol", symbol, "err", err)
 		return nil, ErrGetCrossChainInfo
-	}
-	// RGB20 分支：防御性复验 thresholdSig（CheckTx 已验，这里防止绕过 CheckTx 直接 Exec）。
-	if rtypes.IsRgb20CrossChainAsset(info) {
-		// Fail closed until the asset identity is configured, and bind the beneficiary seal to
-		// this user's dedicated RGB seal script. Both checks are state-only and cheap, so they
-		// run before the signature verification.
-		if err := checkRgbAssetIdentity(hex.EncodeToString(txHash), info); err != nil {
-			elog.Error("Exec_Deposit rgb asset identity", "txHash", hex.EncodeToString(txHash),
-				"symbol", symbol, "err", err)
-			return nil, err
-		}
-		if err := r.checkRgbDepositSeal(hex.EncodeToString(txHash), deposit); err != nil {
-			elog.Error("Exec_Deposit rgb deposit seal", "txHash", hex.EncodeToString(txHash),
-				"symbol", symbol, "err", err)
-			return nil, err
-		}
-		if err := r.verifyThresholdSigForAsset(canonical, deposit); err != nil {
-			elog.Error("Exec_Deposit verifyThresholdSig", "txHash", hex.EncodeToString(txHash), "symbol", symbol, "err", err)
-			return nil, err
-		}
-		if err := r.checkDepositRequest(deposit); err != nil {
-			elog.Error("Exec_Deposit deposit request", "txHash", hex.EncodeToString(txHash),
-				"symbol", symbol, "err", err)
-			return nil, err
-		}
 	}
 	// 防双铸标记 + 台账记录都要用到"解析后 btc 交易的规范 txid（E1 口径）"，因此在铸造前先解析：
 	//   - 台账的 operationId 以该 txid 为原像之一（types.MintOperationID）；
@@ -381,8 +354,9 @@ func (r *rgbx) Exec_Deposit(deposit *rtypes.DepositAsset, tx *types.Transaction,
 func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transaction, index int) (*types.Receipt, error) {
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	txHash := tx.Hash()
-	// Defense in depth: CheckTx only guards the mempool. Re-check pause/limits at execution
-	// time so several withdrawals packed into one block cannot jointly exceed the window.
+	// Defense in depth: block execution calls CheckTx before Exec, but Exec re-checks pause/limits
+	// as well so several withdrawals packed into one block cannot jointly exceed the window and a
+	// direct/legacy Exec path cannot bypass the rules.
 	if err := r.checkWithdrawBridgeConfig(withdraw); err != nil {
 		elog.Error("Exec_Withdraw bridge config", "txHash", hex.EncodeToString(txHash),
 			"symbol", withdraw.GetAssetSymbol(), "err", err)
@@ -396,10 +370,9 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 			"symbol", withdraw.GetAssetSymbol(), "err", err)
 		return nil, err
 	}
-	// CheckTx guards only the mempool. Re-check the amount/fee/rate rules at execution time
-	// (against the effective governance config at this height), so a block producer that
-	// bypasses CheckTx cannot land a withdrawal the bridge will refuse to sign or that
-	// violates the fee policy.
+	// Re-check the amount/fee/rate rules at execution time against the effective governance
+	// config at this height, so Exec enforces the withdrawal policy itself (not only via
+	// CheckTx) and cannot land a withdrawal the bridge will refuse to sign or that violates it.
 	info, err := r.getCrossChainInfo(canonical)
 	if err != nil {
 		elog.Error("Exec_Withdraw getCrossChainInfo", "txHash", hex.EncodeToString(txHash),

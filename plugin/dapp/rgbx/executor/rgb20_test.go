@@ -367,8 +367,8 @@ func Test_Exec_Deposit_rgb20Seal(t *testing.T) {
 			RequestPubkey:    userPub,
 			RequestSignature: userSig,
 			SealScript:       seal,
-			TxProof:          &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, requestID, 1000)},
 		}
+		installValidDepositProof(t, r, state, dep, requestID, false)
 		dep.ThresholdSig = ecdsa.Sign(priv, computeDepositSignMessage(dep)).Serialize()
 		return dep
 	}
@@ -404,8 +404,8 @@ func Test_Exec_Deposit_rgb20Seal(t *testing.T) {
 		AssetSymbol:    rtypes.BTCSymbol,
 		// Deliberately unrelated bytes: the BTC path must not look at this field.
 		SealScript: []byte{0xde, 0xad, 0xbe, 0xef},
-		TxProof:    &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, "exec-btc-seal-ignored", 500)},
 	}
+	installValidDepositProof(t, r, state, btcDeposit, "exec-btc-seal-ignored", true)
 	_, err = r.Exec_Deposit(btcDeposit, signedTestTx("exec-btc-seal-ignored"), 4)
 	require.NoError(t, err)
 }

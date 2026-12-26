@@ -12,6 +12,7 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -554,6 +555,9 @@ func (s *stubRgb20Bridge) IsBtcDepositScript([]byte) (string, bool) { return "",
 func (s *stubRgb20Bridge) RgbSealPkScript(string) ([]byte, error) {
 	return nil, fmt.Errorf("stubRgb20Bridge: RgbSealPkScript not implemented")
 }
+func (s *stubRgb20Bridge) RgbSealPkScripts(string) ([][]byte, error) {
+	return nil, fmt.Errorf("stubRgb20Bridge: RgbSealPkScripts not implemented")
+}
 func (s *stubRgb20Bridge) EnsureRgbSealScript(string) ([]byte, error) {
 	return nil, fmt.Errorf("stubRgb20Bridge: EnsureRgbSealScript not implemented")
 }
@@ -582,8 +586,48 @@ func (s *stubRgb20Bridge) TSSAddress() string { return "bcrt1qxy2kgdygjrsqtzq2n0
 var testRgb20TssScript = []byte{0x00, 0x14, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
 	0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13}
 
-// testRgb20TapretHostScript 提现交易 vout0 tapret host 的 P2TR 脚本（OP_1 <32B output key>）。
-var testRgb20TapretHostScript = append([]byte{0x51, 0x20}, bytes.Repeat([]byte{0xab}, 32)...)
+// testRgb20TapretHostInternalKey 与侧车 engine.rs TAPRET_HOST_INTERNAL_KEY 相同的 BIP341 NUMS
+// x-only 内部键；testRgb20TapretHostScript 是由它按单叶子 tap tree tweak 出的 P2TR 输出脚本。
+var (
+	testRgb20TapretHostInternalKey = []byte{
+		0x50, 0x92, 0x9b, 0x74, 0xc1, 0xa0, 0x49, 0x54, 0xb7, 0x8b, 0x4b, 0x60, 0x35, 0xe9, 0x7a,
+		0x5e, 0x07, 0x8a, 0x5a, 0x0f, 0x28, 0xec, 0x96, 0xd5, 0x47, 0xbf, 0xee, 0x9a, 0xce, 0x80,
+		0x3a, 0xc0,
+	}
+	testRgb20TapretLeafScript = []byte{0x6a, 0x01, 0x00}
+	testRgb20TapretTapTree    = func() []byte {
+		var buf bytes.Buffer
+		buf.WriteByte(0x00)
+		buf.WriteByte(byte(txscript.BaseLeafVersion))
+		if err := wire.WriteVarBytes(&buf, 0, testRgb20TapretLeafScript); err != nil {
+			panic(err)
+		}
+		return buf.Bytes()
+	}()
+	testRgb20TapretHostScript = func() []byte {
+		root := txscript.NewTapLeaf(txscript.BaseLeafVersion, testRgb20TapretLeafScript).TapHash()
+		nums, err := schnorr.ParsePubKey(testRgb20TapretHostInternalKey)
+		if err != nil {
+			panic(err)
+		}
+		out := txscript.ComputeTaprootOutputKey(nums, root[:])
+		return append([]byte{0x51, 0x20}, schnorr.SerializePubKey(out)...)
+	}()
+)
+
+// attachTestRgb20TapretHostMeta 给测试 PSBT 的 tapret host 输出附上侧车同款 BIP371 元数据。
+func attachTestRgb20TapretHostMeta(t *testing.T, p *psbt.Packet) {
+	t.Helper()
+	for i, out := range p.UnsignedTx.TxOut {
+		if i >= len(p.Outputs) {
+			break
+		}
+		if bytes.Equal(out.PkScript, testRgb20TapretHostScript) {
+			p.Outputs[i].TaprootInternalKey = append([]byte(nil), testRgb20TapretHostInternalKey...)
+			p.Outputs[i].TaprootTapTree = append([]byte(nil), testRgb20TapretTapTree...)
+		}
+	}
+}
 
 // testRgb20BurnCommitmentOut 构造 `rgbx:withdraw:<hash>` OP_RETURN（提现交易唯一的 OP_RETURN）。
 func testRgb20BurnCommitmentOut(t *testing.T, burnHash []byte) *wire.TxOut {
@@ -611,6 +655,7 @@ func buildTestRgb20WithdrawPSBT(t *testing.T, sealOutpoint string) []byte {
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: testRgb20TssScript}
+	attachTestRgb20TapretHostMeta(t, p)
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	return buf.Bytes()

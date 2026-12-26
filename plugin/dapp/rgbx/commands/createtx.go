@@ -16,7 +16,7 @@ func mintAssetCMD() *cobra.Command {
 		//Aliases: []string{"cg"},
 		Short:   "mint asset",
 		Run:     mintAsset,
-		Example: "mint -t type -s symbol -a totalAmount -m metaHashHex -o genesisUtxo(hash:index:pkScript)",
+		Example: "mint -t type -s symbol -a totalAmount -p precision -m metaHashHex -o genesisUtxo(hash:index:pkScript)",
 	}
 	mintAssetFlags(cmd)
 	return cmd
@@ -40,8 +40,8 @@ func mintAssetFlags(cmd *cobra.Command) {
 	cmd.Flags().StringP("symbol", "s", "", "asset symbol")
 	cmd.Flags().StringP("metaHash", "m", "", "asset metaData or human-readable identifier hash")
 	cmd.Flags().StringP("genesisOut", "o", "", "genesis utxo for binding, hash:index:scriptPubkey format")
-	cmd.Flags().Int32P("precision", "p", -1, "asset precision length")
-	markRequired(cmd, "totalAmount", "symbol", "genesisOut")
+	cmd.Flags().Int32P("precision", "p", -1, "asset precision length (0-8, required)")
+	markRequired(cmd, "totalAmount", "symbol", "precision", "genesisOut")
 }
 
 func mintAsset(cmd *cobra.Command, args []string) {
@@ -66,7 +66,8 @@ func mintAsset(cmd *cobra.Command, args []string) {
 	}
 
 	if precision < 0 || precision > 8 {
-		precision = 8
+		_, _ = fmt.Fprintf(os.Stderr, "invalid precision: %d, must be between 0 and 8\n", precision)
+		return
 	}
 
 	totalAmount = totalAmount * pow10(int(precision))

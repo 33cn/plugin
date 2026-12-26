@@ -331,8 +331,8 @@ func TestBridgeConfig_ExecDepositTracksMintWindow(t *testing.T) {
 		Amount:         100,
 		DepositAddress: testCommitAddr,
 		AssetSymbol:    "btc",
-		TxProof:        &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, "bridge-mint-window", 100)},
 	}
+	installValidDepositProof(t, r, state, deposit, "bridge-mint-window", true)
 	receipt, err := r.Exec_Deposit(deposit, signedTestTx("deposit"), 0)
 	require.NoError(t, err)
 	applyStateKV(t, state, receipt.GetKV())
@@ -373,7 +373,7 @@ func TestBridgeConfig_ExecWithdrawTracksWindow(t *testing.T) {
 }
 
 func TestBridgeConfig_ExecWithdrawEnforcesWindow(t *testing.T) {
-	// CheckTx only guards the mempool; Exec must reject the second withdrawal packed into
+	// Exec must reject the second withdrawal packed into
 	// the same block when the pair exceeds the window.
 	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
 	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
@@ -969,12 +969,13 @@ func TestBridgeConfig_DepositAlternateSpellingSharesMintWindow(t *testing.T) {
 	r.SetEnv(height, 0, 0)
 	bucket := bridgeWindowBucket(height)
 	deposit := func(symbol, seed string, amount int64) (*rtypes.DepositAsset, *types.Transaction) {
-		return &rtypes.DepositAsset{
+		dep := &rtypes.DepositAsset{
 			Amount:         amount,
 			DepositAddress: testCommitAddr,
 			AssetSymbol:    symbol,
-			TxProof:        &rtypes.BtcTxProof{TxData: canonicalBtcTxData(t, seed, amount)},
-		}, signedTestTx(seed)
+		}
+		installValidDepositProof(t, r, state, dep, seed, symbol != "DOGE")
+		return dep, signedTestTx(seed)
 	}
 
 	btcDeposit, btcTx := deposit("BTC", "deposit-btc", 300)
@@ -1016,8 +1017,10 @@ func TestBridgeConfig_DepositAlternateSpellingSharesMintWindow(t *testing.T) {
 	require.ErrorIs(t, err, ErrBridgeMintLimitExceeded)
 
 	// Unknown symbol is still rejected.
-	_, err = r.Exec_Deposit(&rtypes.DepositAsset{
+	dogeDeposit := &rtypes.DepositAsset{
 		Amount: 1, DepositAddress: testCommitAddr, AssetSymbol: "DOGE",
-	}, signedTestTx("deposit-doge"), 2)
+	}
+	installValidDepositProof(t, r, state, dogeDeposit, "deposit-doge", false)
+	_, err = r.Exec_Deposit(dogeDeposit, signedTestTx("deposit-doge"), 2)
 	require.ErrorIs(t, err, ErrGetCrossChainInfo)
 }

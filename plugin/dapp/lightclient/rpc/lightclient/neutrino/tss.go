@@ -1915,6 +1915,25 @@ func finalizeP2WSHInput(in *psbt.PInput, witnessScript []byte) error {
 	return nil
 }
 
+// rgbDepositSigningGeneration resolves the active on-chain generation whose key material signs
+// this RGB20 deposit. It follows the deposit's seal script so a consignment bound to an older
+// generation's seal inside the rotation transition window is signed by that generation's key,
+// not silently by the current one; unknown/retired seals and missing local key material fail
+// closed with a clear error.
+func (t *tssService) rgbDepositSigningGeneration(payload *rgb20.DepositSignPayload) (uint64, error) {
+	if payload == nil || payload.Deposit == nil {
+		return 0, fmt.Errorf("invalid rgb20-deposit payload: nil deposit")
+	}
+	if t == nil || t.client == nil {
+		return 0, fmt.Errorf("tss client unavailable, cannot resolve rgb seal signing generation")
+	}
+	gen, _, err := t.client.rgbSealSignGeneration(payload.Deposit.GetDepositAddress(), payload.Deposit.GetSealScript())
+	if err != nil {
+		return 0, err
+	}
+	return gen, nil
+}
+
 // processSignRgb20Deposit 发起 rgb20-deposit TSS 签名轮次（BL-3/HR-6）：
 // 下发 txType=rgb20-deposit 通知（payload=DepositSignPayload JSON），签名节点独立验证后签 C；
 // 主节点本地也参与签名并返回阈值签名。
@@ -1922,7 +1941,14 @@ func (t *tssService) processSignRgb20Deposit(payload *rgb20.DepositSignPayload) 
 	if payload == nil || payload.Deposit == nil {
 		return nil, types.ErrInvalidParam
 	}
-	signers := t.waitForSufficientSigners()
+	generation, err := t.rgbDepositSigningGeneration(payload)
+	if err != nil {
+		return nil, fmt.Errorf("resolve rgb seal signing generation: %w", err)
+	}
+	signers := t.waitForSufficientSignersForGeneration(generation)
+	if len(signers) == 0 {
+		return nil, fmt.Errorf("no tss signers available for rgb seal generation %d", generation)
+	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal deposit payload: %w", err)
@@ -1934,11 +1960,11 @@ func (t *tssService) processSignRgb20Deposit(payload *rgb20.DepositSignPayload) 
 	}
 	t.pubMsg(tssSignNotifyTopic, types.Encode(notify))
 	log.Debug("processSignRgb20Deposit published", "receiveId", payload.ReceiveID,
-		"sessionId", payload.SessionID, "signers", signers)
+		"sessionId", payload.SessionID, "signers", signers, "generation", generation)
 
 	// 主节点本地签名（CGGMP 组内产生同一阈值签名）
 	msg := computeRgb20DepositMsg(payload.Deposit)
-	res := t.signMsg(msg, payload.SessionID, signers)
+	res := t.signMsgForGeneration(generation, msg, payload.SessionID, signers)
 	if res.err != nil {
 		return nil, res.err
 	}
@@ -2432,12 +2458,18 @@ func (t *tssService) handleRgb20DepositSign(notify *ltypes.TssSignNotify) error 
 	if err := t.client.rgb20.ValidateDepositConsignment(payload); err != nil {
 		return fmt.Errorf("validate rgb20 deposit: %w", err)
 	}
+	// 按充值绑定的 seal 所属代选密钥材料签名；老代 seal 在过渡窗口内用老代材料签。
+	generation, err := t.rgbDepositSigningGeneration(payload)
+	if err != nil {
+		return fmt.Errorf("resolve rgb seal signing generation: %w", err)
+	}
 	msg := computeRgb20DepositMsg(payload.Deposit)
-	res := t.signMsg(msg, payload.SessionID, notify.Signers)
+	res := t.signMsgForGeneration(generation, msg, payload.SessionID, notify.Signers)
 	if res.err != nil {
 		return res.err
 	}
-	log.Debug("handleRgb20DepositSign signed", "receiveId", payload.ReceiveID, "sessionId", payload.SessionID)
+	log.Debug("handleRgb20DepositSign signed", "receiveId", payload.ReceiveID,
+		"sessionId", payload.SessionID, "generation", generation)
 	return nil
 }
 

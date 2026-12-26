@@ -338,7 +338,7 @@ func TestLightclientExecBtcHeaders(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, types.ExecOk, recp.Ty)
 		// B3/B4：切换 canonical tip 时写 tip、链索引窗口、逐高度头表与 bootstrap 锚点
-		require.Equal(t, []byte(types.Encode(commit)), kvValue(recp.KV, btcLastHeaderKey()))
+		require.Equal(t, types.Encode(commit), kvValue(recp.KV, btcLastHeaderKey()))
 		require.NotNil(t, kvValue(recp.KV, btcHeaderStateKey(commit.Height)))
 		require.Equal(t, int64(100), func() int64 {
 			anchor := &types.Int64{}

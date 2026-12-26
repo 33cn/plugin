@@ -438,6 +438,12 @@ impl RgbSidecar for RgbSidecarService {
         request: Request<BuildWithdrawalRequest>,
     ) -> Result<Response<BuildWithdrawalResponse>, Status> {
         let req = request.into_inner();
+        if req.amount <= 0 {
+            return Err(Status::invalid_argument(format!(
+                "withdrawal amount must be positive, got {}",
+                req.amount
+            )));
+        }
         if req.chain33_tx_hash.len() > 64 {
             return Err(Status::invalid_argument("chain33_tx_hash too long"));
         }

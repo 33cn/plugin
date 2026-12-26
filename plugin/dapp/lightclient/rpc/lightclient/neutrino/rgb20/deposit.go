@@ -377,16 +377,27 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 	return a.submitSignedDeposit(rec, art)
 }
 
+// containsRgbSealScript reports whether script is one of the candidate RGB seal scripts.
+func containsRgbSealScript(candidates [][]byte, script []byte) bool {
+	for _, c := range candidates {
+		if bytes.Equal(c, script) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveDepositSealScript 从侧车对 consignment 的只读校验结果里取出 beneficiary seal pkScript，
-// 并核对它正是本 receive 的用户脚本。
+// 并核对它正是本 receive 的某个有效代用户脚本。
 //
-// 权威判据是**与本地派生逐字节相等**：脚本由 (rec.Chain33Addr, BTC TSS pubkey) 确定性派生，
-// invoice 在 CreateReceive 时已命名它，链上执行器也会重新派生比对。登记表反查只是可选的交叉
-// 核对 —— 已登记时其 userID 必须等于本 receive 的 Chain33 地址；未登记（例如用户从未绑定 BTC
-// 充值地址，RGB20 充值并不要求绑定）不影响接受，只要与派生值相等即可。任何与派生值不等的脚本
-// 一律拒绝。
+// 权威判据是**与链上窗口内有效代的派生逐字节相等**：脚本由 (rec.Chain33Addr, BTC TSS pubkey)
+// 确定性派生，invoice 在 CreateReceive 时已命名当前代那一份，链上执行器会按
+// activeGenerationsAt（已激活且未退休）接受过渡窗口内任一历史代的派生值比对。因此这里接受
+// 候选集（RgbSealPkScripts）里的任一脚本：换代过渡期内用户付给自己在旧代上的 RGB seal 仍然
+// 可铸造；已退休 / 未激活的脚本不在候选集里，一律拒绝。登记表反查只是可选的交叉核对 ——
+// 已登记时其 userID 必须等于本 receive 的 Chain33 地址；未登记不影响接受，只要与派生值相等。
 //
-// validate_consignment 请求里带上的 expected_recipient_seal 就是这个派生 pkScript（不是
+// validate_consignment 请求里带上的 expected_recipient_seal 是待兑现的那份派生 pkScript（不是
 // receive 的 "txid:vout" outpoint），侧车据此把收款输出钉到本用户的脚本上。
 func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 	if rec == nil {
@@ -395,31 +406,40 @@ func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 	if a.bridge == nil {
 		return nil, fmt.Errorf("chain33 bridge not set, cannot resolve the deposit seal script")
 	}
-	// The invoice already named this user's RGB seal script at CreateReceive time. It is the
-	// deterministic value the chain will accept, so it doubles as the legacy fallback when an
-	// older sidecar does not report `recipient_seal_script` back.
-	expected, err := a.bridge.RgbSealPkScript(rec.Chain33Addr)
+	candidates, err := a.bridge.RgbSealPkScripts(rec.Chain33Addr)
 	if err != nil {
-		return nil, fmt.Errorf("derive expected rgb seal script for %s: %w", rec.Chain33Addr, err)
+		return nil, fmt.Errorf("derive expected rgb seal scripts for %s: %w", rec.Chain33Addr, err)
 	}
-	if len(rec.RgbSealScript) > 0 && !bytes.Equal(rec.RgbSealScript, expected) {
-		return nil, fmt.Errorf("receive %s carries rgb seal script %x, but the bridge derives %x for %s",
-			rec.ReceiveID, rec.RgbSealScript, expected, rec.Chain33Addr)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("bridge returned no active rgb seal script for %s", rec.Chain33Addr)
+	}
+	// The invoice named a script at CreateReceive time. Accept it only when it belongs to an
+	// active generation's derivation; otherwise the receive points at a retired/unknown seal.
+	var expected []byte
+	if len(rec.RgbSealScript) > 0 {
+		if !containsRgbSealScript(candidates, rec.RgbSealScript) {
+			return nil, fmt.Errorf("receive %s carries rgb seal script %x, which matches no active generation for %s",
+				rec.ReceiveID, rec.RgbSealScript, rec.Chain33Addr)
+		}
+		expected = rec.RgbSealScript
 	}
 	sc := a.sidecar.Load()
 	if sc == nil {
 		// No sidecar to validate against. Only reachable from unit tests / a sidecar that was
-		// disconnected before this submit; the invoice script still has to match the derivation.
+		// disconnected before this submit; the invoice script still has to match a derivation.
 		if len(expected) == 0 {
-			return nil, fmt.Errorf("sidecar not started and no rgb seal script is known")
+			expected = candidates[0]
 		}
 		return expected, nil
 	}
-	v, err := sc.ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
-		Consignment:           rec.Consignment,
-		ExpectedAmount:        rec.Amount,
-		ExpectedRecipientSeal: expected,
-	})
+	req := &pb.ValidateConsignmentRequest{
+		Consignment:    rec.Consignment,
+		ExpectedAmount: rec.Amount,
+	}
+	if len(expected) > 0 {
+		req.ExpectedRecipientSeal = expected
+	}
+	v, err := sc.ValidateConsignment(a.ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("validate consignment for seal script: %w", err)
 	}
@@ -430,15 +450,20 @@ func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 	if len(sealScript) == 0 {
 		// Older sidecar (before the recipient_seal_script field): fall back to the invoice's
 		// script. The consignment was still validated; the chain re-checks the script binding.
-		if len(rec.RgbSealScript) == 0 {
+		if len(expected) == 0 {
 			return nil, fmt.Errorf("consignment opens no recipient seal script for receive %s "+
 				"and the receive carries none", rec.ReceiveID)
 		}
 		return expected, nil
 	}
-	// Authoritative check: the sidecar's recipient output must be the locally derived script.
-	if !bytes.Equal(sealScript, expected) {
-		return nil, fmt.Errorf("recipient seal script %x does not match the receive's derived script %x",
+	// Authoritative check: the sidecar's recipient output must be an active generation's
+	// derived script for this receive's address.
+	if !containsRgbSealScript(candidates, sealScript) {
+		return nil, fmt.Errorf("recipient seal script %x does not match any active generation's derived script for %s",
+			sealScript, rec.Chain33Addr)
+	}
+	if len(expected) > 0 && !bytes.Equal(sealScript, expected) {
+		return nil, fmt.Errorf("recipient seal script %x does not match the receive's rgb seal script %x",
 			sealScript, expected)
 	}
 	// Optional cross-check: if the registry knows this script, it must belong to this receive's
@@ -754,13 +779,22 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 		return fmt.Errorf("sidecar unavailable")
 	}
 	// 收款 seal 绑定的权威值：用 (DepositAddress, BTC TSS pubkey) 独立派生出的每用户 RGB seal
-	// program。上面已确认 DepositAddress 与充值请求地址一致。它既作为侧车校验的
-	// expected_recipient_seal（把收款输出钉到本用户的脚本），也用于核对侧车返回值和签名覆盖的
-	// DepositAsset.SealScript。
-	expectedSealScript, err := a.bridge.RgbSealPkScript(payload.Deposit.DepositAddress)
+	// program，取链上当前窗口内有效的所有代（当前代 + 换代过渡窗口内的历史代）。上面已确认
+	// DepositAddress 与充值请求地址一致。签名覆盖的 DepositAsset.SealScript 必须命中这个候选集；
+	// 它同时作为侧车校验的 expected_recipient_seal（把收款输出钉到本用户这一代的脚本）。
+	candidates, err := a.bridge.RgbSealPkScripts(payload.Deposit.DepositAddress)
 	if err != nil {
-		return fmt.Errorf("derive expected rgb seal script: %w", err)
+		return fmt.Errorf("derive expected rgb seal scripts: %w", err)
 	}
+	sealScript := payload.Deposit.GetSealScript()
+	if len(sealScript) == 0 {
+		return fmt.Errorf("deposit seal script is empty")
+	}
+	if !containsRgbSealScript(candidates, sealScript) {
+		return fmt.Errorf("deposit seal script %x does not match any active generation's rgb seal script for %s",
+			sealScript, payload.Deposit.DepositAddress)
+	}
+	expectedSealScript := sealScript
 	v, err := a.sidecar.Load().ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
 		Consignment:           payload.Consignment,
 		ExpectedAmount:        reqAmount,
@@ -772,9 +806,9 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	if !v.Valid {
 		return fmt.Errorf("consignment invalid: %s", v.ErrorMessage)
 	}
-	// 收款 seal 绑定（RGB20）：侧车报的 beneficiary seal pkScript 必须等于独立派生值；同时，签名覆盖的
-	// DepositAsset.SealScript 也必须是同一个值。任一不符都拒签（fail closed）—— 链上执行器
-	// 同样会比对，但签名节点必须先自己判断，不能只信协调者填的字段。
+	// 收款 seal 绑定（RGB20）：侧车报的 beneficiary seal pkScript 必须等于签名覆盖的那一版脚本；
+	// 该脚本上面已核对属于当前有效代的派生。任一不符都拒签（fail closed）—— 链上执行器同样会
+	// 比对，但签名节点必须先自己判断，不能只信协调者填的字段。
 	if !bytes.Equal(v.GetRecipientSealScript(), expectedSealScript) {
 		return fmt.Errorf("recipient seal script mismatch: consignment=%x expected=%x",
 			v.GetRecipientSealScript(), expectedSealScript)

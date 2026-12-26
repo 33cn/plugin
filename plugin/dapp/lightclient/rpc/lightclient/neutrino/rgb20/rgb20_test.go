@@ -113,6 +113,9 @@ type fakeBridge struct {
 	// suppressRgbSealRegistration 为 true 时 RgbSealPkScript 只派生不登记：模拟"可派生但桥的
 	// 登记表里没有该脚本"（RGB20 充值不要求用户绑定 BTC 充值地址）。
 	suppressRgbSealRegistration bool
+	// rgbSealTssPubKeys 是链上当前窗口内有效的代群公钥（升序；最后一个为当前代）。
+	// 为空时只有 testRgbSealTssPub 一代。
+	rgbSealTssPubKeys [][]byte
 	// ensureRgbSealCalls EnsureRgbSealScript 收到的 userID（断言开票时把脚本登记进 watch 集）。
 	ensureRgbSealCalls []string
 	// reserveFeeFn 可选：生成预留的 RGB20 费输入候选（默认返回空 = 侧车无需费输入）。
@@ -185,10 +188,25 @@ func (f *fakeBridge) IsBtcDepositScript(pkScript []byte) (string, bool) {
 	return userID, ok
 }
 
-// RgbSealPkScript 用固定测试群公钥派生每用户 RGB seal 脚本（测试不关心具体密钥）。
-// 默认派生即登记；suppressRgbSealRegistration 为 true 时只派生不登记，用于模拟未登记脚本。
+// rgbSealPublicKeys returns the configured active-window generation pubkeys (ascending), or
+// the single default test key.
+func (f *fakeBridge) rgbSealPublicKeys() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.rgbSealTssPubKeys) == 0 {
+		return [][]byte{testRgbSealTssPub}
+	}
+	out := make([][]byte, len(f.rgbSealTssPubKeys))
+	copy(out, f.rgbSealTssPubKeys)
+	return out
+}
+
+// RgbSealPkScript 用当前代（配置列表最后一个，默认为 testRgbSealTssPub）派生每用户 RGB seal
+// 脚本（测试不关心具体密钥）。默认派生即登记；suppressRgbSealRegistration 为 true 时只派生不
+// 登记，用于模拟未登记脚本。
 func (f *fakeBridge) RgbSealPkScript(userID string) ([]byte, error) {
-	pkScript, err := rtypes.DeriveRgbSealPkScript(userID, testRgbSealTssPub)
+	pubs := f.rgbSealPublicKeys()
+	pkScript, err := rtypes.DeriveRgbSealPkScript(userID, pubs[len(pubs)-1])
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +219,21 @@ func (f *fakeBridge) RgbSealPkScript(userID string) ([]byte, error) {
 	}
 	f.mu.Unlock()
 	return pkScript, nil
+}
+
+// RgbSealPkScripts returns every active-window generation's derived RGB seal script, current
+// generation first (same shape as the production implementation).
+func (f *fakeBridge) RgbSealPkScripts(userID string) ([][]byte, error) {
+	pubs := f.rgbSealPublicKeys()
+	out := make([][]byte, 0, len(pubs))
+	for i := len(pubs) - 1; i >= 0; i-- {
+		script, err := rtypes.DeriveRgbSealPkScript(userID, pubs[i])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, script)
+	}
+	return out, nil
 }
 
 // RgbSealScriptUser 只认已登记的 RGB seal 脚本；未登记返回 ok=false（生产侧同样如此，
@@ -1076,6 +1109,7 @@ func buildWithdrawValidationPSBT(t *testing.T, sealOutpoint string) []byte {
 	p, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(t, err)
 	p.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 5000, PkScript: tss}
+	attachTapretHostMeta(t, p)
 	var buf bytes.Buffer
 	require.NoError(t, p.Serialize(&buf))
 	return buf.Bytes()
