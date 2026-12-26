@@ -1815,6 +1815,15 @@ func (b *btcWallet) selectWithdrawInputsForPool(target, feeRate btcutil.Amount, 
 	// 选中同一笔主池 UTXO（见 selectMu 注释）。
 	b.selectMu.Lock()
 	defer b.selectMu.Unlock()
+	// Refresh fail-closed and reject a registered seal used as sticky input inside the
+	// selection critical section: a seal registered by another path while this caller was
+	// waiting for selectMu must be visible before any UTXO is listed.
+	if err := b.refreshRgbSealsBeforeFeeSelection(); err != nil {
+		return nil, 0, err
+	}
+	if err := b.rejectRgbSealAsSticky(sticky); err != nil {
+		return nil, 0, err
+	}
 	if b.selectInputsFn != nil {
 		return b.selectInputsFn(target, feeRate, sticky)
 	}
@@ -1829,6 +1838,41 @@ func (b *btcWallet) selectWithdrawInputsForPool(target, feeRate btcutil.Amount, 
 	}
 	// 选择并锁定UTXO（防止并发双花）
 	return b.selectAndLockUTXOs(utxos, target, feeRate, sticky)
+}
+
+// refreshRgbSealsBeforeFeeSelection refreshes the local RGB seal index fail-closed before
+// selecting main-pool fee inputs.
+//
+// The local SealIndex may be missing seals the sidecar already knows (for example a freshly
+// issued genesis seal). They must be pulled and registered before listUnspentForPool runs;
+// otherwise the seal is treated as a plain main-pool UTXO and spent as a BTC withdrawal fee
+// input, burning the RGB asset backing. Callers must call this while holding selectMu so a
+// seal registered by another path during lock wait is visible before listing UTXOs.
+// With no rgb20 adapter configured (phase1 BTC-only) this is a no-op; when configured, a
+// refresh failure refuses to continue selection.
+func (b *btcWallet) refreshRgbSealsBeforeFeeSelection() error {
+	if b == nil || b.client == nil || b.client.rgb20 == nil {
+		return nil
+	}
+	if err := b.client.rgb20.RefreshSealStatusesForFeeSelection(); err != nil {
+		return fmt.Errorf("refresh rgb seal index before selecting main-pool fee inputs: %w", err)
+	}
+	return nil
+}
+
+// rejectRgbSealAsSticky refuses to use a registered RGB seal as a sticky bound input (for
+// example a fee-bump rebuild reusing inputs from the previous version). Sticky inputs are
+// appended directly as transaction inputs without passing through listUnspent's seal filter,
+// so they need a separate guard.
+func (b *btcWallet) rejectRgbSealAsSticky(sticky *UTXO) error {
+	if sticky == nil || b == nil || b.client == nil || b.client.rgb20 == nil {
+		return nil
+	}
+	if b.client.rgb20.IsSealOutpoint(sticky.OutPoint.String()) {
+		return fmt.Errorf("withdraw sticky input %s is a registered rgb seal; refusing to spend RGB backing",
+			sticky.OutPoint.String())
+	}
+	return nil
 }
 
 // selectableUnspent 返回可用于选择的 UTXO 列表，并排除当前仍有效的 lease（allowLeased 中的
@@ -2152,6 +2196,11 @@ func selectFeeCandidateUTXOs(utxos []*UTXO, target btcutil.Amount, maxInputs int
 func (b *btcWallet) reserveMainPoolUTXOs(target btcutil.Amount, maxInputs int) ([]*UTXO, error) {
 	b.selectMu.Lock()
 	defer b.selectMu.Unlock()
+	// Refresh inside selectMu so seals registered while waiting for the lock are excluded
+	// before listing main-pool UTXOs (fail-closed).
+	if err := b.refreshRgbSealsBeforeFeeSelection(); err != nil {
+		return nil, err
+	}
 	utxos, err := b.selectableUnspent(nil)
 	if err != nil {
 		return nil, fmt.Errorf("list unspent for fee candidates: %w", err)
@@ -2183,6 +2232,11 @@ func (b *btcWallet) reserveMainPoolUTXOs(target btcutil.Amount, maxInputs int) (
 func (b *btcWallet) leaseMainPoolOutpoints(outpoints []string) ([]*UTXO, error) {
 	b.selectMu.Lock()
 	defer b.selectMu.Unlock()
+	// Same fail-closed seal refresh as the other main-pool selection entrypoints, under the
+	// same lock as listUnspent so a new seal is excluded before replay fee inputs are checked.
+	if err := b.refreshRgbSealsBeforeFeeSelection(); err != nil {
+		return nil, err
+	}
 
 	var all []*UTXO
 	var err error

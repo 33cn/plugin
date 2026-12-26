@@ -333,7 +333,7 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 
 	// Fail-closed refresh before reserving candidates: a seal the sidecar knows must never be
 	// picked as a main-pool fee input (spending it would burn the RGB backing).
-	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
+	if err := a.RefreshSealStatusesForFeeSelection(); err != nil {
 		return nil, fmt.Errorf("refresh seal index before selecting consolidation fee inputs: %w", err)
 	}
 	candidates, err := a.bridge.ReserveConsolidationFeeInputs(req.AssetSymbol, feeRate, req.MaxInputs)

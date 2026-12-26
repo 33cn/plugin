@@ -34,6 +34,9 @@ type MockSidecar struct {
 	ParseInvoiceFn   func(ctx context.Context, req *pb.ParseInvoiceRequest) (*pb.ParsedInvoiceResponse, error)
 	parseInvoiceReqs []*pb.ParseInvoiceRequest
 	ListSealsErr     error // 非空则 ListSeals 返回该错误（驱动 fail-closed 降级路径）
+	// OnListSeals, when non-nil, is called before ListSeals returns (outside the mock lock)
+	// so tests can synchronize on seal refreshes.
+	OnListSeals func()
 	// ListAssetsErr 非空则 ListAssets 返回该错误（驱动"精度核对时侧车查询失败"这条可重试路径）。
 	ListAssetsErr error
 	// Assets ListAssets 返回的资产（精度核对读它；默认空 = 侧车不认识任何合约）。
@@ -211,6 +214,11 @@ func (m *MockSidecar) Sync(_ context.Context, _ *pb.SyncRequest) (*pb.SyncRespon
 	return &pb.SyncResponse{}, nil
 }
 
+// AddSeal adds a seal view to the mock sidecar (ListSeals returns it).
+func (m *MockSidecar) AddSeal(info *pb.SealInfo) {
+	m.addSeal(info)
+}
+
 // addSeal 把一条 seal 视图加入假侧车（ListSeals 会返回它）。
 func (m *MockSidecar) addSeal(info *pb.SealInfo) {
 	m.mu.Lock()
@@ -220,13 +228,20 @@ func (m *MockSidecar) addSeal(info *pb.SealInfo) {
 
 func (m *MockSidecar) ListSeals(_ context.Context, _ *pb.ListSealsRequest) (*pb.ListSealsResponse, error) {
 	if m.ListSealsErr != nil {
+		if hook := m.OnListSeals; hook != nil {
+			hook()
+		}
 		return nil, m.ListSealsErr
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	out := &pb.ListSealsResponse{}
 	for _, s := range m.seals {
 		out.Seals = append(out.Seals, proto.Clone(s).(*pb.SealInfo))
+	}
+	hook := m.OnListSeals
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	return out, nil
 }

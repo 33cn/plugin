@@ -433,7 +433,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 
 	// 主池费输入候选：先 fail-closed 刷新 seal 索引（侧车已知的 seal 不得被选作费输入），再让
 	// btcwallet 预留候选并下发。侧车只允许花返回的候选，绝不自己再挑主池 UTXO。
-	if err := a.refreshSealStatusesForFeeSelection(); err != nil {
+	if err := a.RefreshSealStatusesForFeeSelection(); err != nil {
 		return nil, fmt.Errorf("refresh seal index before selecting rgb20 fee inputs: %w", err)
 	}
 	candidates, err := a.bridge.ReserveWithdrawFeeInputs(req.AssetSymbol, feeRate)
@@ -1709,7 +1709,7 @@ func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
 	return view
 }
 
-// refreshSealStatusesForFeeSelection 在挑选主池费输入之前刷新 seal 索引，**fail-closed**：
+// RefreshSealStatusesForFeeSelection 在挑选主池费输入之前刷新 seal 索引，**fail-closed**：
 //
 //   - 任一资产的 ListSeals 失败即返回错误（调用方不得继续构建）；
 //   - 侧车已经知道、但本地还没登记的 seal 也登记进本地索引（状态取侧车报告值）。
@@ -1717,7 +1717,16 @@ func (a *Adapter) refreshSealStatuses() map[string]*pb.SealInfo {
 // 第二条是费池排除的关键：充值 seal 在被本节点"看见"并登记之前就已经在侧车的账本里。若只对齐
 // 已登记条目，这段窗口里它会被 btcwallet 当成普通主池 UTXO 选作提现费输入 —— 花掉它等于烧掉
 // 对应的 RGB 资产背书。登记之后 IsSealOutpoint 对它返回 true，listUnspent 自然把它排除。
-func (a *Adapter) refreshSealStatusesForFeeSelection() error {
+//
+// Exported for the neutrino package's BTC withdrawal main-pool fee-input selection: BTC
+// withdrawals and RGB20 withdraw/consolidate share the same main-pool fee pool and must run
+// the same refresh and registration before selecting inputs. The wallet selection entrypoints
+// invoke it while holding selectMu so the refresh and the UTXO listing share one critical
+// section; the adapter-side pre-checks remain an early gate before reserving candidates.
+func (a *Adapter) RefreshSealStatusesForFeeSelection() error {
+	if a == nil {
+		return fmt.Errorf("rgb20 adapter is nil")
+	}
 	_, err := a.syncSealStatuses(true)
 	return err
 }
