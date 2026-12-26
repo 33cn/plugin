@@ -242,10 +242,8 @@ func (a *Action) RevokeOrder(payload *et.RevokeOrder) (*types.Receipt, error) {
 		if err != nil {
 			return nil, err
 		}
-		amount, costErr := a.calcActualCostWithFork(et.OpBuy, balance, price, cfg.GetCoinPrecision())
-		if costErr != nil {
-			return nil, costErr
-		}
+		// 历史溢出买单按截断值冻结，撤单也必须按同一规则解冻，不能退回账户的全部冻结资金。
+		amount, _ := CalcActualCost(et.OpBuy, balance, price, cfg.GetCoinPrecision())
 		rightAccount := rightAssetDB.LoadExecAccount(a.fromaddr, a.execaddr)
 		if rightAccount.Frozen < amount {
 			elog.Error("revoke check right frozen", "addr", a.fromaddr, "avail", rightAccount.Frozen, "amount", amount)
@@ -412,6 +410,13 @@ func (a *Action) matchLimitOrder(payload *et.LimitOrder, leftAccountDB, rightAcc
 							hasOrder = true
 						}
 						continue
+					}
+					// 先检查整笔剩余买单：即使本次只成交一小部分，也不能动用其他订单的冻结资金。
+					if payload.Op == et.OpSell && a.isFixSafeMulOverflowFork() {
+						cost, costErr := CalcActualCost(et.OpBuy, order.Balance, order.GetLimitOrder().Price, cfg.GetCoinPrecision())
+						if costErr != nil || !rightAccountDB.CheckAmount(cost) {
+							continue
+						}
 					}
 					log, kv, err := a.matchModel(leftAccountDB, rightAccountDB, payload, order, or, re, tCfg.GetFeeAddr(), taker) // payload, or redundant
 					if err != nil {
