@@ -15,6 +15,9 @@
 #   phase4   on-chain bridge governance: apply/approve through autonomy (main chain), asymmetric
 #            timelock, pause/limits enforcement, RGB20 withdrawal fee + fee-rate cap
 #   all      up + phase0 + phase1 + phase2 + phase3 + phase4
+#   phase1-btc   stage-one BTC-only profile (SIGNET_PROFILE=phase1): up + phase0 + phase1 with
+#            no gateway/sidecar, no rgb20 config section, depositSource=watch and BTC-only
+#            governance before the deposit/withdraw flow
 #   seed     install the neutrino header seed into empty para volumes / refresh it from a synced node
 #   status | down | reset
 #   monitoring up|down|check   opt-in Prometheus/Alertmanager/Pushgateway/Grafana side-car for this
@@ -22,7 +25,8 @@
 #
 # Usage:
 #   cp .env.example .env && $EDITOR .env   # real values only ever live in .env / runtime.env
-#   ./run.sh all
+#   ./run.sh all                           # full RGB regression (also the default profile)
+#   ./run.sh phase1-btc                    # BTC-only stage-one shape (SIGNET_PROFILE=phase1)
 set -euo pipefail
 
 ENV_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,6 +46,33 @@ if [ -f "$ENV_DIR/runtime.env" ]; then
     set +a
 fi
 
+# ----- profile (deployment shape) -----
+# rgb (default): full RGB bridge stack (main + para1..4 + gateway + sidecar), phase0..4.
+# phase1: stage-one production shape — BTC cross-chain only (XBTC): no sidecar, no gateway, no
+#   [rpc.sub.light.neutrino.rgb20] section, deposit discovery defaults to the neutrino wallet
+#   "watch" mode. `./run.sh phase1-btc` (or `SIGNET_PROFILE=phase1 ./run.sh ...`) selects it.
+ACTION="${1:-all}"
+_profile="${SIGNET_PROFILE:-}"
+if [ "$ACTION" = "phase1-btc" ]; then
+    case "$_profile" in
+    "" | phase1 | btc | phase1-btc) _profile="phase1" ;;
+    *)
+        echo "ERROR: phase1-btc conflicts with SIGNET_PROFILE=${SIGNET_PROFILE}" >&2
+        exit 1
+        ;;
+    esac
+fi
+case "$_profile" in
+"" | rgb | full | all) SIGNET_PROFILE="rgb" ;;
+phase1 | btc | phase1-btc) SIGNET_PROFILE="phase1" ;;
+*)
+    echo "ERROR: unknown SIGNET_PROFILE=${_profile} (use rgb or phase1)" >&2
+    exit 1
+    ;;
+esac
+export SIGNET_PROFILE
+rgb_enabled() { [ "$SIGNET_PROFILE" = "rgb" ]; }
+
 # ----- defaults (deployment-specific values must come from .env) -----
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-rgbx-signet}"
 case "$(uname -m)" in
@@ -57,6 +88,9 @@ case "$SIGNET_PLATFORM" in
 esac
 SIGNET_GOARCH="${SIGNET_GOARCH:-$_host_arch}"
 SIGNET_BTC_NETWORK="${SIGNET_BTC_NETWORK:-signet}"
+# btcwallet scan baseline (RFC3339). Production requires the unified deployment start time;
+# on signet each fresh stack is deployed when `up`/`render` runs, so default to that moment.
+SIGNET_BTC_WALLET_BIRTHDAY="${SIGNET_BTC_WALLET_BIRTHDAY:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 SIGNET_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN:-}"
 RGB_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN}"
 SIGNET_BTC_RPC_CERT_IN_CONTAINER="${SIGNET_BTC_RPC_CERT_IN_CONTAINER:-/btcd/rpc.cert}"
@@ -92,11 +126,14 @@ SIGNET_RGB_WITHDRAW_UNITS="${SIGNET_RGB_WITHDRAW_UNITS:-50000}"
 # Signet blocks average ten minutes but gaps over twenty are normal; a shorter wait turns a
 # quiet chain into a phase failure instead of waiting for the next block.
 SIGNET_WAIT_BLOCK_TIMEOUT_SEC="${SIGNET_WAIT_BLOCK_TIMEOUT_SEC:-1800}"
-# Deposit discovery on signet uses the btcd address index instead of the neutrino wallet notify
-# stream: the notify stream can stall (upstream neutrino issue) and then miss deposits forever,
-# while the address index scan is an independent poll. The sidecar keeps watching the scripts for
-# sweeps either way.
-SIGNET_DEPOSIT_SOURCE="${SIGNET_DEPOSIT_SOURCE:-addrindex}"
+# Deposit discovery mode. rgb profile: btcd address index instead of the neutrino wallet notify
+# stream (the notify stream can stall — upstream neutrino issue — and then miss deposits forever,
+# while the address index scan is an independent poll). phase1 profile: neutrino wallet "watch"
+# mode (scripts imported into btcwallet, deposits seen from wallet notifications). An explicit
+# SIGNET_DEPOSIT_SOURCE (environment or .env) always wins.
+if [ -z "${SIGNET_DEPOSIT_SOURCE:-}" ]; then
+    if rgb_enabled; then SIGNET_DEPOSIT_SOURCE="addrindex"; else SIGNET_DEPOSIT_SOURCE="watch"; fi
+fi
 SIGNET_DEPOSIT_POLL_INTERVAL="${SIGNET_DEPOSIT_POLL_INTERVAL:-10s}"
 # A tunnel reconnect takes seconds; abort only after this much continuous RPC downtime. This is
 # the per-outage tolerance for await_btc_rpc, wait_header_sync and wait_block.sh --rpc-grace.
@@ -339,6 +376,7 @@ save_runtime() {
         echo "SIGNET_ASSET_SEAL='${SIGNET_ASSET_SEAL:-}'"
         echo "SIGNET_DKG_BACKUP='${SIGNET_DKG_BACKUP:-}'"
         echo "SIGNET_ISSUED_BACKUP='${SIGNET_ISSUED_BACKUP:-}'"
+        echo "SIGNET_BTC_WALLET_BIRTHDAY='${SIGNET_BTC_WALLET_BIRTHDAY:-}'"
     } >"$tmp"
     chmod 600 "$tmp"
     mv "$tmp" "$RUNTIME_ENV"
@@ -358,13 +396,17 @@ preflight() {
     require_var SIGNET_BTC_RPC_PASS
     require_var SIGNET_FUNDING_WIF
     [ -r "$SIGNET_BTC_RPC_CERT" ] || fail "cert not readable: $SIGNET_BTC_RPC_CERT"
-    if [ -z "${SIGNET_GATEWAY_TOKEN:-}" ]; then
-        SIGNET_GATEWAY_TOKEN="$(openssl rand -hex 16)"
-        export SIGNET_GATEWAY_TOKEN
-    fi
-    if [ -z "${SIGNET_SIDECAR_AUTH_TOKEN:-}" ]; then
-        SIGNET_SIDECAR_AUTH_TOKEN="$(openssl rand -hex 32)"
-        export SIGNET_SIDECAR_AUTH_TOKEN
+    # The phase1 profile never starts the gateway or the rgb-sidecar, so it does not need
+    # these tokens (compose() supplies a placeholder for the unused gateway interpolation).
+    if rgb_enabled; then
+        if [ -z "${SIGNET_GATEWAY_TOKEN:-}" ]; then
+            SIGNET_GATEWAY_TOKEN="$(openssl rand -hex 16)"
+            export SIGNET_GATEWAY_TOKEN
+        fi
+        if [ -z "${SIGNET_SIDECAR_AUTH_TOKEN:-}" ]; then
+            SIGNET_SIDECAR_AUTH_TOKEN="$(openssl rand -hex 32)"
+            export SIGNET_SIDECAR_AUTH_TOKEN
+        fi
     fi
     export RGB_SIDECAR_AUTH_TOKEN="${SIGNET_SIDECAR_AUTH_TOKEN}"
     mkdir -p "$SIGNET_SIDECAR_DATA_DIR"
@@ -373,7 +415,17 @@ preflight() {
 }
 
 # ----- compose / node helpers -----
-compose() { docker compose -f "$ENV_DIR/docker-compose.yml" "$@"; }
+compose() {
+    if rgb_enabled; then
+        docker compose -f "$ENV_DIR/docker-compose.yml" "$@"
+        return
+    fi
+    # The phase1 profile never starts the gateway, but docker-compose.yml requires a non-empty
+    # SIGNET_GATEWAY_TOKEN for that service; supply a placeholder so status/down/reset work
+    # without real tokens. The sidecar token already has an empty-safe compose default.
+    SIGNET_GATEWAY_TOKEN="${SIGNET_GATEWAY_TOKEN:-phase1-unused}" \
+        docker compose -f "$ENV_DIR/docker-compose.yml" "$@"
+}
 main_cli() { compose exec -T main /root/chain33-cli --conf=chain33.test.toml "$@"; }
 para_cli() {
     local svc="$1"
@@ -530,17 +582,23 @@ render_configs() {
     fi
     grep -q '^autonomyExec="autonomy"' "$main_cfg" ||
         fail "chain33.test.toml: could not set [exec.sub.manage] autonomyExec=autonomy"
+    # It only affects regtest headers, so on signet it is inert; the production-shaped phase1
+    # profile still renders it as false to mirror the production value.
+    local timewarp=false
+    if rgb_enabled; then timewarp=true; fi
     cat >>"$main_cfg" <<EOF
 
 [exec.sub.lightclient]
 btcNetName="${SIGNET_BTC_NETWORK}"
 commitAddress="${AUTH_ADDR1}"
-allowRegtestTimeWarp=true
+allowRegtestTimeWarp=${timewarp}
 
 [exec.sub.rgbx]
 commitAddress="${AUTH_ADDR1}"
 crossChainAssetPrefix="X"
 guardianParachainTitle="${PARA_TITLE}"
+# Signet-only low depth: waiting the production N=6 would take ~60 minutes per deposit.
+# B (blockConfirmations) and mainChainConfirmations are likewise test-only low values (below).
 minBtcConfirmations=1
 EOF
 
@@ -620,14 +678,20 @@ EOF
         grep -q '^dbPath="paradatadir/parawallet"' "$ENV_DIR/$file" ||
             fail "$file: para wallet dbPath not relocated (chain33.para.toml changed?)"
 
-        local gateway_block="" abandon_block="" sweep_block=""
+        local gateway_block="" abandon_block="" sweep_block="" rgb_block=""
         if [ "$official" = "true" ]; then
-            gateway_block='
+            if rgb_enabled; then
+                gateway_block='
 testListen="127.0.0.1:17000"
 transportGateway="http://gateway:8080/0.2/json-rpc"
+# Local compose gateway uses plaintext http and loopback transports; explicit test-only opt-ins
+# required by the fail-closed rgb20 startup validation.
+allowInsecureGatewayHTTP=true
+allowInsecureTransports=true
 gatewayToken="'"${SIGNET_GATEWAY_TOKEN}"'"
 gatewayMetricsInterval="2s"
 transportEndpoint="rpc://127.0.0.1:'"${SIGNET_GATEWAY_PORT}"'/0.2/json-rpc"'
+            fi
             abandon_block='
 abandonOperators=["'"${AUTH_ADDR1}"'"]'
             sweep_block='
@@ -638,6 +702,22 @@ intervalSeconds=3
 minUtxos=1
 feeRate=2
 minConfirmations=1'
+        fi
+        # phase1 profile: omit the whole rgb20 section so the node starts BTC-only and
+        # initRgb20Adapter skips (SidecarAddr empty).
+        if rgb_enabled; then
+            rgb_block="
+
+[rpc.sub.light.neutrino.rgb20]
+sidecarAddr=\"rgb-sidecar:50061\"
+# Compose sidecar service name is non-loopback TCP (plaintext gRPC), test-only opt-in.
+allowInsecureSidecarTCP=true${gateway_block}
+testSignPsbt=true
+
+[[rpc.sub.light.neutrino.rgb20.contracts]]
+symbol=\"${SIGNET_RGB20_SYMBOL}\"
+sidecarSymbol=\"${SIGNET_SIDECAR_SYMBOL}\"
+assetId=\"${SIGNET_RGB20_ASSET_ID:-}\""
         fi
 
         cat >>"$ENV_DIR/$file" <<EOF
@@ -653,6 +733,7 @@ connectPeers=["${SIGNET_BTC_P2P_HOST}"]
 btcBlockInterval=2
 blockConfirmations=1
 mainChainConfirmations=1
+btcWalletBirthday="${SIGNET_BTC_WALLET_BIRTHDAY}"
 depositSource="${SIGNET_DEPOSIT_SOURCE}"
 depositPollInterval="${SIGNET_DEPOSIT_POLL_INTERVAL}"
 maxUtxoRescanTime=60${abandon_block}${sweep_block}
@@ -668,19 +749,10 @@ certFile="${SIGNET_BTC_RPC_CERT_IN_CONTAINER}"
 [rpc.sub.light.neutrino.tss]
 peers=[]
 threshold=3
-rank=${rank}
-
-[rpc.sub.light.neutrino.rgb20]
-sidecarAddr="rgb-sidecar:50061"${gateway_block}
-testSignPsbt=true
-
-[[rpc.sub.light.neutrino.rgb20.contracts]]
-symbol="${SIGNET_RGB20_SYMBOL}"
-sidecarSymbol="${SIGNET_SIDECAR_SYMBOL}"
-assetId="${SIGNET_RGB20_ASSET_ID:-}"
+rank=${rank}${rgb_block}
 EOF
     done
-    rl "configs rendered: netName=${SIGNET_BTC_NETWORK}, btcRPC=${SIGNET_BTC_RPC_HOST}, connectPeers=${SIGNET_BTC_P2P_HOST}, blockConfirmations=1"
+    rl "configs rendered: profile=${SIGNET_PROFILE}, depositSource=${SIGNET_DEPOSIT_SOURCE}, netName=${SIGNET_BTC_NETWORK}, btcRPC=${SIGNET_BTC_RPC_HOST}, connectPeers=${SIGNET_BTC_P2P_HOST}, btcWalletBirthday=${SIGNET_BTC_WALLET_BIRTHDAY}, blockConfirmations=1"
 }
 
 rewrite_tss_peers_only() {
@@ -973,7 +1045,9 @@ backup_state() {
             alpine:3.20 tar czf "/backup/${short}.tgz" -C /data . \
             || fail "snapshot of ${short} failed"
     done
-    tar czf "$dst/sidecar-data.tgz" -C "$SIGNET_SIDECAR_DATA_DIR" . || true
+    if rgb_enabled; then
+        tar czf "$dst/sidecar-data.tgz" -C "$SIGNET_SIDECAR_DATA_DIR" . || true
+    fi
     cp -a "$ENV_DIR"/chain33.test.toml "$ENV_DIR"/chain33.para*.toml "$dst"/ 2>/dev/null || true
     cp -a "$RUNTIME_ENV" "$dst"/ 2>/dev/null || true
     LAST_BACKUP_DIR="$dst"
@@ -988,15 +1062,25 @@ cmd_up() {
     save_runtime
     render_configs
     build_binaries
-    build_sidecar_image
+    if rgb_enabled; then build_sidecar_image; fi
     # Install the header seed into the (not yet started) para volumes: neutrino cannot start
     # usefully without it and the sync over the tunnel takes hours.
     seed_copy
-    log "start stack (main + para1..4 + gateway + rgb-sidecar)"
+    local -a stack_services=(main para1 para2 para3 para4)
+    if rgb_enabled; then
+        stack_services+=(gateway rgb-sidecar)
+        log "start stack (profile=${SIGNET_PROFILE}: main + para1..4 + gateway + rgb-sidecar)"
+    else
+        # phase1 profile: BTC cross-chain only; no gateway, no rgb-sidecar. Remove them if a
+        # previous rgb-profile run left the containers behind (compose up does not treat a
+        # defined-but-unselected service as an orphan).
+        log "start stack (profile=${SIGNET_PROFILE}: main + para1..4, BTC-only; gateway/sidecar removed)"
+        compose rm -sf gateway rgb-sidecar >/dev/null 2>&1 || true
+    fi
     # The sidecar is normally left running by phase 1. A resume after the whole stack was
     # stopped must start it here too: phase 2's bridge HTTP readiness waits for the sidecar
     # connection, so without it the sign-psbt endpoint never comes up.
-    compose up -d --build --remove-orphans main para1 para2 para3 para4 gateway rgb-sidecar
+    compose up -d --build --remove-orphans "${stack_services[@]}"
     wait_container signet-main 60
     wait_cli_ready main_cli signet-main
     local i
@@ -1026,8 +1110,41 @@ cmd_up() {
 # =====================================================================
 cmd_phase0() {
     rl ""
-    rl "## Phase 0 — stack / DKG / chain33 basics / sidecar health / deposit address (no BTC tx)"
+    if rgb_enabled; then
+        rl "## Phase 0 — stack / DKG / chain33 basics / sidecar health / deposit address (no BTC tx)"
+    else
+        rl "## Phase 0 — stack / DKG / chain33 basics / deposit address (no BTC tx; profile=phase1, BTC-only)"
+    fi
     preflight
+
+    # Stage-one production shape assertions: no RGB component, BTC-only config, official para1.
+    if ! rgb_enabled; then
+        local pcfg
+        for pcfg in chain33.para1.toml chain33.para2.toml chain33.para3.toml chain33.para4.toml; do
+            [ -f "$pcfg" ] || fail "$pcfg missing (run ./run.sh up first)"
+            grep -q "^depositSource=\"${SIGNET_DEPOSIT_SOURCE}\"" "$pcfg" ||
+                fail "$pcfg: depositSource does not match SIGNET_DEPOSIT_SOURCE=${SIGNET_DEPOSIT_SOURCE}"
+            ! grep -q '^\[rpc.sub.light.neutrino.rgb20\]' "$pcfg" ||
+                fail "$pcfg: phase1 profile must not render [rpc.sub.light.neutrino.rgb20]"
+            grep -q '^btcWalletBirthday="' "$pcfg" ||
+                fail "$pcfg: btcWalletBirthday missing (re-run ./run.sh up to render the configs)"
+        done
+        grep -q '^isOfficialNode=true' chain33.para1.toml ||
+            fail "chain33.para1.toml: official node must have isOfficialNode=true"
+        for pcfg in chain33.para2.toml chain33.para3.toml chain33.para4.toml; do
+            grep -q '^isOfficialNode=false' "$pcfg" || fail "$pcfg: non-official node must have isOfficialNode=false"
+        done
+        if container_running signet-gateway; then
+            fail "profile=phase1 must not have signet-gateway running"
+        fi
+        if container_running signet-rgb-sidecar; then
+            fail "profile=phase1 must not have signet-rgb-sidecar running"
+        fi
+        if [ "$SIGNET_DEPOSIT_SOURCE" != "watch" ]; then
+            log "WARN: profile=phase1 overrides the production watch default with depositSource=${SIGNET_DEPOSIT_SOURCE}"
+        fi
+        rl "profile check: BTC-only (no rgb20 config, no gateway/sidecar), official=para1, depositSource=${SIGNET_DEPOSIT_SOURCE}"
+    fi
 
     # chain33 basics
     local h0 h1
@@ -1060,21 +1177,25 @@ cmd_phase0() {
     save_runtime
 
     # sidecar gRPC health (asset is issued in phase 1; empty list is fine here)
-    export SIGNET_TSS_PUBKEY
-    compose up -d rgb-sidecar
-    wait_container signet-rgb-sidecar 60
-    local grpc_out=""
-    for i in $(seq 1 60); do
-        if grpc_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -timeout 5s 2>&1)"; then
-            break
-        fi
-        container_running signet-rgb-sidecar || fail "sidecar container disappeared during gRPC health check"
-        sleep 1
-    done
-    echo "$grpc_out" | grep -q "ListAssets OK" || fail "sidecar gRPC health failed: $grpc_out"
-    rl "sidecar gRPC health: ${grpc_out//$'\n'/; }"
-    # Stop it: phase 1 issues into the same data dir and needs exclusive access.
-    compose stop rgb-sidecar >/dev/null 2>&1 || true
+    if rgb_enabled; then
+        export SIGNET_TSS_PUBKEY
+        compose up -d rgb-sidecar
+        wait_container signet-rgb-sidecar 60
+        local grpc_out=""
+        for i in $(seq 1 60); do
+            if grpc_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -timeout 5s 2>&1)"; then
+                break
+            fi
+            container_running signet-rgb-sidecar || fail "sidecar container disappeared during gRPC health check"
+            sleep 1
+        done
+        echo "$grpc_out" | grep -q "ListAssets OK" || fail "sidecar gRPC health failed: $grpc_out"
+        rl "sidecar gRPC health: ${grpc_out//$'\n'/; }"
+        # Stop it: phase 1 issues into the same data dir and needs exclusive access.
+        compose stop rgb-sidecar >/dev/null 2>&1 || true
+    else
+        log "profile=${SIGNET_PROFILE}: skip sidecar gRPC health (BTC-only)"
+    fi
 
     # deposit-address derivation (chain33 action only; no BTC broadcast)
     local dep_addr reg_hash reg_bare
@@ -1097,7 +1218,7 @@ cmd_phase0() {
     tb1q*) ;;
     *) fail "deposit address is not a signet P2WSH address: $dep_addr" ;;
     esac
-    rl "deposit-address derivation: user=${USER_MAIN_ADDR} -> \`${dep_addr}\` (no BTC broadcast)"
+    rl "deposit-address derivation: user=${USER_MAIN_ADDR} -> \`${dep_addr}\` (no BTC broadcast, depositSource=${SIGNET_DEPOSIT_SOURCE})"
     rl "**Phase 0 PASS**"
 }
 
@@ -1311,22 +1432,9 @@ wait_wallet_sync() {
 # =====================================================================
 # phase 1: TSS funding, asset issuance, minimal BTC deposit + withdrawal
 # =====================================================================
-issue_asset() {
-    if [ -n "${SIGNET_RGB20_ASSET_ID:-}" ]; then
-        log "asset id already configured: ${SIGNET_RGB20_ASSET_ID}; skip issuance"
-        # The sidecar is stopped before issuance (phase0 also stops it for exclusive DB
-        # access), so a rerun that skips issuance must still bring it back up.
-        compose up -d rgb-sidecar
-        wait_container signet-rgb-sidecar 60
-        local i grpc_out=""
-        for i in $(seq 1 60); do
-            if grpc_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -timeout 5s 2>&1)"; then break; fi
-            container_running signet-rgb-sidecar || fail "sidecar disappeared while restarting after skipped issuance"
-            sleep 1
-        done
-        echo "$grpc_out" | grep -q "ListAssets OK" || fail "sidecar gRPC unhealthy after skipped issuance: $grpc_out"
-        return 0
-    fi
+# Derive the DKG P2WPKH address and fund it with two confirmed UTXOs (one RGB genesis seal, one
+# plain BTC pool UTXO for withdrawals). BTC-only (phase1 profile) and RGB runs both need this.
+fund_tss_address() {
     local tss_pub tss_addr
     tss_pub="$(main_cli rgbx getCrossChainInfo -s BTC | jq -r '.pubkey')"
     [ -n "$tss_pub" ] || fail "TSS pubkey empty before funding"
@@ -1359,6 +1467,27 @@ issue_asset() {
         count="$(btc_utxo_count "$tss_addr")"
     fi
     [ "${count:-0}" -ge 2 ] || fail "TSS address has fewer than 2 UTXOs after funding (got ${count:-0})"
+}
+
+issue_asset() {
+    if [ -n "${SIGNET_RGB20_ASSET_ID:-}" ]; then
+        log "asset id already configured: ${SIGNET_RGB20_ASSET_ID}; skip issuance"
+        # The sidecar is stopped before issuance (phase0 also stops it for exclusive DB
+        # access), so a rerun that skips issuance must still bring it back up.
+        compose up -d rgb-sidecar
+        wait_container signet-rgb-sidecar 60
+        local i grpc_out=""
+        for i in $(seq 1 60); do
+            if grpc_out="$("$ENV_DIR/bin/signet-grpc" -addr "127.0.0.1:${SIGNET_SIDECAR_GRPC_PORT}" -timeout 5s 2>&1)"; then break; fi
+            container_running signet-rgb-sidecar || fail "sidecar disappeared while restarting after skipped issuance"
+            sleep 1
+        done
+        echo "$grpc_out" | grep -q "ListAssets OK" || fail "sidecar gRPC unhealthy after skipped issuance: $grpc_out"
+        return 0
+    fi
+    fund_tss_address
+    local tss_pub
+    tss_pub="$SIGNET_TSS_PUBKEY"
 
     # Stop the sidecar (it may be running from phase 0) so issue_usdt gets exclusive DB access.
     compose stop rgb-sidecar >/dev/null 2>&1 || true
@@ -1435,10 +1564,15 @@ deposit_btc() {
     # The official node persists the imported script (wallet + sidecar registry). After a
     # container restart the "watch set grown" log is not re-emitted for an already-known script,
     # so check the persisted registry first and fall back to the log for a new registration.
+    # With depositSource=watch (phase1 profile) there is no sidecar registry: the para1
+    # "watch set grown" log is the only evidence, and deposits are then discovered from the
+    # btcwallet notification stream once the filter view is current (wait_wallet_sync).
     local i known=false
     for ((i = 0; i < 180; i++)); do
         container_running signet-para1 || fail "signet-para1 disappeared while waiting for watch set"
-        if grep -Rqs "\"user_id\"[[:space:]]*:[[:space:]]*\"${USER_MAIN_ADDR}\"" \
+        # Sidecar registry evidence only exists in the rgb profile. Without this profile gate a
+        # stale sidecar data dir from an earlier rgb run would mask a missing watch import.
+        if rgb_enabled && grep -Rqs "\"user_id\"[[:space:]]*:[[:space:]]*\"${USER_MAIN_ADDR}\"" \
             "$SIGNET_SIDECAR_DATA_DIR/user_scripts" 2>/dev/null; then
             known=true
             break
@@ -1503,10 +1637,18 @@ deposit_btc() {
 }
 
 btc_payout_probe() {
-    local dest="$1" received_before="$2" want="$3" min_payout="$4"
-    local received after delta
+    local tx_hash="$1" dest="$2" received_before="$3" want="$4" min_payout="$5"
+    local received after delta state
     container_running signet-para1 || return "$WAIT_INVALIDATED"
     container_running signet-main || return "$WAIT_INVALIDATED"
+    # Require the consensus terminal state too: the balance drops into the lock address as soon
+    # as the withdraw tx executes, so payout + balance alone do not prove bridge Confirm burned it.
+    state="$(query_withdraw_final_state "$tx_hash" 2>/dev/null || true)"
+    if [ "$state" = "released" ]; then
+        printf 'withdrawal was released (unlocked), not settled'
+        return "$WAIT_FATAL"
+    fi
+    [ "$state" = "settled" ] || return 1
     received="$(btc_received_total "$dest" 2>/dev/null || true)"
     [[ "$received" =~ ^[0-9]+$ ]] || return 1
     after="$(query_xbtc_balance "$USER_MAIN_ADDR")"
@@ -1547,7 +1689,7 @@ withdraw_btc() {
     for round in 1 2 3 4; do
         rc=0
         wait_converged 600 5 "BTC payout (round $round)" \
-            btc_payout_probe "$dest" "$received_before" "$want" "$min_payout" || rc=$?
+            btc_payout_probe "$tx_hash" "$dest" "$received_before" "$want" "$min_payout" || rc=$?
         case "$rc" in
         0)
             read -r received_after after <<<"$WAIT_CONVERGED_OUT"
@@ -1572,7 +1714,9 @@ withdraw_btc() {
     done
     received_after="$(btc_received_total "$dest" 2>/dev/null || true)"
     after="$(query_xbtc_balance "$USER_MAIN_ADDR" 2>/dev/null || true)"
-    fail "BTC withdraw not settled after 4 rounds: received $received_before -> ${received_after:-?}, XBTC $before -> ${after:-?}"
+    local final_state
+    final_state="$(query_withdraw_final_state "$tx_hash" 2>/dev/null || true)"
+    fail "BTC withdraw not settled after 4 rounds: finalState=${final_state:-locked}, received $received_before -> ${received_after:-?}, XBTC $before -> ${after:-?}"
 }
 
 # =====================================================================
@@ -1846,9 +1990,17 @@ withdraw_rgb() {
     fail "RGB20 withdraw not settled after 6 rounds: state=${state:-locked}, balance $before -> ${after:-?}, want <= $want"
 }
 
+require_rgb_profile() {
+    rgb_enabled || fail "$1 requires the RGB profile (unset SIGNET_PROFILE or set SIGNET_PROFILE=rgb); current profile=${SIGNET_PROFILE}"
+}
+
 cmd_phase1() {
     rl ""
-    rl "## Phase 1 — TSS funding, asset issuance, minimal BTC deposit + withdrawal"
+    if rgb_enabled; then
+        rl "## Phase 1 — TSS funding, asset issuance, minimal BTC deposit + withdrawal"
+    else
+        rl "## Phase 1 — TSS funding, BTC governance, minimal BTC deposit + withdrawal (profile=phase1, BTC-only)"
+    fi
     preflight
     # A recreated container has a locked wallet; the header relay and TSS sign through it.
     prepare_accounts
@@ -1856,24 +2008,34 @@ cmd_phase1() {
     # for SPV proofs at deposit time. Wait for the local (neutrino) view first, then issue while the
     # relay keeps catching up in the background.
     wait_wallet_sync
-    issue_asset
-    # Snapshot again: from here on a restore keeps the same assetId. Skip when an earlier run
-    # already took it (the volumes are large; a phase resume should not re-tar them).
-    if [ -z "${SIGNET_ISSUED_BACKUP:-}" ]; then
-        backup_state "issued-$(date +%Y%m%d-%H%M%S)"
-        SIGNET_ISSUED_BACKUP="$LAST_BACKUP_DIR"
-        save_runtime
+    if rgb_enabled; then
+        issue_asset
+        # Snapshot again: from here on a restore keeps the same assetId. Skip when an earlier run
+        # already took it (the volumes are large; a phase resume should not re-tar them).
+        if [ -z "${SIGNET_ISSUED_BACKUP:-}" ]; then
+            backup_state "issued-$(date +%Y%m%d-%H%M%S)"
+            SIGNET_ISSUED_BACKUP="$LAST_BACKUP_DIR"
+            save_runtime
+        fi
+    else
+        log "profile=${SIGNET_PROFILE}: skip asset issuance and sidecar steps (BTC-only)"
+        fund_tss_address
     fi
     wait_header_sync
     # Both the neutrino header/filter view (wait_wallet_sync) and the relay (wait_header_sync) are
     # current now: refresh the seed so the next reset starts from the same tip.
     seed_refresh
+    # Stage-one production shape: bridge governance configured for BTC before any user flow.
+    if ! rgb_enabled; then
+        phase1_governance_btc
+    fi
     deposit_btc "phase1-btc-deposit"
     withdraw_btc "phase1-btc-withdraw"
     rl "**Phase 1 PASS**"
 }
 
 cmd_phase2() {
+    require_rgb_profile phase2
     rl ""
     rl "## Phase 2 — RGB (USDT) deposit + withdrawal"
     preflight
@@ -1887,6 +2049,7 @@ cmd_phase2() {
 }
 
 cmd_phase3() {
+    require_rgb_profile phase3
     rl ""
     rl "## Phase 3 — combined cross-chain business flow"
     preflight
@@ -1900,6 +2063,7 @@ cmd_phase3() {
 }
 
 cmd_phase3_withdraw() {
+    require_rgb_profile phase3-withdraw
     rl ""
     rl "## Phase 3 (resume) — BTC + RGB withdrawals"
     preflight
@@ -2167,23 +2331,42 @@ require_cross_chain_asset() {
         fail "cross-chain asset '$symbol' is not registered; run phase1/phase2 first"
 }
 
+# Floor for the enabled per-tx limit: 10x the larger configured BTC deposit/withdrawal amount,
+# at least 10000 sats, so the phase1 limit never blocks the user flow.
+governance_limit_floor() {
+    local floor=$SIGNET_BTC_DEPOSIT_SATS
+    [ "$SIGNET_BTC_WITHDRAW_SATS" -gt "$floor" ] && floor=$SIGNET_BTC_WITHDRAW_SATS
+    floor=$((floor * 10))
+    [ "$floor" -ge 10000 ] || floor=10000
+    echo "$floor"
+}
+
 governance_limits_timelock() {
-    local asset="$SIGNET_GOVERNANCE_ASSET" eff cur_max apply_id pending h loose tight
+    local asset="$SIGNET_GOVERNANCE_ASSET" eff cur_max apply_id pending h loose tight floor target bootstrap
+    floor="$(governance_limit_floor)"
     eff="$(query_effective_config "$asset")"
     cur_max="$(echo "$eff" | jq -r '.config.maxPerTx // 0')"
     [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
     if [ "$cur_max" -le 0 ]; then
-        log "limits: bootstrap $asset limitsEnabled=true maxPerTx=$SIGNET_GOVERNANCE_MAX_PER_TX (first config applies immediately)"
+        bootstrap=$SIGNET_GOVERNANCE_MAX_PER_TX
+        if [ "$bootstrap" -le "$floor" ]; then
+            log "limits: SIGNET_GOVERNANCE_MAX_PER_TX=$bootstrap is not above the phase1 floor; bootstrapping with $((floor + 1))"
+            bootstrap=$((floor + 1))
+        fi
+        log "limits: bootstrap $asset limitsEnabled=true maxPerTx=$bootstrap (first config applies immediately)"
         apply_id="$(apply_bridge_config "$asset" "limitsEnabled,maxPerTx" "bootstrap limits" \
-            --limits-enabled=true --max-per-tx="$SIGNET_GOVERNANCE_MAX_PER_TX")"
+            --limits-enabled=true --max-per-tx="$bootstrap")"
         approve_bridge_config "$apply_id" "bootstrap limits"
         eff="$(query_effective_config "$asset")"
         cur_max="$(echo "$eff" | jq -r '.config.maxPerTx // 0')"
-        [ "$cur_max" = "$SIGNET_GOVERNANCE_MAX_PER_TX" ] ||
-            fail "limits bootstrap not effective: maxPerTx=$cur_max want=$SIGNET_GOVERNANCE_MAX_PER_TX"
+        [ "$cur_max" = "$bootstrap" ] ||
+            fail "limits bootstrap not effective: maxPerTx=$cur_max want=$bootstrap"
         pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
         [ "${pending:-0}" = "0" ] || fail "limits bootstrap was scheduled (pending=$pending); expected immediate"
         rl "governance bootstrap: $asset limitsEnabled=true maxPerTx=$cur_max (immediate)"
+    fi
+    if [ "$cur_max" -lt "$floor" ]; then
+        fail "limits: $asset maxPerTx=$cur_max is below the phase1 floor $floor (10x max(deposit, withdraw)); a raise is timelocked and cannot take effect now; run ./run.sh reset and rerun"
     fi
 
     # Loosening (raise the limit): scheduled; the old value stays in force.
@@ -2199,9 +2382,14 @@ governance_limits_timelock() {
         fail "raised limit took effect before the timelock: maxPerTx=$(echo "$eff" | jq -r '.config.maxPerTx // 0') want old $cur_max"
     rl "timelock (loosening): maxPerTx $cur_max -> $loose scheduled at height $pending; old value remains effective"
 
-    # Tightening (lower the limit): applies now and cancels the pending loosening.
-    tight=$((cur_max - 1))
-    [ "$tight" -ge 1 ] || tight=1
+    # Tightening (lower the limit): applies now and cancels the pending loosening. The target
+    # is deterministic (configured-1, floored at the phase1 floor), so reruns do not keep
+    # decrementing; when the target is already in force, re-applying the same value still
+    # takes the immediate tightening path and cancels the pending loosening.
+    target=$((SIGNET_GOVERNANCE_MAX_PER_TX - 1))
+    [ "$target" -ge "$floor" ] || target=$floor
+    tight=$target
+    [ "$tight" -le "$cur_max" ] || tight=$cur_max
     apply_id="$(apply_bridge_config "$asset" "maxPerTx" "lower limit (tightening)" --max-per-tx="$tight")"
     approve_bridge_config "$apply_id" "lower limit (tightening)"
     eff="$(query_effective_config "$asset")"
@@ -2210,7 +2398,11 @@ governance_limits_timelock() {
     pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
     [ "${pending:-0}" = "0" ] ||
         fail "tightening did not cancel the pending loosening (pending=$pending)"
-    rl "timelock (tightening): maxPerTx $cur_max -> $tight applied immediately and cancelled the pending loosening"
+    if [ "$tight" -eq "$cur_max" ]; then
+        rl "timelock (tightening): maxPerTx held at $tight (phase1 floor/configured target) and the pending loosening was cancelled immediately"
+    else
+        rl "timelock (tightening): maxPerTx $cur_max -> $tight applied immediately and cancelled the pending loosening"
+    fi
     GOV_TIGHT_MAX="$tight"
 }
 
@@ -2303,7 +2495,52 @@ governance_pause() {
     log "NOTE: the deposit pause stays in force until the timelock height $pending; immediate unpause is not allowed by design"
 }
 
+# Stage-one (BTC-only) bridge governance: apply the global limits master + shared fee-rate cap
+# and the BTC asset limits through autonomy, exercise the asymmetric timelock and over-limit
+# CheckTx rejection, and leave limits enabled with the cap set (production stage-one state).
+# RGB20 fee and deposit pause stay in phase4 (rgb profile).
+phase1_governance_btc() {
+    local cid g_eff eff max_per_tx apply_id
+    rl ""
+    rl "## Phase 1 governance — BTC-only on-chain bridge governance (main chain)"
+    cid="$(compose ps -q main | head -1)"
+    [ -n "$cid" ] || fail "phase1 governance: main container is not running (run ./run.sh up)"
+    ensure_main_governance_config "$cid"
+    prepare_accounts
+    require_cross_chain_asset "BTC"
+    ensure_autonomy_exec_funds
+    ensure_autonomy_board
+
+    apply_id="$(apply_bridge_config "" "limitsEnabled,withdrawMaxFeeRateSatPerVbyte" \
+        "stage1 global limits + fee cap" --limits-enabled=true \
+        --withdraw-max-fee-rate-sat-per-vbyte="$SIGNET_GOVERNANCE_FEE_RATE_CAP")"
+    approve_bridge_config "$apply_id" "stage1 global limits + fee cap"
+    g_eff="$(query_effective_config "")"
+    [ "$(echo "$g_eff" | jq -r '.config.limitsEnabled // false')" = "true" ] ||
+        fail "stage1 global limitsEnabled is not true"
+    [ "$(echo "$g_eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
+        fail "stage1 global withdrawMaxFeeRateSatPerVbyte != $SIGNET_GOVERNANCE_FEE_RATE_CAP"
+    rl "stage1 governance global: limitsEnabled=true, withdrawMaxFeeRateSatPerVbyte=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+
+    governance_limits_timelock
+    eff="$(query_effective_config "$SIGNET_GOVERNANCE_ASSET")"
+    [ "$(echo "$eff" | jq -r '.configured // false')" = "true" ] ||
+        fail "$SIGNET_GOVERNANCE_ASSET effective config is not configured after approval"
+    [ "$(echo "$eff" | jq -r '.config.limitsEnabled // false')" = "true" ] ||
+        fail "$SIGNET_GOVERNANCE_ASSET limitsEnabled is not true after bootstrap"
+    max_per_tx="$(echo "$eff" | jq -r '.config.maxPerTx // 0')"
+    [ "$max_per_tx" = "$GOV_TIGHT_MAX" ] ||
+        fail "$SIGNET_GOVERNANCE_ASSET maxPerTx=$max_per_tx want=$GOV_TIGHT_MAX"
+    [ "$(echo "$eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
+        fail "$SIGNET_GOVERNANCE_ASSET effective fee-rate cap != $SIGNET_GOVERNANCE_FEE_RATE_CAP"
+    rl "stage1 governance asset: $SIGNET_GOVERNANCE_ASSET configured=true limitsEnabled=true maxPerTx=$max_per_tx; fee-rate cap visible"
+
+    governance_limits_rejection
+    rl "**Phase 1 governance PASS** (global limits+fee cap, $SIGNET_GOVERNANCE_ASSET limits timelock and over-limit rejection)"
+}
+
 cmd_phase4() {
+    require_rgb_profile phase4
     rl ""
     rl "## Phase 4 — on-chain bridge governance (main chain: apply/approve, asymmetric timelock, pause/limits, RGB20 fee)"
     preflight
@@ -2622,6 +2859,8 @@ reconcile_if_monitoring_up() {
 }
 
 cmd_status() {
+    echo "--- profile ---"
+    echo "  SIGNET_PROFILE=${SIGNET_PROFILE} depositSource=${SIGNET_DEPOSIT_SOURCE}"
     compose ps
     echo "--- runtime ---"
     [ -f "$RUNTIME_ENV" ] && sed 's/^/  /' "$RUNTIME_ENV"
@@ -2653,20 +2892,29 @@ cmd_seed() {
     seed_refresh
 }
 
-ACTION="${1:-all}"
 mkdir -p "$ENV_DIR/backups" "$SIGNET_SIDECAR_DATA_DIR" "$SIGNET_NEUTRINO_SEED_DIR"
 case "$ACTION" in
 all)
     cmd_up
     cmd_phase0
     cmd_phase1
-    cmd_phase2
-    cmd_phase3
-    cmd_phase4
+    if rgb_enabled; then
+        cmd_phase2
+        cmd_phase3
+        cmd_phase4
+    else
+        log "profile=${SIGNET_PROFILE}: all stops after phase1 (RGB phases 2..4 skipped)"
+    fi
+    ;;
+phase1-btc)
+    # Stage-one production shape: full BTC cross-chain (XBTC) flow without any RGB component.
+    cmd_up
+    cmd_phase0
+    cmd_phase1
     ;;
 up) cmd_up ;;
 render) preflight; save_runtime; render_configs ;;
-build) preflight; build_binaries; build_sidecar_image ;;
+build) preflight; build_binaries; if rgb_enabled; then build_sidecar_image; fi ;;
 phase0) cmd_phase0 ;;
 phase1) cmd_phase1 ;;
 phase2) cmd_phase2 ;;
@@ -2685,5 +2933,5 @@ monitoring)
     *) fail "usage: ./run.sh monitoring up|down|check" ;;
     esac
     ;;
-*) fail "unknown action: $ACTION (up|phase0|phase1|phase2|phase3|phase4|all|status|down|reset|seed|monitoring)" ;;
+*) fail "unknown action: $ACTION (up|phase0|phase1|phase1-btc|phase2|phase3|phase4|all|status|down|reset|seed|monitoring)" ;;
 esac

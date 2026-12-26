@@ -74,8 +74,9 @@ Phases (the runner stops at the first failure):
   stack, run DKG, snapshot `(TSS share, chain33 datadir, sidecar /data)`.
 * `phase0` — stack/DKG checks, chain33 basics (block/transfer/balance), sidecar gRPC health,
   deposit-address derivation. **No BTC transaction is broadcast.**
-* `phase1` — fund the TSS address, issue the RGB asset, wait for the BTC header relay to catch
-  up, run a minimal BTC deposit + BTC withdrawal.
+* `phase1` — fund the TSS address, issue the RGB asset (rgb profile); under `phase1` run
+  BTC-only bridge governance instead; wait for the BTC header relay to catch up, run a minimal
+  BTC deposit + BTC withdrawal and assert the withdrawal's consensus terminal state is `settled`.
 * `phase2` — RGB (USDT) deposit + withdrawal. (The pending consignment is not provided to the
   sidecar until its anchor BTC transaction has at least one confirmation; the harness waits for
   blocks and retries `AnchorPending` a bounded number of rounds.)
@@ -89,6 +90,69 @@ Phases (the runner stops at the first failure):
 Useful subcommands: `./run.sh status`, `./run.sh down`, `./run.sh reset` (reset also removes
 volumes; the next `up` runs a new DKG, which changes the TSS address and requires re-issuing
 the asset).
+
+### Stage-one BTC-only mode (`phase1-btc`)
+
+`./run.sh phase1-btc` (equivalent to `SIGNET_PROFILE=phase1 ./run.sh all`, and the profile can
+also be selected per command with `SIGNET_PROFILE=phase1 ./run.sh up|render|phase0|phase1`)
+models the stage-one production deployment: **BTC cross-chain (XBTC) only**, with no RGB
+component.
+
+What differs from the default `all` run:
+
+| | `all` (profile `rgb`) | `phase1-btc` (profile `phase1`) |
+|---|---|---|
+| services started | main, para1..4, gateway, rgb-sidecar | main, para1..4 only; stale gateway/sidecar containers are removed |
+| `[rpc.sub.light.neutrino.rgb20]` | rendered (with the `allowInsecure*` test opt-ins for plaintext gateway/sidecar) | **omitted** (`initRgb20Adapter` skips) |
+| `depositSource` default | `addrindex` | `watch` (neutrino/btcwallet watch set) |
+| sidecar image build | yes | skipped |
+| phases run | up, phase0..4 | up, phase0, phase1 |
+| phase0 checks | chain33 basics, DKG, deposit address, sidecar gRPC health | same plus BTC-only profile assertions (no rgb20 config, no gateway/sidecar containers, official=para1, watch default) |
+| phase1 asset issuance / RGB backup | yes | skipped; TSS funding, `wait_header_sync`, `seed_refresh`, BTC-only governance, `deposit_btc`, `withdraw_btc` kept |
+| phase1 governance | phase4 (limits, timelock, pause, RGB20 fee) | BTC-only governance before user flow: global limits + fee-rate cap, `XBTC` limits timelock and over-limit CheckTx rejection; the limit left enabled is at least 10x max(deposit, withdraw) (floor 10000 sats) and its tightened target is deterministic across reruns |
+| BTC withdrawal check | payout + balance | payout + balance + consensus terminal state `settled` |
+
+An explicit `SIGNET_DEPOSIT_SOURCE` (environment or `.env`) always overrides the profile
+default; phase0 logs a warning when a `phase1` run deviates from `watch`. In `watch` mode the
+official para1 node imports each registered deposit script into the btcwallet watch set
+(`watch set grown` in its logs) and deposits are discovered from the wallet notification stream
+once the neutrino filter view is current; the sidecar registry check in `deposit_btc` is
+bypassed when no sidecar is present, so it cannot mask a missing import with stale sidecar data.
+
+Signet-only differences that remain in the `phase1` profile (all documented as test values):
+
+* Confirmation depths are low: `[exec.sub.rgbx].minBtcConfirmations=1`,
+  `rpc.sub.light.neutrino.blockConfirmations=1`, `mainChainConfirmations=1`. Signet cannot mine
+  (production N=6 would add ~60 minutes per deposit) and the solo main chain only advances on a
+  transaction (so a pending window >1 would stall). This hides the production `B + N` depth
+  interaction described in `CONFIG.md` §2.2.1 / §9.
+* `userDepositSweep` uses `intervalSeconds=3`, `minUtxos=1`, `minConfirmations=1` (production
+  defaults are 300 / 5 / 6) and `abandonOperators` is the local test address.
+* `[mver.autonomy]` uses test ratios / ticket price, and the governance step uses the
+  signet-only `SIGNET_GOVERNANCE_MAX_PER_TX` / `SIGNET_GOVERNANCE_FEE_RATE_CAP` values. The
+  phase1 limit is clamped to at least 10x the larger configured BTC deposit/withdrawal amount
+  (floor 10000 sats), and the tightened target is derived from the configured value rather than
+  the current one so reruns do not keep decrementing it.
+* `btcWalletBirthday` defaults to the first render/up time of a fresh stack and is persisted in
+  `runtime.env`, so later re-renders/resumes keep the same value until `reset` (production must
+  set the unified deployment start time); signet also cannot avoid the fresh-wallet-on-history
+  alert because the public chain already has blocks.
+* The external signet node is reached over `btcRPC` (TLS cert + credentials); the harness also
+  uses it for broadcasts/confirmation waits. `watch` mode does not require `addrindex=1`.
+* `allowRegtestTimeWarp` is rendered `false` in this profile (it only affects regtest anyway).
+
+Switching between profiles on the same volumes is not supported: the `phase1` and `rgb` runs
+differ in issued assets, sidecar state and governance state; run `./run.sh reset` first.
+
+Prerequisites are the same as the default stack (`.env` with the external signet node /
+tunnel / RPC cert / faucet WIF and the Go + Docker toolchain). `SIGNET_GATEWAY_TOKEN` and
+`SIGNET_SIDECAR_AUTH_TOKEN` are not required for this profile; `status`, `down` and `reset`
+also run without them. RGB phases (`phase2`, `phase3`, `phase3-withdraw`, `phase4`) refuse
+to run under `SIGNET_PROFILE=phase1`; the default profile keeps the full RGB regression
+unchanged.
+
+Use `./run.sh render` with `SIGNET_PROFILE=phase1` to inspect the rendered configs without
+starting anything.
 
 ### Tunnel connectivity and outage tolerance
 
