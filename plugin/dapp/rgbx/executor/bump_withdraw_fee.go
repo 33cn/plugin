@@ -105,7 +105,7 @@ func (r *rgbx) validateBumpWithdrawFee(fromAddr, txHash string,
 	}
 	withdrawalTxHash := bump.GetWithdrawalTxHash()
 	withdraw := &rtypes.WithdrawAsset{}
-	if err := readDB(r.GetStateDB(), formatPayloadKey(withdrawalTxHash), withdraw); err != nil {
+	if err := readTxPayload(r.GetStateDB(), withdrawalTxHash, withdraw); err != nil {
 		elog.Error("checkBumpWithdrawFee read withdraw payload", "txHash", txHash,
 			"withdrawalTxHash", hex.EncodeToString(withdrawalTxHash), "err", err)
 		return 0, ErrWithdrawNotExist

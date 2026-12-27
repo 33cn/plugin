@@ -20,10 +20,6 @@ import (
 type config struct {
 	BtcNetName           string `json:"btcNetName"`
 	AllowRegtestTimeWarp bool   `json:"allowRegtestTimeWarp"`
-	// AllowBtcIndexMismatch 逃生阀（默认 false）：localdb 的逐高度头与 statedb 的 canonical 窗口/tip
-	// 不一致时，查询默认 fail-closed 拒绝（见 btc_index_guard.go）。仅在确认要冷修（重建本地索引）时
-	// 临时打开；打开后不一致只报错、不拒绝。
-	AllowBtcIndexMismatch bool `json:"allowBtcIndexMismatch"`
 	// BtcCheckpointHeight / BtcCheckpointHash: deploy-time BTC checkpoint anchor under
 	// [exec.sub.lightclient]. Both must be set together (or both absent); 0/absent disables.
 	// Read from the same sub-config by the neutrino relay, so executor and relay share one value.
@@ -156,6 +152,10 @@ func readDB(kdb db.KV, key []byte, result types.Message) error {
 	return types.Decode(val, result)
 }
 
+// getBtcLastHeader reads the canonical tip header stored at btc-lastheader (full protobuf
+// header as submitted by the relay). Only Height/Hash are consensus-relevant; its stored
+// Confirmations is the submission-time value and is not kept in sync with per-height reads
+// (which derive Confirmations from this tip height).
 func getBtcLastHeader(sdb db.KV) (*ltypes.BtcHeader, error) {
 
 	header := &ltypes.BtcHeader{}
@@ -166,24 +166,48 @@ func getBtcLastHeader(sdb db.KV) (*ltypes.BtcHeader, error) {
 	return header, err
 }
 
-func getBtcHeader(ldb db.KV, height uint64) (*ltypes.BtcHeader, error) {
-
-	header := &ltypes.BtcHeader{}
-	err := readDB(ldb, btcHeaderKey(height), header)
-	return header, err
-}
-
-// getBtcHeaderFromState reads the consensus-state canonical header table. This is the only
-// source consensus validation may use for historical header context (LocalDB is a query cache).
+// getBtcHeaderFromState reads the canonical per-height header from consensus state, which
+// stores the compact encoding (raw 80-byte Bitcoin header + height). Every lightclient
+// reader of StateDB per-height values must go through this helper (or
+// ltypes.DecodeBtcHeaderState): the raw protobuf message carries only rawHeader + height and
+// is NOT a populated BtcHeader. This is the only source consensus validation may use for
+// historical header context (LocalDB is a query index).
+//
+// Heights above the canonical tip are treated as absent: reorgs never delete stale per-height
+// entries (StateDB has no effective delete under kvmvccmavl), so the tip boundary is what
+// hides an orphaned old branch. A later canonical header written at the same height overwrites
+// the stale value and becomes visible.
 func getBtcHeaderFromState(sdb db.KV, height uint64) (*ltypes.BtcHeader, error) {
-	header := &ltypes.BtcHeader{}
-	err := readDB(sdb, btcHeaderStateKey(height), header)
+	if sdb == nil {
+		return nil, types.ErrNotFound
+	}
+	tip, err := getBtcLastHeader(sdb)
 	if err != nil {
 		return nil, err
 	}
-	if header.GetHash() == "" {
+	if tip.GetHash() == "" || height > tip.GetHeight() {
 		return nil, types.ErrNotFound
 	}
+	val, err := sdb.Get(btcHeaderStateKey(height))
+	if err != nil {
+		return nil, err
+	}
+	if len(val) == 0 {
+		return nil, types.ErrNotFound
+	}
+	header, err := ltypes.DecodeBtcHeaderState(val)
+	if err != nil {
+		elog.Error("getBtcHeaderFromState decode compact header", "height", height, "err", err)
+		return nil, err
+	}
+	if header.GetHeight() != height {
+		elog.Error("getBtcHeaderFromState height mismatch", "keyHeight", height, "storedHeight", header.GetHeight())
+		return nil, types.ErrNotFound
+	}
+	// Per-height reads derive Confirmations from the canonical tip (canonical semantics);
+	// btc-lastheader's own stored Confirmations is the relay submission-time value and is
+	// intentionally not used here.
+	header.Confirmations = tip.GetHeight() - height + 1
 	return header, nil
 }
 

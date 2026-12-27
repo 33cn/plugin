@@ -52,9 +52,8 @@ func installValidDepositProof(t *testing.T, r *rgbx, state db.DB, deposit *rtype
 	require.NoError(t, err)
 
 	height := atomic.AddInt64(&depositProofHeightSeq, 1)
-	blockHash := "deposit-block-" + seed
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash:       blockHash,
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash:       "deposit-block-" + seed,
 		Height:     uint64(height),
 		MerkleRoot: rootHash.String(),
 	})
@@ -65,7 +64,7 @@ func installValidDepositProof(t *testing.T, r *rgbx, state db.DB, deposit *rtype
 	deposit.TxProof = &rtypes.BtcTxProof{
 		TxData:      raw.Bytes(),
 		BlockHeight: uint64(height),
-		BlockHash:   blockHash,
+		BlockHash:   hdr.GetHash(),
 		TxIndex:     0,
 		MerkleProof: branch,
 	}

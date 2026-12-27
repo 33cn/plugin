@@ -195,3 +195,34 @@ func TestRgbx_ExecLocal_WithdrawHashIndexRemovedByConfirm(t *testing.T) {
 	_, err = db.Get(formatPendingTxHashKey(withdrawTx.Hash()))
 	require.Equal(t, types.ErrNotFound, err)
 }
+
+// TestRgbx_ExecLocal_ConfirmTimeout covers local side effects of a timeout confirm: it is a
+// no-op (Exec_Confirm returns an empty receipt), so it must neither remove the local pending
+// record nor advance/rewind the confirmed-height watermark.
+func TestRgbx_ExecLocal_ConfirmTimeout(t *testing.T) {
+	r := newRgbx()
+	tx, err := r.GetExecutorType().CreateTransaction(rtypes.NameConfirmAction, &rtypes.ConfirmTx{
+		TxBlockHeight: 1, TxIndex: 2, Timeout: true, ConfirmedBlockHeight: 5,
+	})
+	require.NoError(t, err)
+
+	dir, db, local := util.CreateTestDB()
+	defer util.CloseTestDB(dir, db)
+	r.SetLocalDB(local)
+	require.NoError(t, db.Set(formatPendingTxKey(1, 2), types.Encode(&rtypes.PendingTx{
+		TxBlockHeight: 1, TxIndex: 2, TxHash: []byte("pending-timeout"),
+	})))
+	require.NoError(t, db.Set([]byte(confirmedHeightKey), types.Encode(&types.Int64{Data: 3})))
+
+	kvSet, err := r.ExecLocal(tx, &types.ReceiptData{}, 0)
+	require.NoError(t, err)
+	testSetKV(t, db, kvSet, true)
+
+	pending := &rtypes.PendingTx{}
+	require.NoError(t, readDB(local, formatPendingTxKey(1, 2), pending))
+	require.Equal(t, []byte("pending-timeout"), pending.GetTxHash(), "timeout must not remove pending")
+
+	height := &types.Int64{}
+	require.NoError(t, readDB(local, []byte(confirmedHeightKey), height))
+	require.Equal(t, int64(3), height.GetData(), "timeout must not change the confirmed-height watermark")
+}

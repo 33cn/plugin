@@ -21,6 +21,11 @@ message BtcHeader {
     int64  difficulty    = 9;
     string previousHash  = 10;
     string nextHash      = 11;
+    // Compact per-height consensus-state payload: the raw 80-byte Bitcoin header
+    // (version || prevHash || merkleRoot || time || bits || nonce). Only present in
+    // mavl-lightclient-btc-header-<height> values; state values MUST be decoded through
+    // lighttypes.DecodeBtcHeaderState (the protobuf getters expose only height/rawHeader).
+    bytes  rawHeader     = 12;
 }
 
 // BtcChainNode 头链索引项：canonical 链上某个区块的高度、hash 与其累积工作量。

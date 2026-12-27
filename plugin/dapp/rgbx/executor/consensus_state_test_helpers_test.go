@@ -1,13 +1,18 @@
 package executor
 
 import (
+	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/33cn/chain33/types"
 	auty "github.com/33cn/plugin/plugin/dapp/autonomy/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,10 +45,54 @@ func setBtcLastHeaderForTest(t *testing.T, state kvSetter, header *ltypes.BtcHea
 	require.NoError(t, state.Set(ltypes.BtcLastHeaderStateKey(), types.Encode(header)))
 }
 
-// setBtcHeaderForTest writes a canonical BTC header into the lightclient consensus header table.
-func setBtcHeaderForTest(t *testing.T, state kvSetter, header *ltypes.BtcHeader) {
+// newTestBtcHeader builds a complete, wire-consistent BTC header whose Hash matches its
+// 80-byte header payload, so it can be encoded with ltypes.EncodeBtcHeaderState.
+func newTestBtcHeader(t *testing.T, height uint64, merkleRoot, salt string) *ltypes.BtcHeader {
 	t.Helper()
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(header.GetHeight()), types.Encode(header)))
+	merkle, err := chainhash.NewHashFromStr(merkleRoot)
+	require.NoError(t, err)
+	prev := chainhash.DoubleHashH([]byte(fmt.Sprintf("rgbx-test-prev-%d-%s", height, salt)))
+	nonceHash := chainhash.DoubleHashH([]byte(fmt.Sprintf("rgbx-test-nonce-%d-%s", height, salt)))
+	w := &wire.BlockHeader{
+		Version:    2,
+		PrevBlock:  prev,
+		MerkleRoot: *merkle,
+		Timestamp:  time.Unix(1700000000+int64(height), 0),
+		Bits:       0x207fffff,
+		Nonce:      binary.BigEndian.Uint32(nonceHash[:4]),
+	}
+	return &ltypes.BtcHeader{
+		Hash:         w.BlockHash().String(),
+		Height:       height,
+		Version:      uint32(w.Version),
+		MerkleRoot:   w.MerkleRoot.String(),
+		Time:         w.Timestamp.Unix(),
+		Nonce:        uint64(w.Nonce),
+		Bits:         int64(w.Bits),
+		PreviousHash: w.PrevBlock.String(),
+	}
+}
+
+// setBtcHeaderForTest writes a canonical BTC header in lightclient's compact consensus-state
+// encoding at BtcHeaderStateKey(height). The caller's partial header supplies Height,
+// MerkleRoot and a salt (its Hash field is only used as salt so distinct test headers get
+// distinct hashes); the returned header carries the resulting wire-consistent Hash.
+func setBtcHeaderForTest(t *testing.T, state kvSetter, header *ltypes.BtcHeader) *ltypes.BtcHeader {
+	t.Helper()
+	full := newTestBtcHeader(t, header.GetHeight(), header.GetMerkleRoot(), header.GetHash())
+	encoded, err := ltypes.EncodeBtcHeaderState(full)
+	require.NoError(t, err)
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(full.GetHeight()), encoded))
+	return full
+}
+
+// setBtcHeaderStateForTest writes a full header in lightclient's compact encoding at the
+// given state key height (which may differ from header.Height for mismatch tests).
+func setBtcHeaderStateForTest(t *testing.T, state kvSetter, keyHeight uint64, header *ltypes.BtcHeader) {
+	t.Helper()
+	encoded, err := ltypes.EncodeBtcHeaderState(header)
+	require.NoError(t, err)
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(keyHeight), encoded))
 }
 
 // setBtcNetNameForTest pins the BTC network name in rgbx consensus state.

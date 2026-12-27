@@ -245,14 +245,15 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 			MerkleProof: nil,
 		},
 	}
-	msg := computeDepositSignMessage(dep)
-	sig := ecdsa.Sign(priv, msg)
-	dep.ThresholdSig = sig.Serialize()
-
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	dep.TxProof.BlockHash = hdr.GetHash()
+	// Sign after the proof block hash is finalized: thresholdSig covers the whole DepositAsset.
+	msg := computeDepositSignMessage(dep)
+	sig := ecdsa.Sign(priv, msg)
+	dep.ThresholdSig = sig.Serialize()
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	// 链上登记的类别是 RGB20，充值才走 thresholdSig 门禁分支（不再按符号字面量判断）。

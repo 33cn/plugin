@@ -98,8 +98,9 @@ func TestLightclientCheckBtcHeaders(t *testing.T) {
 	var prev *ltypes.BtcHeader
 	for h := uint64(90); h <= 100; h++ {
 		prev = mineBtcHeader(t, prev, h, regtest.PowLimitBits, ts.Add(time.Duration(h-90)*time.Minute))
-		require.NoError(t, stateDB.Set(btcHeaderStateKey(h), types.Encode(prev)))
-		require.NoError(t, localDB.Set(btcHeaderKey(h), types.Encode(prev)))
+		encoded, err := ltypes.EncodeBtcHeaderState(prev)
+		require.NoError(t, err)
+		require.NoError(t, stateDB.Set(btcHeaderStateKey(h), encoded))
 	}
 	next := mineBtcHeader(t, prev, 101, regtest.PowLimitBits, ts.Add(20*time.Minute))
 
@@ -156,6 +157,41 @@ func TestLightclientCheckBtcHeaders(t *testing.T) {
 		badBitsHeader := mineBtcHeader(t, prev, 101, regtest.PowLimitBits-1, ts.Add(2*time.Minute))
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{badBitsHeader}}, commitPriv)
 		require.Equal(t, ErrBtcTargetBits, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("inbound rawHeader rejected", func(t *testing.T) {
+		bad := cloneHeader(next)
+		bad.RawHeader = []byte{1, 2, 3}
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{bad}}, commitPriv)
+		require.Equal(t, types.ErrInvalidParam, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("nonce out of uint32 range", func(t *testing.T) {
+		bad := cloneHeader(next)
+		bad.Nonce = 1 << 32
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{bad}}, commitPriv)
+		require.Equal(t, ErrToBtcWireHeader, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("bits out of uint32 range", func(t *testing.T) {
+		bad := cloneHeader(next)
+		bad.Bits = 1 << 32
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{bad}}, commitPriv)
+		require.Equal(t, ErrToBtcWireHeader, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("negative time", func(t *testing.T) {
+		bad := cloneHeader(next)
+		bad.Time = -1
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{bad}}, commitPriv)
+		require.Equal(t, ErrToBtcWireHeader, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("time out of uint32 range", func(t *testing.T) {
+		bad := cloneHeader(next)
+		bad.Time = 1 << 32
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{bad}}, commitPriv)
+		require.Equal(t, ErrToBtcWireHeader, cli.CheckTx(tx, 0))
 	})
 
 	t.Run("success", func(t *testing.T) {
@@ -261,13 +297,14 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 		commitAddr, commitPriv := util.Genaddress()
 		useTestGuardianNodes(t, stateDB, commitAddr)
 
-		// localDB 里伪造一条回到创世的连续头链：不能作为 bootstrap 锚点（信任根只有创世/checkpoint）。
+		// localDB 里伪造一条回到创世的连续 hash→height 索引链：不能作为 bootstrap 锚点
+		// （信任根只有创世/checkpoint；逐高度头只存在共识 StateDB）。
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
 		h2 := mineBtcHeader(t, h1, 2, regtest.PowLimitBits, ts.Add(time.Minute))
 		h3 := mineBtcHeader(t, h2, 3, regtest.PowLimitBits, ts.Add(2*time.Minute))
 		h4 := mineBtcHeader(t, h3, 4, regtest.PowLimitBits, ts.Add(3*time.Minute))
 		for _, h := range []*ltypes.BtcHeader{h1, h2, h3, h4} {
-			require.NoError(t, localDB.Set(btcHeaderKey(h.Height), types.Encode(h)))
+			require.NoError(t, localDB.Set(btcHeaderHashHeightKey(h.GetHash()), types.Encode(&types.Int64{Data: int64(h.Height)})))
 		}
 
 		h5 := mineBtcHeader(t, h4, 5, regtest.PowLimitBits, ts.Add(4*time.Minute))
@@ -280,13 +317,13 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 		commitAddr, commitPriv := util.Genaddress()
 		useTestGuardianNodes(t, stateDB, commitAddr)
 
-		// localDB 在高度 3 处断链（缺一个头），回溯必须失败。
+		// localDB 的索引链在高度 3 处断链，同样不能作为 bootstrap 锚点。
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
 		h2 := mineBtcHeader(t, h1, 2, regtest.PowLimitBits, ts.Add(time.Minute))
 		h4 := &ltypes.BtcHeader{Height: 4, Hash: "deadbeef", PreviousHash: h2.Hash}
-		require.NoError(t, localDB.Set(btcHeaderKey(h1.Height), types.Encode(h1)))
-		require.NoError(t, localDB.Set(btcHeaderKey(h2.Height), types.Encode(h2)))
-		require.NoError(t, localDB.Set(btcHeaderKey(h4.Height), types.Encode(h4)))
+		require.NoError(t, localDB.Set(btcHeaderHashHeightKey(h1.GetHash()), types.Encode(&types.Int64{Data: int64(h1.Height)})))
+		require.NoError(t, localDB.Set(btcHeaderHashHeightKey(h2.GetHash()), types.Encode(&types.Int64{Data: int64(h2.Height)})))
+		require.NoError(t, localDB.Set(btcHeaderHashHeightKey(h4.GetHash()), types.Encode(&types.Int64{Data: int64(h4.Height)})))
 
 		h5 := mineBtcHeader(t, h4, 5, regtest.PowLimitBits, ts.Add(4*time.Minute))
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h5}}, commitPriv)
@@ -328,17 +365,28 @@ func TestLightclientExecBtcHeaders(t *testing.T) {
 		setupTestDriver(t, cli)
 		cli.SetStateDB(stateDB)
 
-		prev := &ltypes.BtcHeader{Height: 100, Hash: "prevhash", Bits: int64(chaincfg.RegressionNetParams.PowLimitBits)}
+		ts := time.Unix(1700000000, 0)
+		prev := mineBtcHeaderFrom(t, chaincfg.RegressionNetParams.GenesisHash.String(),
+			100, chaincfg.RegressionNetParams.PowLimitBits, ts)
+		commit := mineBtcHeader(t, prev, 101, chaincfg.RegressionNetParams.PowLimitBits, ts.Add(time.Minute))
+		commit.Confirmations = 6
 		require.NoError(t, stateDB.Set(btcLastHeaderKey(), types.Encode(prev)))
-		commit := &ltypes.BtcHeader{Height: 101, Hash: "commithash", PreviousHash: prev.Hash,
-			Bits: int64(chaincfg.RegressionNetParams.PowLimitBits), Confirmations: 6}
+		encodedPrev, err := ltypes.EncodeBtcHeaderState(prev)
+		require.NoError(t, err)
+		require.NoError(t, stateDB.Set(btcHeaderStateKey(prev.Height), encodedPrev))
 
 		recp, err := cli.Exec_BtcHeaders(&ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{commit}}, &types.Transaction{}, 0)
 		require.NoError(t, err)
 		require.EqualValues(t, types.ExecOk, recp.Ty)
 		// B3/B4：切换 canonical tip 时写 tip、链索引窗口、逐高度头表与 bootstrap 锚点
 		require.Equal(t, types.Encode(commit), kvValue(recp.KV, btcLastHeaderKey()))
-		require.NotNil(t, kvValue(recp.KV, btcHeaderStateKey(commit.Height)))
+		compact := kvValue(recp.KV, btcHeaderStateKey(commit.Height))
+		require.NotNil(t, compact)
+		require.LessOrEqual(t, len(compact), 120, "逐高度头写入共识状态的是紧凑编码")
+		decoded, err := ltypes.DecodeBtcHeaderState(compact)
+		require.NoError(t, err)
+		require.Equal(t, commit.GetHash(), decoded.GetHash())
+		require.Equal(t, commit.GetMerkleRoot(), decoded.GetMerkleRoot())
 		require.Equal(t, int64(100), func() int64 {
 			anchor := &types.Int64{}
 			require.NoError(t, types.Decode(kvValue(recp.KV, btcContextAnchorKey()), anchor))
@@ -383,12 +431,9 @@ func TestLightclientExecLocalBtcHeaders(t *testing.T) {
 
 	h1 := &ltypes.BtcHeader{Height: 11, Hash: "h11"}
 	h2 := &ltypes.BtcHeader{Height: 12, Hash: "h12"}
-	// 旧 canonical 头：高度 11..12 上原来的头，切换后它们的可查性必须被撤掉
+	// 旧分支残留的 hash 索引不再删除（由 Query_GetBtcHeaderByHash 的 StateDB hash 校验兜底）。
 	old1 := &ltypes.BtcHeader{Height: 11, Hash: "old11"}
-	old2 := &ltypes.BtcHeader{Height: 12, Hash: "old12"}
-	require.NoError(t, localDB.Set(btcHeaderKey(old1.Height), types.Encode(old1)))
 	require.NoError(t, localDB.Set(btcHeaderHashHeightKey(old1.Hash), types.Encode(&types.Int64{Data: int64(old1.Height)})))
-	require.NoError(t, localDB.Set(btcHeaderKey(old2.Height), types.Encode(old2)))
 
 	tx := &types.Transaction{Execer: []byte(ltypes.LightclientX)}
 	receiptData := &types.ReceiptData{Logs: []*types.ReceiptLog{
@@ -401,14 +446,37 @@ func TestLightclientExecLocalBtcHeaders(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, dbSet)
 
-	require.True(t, hasKV(dbSet.KV, btcHeaderKey(h1.Height)))
+	// LocalDB 只写 hash -> height 查询索引，不写逐高度完整头副本，也不写删除（nil value）。
 	require.True(t, hasKV(dbSet.KV, btcHeaderHashHeightKey(h1.Hash)))
-	require.True(t, hasKV(dbSet.KV, btcHeaderKey(h2.Height)))
 	require.True(t, hasKV(dbSet.KV, btcHeaderHashHeightKey(h2.Hash)))
-	// 被替换掉的旧 canonical 高度（11、12 = [forkHeight+1, lastHeight]）与旧 hash 索引一起删除
-	require.True(t, hasKV(dbSet.KV, btcHeaderHashHeightKey(old1.Hash)))
-	require.Equal(t, []byte(nil), kvValue(dbSet.KV, btcHeaderKey(old1.Height)))
-	require.Equal(t, []byte(nil), kvValue(dbSet.KV, btcHeaderKey(old2.Height)))
+	indexPrefix := btcHeaderHashHeightKey("")
+	rollbackKey := types.CalcRollbackKey(types.GetRealExecName(tx.Execer), tx.Hash())
+	indexHeights := map[string]int64{}
+	rollbackCount := 0
+	for _, kv := range dbSet.KV {
+		require.NotNil(t, kv.GetValue(), "localdb 更新不得包含删除项")
+		require.NotEqual(t, legacyBtcLocalHeaderKey(h1.Height), kv.GetKey())
+		require.NotEqual(t, legacyBtcLocalHeaderKey(h2.Height), kv.GetKey())
+		switch {
+		case bytes.HasPrefix(kv.GetKey(), indexPrefix):
+			height := &types.Int64{}
+			require.NoError(t, types.Decode(kv.GetValue(), height), "hash->height 索引值必须是 Int64")
+			indexHeights[string(kv.GetKey()[len(indexPrefix):])] = height.GetData()
+		case bytes.Equal(kv.GetKey(), rollbackKey):
+			rbLog := &types.ReceiptLog{}
+			require.NoError(t, types.Decode(kv.GetValue(), rbLog), "rollback KV 必须解码为 ReceiptLog")
+			require.Equal(t, int32(types.TyLogRollback), rbLog.GetTy())
+			rollbackCount++
+		default:
+			t.Fatalf("unexpected localdb KV key=%q", string(kv.GetKey()))
+		}
+	}
+	require.Equal(t, map[string]int64{h1.Hash: int64(h1.Height), h2.Hash: int64(h2.Height)}, indexHeights,
+		"只应写本批两个头的 hash->height 索引")
+	require.Equal(t, 1, rollbackCount, "必须存在一条 rollback 记录")
+	require.False(t, hasKV(dbSet.KV, btcHeaderHashHeightKey(old1.Hash)),
+		"旧分支的 hash 索引允许残留，不主动删除")
+	require.False(t, hasKV(dbSet.KV, legacyBtcLocalHeaderKey(old1.Height)))
 }
 
 // TestBtcHeadersPerTxLimit 覆盖 B7：单笔交易的头数上限。
@@ -754,7 +822,19 @@ func cloneHeader(h *ltypes.BtcHeader) *ltypes.BtcHeader {
 		Difficulty:    h.GetDifficulty(),
 		PreviousHash:  h.GetPreviousHash(),
 		NextHash:      h.GetNextHash(),
+		RawHeader:     h.GetRawHeader(),
 	}
+}
+
+func legacyBtcLocalHeaderKey(height uint64) []byte {
+	return []byte(KeyPrefixLocalDB + fmt.Sprintf("btc-header-%010d", height))
+}
+
+func setBtcStateHeader(t *testing.T, state dbm.KV, header *ltypes.BtcHeader) {
+	t.Helper()
+	encoded, err := ltypes.EncodeBtcHeaderState(header)
+	require.NoError(t, err)
+	require.NoError(t, state.Set(btcHeaderStateKey(header.GetHeight()), encoded))
 }
 
 func setupTestDriver(t *testing.T, cli *lightclient) {

@@ -31,19 +31,19 @@
 | ② 锁定 | `crosschain.go:354` `Exec_Withdraw` | 派生 `BurnOperationID(symbol, chain33TxHash)`（`crosschain.go:404`） | — |
 | ③ 记台账 | `crosschain.go:410` → `operation.go:113-141` `recordBurnOperation` | 写不可变记录 + 下标 + 供应量索引（**不动 `burned`**，`operation.go:110-112`） | stateDB（共识） |
 | ④ 转账 | `crosschain.go:416` | `tx.From()` → 锁定地址 | stateDB（账户余额） |
-| ⑤ 存 payload | `crosschain.go:444-447` | `formatPayloadKey(txHash)` = 归一后的 `WithdrawAsset` | stateDB（共识） |
-| ⑥ 落 pending（共识）与发日志 | `crosschain.go:448-468` | `formatPendingTxStateKey(txHash)` 写 `PendingTx{...}` 到共识状态 + `TyPendingTxLog` | **stateDB（共识）** + 回执 log |
+| ⑤ 存单条共识交易记录 | `crosschain.go` `Exec_Withdraw` | `formatTxStateKey(txHash)` 写一条 `RgbxTxState{Pending, Payload}`（归一后的 `WithdrawAsset` + `PendingTx{...}`） | stateDB（共识） |
+| ⑥ 发日志 | `crosschain.go` `Exec_Withdraw` | `TyPendingTxLog`（`ExecLocal_Withdraw` 据此写 LocalDB 查询索引） | 回执 log |
 | ⑦ 写 LocalDB 查询索引 | `exec_local.go:50-82` `ExecLocal_Withdraw` | 由 ⑥ 的 log 写 height/index、按 from、txhash→blockIndex 索引供 `Query_ListPendingTx` 桥轮询（**不是共识判据**） | LocalDB（节点私有，查询索引） |
 | ⑧ 桥拉取 | `rgbx.go:109-170` `pullPendingTx`（每 10s） | `Query_ListPendingTx` → `withdrawReqChan`（`rgbx.go:142-145`） | — |
 | ⑨ 桥构造+签名+广播 | 见 §1.2 | — | 桥本地 bolt（`neutrino.db`） |
 | ⑩ 桥提交确认 | `bitcoin.go:1040` `commitWithdrawConfirm` / `processWithdrawConfirm`（`bitcoin.go:1089`） | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}` | chain33 交易 |
 | ⑪ 确认校验 | `checktx.go:1135` `checkConfirm` → `validate_proof.go:71` `checkWithdrawConfirm` | 终态/去重键检查（`checktx.go:1156-1170`，在 pending 查询之前）→ 读共识 pending（`checktx.go:1172-1185`）→ SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → 确认深度 | — |
-| ⑫ 销毁 | `exec.go:274` `confirmWithdrawSettlement` | 复验台账（`exec.go:284-307`）→ **从锁定地址 Burn**（`exec.go:313`）→ 写终态键（`exec.go:321-324`）→ `burned += amount`（`exec.go:327-333`）→ 删除共识 pending（`exec.go:368-373`） | stateDB（共识） |
+| ⑫ 销毁 | `exec.go` `confirmWithdrawSettlement` | 复验台账 → **从锁定地址 Burn** → 写终态键 `formatWithdrawFinalKey` → `burned += amount`；共识交易记录不再删除（StateDB 无删除语义，终态由 final/used 键表达） | stateDB（共识） |
 
 关键点：
 
-- **⑤ 的 payload 存在共识状态**，⑫ 靠它拿到金额（`exec.go:275-279`）；`validate_proof.go:135` 也读同一份。所以「这笔提现的金额」在锁定时就被钉死，结算时不可篡改 —— 这是 `S2` 台账设计的原意（`operation.go:104-112`、`operation.go:162-174`）。
-- **⑥ 的 pendingTx 存在共识 stateDB**（`formatPendingTxStateKey`，`crosschain.go:461-464`；mint/transfer 同理 `exec.go:42`、`exec.go:97`），`checkConfirm` 用 `readDB(r.GetStateDB(), ...)` 读取（`checktx.go:1172-1185`）；终态/去重键检查（`formatWithdrawFinalKey` / `formatConfirmUsedKey`）更早执行（`checktx.go:1156-1170`），Confirm 成功后删除共识 pending（`exec.go:259-270`、`exec.go:368-373`）。**⑦ 的 LocalDB 记录只是节点私有查询索引**（`exec_local.go:15-21,50-82`），不是确认判据；**任何新的解锁判据都不能依赖它或任何节点私有数据**（`validate_proof.go:82-85` 已确立这条原则：CheckTx 在出块执行阶段被每个节点重跑，读节点私有数据会让"区块是否合法"依赖各节点本地库；共识 pending 与终态键在 stateDB 才保证各节点同结论）。
+- **⑤ 的单条交易记录存在共识状态**（`formatTxStateKey`：`pending` 绑定字段 + `payload` 原始 action 合并为一条 `RgbxTxState`；mint/transfer 同理），⑫ 与 `validate_proof.go` 从同一条记录读 `payload` 拿到金额，所以「这笔提现的金额」在锁定时就被钉死，结算时不可篡改 —— 这是 `S2` 台账设计的原意（`operation.go:104-112`、`operation.go:162-174`）。
+- **⑥ 的 pendingTx 绑定字段与 payload 在同一条共识记录里**，`checkConfirm` 用 `readTxState` / `readTxPayload` 从 stateDB 读取；终态/去重键检查（`formatWithdrawFinalKey` / `formatConfirmUsedKey`）更早执行，且对所有 `Confirm`（含 `Timeout`）生效。**不删除待确认记录**：StateDB 没有删除语义（写 nil value 在 kvmvccmavl 下仍会读出旧值），结算/解锁成功后记录保留，终态只由 final/used 键判定（`markConfirmUsed` / `confirmWithdrawSettlement` 均不写删除 KV）。**⑦ 的 LocalDB 记录只是节点私有查询索引**（`exec_local.go:15-21,50-82`），不是确认判据；**任何新的解锁判据都不能依赖它或任何节点私有数据**（`validate_proof.go:82-85` 已确立这条原则：CheckTx 在出块执行阶段被每个节点重跑，读节点私有数据会让"区块是否合法"依赖各节点本地库；共识交易记录与终态键在 stateDB 才保证各节点同结论）。
 - **⑪ 显式拒绝 `Timeout`**（`checktx.go:1222-1227`，错误码 `ErrWithdrawConfirmTimeoutNotAllowed`，`checktx.go:113`），且 `Exec_Confirm` 对 `Timeout` 直接返回空回执（`exec.go:156-158`）。也就是说**当前提现这条路上完全没有"超时即处理"的机制** —— 这正是问题所在：桥不推进，资产永远躺在锁定地址里。
 
 ### 1.1.1 Confirm 的信任假设（RGB20）
@@ -255,7 +255,7 @@ func verifyThresholdSig(pub []byte, dep *rtypes.DepositAsset) error {
 **C5 —— 跨节点一致性**
 
 - 终态键在共识状态 ⇒ CheckTx 各节点读到同一结论（`validate_proof.go:82-85` 已确立）。
-- **解锁路径必须同样不读 LocalDB**，尤其不能读 `pendingTx` 的 LocalDB 查询索引（那是节点私有的，`exec_local.go:50-82`；共识 pending 在 stateDB 的 `formatPendingTxStateKey` 下）；金额与归属一律取共识状态里的台账记录（`operation.go:113-141`）与 payload（`crosschain.go:444-447`）。
+- **解锁路径必须同样不读 LocalDB**，尤其不能读 `pendingTx` 的 LocalDB 查询索引（那是节点私有的，`exec_local.go:50-82`；共识交易记录在 stateDB 的 `formatTxStateKey` 下，单条 `RgbxTxState` 同时含 pending 绑定字段与 payload）；金额与归属一律取共识状态里的台账记录（`operation.go:113-141`）与同一交易记录的 payload（`crosschain.go` `Exec_Withdraw`）。
 
 **C6 —— `Timeout` 路径不得复用**
 

@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
@@ -444,10 +445,10 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 	equalRoot, err := chainhash.NewHash(merkle.GetMerkleRoot(equalLeaves))
 	require.NoError(t, err)
 
-	setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-block", Height: 100, MerkleRoot: rootHash.String(),
 	})
-	setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
+	equalHdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-equal-block", Height: 101, MerkleRoot: equalRoot.String(),
 	})
 	setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
@@ -458,7 +459,7 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 		return &rtypes.BtcTxProof{
 			TxData:      raw.Bytes(),
 			BlockHeight: 100,
-			BlockHash:   "dedup-multigen-block",
+			BlockHash:   hdr.GetHash(),
 			TxIndex:     0,
 			MerkleProof: branch,
 		}
@@ -490,7 +491,7 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 
 	depEqual := &rtypes.DepositAsset{Amount: 600, DepositAddress: userAddr, AssetSymbol: "btc",
 		TxProof: &rtypes.BtcTxProof{
-			TxData: rawEqual.Bytes(), BlockHeight: 101, BlockHash: "dedup-multigen-equal-block",
+			TxData: rawEqual.Bytes(), BlockHeight: 101, BlockHash: equalHdr.GetHash(),
 			TxIndex: 0, MerkleProof: equalBranch,
 		}}
 	require.Equal(t, ErrDepositGenerationAmbiguous, f.r.checkDeposit("tx-multigen-equal", depEqual))
@@ -616,12 +617,144 @@ func Test_validateWithdrawTxContent_usesWithdrawalGeneration(t *testing.T) {
 
 	// Consensus payload takes precedence over the local pending record.
 	burnHash := []byte("burn-tx-hash")
-	require.NoError(t, state.Set(formatPayloadKey(burnHash), types.Encode(&rtypes.WithdrawAsset{
+	setTxStatePayloadForTest(t, state, burnHash, &rtypes.WithdrawAsset{
 		AssetSymbol: "btc", Generation: 0,
-	})))
+	})
 	pendingWithHash := &rtypes.PendingTx{
 		AssetSymbol: "btc", TargetAddress: destAddr, Amount: 50000, FeeRate: 10,
 		TxHash: burnHash, Generation: 1,
 	}
 	require.NoError(t, r.validateWithdrawTxContent("h1", pendingWithHash, txGen0))
+}
+
+// Test_ThresholdRotation_guardianSnapshotSurvivesJoin: a guardian joining during a rotation
+// must not raise the threshold and stall completion — the set snapshotted at the first apply
+// completes it.
+func Test_ThresholdRotation_guardianSnapshotSurvivesJoin(t *testing.T) {
+	f := newRotationFixture(t)
+	activation := int64(100) + thresholdRotationTimelockBlocks + 10
+	apply, _, _ := f.applyPayload(t, 1, activation)
+
+	recA, err := f.submitApply(t, apply, f.addrA, f.privA, "snap-join-a")
+	require.NoError(t, err)
+	applyStateKV(t, f.state, recA.KV)
+
+	rec := &thresholdRotationConfirmations{}
+	require.NoError(t, readThresholdRotationConfirmations(f.state,
+		formatThresholdRotationConfirmKey(thresholdRotationApplyID(apply)), rec))
+	require.Equal(t, []string{f.addrA, f.addrB}, rec.Guardians)
+	require.Equal(t, []string{f.addrA}, rec.Addrs)
+
+	// A new guardian joins mid-rotation: live count grows, snapshot stays {A, B}.
+	setGuardianStatusForTest(t, f.state, f.guards+","+f.addrC)
+
+	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "snap-join-b")
+	require.NoError(t, err)
+	require.Len(t, recB.KV, 3, "all snapshotted guardians committed: pending record is created")
+	applyStateKV(t, f.state, recB.KV)
+	_, err = f.r.loadThresholdRotationRecord(thresholdRotationApplyID(apply))
+	require.NoError(t, err)
+}
+
+// Test_ThresholdRotation_guardianSnapshotBlocksReplacement: a guardian quitting and being
+// replaced during a rotation must not let the replacement complete the record in place of the
+// missing snapshotted guardian.
+func Test_ThresholdRotation_guardianSnapshotBlocksReplacement(t *testing.T) {
+	f := newRotationFixture(t)
+	activation := int64(100) + thresholdRotationTimelockBlocks + 10
+	apply, _, _ := f.applyPayload(t, 1, activation)
+
+	recA, err := f.submitApply(t, apply, f.addrA, f.privA, "snap-repl-a")
+	require.NoError(t, err)
+	applyStateKV(t, f.state, recA.KV)
+
+	// B quits and C joins. C is a live guardian so its submission is accepted into the
+	// confirmation list, but B from the snapshot has not committed.
+	setGuardianStatusForTest(t, f.state, f.addrA+","+f.addrC)
+	recC, err := f.submitApply(t, apply, f.addrC, f.privC, "snap-repl-c")
+	require.NoError(t, err)
+	require.Len(t, recC.KV, 1, "replacement guardian only records its confirmation")
+	applyStateKV(t, f.state, recC.KV)
+	_, err = f.r.loadThresholdRotationRecord(thresholdRotationApplyID(apply))
+	require.ErrorIs(t, err, ErrThresholdRotationApplyNotExist)
+
+	// B rejoins and commits: the snapshot is now complete.
+	setGuardianStatusForTest(t, f.state, f.addrA+","+f.addrB)
+	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "snap-repl-b")
+	require.NoError(t, err)
+	require.Len(t, recB.KV, 3, "snapshotted guardian completion creates the pending record")
+	applyStateKV(t, f.state, recB.KV)
+	_, err = f.r.loadThresholdRotationRecord(thresholdRotationApplyID(apply))
+	require.NoError(t, err)
+}
+
+// Test_ThresholdRotation_guardianSnapshotIgnoresDuplicateSubmit: a repeated submission from an
+// already counted guardian neither duplicates its address nor advances completion; the
+// snapshotted guardian set is persisted on the first apply submission.
+func Test_ThresholdRotation_guardianSnapshotIgnoresDuplicateSubmit(t *testing.T) {
+	f := newRotationFixture(t)
+	activation := int64(100) + thresholdRotationTimelockBlocks + 10
+	apply, _, _ := f.applyPayload(t, 1, activation)
+
+	recA, err := f.submitApply(t, apply, f.addrA, f.privA, "snap-dup-a")
+	require.NoError(t, err)
+	applyStateKV(t, f.state, recA.KV)
+
+	recADup, err := f.submitApply(t, apply, f.addrA, f.privA, "snap-dup-a-again")
+	require.NoError(t, err)
+	require.Empty(t, recADup.KV)
+
+	rec := &thresholdRotationConfirmations{}
+	require.NoError(t, readThresholdRotationConfirmations(f.state,
+		formatThresholdRotationConfirmKey(thresholdRotationApplyID(apply)), rec))
+	require.Equal(t, []string{f.addrA, f.addrB}, rec.Guardians)
+	require.Equal(t, []string{f.addrA}, rec.Addrs)
+	_, err = f.r.loadThresholdRotationRecord(thresholdRotationApplyID(apply))
+	require.ErrorIs(t, err, ErrThresholdRotationApplyNotExist)
+
+	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "snap-dup-b")
+	require.NoError(t, err)
+	require.Len(t, recB.KV, 3)
+	applyStateKV(t, f.state, recB.KV)
+	_, err = f.r.loadThresholdRotationRecord(thresholdRotationApplyID(apply))
+	require.NoError(t, err)
+}
+
+// Test_thresholdRotationGuardiansComplete_legacyFallback keeps records written before the
+// snapshot field on the original live-count rule.
+func Test_thresholdRotationGuardiansComplete_legacyFallback(t *testing.T) {
+	rec := &thresholdRotationConfirmations{Addrs: []string{"a", "b"}}
+	require.True(t, thresholdRotationGuardiansComplete(rec, "a,b"))
+	require.False(t, thresholdRotationGuardiansComplete(rec, "a,b,c"))
+	require.False(t, thresholdRotationGuardiansComplete(rec, "a"))
+	require.False(t, thresholdRotationGuardiansComplete(nil, "a"))
+
+	snap := &thresholdRotationConfirmations{Guardians: []string{"a", "b"}, Addrs: []string{"a"}}
+	require.False(t, thresholdRotationGuardiansComplete(snap, "a,b,c"))
+	snap.Addrs = append(snap.Addrs, "b")
+	require.True(t, thresholdRotationGuardiansComplete(snap, "a,b"))
+}
+
+// Test_ThresholdRotation_legacyRecordFallsBackToLiveCount covers confirmation records written
+// before the guardian snapshot field existed: completion still uses the live guardian count.
+func Test_ThresholdRotation_legacyRecordFallsBackToLiveCount(t *testing.T) {
+	f := newRotationFixture(t)
+	activation := int64(100) + thresholdRotationTimelockBlocks + 10
+	apply, _, _ := f.applyPayload(t, 1, activation)
+	id := thresholdRotationApplyID(apply)
+
+	encoded, err := json.Marshal(&thresholdRotationConfirmations{
+		Addrs:    []string{f.addrA},
+		Snapshot: types.Encode(apply),
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.state.Set(formatThresholdRotationConfirmKey(id), encoded))
+
+	// Snapshot absent: live guardians are A and B, so B's submission completes the quorum.
+	recB, err := f.submitApply(t, apply, f.addrB, f.privB, "legacy-b")
+	require.NoError(t, err)
+	require.Len(t, recB.KV, 3)
+	applyStateKV(t, f.state, recB.KV)
+	_, err = f.r.loadThresholdRotationRecord(id)
+	require.NoError(t, err)
 }

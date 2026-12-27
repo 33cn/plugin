@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"testing"
 
@@ -35,6 +36,7 @@ type e1DepositFixture struct {
 	depositAddr string
 	amount      int64
 	pkScript    []byte
+	blockHash   string
 }
 
 func newE1DepositFixture(t *testing.T) *e1DepositFixture {
@@ -68,9 +70,10 @@ func newE1DepositFixture(t *testing.T) *e1DepositFixture {
 	_, f.branch = merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e1-block", Height: 100, MerkleRoot: rootHash.String(),
 	})
+	f.blockHash = hdr.GetHash()
 	// B8：链上最小确认数校验读 canonical tip（statedb）。这里给足深度（>= 100 + 6 - 1），
 	// 本文件只关心 txid 口径，深度是否满足由 btc_confirm_test.go 覆盖。
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
@@ -94,7 +97,7 @@ func (f *e1DepositFixture) deposit(txData []byte) *rtypes.DepositAsset {
 		TxProof: &rtypes.BtcTxProof{
 			TxData:      txData,
 			BlockHeight: 100,
-			BlockHash:   "e1-block",
+			BlockHash:   f.blockHash,
 			TxIndex:     0,
 			MerkleProof: f.branch,
 		},
@@ -225,7 +228,7 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
 
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "two-users-block", Height: 100, MerkleRoot: rootHash.String(),
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
@@ -244,7 +247,7 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 		return &rtypes.BtcTxProof{
 			TxData:      raw.Bytes(),
 			BlockHeight: 100,
-			BlockHash:   "two-users-block",
+			BlockHash:   hdr.GetHash(),
 			TxIndex:     0,
 			MerkleProof: branch,
 		}
@@ -262,4 +265,30 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 	applyStateKV(t, state, recA.KV)
 	require.NoError(t, r.checkDeposit("tx-b-after-a", depB))
 	require.Equal(t, ErrDuplicateDepositProof, r.checkDeposit("tx-a-dup", depA))
+}
+
+// Test_depositUsedTxIDKey_FixedLength pins the fixed-length sha256 key shape and the
+// collision-safe identity encoding of the deposit used-txid key.
+func Test_depositUsedTxIDKey_FixedLength(t *testing.T) {
+	txID := bytes.Repeat([]byte{0x11}, 32)
+	addr := "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u"
+	key := formatDepositUsedTxIDKey(txID, addr, 1000)
+	require.Equal(t, len(depositUsedTxIDKeyPrefix)+sha256.Size, len(key))
+	require.Equal(t, depositUsedTxIDKeyPrefix, string(key[:len(depositUsedTxIDKeyPrefix)]))
+	require.Equal(t, key, formatDepositUsedTxIDKey(txID, addr, 1000), "deterministic")
+
+	// Each identity field participates in the hash.
+	require.NotEqual(t, key, formatDepositUsedTxIDKey(bytes.Repeat([]byte{0x22}, 32), addr, 1000))
+	require.NotEqual(t, key, formatDepositUsedTxIDKey(txID, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", 1000))
+	require.NotEqual(t, key, formatDepositUsedTxIDKey(txID, addr, 1001))
+
+	// Length-prefixed encoding prevents field-boundary collisions that the old
+	// txID + "-" + addr + "-" + amount concatenation would have merged.
+	oldCollision := depositUsedTxIDKeyPrefix + "a-" + "-" + "b" + "-" + "1"
+	require.Equal(t, depositUsedTxIDKeyPrefix+"a--b-1", oldCollision)
+	keyA := formatDepositUsedTxIDKey([]byte("a-"), "b", 1)
+	keyB := formatDepositUsedTxIDKey([]byte("a"), "-b", 1)
+	require.NotEqual(t, keyA, keyB)
+	require.Equal(t, len(depositUsedTxIDKeyPrefix)+sha256.Size, len(keyA))
+	require.Equal(t, len(depositUsedTxIDKeyPrefix)+sha256.Size, len(keyB))
 }

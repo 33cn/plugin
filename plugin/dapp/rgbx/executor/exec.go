@@ -31,18 +31,10 @@ func (r *rgbx) Exec_Mint(mint *rtypes.MintAsset, tx *types.Transaction, index in
 		TxHash:        tx.Hash(),
 		Utxo:          mint.GetGenesisOut(),
 	}
-	receipt.KV = append(receipt.KV,
-		&types.KeyValue{
-			Key:   formatPayloadKey(tx.Hash()),
-			Value: types.Encode(mint),
-		},
-		// The pending record is committed with the receipt KV (consensus state), so CheckTx
-		// validates Confirm against the same state every node computes for the block.
-		&types.KeyValue{
-			Key:   formatPendingTxStateKey(tx.Hash()),
-			Value: types.Encode(pendingTx),
-		},
-	)
+	// The pending record is committed with the receipt KV (consensus state), so CheckTx
+	// validates Confirm against the same state every node computes for the block. Payload and
+	// pending binding fields share one record (StateDB has no delete semantics).
+	receipt.KV = append(receipt.KV, makeTxStateKV(tx.Hash(), pendingTx, mint))
 
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
 		Ty:  rtypes.TyPendingTxLog,
@@ -92,10 +84,7 @@ func (r *rgbx) Exec_Transfer(transfer *rtypes.TransferAsset, tx *types.Transacti
 		}
 		receipt := &types.Receipt{
 			Ty: types.ExecOk,
-			KV: []*types.KeyValue{
-				{Key: formatPayloadKey(tx.Hash()), Value: types.Encode(transfer)},
-				{Key: formatPendingTxStateKey(tx.Hash()), Value: types.Encode(pendingTx)},
-			},
+			KV: []*types.KeyValue{makeTxStateKV(tx.Hash(), pendingTx, transfer)},
 		}
 		receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
 			Ty:  rtypes.TyPendingTxLog,
@@ -212,7 +201,7 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 		needsOwnerOutput := confirm.ActionType == rtypes.TyMintAction
 		if confirm.ActionType == rtypes.TyTransferAction {
 			transferPayload := &rtypes.TransferAsset{}
-			if terr := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), transferPayload); terr == nil &&
+			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil &&
 				transferPayload.GetChangeAddr() == "" {
 				needsOwnerOutput = true
 			}
@@ -243,7 +232,7 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 // （键见 formatConfirmUsedKey），作为 checkConfirmNotUsed 的权威判据。
 // 与提现侧 S3（confirmWithdrawSettlement 里的 formatWithdrawFinalKey）完全对称。
 //
-// 三条要点：
+// 四条要点：
 //   - **随回执 KV 写入**（而不是局部/直接写库）：回执 KV 由框架随 stateDB 一起提交，
 //     重组回滚时一并撤销，所以不会误伤"回滚后重放同一笔确认"。
 //   - **只在真正结算成功的回执上写**：Exec_Confirm 里"仅标记/冻结"的两条早退路径
@@ -251,6 +240,8 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 //     也就不能写键 —— 那类确认补一份正确证明后重试是合法的，写键会把合法重试挡掉。
 //     将本包装套在 mintAsset / transferAsset 的**返回值**上，冻结路径天然落在包装之外。
 //   - 错误 / 空回执一律不写（mintAsset / transferAsset 失败时不产生结算）。
+//   - 不删除待确认交易记录：StateDB 没有删除语义（写 nil value 在 kvmvccmavl 下仍会读出旧值），
+//     终态完全由本函数写的 used 键表达。
 func markConfirmUsed(confirmHash []byte, receipt *types.Receipt, err error) (*types.Receipt, error) {
 
 	if err != nil || receipt == nil {
@@ -261,19 +252,13 @@ func markConfirmUsed(confirmHash []byte, receipt *types.Receipt, err error) (*ty
 			Key:   formatConfirmUsedKey(confirmHash),
 			Value: []byte("used"),
 		},
-		// The pending record is terminal now; drop it so consensus state does not grow without
-		// bound. Dedup relies on the used/final keys above, not on this record.
-		&types.KeyValue{
-			Key:   formatPendingTxStateKey(confirmHash),
-			Value: nil,
-		},
 	)
 	return receipt, nil
 }
 
 func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, confirmHash string) (*types.Receipt, error) {
 	withdraw := &rtypes.WithdrawAsset{}
-	if err := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), withdraw); err != nil {
+	if err := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), withdraw); err != nil {
 		elog.Error("confirmWithdrawSettlement read payload", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return nil, err
 	}
@@ -365,19 +350,15 @@ func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, conf
 			}),
 		})
 	}
-	// The pending record is terminal now; drop it so consensus state does not grow without
-	// bound. Dedup relies on formatWithdrawFinalKey, not on this record.
-	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatPendingTxStateKey(confirm.GetTxHash()),
-		Value: nil,
-	})
+	// The pending record is kept: StateDB has no delete semantics (writing a nil value does not
+	// remove the old value under kvmvccmavl). Terminal dedup relies on formatWithdrawFinalKey.
 	return receipt, nil
 }
 
 func (r *rgbx) mintAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHash string) (*types.Receipt, error) {
 
 	mint := &rtypes.MintAsset{}
-	err := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), mint)
+	err := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), mint)
 
 	if err != nil {
 		elog.Error("mintAsset readDB", "txHash", txHash,
@@ -439,7 +420,7 @@ func (r *rgbx) mintAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHa
 func (r *rgbx) transferAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHash string) (*types.Receipt, error) {
 
 	transfer := &rtypes.TransferAsset{}
-	err := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), transfer)
+	err := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transfer)
 	if err != nil {
 		elog.Error("transferAsset readDB", "txHash", txHash,
 			"confirmHash", confirmHash, "err", err)

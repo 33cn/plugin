@@ -413,6 +413,15 @@ message pendingTx {
     uint64   generation    = 13;
 }
 
+// rgbxTxState 是一笔待确认交易在共识状态里的单条记录（按 chain33 交易哈希索引）。
+// pending 携带确认校验所需的绑定字段，payload 是原始 action 的编码；两者合并为同一个
+// key，确认与结算不再依赖 StateDB 删除（StateDB 无删除语义，写 nil value 不生效）。
+// 终态去重由 formatConfirmUsedKey / formatWithdrawFinalKey 表达，记录本身保留不变。
+message rgbxTxState {
+    pendingTx pending = 1;
+    bytes     payload = 2;
+}
+
 message pendingTxs {
     repeated pendingTx pendingList = 1;
 }

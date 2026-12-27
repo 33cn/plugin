@@ -80,13 +80,13 @@ func Test_rgbx_confirmDedup_stateReadErrorFailsClosed(t *testing.T) {
 				"去重键读失败必须 fail-closed：读不到 ≠ 没结算过（当成放行就允许二次结算）")
 
 			// 反向对照：失败点换成**别的键**（去重键照常读到 ErrNotFound）⇒ 必须走到更早/别的判据，
-			// 而不是"换了 stateDB 就一律拒绝"。payload 键被读失败 ⇒ ErrConfirmPayloadNotExist。
+			// 而不是"换了 stateDB 就一律拒绝"。单条交易记录被读失败 ⇒ ErrPendingTxNotExist。
 			f.r.SetStateDB(&e14DedupReadErrKV{
 				KV:      f.state,
-				failKey: formatPayloadKey(f.txHash),
+				failKey: formatTxStateKey(f.txHash),
 				err:     errors.New("storage unavailable"),
 			})
-			require.Equal(t, ErrConfirmPayloadNotExist, f.r.checkConfirm(testCommitAddr, "txH2", f.confirm),
+			require.Equal(t, ErrPendingTxNotExist, f.r.checkConfirm(testCommitAddr, "txH2", f.confirm),
 				"失败点不在去重键上时，拒绝必须来自那处判据（否则上一条的错误码不是去重守卫给的）")
 		})
 	}

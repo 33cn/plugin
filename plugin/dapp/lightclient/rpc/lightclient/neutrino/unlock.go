@@ -167,6 +167,11 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	if err := n.tss.ensureNoPaymentSignature(p.GetTxHash()); err != nil {
 		return fmt.Errorf("unlock: %w", err)
 	}
+	// Consensus terminal state is authoritative: do not start a CGGMP round (or submit) for a
+	// burn that is already settled or released on chain.
+	if err := ensureUnlockNotFinal(n, p.GetTxHash()); err != nil {
+		return fmt.Errorf("unlock: %w", err)
+	}
 
 	msg, err := n.buildUnlockAsset(p)
 	if err != nil {
@@ -283,6 +288,11 @@ func (t *tssService) handleUnlockSign(notify *ltypes.TssSignNotify) error {
 	if err := t.ensureNoPaymentSignature(burnHash); err != nil {
 		return err
 	}
+	// LocalDB pending is only supplementary: consensus state holds the terminal outcome. Refuse
+	// to sign when the burn is already settled or released, and fail closed when the query fails.
+	if err := ensureUnlockNotFinal(t.client, burnHash); err != nil {
+		return fmt.Errorf("unlock sign refused: %w", err)
+	}
 
 	// Sign the locally derived message, never the claimed one.
 	msg := &rtypes.UnlockAsset{
@@ -299,6 +309,24 @@ func (t *tssService) handleUnlockSign(notify *ltypes.TssSignNotify) error {
 		return res.err
 	}
 	log.Debug("handleUnlockSign signed", "burnTxHash", claim.BurnTxHash, "signers", len(notify.Signers))
+	return nil
+}
+
+// ensureUnlockNotFinal reads the burn's consensus terminal state and refuses when it is already
+// settled or released. A query error fails closed: without a proven "still open" answer the node
+// must not co-sign an unlock.
+func ensureUnlockNotFinal(n *neutrinoClient, burnTxHash []byte) error {
+	if n == nil {
+		return fmt.Errorf("read withdraw final state: no chain33 bridge")
+	}
+	terminal, err := n.getWithdrawFinalState(burnTxHash)
+	if err != nil {
+		return fmt.Errorf("read withdraw final state: %w", err)
+	}
+	if terminal != "" {
+		return fmt.Errorf("withdraw %s is already final on chain: %s",
+			hex.EncodeToString(burnTxHash), terminal)
+	}
 	return nil
 }
 

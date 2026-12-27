@@ -49,19 +49,21 @@ func TestConfirmPendingFromStateDB_RejectsMismatches(t *testing.T) {
 	t.Run("stored tx hash mismatch", func(t *testing.T) {
 		f := newE14ConfirmFixture(t, "statehash", rtypes.TyMintAction)
 		f.setPayload(t, &rtypes.MintAsset{Symbol: "statehash", TotalAmount: 7})
-		require.NoError(t, f.state.Set(formatPendingTxStateKey(f.txHash), types.Encode(&rtypes.PendingTx{
-			ActionType: rtypes.TyMintAction, TxBlockHeight: 0, TxIndex: 0,
-			TxHash: []byte("someone-else"), Utxo: &rtypes.OutPoint{},
-		})))
+		setTxStateForTest(t, f.state, f.txHash, &rtypes.MintAsset{Symbol: "statehash", TotalAmount: 7},
+			&rtypes.PendingTx{
+				ActionType: rtypes.TyMintAction, TxBlockHeight: 0, TxIndex: 0,
+				TxHash: []byte("someone-else"), Utxo: &rtypes.OutPoint{},
+			})
 		require.Equal(t, ErrConfirmedHashNotEqual, f.r.checkConfirm(testCommitAddr, "txH", f.confirm))
 	})
 
 	t.Run("stored action type mismatch", func(t *testing.T) {
 		f := newE14ConfirmFixture(t, "stateaction", rtypes.TyMintAction)
 		f.setPayload(t, &rtypes.MintAsset{Symbol: "stateaction", TotalAmount: 7})
-		require.NoError(t, f.state.Set(formatPendingTxStateKey(f.txHash), types.Encode(&rtypes.PendingTx{
-			ActionType: rtypes.TyTransferAction, TxBlockHeight: 0, TxIndex: 0, TxHash: f.txHash,
-		})))
+		setTxStateForTest(t, f.state, f.txHash, &rtypes.MintAsset{Symbol: "stateaction", TotalAmount: 7},
+			&rtypes.PendingTx{
+				ActionType: rtypes.TyTransferAction, TxBlockHeight: 0, TxIndex: 0, TxHash: f.txHash,
+			})
 		require.Equal(t, ErrConfirmActionTypeMismatch, f.r.checkConfirm(testCommitAddr, "txH", f.confirm))
 	})
 
@@ -76,10 +78,11 @@ func TestConfirmPendingFromStateDB_RejectsMismatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newE14ConfirmFixture(t, "statepos", rtypes.TyMintAction)
 			f.setPayload(t, &rtypes.MintAsset{Symbol: "statepos", TotalAmount: 7})
-			require.NoError(t, f.state.Set(formatPendingTxStateKey(f.txHash), types.Encode(&rtypes.PendingTx{
-				ActionType: rtypes.TyMintAction, TxBlockHeight: tc.height, TxIndex: tc.index,
-				TxHash: f.txHash,
-			})))
+			setTxStateForTest(t, f.state, f.txHash, &rtypes.MintAsset{Symbol: "statepos", TotalAmount: 7},
+				&rtypes.PendingTx{
+					ActionType: rtypes.TyMintAction, TxBlockHeight: tc.height, TxIndex: tc.index,
+					TxHash: f.txHash,
+				})
 			require.Equal(t, ErrConfirmPendingPositionMismatch,
 				f.r.checkConfirm(testCommitAddr, "txH", f.confirm))
 		})
@@ -102,13 +105,21 @@ func TestExecWritesPendingTxToStateDB(t *testing.T) {
 		receipt, err := r.Exec_Mint(&rtypes.MintAsset{Symbol: "mp", TotalAmount: 1,
 			GenesisOut: &rtypes.OutPoint{Hash: "h", Index: 0}}, tx, 2)
 		require.NoError(t, err)
+		require.Len(t, receipt.KV, 1, "payload and pending fields live in one record")
+		require.Equal(t, formatTxStateKey(tx.Hash()), receipt.KV[0].Key)
 		applyStateKV(t, state, receipt.KV)
-		pending := &rtypes.PendingTx{}
-		require.NoError(t, readDB(state, formatPendingTxStateKey(tx.Hash()), pending))
+		txState := &rtypes.RgbxTxState{}
+		require.NoError(t, readTxState(state, tx.Hash(), txState))
+		pending := txState.GetPending()
+		require.NotNil(t, pending)
+		require.NotEmpty(t, txState.GetPayload())
 		require.EqualValues(t, rtypes.TyMintAction, pending.ActionType)
 		require.Equal(t, tx.Hash(), pending.TxHash)
 		require.Equal(t, int64(5), pending.TxBlockHeight)
 		require.Equal(t, int64(2), pending.TxIndex)
+		payload := &rtypes.MintAsset{}
+		require.NoError(t, readTxPayload(state, tx.Hash(), payload))
+		require.Equal(t, "mp", payload.GetSymbol())
 	})
 
 	t.Run("transfer", func(t *testing.T) {
@@ -123,9 +134,14 @@ func TestExecWritesPendingTxToStateDB(t *testing.T) {
 		tx := signedTestTx("transfer-pending-state")
 		receipt, err := r.Exec_Transfer(&rtypes.TransferAsset{FromUtxo: "aa:0", FromUtxoPkScript: []byte{0x51}}, tx, 1)
 		require.NoError(t, err)
+		require.Len(t, receipt.KV, 1, "payload and pending fields live in one record")
+		require.Equal(t, formatTxStateKey(tx.Hash()), receipt.KV[0].Key)
 		applyStateKV(t, state, receipt.KV)
-		pending := &rtypes.PendingTx{}
-		require.NoError(t, readDB(state, formatPendingTxStateKey(tx.Hash()), pending))
+		txState := &rtypes.RgbxTxState{}
+		require.NoError(t, readTxState(state, tx.Hash(), txState))
+		pending := txState.GetPending()
+		require.NotNil(t, pending)
+		require.NotEmpty(t, txState.GetPayload())
 		require.EqualValues(t, rtypes.TyTransferAction, pending.ActionType)
 		require.Equal(t, tx.Hash(), pending.TxHash)
 		require.Equal(t, int64(6), pending.TxBlockHeight)
@@ -149,9 +165,20 @@ func TestExecWritesPendingTxToStateDB(t *testing.T) {
 			Amount: 600, FeeRate: 10, DestinationAddr: destAddr, AssetSymbol: "BTC",
 		}, tx, 2)
 		require.NoError(t, err)
+		var stateCount int
+		for _, kv := range receipt.KV {
+			require.NotNil(t, kv.Value, "StateDB KV must never use nil-value delete")
+			if string(kv.Key) == string(formatTxStateKey(tx.Hash())) {
+				stateCount++
+			}
+		}
+		require.Equal(t, 1, stateCount, "withdraw writes one tx-state record")
 		applyStateKV(t, state, receipt.KV)
-		pending := &rtypes.PendingTx{}
-		require.NoError(t, readDB(state, formatPendingTxStateKey(tx.Hash()), pending))
+		txState := &rtypes.RgbxTxState{}
+		require.NoError(t, readTxState(state, tx.Hash(), txState))
+		pending := txState.GetPending()
+		require.NotNil(t, pending)
+		require.NotEmpty(t, txState.GetPayload())
 		require.EqualValues(t, rtypes.TyWithdrawAsset, pending.ActionType)
 		require.Equal(t, tx.Hash(), pending.TxHash)
 		require.Equal(t, int64(7), pending.TxBlockHeight)

@@ -80,7 +80,7 @@ func (r *rgbx) checkAbandon(txHash string, abandon *rtypes.AbandonWithdraw) erro
 	}
 	burnTxHash := abandon.GetBurnTxHash()
 	withdraw := &rtypes.WithdrawAsset{}
-	if err := readDB(r.GetStateDB(), formatPayloadKey(burnTxHash), withdraw); err != nil {
+	if err := readTxPayload(r.GetStateDB(), burnTxHash, withdraw); err != nil {
 		elog.Error("checkAbandon read withdraw payload", "txHash", txHash,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
 		return ErrWithdrawNotExist

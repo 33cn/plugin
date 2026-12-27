@@ -398,7 +398,7 @@ func (h *btcHeaderContext) RelativeAncestorCtx(distance int32) blockchain.Header
 //	① 直接接创世：高度 1 且 prevHash == 该网络创世 hash（由 btcd chaincfg 给出，无需维护数据）；
 //	② 命中已知锚点：prevHash == btcCheckpointTable 中 (height-1) 的区块 hash。
 //
-// 不再提供"沿 localDB 回溯"的第三条路径：localdb 由非共识的 ExecLocal 写入，被替换成攻击者自造链后
+// 不再提供"沿 localDB 回溯"的第三条路径：localdb 是节点私有查询索引（非共识），被替换后
 // 就能把任意首个头伪装成"可回溯到创世/锚点"。
 func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) error {
 	height := first.GetHeight()
@@ -465,23 +465,9 @@ const anchorMismatchHint = " (configure btcCheckpointHeight/btcCheckpointHash on
 	"btcCheckpointHeight/btcCheckpointHash on para nodes, use the same btcd build on both sides, or check the " +
 	"executor's extraBtcCheckpoints)"
 
+// toWireHeader converts an inbound BtcHeader to a wire header through lighttypes so CheckTx
+// and Exec_BtcHeaders (EncodeBtcHeaderState) share the exact same field parsing and
+// Version/Bits/Nonce/Time range checks: anything CheckTx accepts is encodable into state.
 func toWireHeader(head *ltypes.BtcHeader) (*wire.BlockHeader, error) {
-	preHash, err := chainhash.NewHashFromStr(head.GetPreviousHash())
-	if err != nil {
-		return nil, err
-	}
-	merkleRoot, err := chainhash.NewHashFromStr(head.GetMerkleRoot())
-	if err != nil {
-		return nil, err
-	}
-
-	h := &wire.BlockHeader{}
-	h.Version = int32(head.Version)
-	h.PrevBlock = *preHash
-	h.MerkleRoot = *merkleRoot
-	h.Bits = uint32(head.Bits)
-	h.Nonce = uint32(head.Nonce)
-	h.Timestamp = time.Unix(head.Time, 0)
-
-	return h, nil
+	return ltypes.BtcHeaderToWire(head)
 }

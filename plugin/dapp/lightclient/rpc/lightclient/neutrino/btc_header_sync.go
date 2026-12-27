@@ -466,8 +466,9 @@ func (l *btcHeaderReportLimiter) allow(key string) bool {
 func (l *btcHeaderReportLimiter) reset() { l.key = "" }
 
 // chain33BtcHeaderView 链上视图的真实实现：走 lightclient 执行器的查询。
-// 为了可测试，接口只暴露"按高度取 hash"，实现见下。链上逐高度头存在执行器 localdb
-// （key 前缀 LODB-lightclient-，见 executor/kv.go），由 ExecLocal_BtcHeaders 按 canonical 链维护。
+// 为了可测试，接口只暴露"按高度取 hash"，实现见下。链上逐高度头存在执行器共识 StateDB
+// （mavl-lightclient-btc-header-<height>，紧凑编码，见 executor/lightclient.go），由 Exec_BtcHeaders
+// 按 canonical 链写入；Query_GetBtcHeader 直接读 StateDB，LocalDB 只保留 hash→height 查询索引。
 type chain33BtcHeaderView struct{ n *neutrinoClient }
 
 // chainTipHeader 读链上 canonical 头链的 tip（statedb 的 btc-lastheader）。
@@ -484,7 +485,8 @@ func (v *chain33BtcHeaderView) chainHeaderHashAt(height uint64) (string, bool, e
 	header := &ltypes.BtcHeader{}
 	err := v.query("GetBtcHeader", types.Encode(&ltypes.ReqGetBtcHeader{Height: height}), header)
 	if err != nil {
-		// 执行器 localdb 没有该高度的头时查询以 ErrNotFound 失败（见 chain33 executor.LocalDB.Get），
+		// 执行器共识状态没有该高度的 canonical 头（或高度高于 canonical tip）时查询以
+		// ErrNotFound 失败（见 executor/lightclient.go 的 getBtcHeaderFromState），
 		// 这是"链上该高度没有 canonical 头"的正常信号，不是查询故障。
 		if strings.Contains(err.Error(), types.ErrNotFound.Error()) {
 			return "", false, nil

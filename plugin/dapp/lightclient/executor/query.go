@@ -8,6 +8,11 @@ import (
 	rgbxtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
+// Query_GetBtcLastHeader returns the canonical tip header as stored at btc-lastheader
+// (the relay-submitted full header). Its Confirmations field is the informational value
+// supplied at submission time and may differ from the per-height query's tip-derived
+// Confirmations (height == tip -> 1); consensus/relay callers use Height/Hash, never the
+// tip's Confirmations.
 func (l *lightclient) Query_GetBtcLastHeader(req *types.ReqNil) (types.Message, error) {
 
 	header, err := getBtcLastHeader(l.GetStateDB())
@@ -16,54 +21,62 @@ func (l *lightclient) Query_GetBtcLastHeader(req *types.ReqNil) (types.Message, 
 
 // Query_GetBtcHeader 按高度返回 canonical 链上的 BTC 头。
 //
-// 读的是 localdb（节点私有），而读方是 rgbx 的共识判定 → 必须先做两道交叉校验（见 btc_index_guard.go）：
-//  1. localdb 在共识 tip 高度上的头要与 statedb 的 btc-lastheader 一致（丢库/落后/停在别的链上直接拒）；
-//  2. 请求高度落在 statedb 的 canonical 窗口里时，头必须与窗口节点的 hash 一致（hash 已承诺 merkleRoot，
-//     所以这一步等价于校验 merkleRoot）；窗口里没有这条则维持原行为。
+// 直接读共识 StateDB 的逐高度头表（紧凑编码，见 getBtcHeaderFromState），不读 LocalDB：
+// 返回内容由共识状态决定，且高度高于 canonical tip 的 reorg 残留头按 ErrNotFound 处理。
+// 字段合同：原始头字段由紧凑编码重建；Confirmations 由 canonical tip 高度推导（tip 为 1）；
+// NextHash 由相邻的 height+1 头推导（存在且 prevHash 衔接时）。注意 btc-lastheader 仍保存
+// 提交时的完整头（其 Confirmations 是提交期值），与这里按 tip 推导的语义不同，见
+// Query_GetBtcLastHeader 的说明。
 func (l *lightclient) Query_GetBtcHeader(req *ltypes.ReqGetBtcHeader) (types.Message, error) {
-	allow := lightCfg.AllowBtcIndexMismatch
-	if err := checkBtcLocalIndexTip(l.GetStateDB(), l.GetLocalDB(), allow); err != nil {
-		return nil, err
-	}
-	header, err := getBtcHeader(l.GetLocalDB(), req.GetHeight())
+	return l.getBtcHeaderForQuery(req.GetHeight())
+}
+
+// getBtcHeaderForQuery 读 canonical 头并补齐依赖相邻头的派生字段 NextHash。
+func (l *lightclient) getBtcHeaderForQuery(height uint64) (*ltypes.BtcHeader, error) {
+	sdb := l.GetStateDB()
+	header, err := getBtcHeaderFromState(sdb, height)
 	if err != nil {
 		return nil, err
 	}
-	state, err := getBtcChainState(l.GetStateDB())
+	tip, err := getBtcLastHeader(sdb)
 	if err != nil {
-		elog.Error("Query_GetBtcHeader getBtcChainState", "height", req.GetHeight(), "err", err)
 		return nil, err
 	}
-	if err := checkBtcHeaderCanonical(state, header, allow); err != nil {
-		return nil, err
+	if tip.GetHash() != "" && height < tip.GetHeight() {
+		if next, nerr := getBtcHeaderFromState(sdb, height+1); nerr == nil && next.GetPreviousHash() == header.GetHash() {
+			header.NextHash = next.GetHash()
+		}
 	}
 	return header, nil
 }
 
-// Query_GetBtcHeaderByHash 按 hash 返回 canonical 链上的 BTC 头（先经 localdb 的 hash → height 索引）。
-// 交叉校验与 Query_GetBtcHeader 相同：索引越旧/错位时，取到的头与窗口节点对不上就会被拒，
-// 而不是返回一个"查得到但不是它"的头。
+// Query_GetBtcHeaderByHash 按 hash 返回 canonical 链上的 BTC 头（先经 LocalDB 的
+// hash → height 查询索引，再读共识 StateDB 的头并校验 hash 一致）。
+//
+// 允许旧分支的 hash 索引在 reorg 后残留：取到 height 后从 StateDB 读 canonical 头，
+// 若 hash 不一致（或高度高于当前 tip / 该高度缺失）返回 ErrNotFound；若后续切回旧分支，
+// 同一个索引仍能命中。LocalDB 缺失或未绑定同样返回 ErrNotFound（fail-closed）。
 func (l *lightclient) Query_GetBtcHeaderByHash(req *types.ReqString) (types.Message, error) {
-	allow := lightCfg.AllowBtcIndexMismatch
-	if err := checkBtcLocalIndexTip(l.GetStateDB(), l.GetLocalDB(), allow); err != nil {
-		return nil, err
+	hash := req.GetData()
+	ldb := l.GetLocalDB()
+	if ldb == nil {
+		return nil, types.ErrNotFound
 	}
-	height, err := getBtcHeight(l.GetLocalDB(), req.GetData())
-	if err != nil {
-		elog.Error("Query_GetBtcHeaderByHash", "hash", req.GetData(), "err", err)
-		return nil, err
-	}
-	header, err := getBtcHeader(l.GetLocalDB(), uint64(height.GetData()))
+	storedHeight, err := getBtcHeight(ldb, hash)
 	if err != nil {
 		return nil, err
 	}
-	state, err := getBtcChainState(l.GetStateDB())
+	if storedHeight.GetData() < 0 {
+		return nil, types.ErrNotFound
+	}
+	header, err := l.getBtcHeaderForQuery(uint64(storedHeight.GetData()))
 	if err != nil {
-		elog.Error("Query_GetBtcHeaderByHash getBtcChainState", "hash", req.GetData(), "err", err)
 		return nil, err
 	}
-	if err := checkBtcHeaderCanonical(state, header, allow); err != nil {
-		return nil, err
+	if header.GetHash() != hash {
+		elog.Debug("Query_GetBtcHeaderByHash stale hash index", "hash", hash,
+			"height", storedHeight.GetData(), "canonicalHash", header.GetHash())
+		return nil, types.ErrNotFound
 	}
 	return header, nil
 }

@@ -40,7 +40,7 @@ func newBumpWithdrawFeeFixture(t *testing.T) *bumpWithdrawFeeFixture {
 		owner:    testCommitAddr,
 		withdraw: &rtypes.WithdrawAsset{AssetSymbol: "usdt", Amount: 100, FeeRate: 10},
 	}
-	require.NoError(t, state.Set(formatPayloadKey(f.burnHash), types.Encode(f.withdraw)))
+	setTxStatePayloadForTest(t, state, f.burnHash, f.withdraw)
 	// The bump path resolves the asset kind to reject RGB20 withdrawals, so a BTC-class
 	// registration must exist (production writes it via CommitDKG).
 	setCrossChainInfoForTest(t, state, f.withdraw.GetAssetSymbol(), rtypes.CrossChainAssetBtc,

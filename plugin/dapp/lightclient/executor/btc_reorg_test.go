@@ -102,19 +102,13 @@ func (e *btcReorgTester) submit(headers []*ltypes.BtcHeader) (*types.Receipt, *l
 	return receipt, log, nil
 }
 
-// applyKV 应用 KV 集合。nil value 在 chain33 里就是"删除"：statedb 走 DB.Delete，
-// localdb 是 dapp 返回 nil、框架侧落到空值（LocalDB.Get 的 isdeleted 视空值为 ErrNotFound）。
+// applyKV applies receipt/local KVs directly. StateDB has no delete semantics (a nil value
+// does not delete under kvmvccmavl), so a nil value is a bug in the producer: fail the test
+// instead of emulating a delete.
 func applyKV(t *testing.T, kvdb dbm.KV, kvs []*types.KeyValue) {
 	t.Helper()
 	for _, kv := range kvs {
-		if kv.GetValue() == nil {
-			if db, ok := kvdb.(dbm.DB); ok {
-				require.NoError(t, db.Delete(kv.GetKey()))
-			} else {
-				require.NoError(t, kvdb.Set(kv.GetKey(), nil))
-			}
-			continue
-		}
+		require.NotNil(t, kv.GetValue(), "KV must not carry a nil value (no delete semantics): key=%q", string(kv.GetKey()))
 		require.NoError(t, kvdb.Set(kv.GetKey(), kv.GetValue()))
 	}
 }
@@ -133,24 +127,31 @@ func (e *btcReorgTester) chainState() *ltypes.BtcChainState {
 	return state
 }
 
-// localHeader 按高度读 localdb 的 canonical 头；不存在返回 nil。
-func (e *btcReorgTester) localHeader(height uint64) *ltypes.BtcHeader {
+// stateHeader 按高度读共识 StateDB 的 canonical 头；不存在或高于 canonical tip 返回 nil。
+func (e *btcReorgTester) stateHeader(height uint64) *ltypes.BtcHeader {
 	e.t.Helper()
-	header, err := getBtcHeader(e.localDB, height)
+	header, err := getBtcHeaderFromState(e.stateDB, height)
 	if err != nil || header.GetHash() == "" {
 		return nil
 	}
 	return header
 }
 
-// localHeaderByHash 走 hash -> height 索引读 localdb；索引被删则返回 nil。
-func (e *btcReorgTester) localHeaderByHash(hash string) *ltypes.BtcHeader {
+// localIndexHeight 读 localdb 的 hash -> height 查询索引；未命中返回 false。
+func (e *btcReorgTester) localIndexHeight(hash string) (uint64, bool) {
 	e.t.Helper()
 	height, err := getBtcHeight(e.localDB, hash)
-	if err != nil || height.GetData() == 0 {
-		return nil
+	if err != nil {
+		return 0, false
 	}
-	return e.localHeader(uint64(height.GetData()))
+	return uint64(height.GetData()), true
+}
+
+// assertNoLocalHeaderCopies 断言 localDB 不含逐高度完整头副本（只保留 hash -> height 索引）。
+func (e *btcReorgTester) assertNoLocalHeaderCopies(height uint64) {
+	e.t.Helper()
+	_, err := e.localDB.Get(legacyBtcLocalHeaderKey(height))
+	require.ErrorIs(e.t, err, types.ErrNotFound)
 }
 
 // chainHeights 返回窗口里的高度序列，便于断言。
@@ -311,7 +312,11 @@ func TestBtcReorgSwitchCanonicalChain(t *testing.T) {
 	require.EqualValues(t, 5, e.tip().GetHeight())
 	require.Equal(t, []uint64{1, 2, 3, 4, 5}, chainHeights(e.chainState()))
 	for _, h := range chainA {
-		require.Equal(t, h.GetHash(), e.localHeader(h.GetHeight()).GetHash())
+		require.Equal(t, h.GetHash(), e.stateHeader(h.GetHeight()).GetHash())
+		height, ok := e.localIndexHeight(h.GetHash())
+		require.True(t, ok)
+		require.Equal(t, h.GetHeight(), height)
+		e.assertNoLocalHeaderCopies(h.GetHeight())
 	}
 
 	// 2. 从高度 3 分叉出更长的 B 链（4..7）：累积工作量更大 ⇒ 切换 canonical tip
@@ -333,16 +338,23 @@ func TestBtcReorgSwitchCanonicalChain(t *testing.T) {
 		require.Equal(t, h.GetHash(), stateHashes[h.GetHeight()])
 	}
 
-	// 3. localdb 的逐高度头必须反映新 canonical 链（否则 SPV 证明会按旧分叉校验）
+	// 3. 共识 StateDB 的逐高度头必须反映新 canonical 链；localdb 只保留 hash -> height 索引
 	for height := uint64(4); height <= 7; height++ {
-		local := e.localHeader(height)
-		require.NotNil(t, local, "高度 %d 必须有 canonical 头", height)
-		require.Equal(t, stateHashes[height], local.GetHash())
+		state := e.stateHeader(height)
+		require.NotNil(t, state, "高度 %d 必须有 canonical 头", height)
+		require.Equal(t, stateHashes[height], state.GetHash())
+		e.assertNoLocalHeaderCopies(height)
 	}
-	for _, h := range chainA[3:] { // 旧分叉的 A4、A5
-		require.Nil(t, e.localHeaderByHash(h.GetHash()), "旧分叉的 hash 索引必须删除")
+	// 旧分叉 A4/A5 的 hash 索引允许残留（不再主动删除），但按 hash 查询会被 StateDB canonical 校验拒掉。
+	for _, h := range chainA[3:] {
+		_, ok := e.localIndexHeight(h.GetHash())
+		require.True(t, ok, "旧分支 hash 索引允许残留")
 	}
-	require.Equal(t, chainB[0].GetHash(), e.localHeaderByHash(chainB[0].GetHash()).GetHash())
+	require.Equal(t, chainB[0].GetHash(), func() string {
+		h, ok := e.localIndexHeight(chainB[0].GetHash())
+		require.True(t, ok)
+		return e.stateHeader(h).GetHash()
+	}())
 
 	// 4. 查询路径（rgbx 校验证明走的就是 GetBtcHeader）看到的是新链
 	msg, err := e.cli.Query_GetBtcHeader(&ltypes.ReqGetBtcHeader{Height: 5})
@@ -362,12 +374,15 @@ func TestBtcReorgSwitchCanonicalChain(t *testing.T) {
 	require.EqualValues(t, 14, e.tip().GetHeight())
 	require.Equal(t, chainA2[len(chainA2)-1].GetHash(), e.tip().GetHash())
 	for height := uint64(4); height <= 14; height++ {
-		require.Equal(t, chainA2[height-4].GetHash(), e.localHeader(height).GetHash())
+		require.Equal(t, chainA2[height-4].GetHash(), e.stateHeader(height).GetHash())
 	}
 	for _, h := range chainB {
-		require.Nil(t, e.localHeaderByHash(h.GetHash()), "回退后 B 链的 hash 索引必须清掉")
+		_, err = e.cli.Query_GetBtcHeaderByHash(&types.ReqString{Data: h.GetHash()})
+		require.Equal(t, types.ErrNotFound, err, "回退后 B 链的 hash 查询必须被 StateDB 校验拒掉")
 	}
-	require.Nil(t, e.localHeader(15), "新 tip 之上不能残留旧链的头")
+	require.Nil(t, e.stateHeader(15), "新 tip 之上不能读到 canonical 头")
+	_, err = e.cli.Query_GetBtcHeader(&ltypes.ReqGetBtcHeader{Height: 15})
+	require.Equal(t, types.ErrNotFound, err)
 }
 
 // TestBtcReorgLighterForkAcceptedButNotSwitched 更轻的分叉：交易成功，但 canonical 链与 localdb 都不动。
@@ -389,12 +404,13 @@ func TestBtcReorgLighterForkAcceptedButNotSwitched(t *testing.T) {
 	require.Equal(t, chainA[5].GetHash(), e.tip().GetHash())
 	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6}, chainHeights(e.chainState()))
 
-	// localdb 完全没动：高度 3..6 仍是 A 链
+	// 共识 StateDB 与 localdb 索引都没动：高度 3..6 仍是 A 链
 	for height := uint64(3); height <= 6; height++ {
-		require.Equal(t, chainA[height-1].GetHash(), e.localHeader(height).GetHash())
+		require.Equal(t, chainA[height-1].GetHash(), e.stateHeader(height).GetHash())
 	}
 	for _, h := range lighter {
-		require.Nil(t, e.localHeaderByHash(h.GetHash()), "更轻的分叉不得写入 canonical 索引")
+		_, ok := e.localIndexHeight(h.GetHash())
+		require.False(t, ok, "更轻的分叉不得写入 canonical 索引")
 	}
 }
 
@@ -457,7 +473,7 @@ func TestBtcChainStateRebuildFromHeaderTable(t *testing.T) {
 	// Seed tip + per-height consensus headers without a btc-chainstate window.
 	require.NoError(t, e.stateDB.Set(btcLastHeaderKey(), types.Encode(chainA[4])))
 	for _, h := range chainA {
-		require.NoError(t, e.stateDB.Set(btcHeaderStateKey(h.GetHeight()), types.Encode(h)))
+		setBtcStateHeader(t, e.stateDB, h)
 	}
 
 	next := mineBtcHeader(t, chainA[4], 6, btcTestBits, e.nextTimestamp())
@@ -481,7 +497,7 @@ func TestBtcChainStateRebuildStopsAtGap(t *testing.T) {
 	h3 := mineBtcHeader(t, h2, 3, btcTestBits, e.nextTimestamp())
 
 	// statedb 头表只留 h3（缺 h2/h1）
-	require.NoError(t, e.stateDB.Set(btcHeaderStateKey(h3.GetHeight()), types.Encode(h3)))
+	setBtcStateHeader(t, e.stateDB, h3)
 	require.NoError(t, e.stateDB.Set(btcLastHeaderKey(), types.Encode(h3)))
 
 	state, err := loadBtcChainState(e.stateDB)
@@ -518,8 +534,10 @@ func TestBtcExecLocalLegacyLog(t *testing.T) {
 	}}
 	dbSet, err := e.cli.ExecLocal_BtcHeaders(&ltypes.BtcHeaders{Headers: headers}, tx, receiptData, 0)
 	require.NoError(t, err)
-	require.True(t, hasKV(dbSet.GetKV(), btcHeaderKey(h1.GetHeight())))
-	require.True(t, hasKV(dbSet.GetKV(), btcHeaderKey(h2.GetHeight())))
+	require.True(t, hasKV(dbSet.GetKV(), btcHeaderHashHeightKey(h1.GetHash())))
+	require.True(t, hasKV(dbSet.GetKV(), btcHeaderHashHeightKey(h2.GetHash())))
+	require.False(t, hasKV(dbSet.GetKV(), legacyBtcLocalHeaderKey(h1.GetHeight())))
+	require.False(t, hasKV(dbSet.GetKV(), legacyBtcLocalHeaderKey(h2.GetHeight())))
 
 	// 新日志 + 未切换：一条 localdb kv 都不该有（连删除也不该有）
 	newLog := &ltypes.BtcHeadersLog{

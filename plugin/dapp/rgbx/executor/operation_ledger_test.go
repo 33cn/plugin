@@ -381,8 +381,8 @@ func Test_OperationLedger_depositThenWithdrawEndToEnd(t *testing.T) {
 func Test_ConfirmWithdrawSettlement_requiresRecord(t *testing.T) {
 	f := newOperationLedgerFixture(t)
 	burnTxHash := []byte("no-record-settlement")
-	require.NoError(t, f.state.Set(formatPayloadKey(burnTxHash), types.Encode(
-		&rtypes.WithdrawAsset{AssetSymbol: "btc", Amount: 600})))
+	setTxStatePayloadForTest(t, f.state, burnTxHash,
+		&rtypes.WithdrawAsset{AssetSymbol: "btc", Amount: 600})
 
 	_, err := f.r.confirmWithdrawSettlement(&rtypes.ConfirmTx{TxHash: burnTxHash}, "txH", "cH")
 	require.Equal(t, ErrOperationNotExist, err)
@@ -441,7 +441,7 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -451,14 +451,13 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	// RGB20 分支：链上不核 invoice/金额（只有 OP_RETURN 承诺，已在 btcTx 里），判据只剩台账这一层。
-	require.NoError(t, state.Set(formatPayloadKey(burnTxHash), types.Encode(withdraw)))
-	require.NoError(t, state.Set(formatPendingTxStateKey(burnTxHash), types.Encode(&rtypes.PendingTx{
+	setTxStateForTest(t, state, burnTxHash, withdraw, &rtypes.PendingTx{
 		ActionType:    rtypes.TyWithdrawAsset,
 		TxBlockHeight: 3,
 		TxIndex:       0,
 		TxHash:        burnTxHash,
 		AssetSymbol:   rtypes.RGB20USDTSymbol,
-	})))
+	})
 
 	action := &rtypes.RgbxAction{Ty: rtypes.TyConfirmAction, Value: &rtypes.RgbxAction_Confirm{}}
 	confirm := &rtypes.ConfirmTx{
@@ -469,7 +468,7 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 		BtcTxProof: &rtypes.BtcTxProof{
 			TxData:      buf.Bytes(),
 			BlockHeight: 100,
-			BlockHash:   "hash1",
+			BlockHash:   hdr.GetHash(),
 			TxIndex:     0,
 		},
 	}

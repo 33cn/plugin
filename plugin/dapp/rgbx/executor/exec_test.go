@@ -172,16 +172,16 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 	api.On("GetConfig").Return(cfg)
 	r.SetStateDB(state)
 
-	require.Nil(t, state.Set(formatPayloadKey([]byte(normal)), types.Encode(&rtypes.MintAsset{Symbol: normal, TotalAmount: 1})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte(collect)), types.Encode(&rtypes.MintAsset{Symbol: collect, Type: 1, TotalAmount: 1})))
+	setTxStatePayloadForTest(t, state, []byte(normal), &rtypes.MintAsset{Symbol: normal, TotalAmount: 1})
+	setTxStatePayloadForTest(t, state, []byte(collect), &rtypes.MintAsset{Symbol: collect, Type: 1, TotalAmount: 1})
 
 	require.Nil(t, state.Set(formatAssetKey(normal1), types.Encode(&rtypes.RgbxAsset{})))
 	require.Nil(t, state.Set(formatAssetKey(collect1), types.Encode(&rtypes.RgbxAsset{Type: 1, Symbol: collect1})))
 
-	require.Nil(t, state.Set(formatPayloadKey([]byte(normal1)),
-		types.Encode(&rtypes.TransferAsset{Symbol: normal1, Amount: 1, FromUtxo: utxoAddr, To: addr})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte(collect1)),
-		types.Encode(&rtypes.TransferAsset{Symbol: collect1, To: addr})))
+	setTxStatePayloadForTest(t, state, []byte(normal1),
+		&rtypes.TransferAsset{Symbol: normal1, Amount: 1, FromUtxo: utxoAddr, To: addr})
+	setTxStatePayloadForTest(t, state, []byte(collect1),
+		&rtypes.TransferAsset{Symbol: collect1, To: addr})
 
 	accDB, err := r.(*rgbx).newAccount(normal1)
 	require.Nil(t, err)
@@ -349,21 +349,22 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 	setGuardianStatusForTest(t, state, testCommitAddr)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
 		MerkleRoot: rootHash.String(),
 	})
+	confirm.BtcTxProof.BlockHash = hdr.GetHash()
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 100})
 
-	// Pending payload and consensus pending tx in state; localdb intentionally left empty.
-	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, state.Set(formatPendingTxStateKey(pendingHash), types.Encode(&rtypes.PendingTx{
+	// Single consensus tx-state record (pending + payload); localdb intentionally left empty.
+	setTxStateForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000}, &rtypes.PendingTx{
 		ActionType:    rtypes.TyMintAction,
 		TxBlockHeight: 10,
 		TxIndex:       0,
 		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash:        pendingHash,
-	})))
+	})
 
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv)
@@ -448,14 +449,13 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
-	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, state.Set(formatPendingTxStateKey(pendingHash), types.Encode(&rtypes.PendingTx{
+	setTxStateForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000}, &rtypes.PendingTx{
 		ActionType:    rtypes.TyMintAction,
 		TxBlockHeight: 10,
 		TxIndex:       0,
 		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash:        pendingHash,
-	})))
+	})
 
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv)
@@ -488,8 +488,7 @@ func TestRgbx_Exec_Confirm_rejectsMissingOwnerOutput(t *testing.T) {
 	r.SetStateDB(state)
 
 	pendingHash := []byte("missing-owner-out")
-	require.NoError(t, state.Set(formatPayloadKey(pendingHash),
-		types.Encode(&rtypes.MintAsset{Symbol: "noowner", TotalAmount: 1})))
+	setTxStatePayloadForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: "noowner", TotalAmount: 1})
 	txData := func() []byte {
 		tx := wire.NewMsgTx(2)
 		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))

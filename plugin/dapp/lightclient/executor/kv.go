@@ -1,8 +1,6 @@
 package executor
 
 import (
-	"fmt"
-
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 )
 
@@ -41,10 +39,6 @@ func btcContextAnchorKey() []byte {
 }
 
 // localdb
-
-func btcHeaderKey(height uint64) []byte {
-	return []byte(KeyPrefixLocalDB + fmt.Sprintf("btc-header-%010d", height))
-}
 
 func btcHeaderHashHeightKey(hash string) []byte {
 	return []byte(KeyPrefixLocalDB + "btc-hash2height-" + hash)

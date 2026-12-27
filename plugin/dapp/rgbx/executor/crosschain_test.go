@@ -15,24 +15,48 @@ import (
 
 type kvSetter interface {
 	Set(key, value []byte) error
-	Delete(key []byte) error
 }
 
+// applyStateKV applies receipt KVs to a stateDB-like store. StateDB has no delete semantics,
+// so a nil value is a bug: fail instead of emulating a delete.
 func applyStateKV(t *testing.T, stateDB kvSetter, kvs []*types.KeyValue) {
+	t.Helper()
 	for _, kv := range kvs {
-		var errState error
-		if kv.Value == nil {
-			if stateDB != nil {
-				errState = stateDB.Delete(kv.Key)
-			}
-			require.Nil(t, errState)
-		} else {
-			if stateDB != nil {
-				errState = stateDB.Set(kv.Key, kv.Value)
-			}
-			require.Nil(t, errState)
+		require.NotNil(t, kv.Value, "StateDB KV must not carry a nil value (no delete semantics): key=%q", string(kv.Key))
+		if stateDB != nil {
+			require.NoError(t, stateDB.Set(kv.Key, kv.Value))
 		}
 	}
+}
+
+// setTxStateRawForTest writes the single consensus tx-state record for txHash with raw payload
+// bytes and optional pending binding fields.
+func setTxStateRawForTest(t *testing.T, state kvSetter, txHash, payload []byte, pending *rtypes.PendingTx) {
+	t.Helper()
+	if pending == nil {
+		pending = &rtypes.PendingTx{}
+	}
+	if len(pending.TxHash) == 0 {
+		pending.TxHash = txHash
+	}
+	require.NoError(t, state.Set(formatTxStateKey(txHash), types.Encode(&rtypes.RgbxTxState{
+		Pending: pending,
+		Payload: payload,
+	})))
+}
+
+// setTxStateForTest writes the single consensus tx-state record with an encoded payload and
+// explicit pending binding fields.
+func setTxStateForTest(t *testing.T, state kvSetter, txHash []byte, payload types.Message, pending *rtypes.PendingTx) {
+	t.Helper()
+	setTxStateRawForTest(t, state, txHash, types.Encode(payload), pending)
+}
+
+// setTxStatePayloadForTest writes a consensus tx-state record carrying only a payload (zero
+// pending binding fields) for paths that read the payload alone.
+func setTxStatePayloadForTest(t *testing.T, state kvSetter, txHash []byte, payload types.Message) {
+	t.Helper()
+	setTxStateRawForTest(t, state, txHash, types.Encode(payload), &rtypes.PendingTx{TxHash: txHash})
 }
 
 type kvSetOnly interface {

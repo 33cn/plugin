@@ -16,6 +16,10 @@ func BtcLastHeaderStateKey() []byte {
 }
 
 // BtcHeaderStateKey is the canonical BTC header stored at a height (state).
+//
+// The value is the compact encoding written by the lightclient executor (rawHeader +
+// height only); readers MUST decode it through DecodeBtcHeaderState, never by reading the
+// protobuf fields directly.
 func BtcHeaderStateKey(height uint64) []byte {
 	return []byte(BtcStateKeyPrefix + fmt.Sprintf("btc-header-%010d", height))
 }

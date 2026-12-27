@@ -29,9 +29,10 @@ func storeStateHeaders(t *testing.T, e *btcReorgTester, n uint64) []*ltypes.BtcH
 		} else {
 			prev = mineBtcHeader(t, prev, h, btcTestBits, ts)
 		}
-		require.NoError(t, e.stateDB.Set(btcHeaderStateKey(h), types.Encode(prev)))
+		setBtcStateHeader(t, e.stateDB, prev)
 		headers = append(headers, prev)
 	}
+	require.NoError(t, e.stateDB.Set(btcLastHeaderKey(), types.Encode(prev)))
 	return headers
 }
 
@@ -66,7 +67,7 @@ func TestBtcHeaderContextParentRejectsBranchMismatch(t *testing.T) {
 
 	// Height 9 in state holds a different branch: Parent() must not accept it.
 	other := mineBtcHeaderFrom(t, "0000000000000000000000000000000000000000000000000000000000000001", 9, btcTestBits, time.Unix(1600000000, 0))
-	require.NoError(t, e.stateDB.Set(btcHeaderStateKey(9), types.Encode(other)))
+	setBtcStateHeader(t, e.stateDB, other)
 
 	attach := newBtcHeaderContext(headers[9], nil, e.stateDB, &chaincfg.RegressionNetParams)
 	require.Nil(t, attach.Parent())
@@ -76,11 +77,13 @@ func TestBtcHeaderContextIgnoresLocalDB(t *testing.T) {
 	e := newBtcReorgTester(t)
 	headers := storeStateHeaders(t, e, 11)
 
-	// LocalDB holds a completely different (attacker-built) chain at every height.
+	// LocalDB holds a completely different (attacker-built) hash -> height query index;
+	// consensus reads must never consult it (only StateDB holds per-height headers).
 	for height := uint64(1); height <= 11; height++ {
 		fake := mineBtcHeaderFrom(t, "0000000000000000000000000000000000000000000000000000000000000001",
 			height, btcTestBits, time.Unix(1600000000, 0))
-		require.NoError(t, e.localDB.Set(btcHeaderKey(height), types.Encode(fake)))
+		require.NoError(t, e.localDB.Set(btcHeaderHashHeightKey(fake.GetHash()),
+			types.Encode(&types.Int64{Data: int64(height)})))
 	}
 
 	attach := newBtcHeaderContext(headers[10], nil, e.stateDB, &chaincfg.RegressionNetParams)

@@ -79,32 +79,35 @@
 - `allowRegtestTimeWarp`
   - 含义：仅用于 regtest 测试场景的时间容错开关
   - 建议：仅在 regtest 打开，生产网络关闭
-- `allowBtcIndexMismatch` (bool)
-  - 含义：**逃生阀**，默认 `false`（不写即关闭）。关闭时，`GetBtcHeader` / `GetBtcHeaderByHash`
-    会拿共识状态（statedb 的 `btc-chainstate` 窗口与 `btc-lastheader`）交叉校验 localdb
-    （`LODB-lightclient-btc-header-*`，节点私有的逐高度头索引）：
-    - localdb 在**共识 tip 高度**上的头必须与 `btc-lastheader` 一致（丢库 / 落后 / 停在别的链上 → 拒）；
-    - 请求高度落在 canonical 窗口里时，localdb 的头必须与窗口节点的 hash 一致
-      （头 hash 已承诺 merkleRoot，校验 hash 即校验 merkleRoot）→ 不一致即拒。
-    拒绝是 **fail-closed**：本节点拒收依赖该高度的区块 / 充值证明，表现为**本节点掉队停机**
-    （错误码 `ErrBtcLocalIndexMismatch` / `ErrBtcHeaderNotCanonical`），不是全网静默分叉。
-    窗口里没有该高度（比窗口更老 / 窗口尚未写入的老链）**不做判定**，维持原有行为；节点在
-    该高度上**没有** localdb 数据时仍是"取不到"语义（`ErrNotFound`），不报成不一致。
-  - 打开（`true`）后：不一致只打一条 ERROR 日志，查询照原样返回。**只用于确认要做冷修
-    （重建本地索引）时的临时手段**，修好后必须改回 `false` —— 打开期间"区块是否合法"重新变成
-    依赖节点私有数据。
-  - 恢复（localdb 丢 / 被判定不一致时）：**目前没有按需重建的入口**，需要按下面的现状处置。
-    - 重启不会重放：chain33 启动只执行新块，不会重跑历史区块的 `ExecLocal`。
-    - 已有的重建通道都是**版本升级触发**的（都会重跑每个区块的 `ExecLocal`，从而重建 dapp localdb）：
-      `blockchain.reindex` 路径（`LocalDBMeta` 大版本变化时 `delAllKeys` + 逐高度重放，
-      但 `delAllKeys` **不含** `LODB-<execer>-` 前缀，即不删 dapp localdb）；
-      以及 `[blockchain] enableReExecLocal=true` 配合 `StoreDBMeta` 大版本变化触发的 `ReExecBlock`
-      （见 chain33 `blockchain/reindex.go`、`restore.go` 与 `blockstore.AddTxs`）。两个版本号都是
-      chain33 二进制里的常量，运维无法自行触发。
-    - 因此：真发生 localdb 丢失，当前只能等一次带版本升级的发布（或临时打开本逃生阀让节点带病运行）。
-    - 另注意 localdb 与 statedb 是**两次独立提交**（执行器先落 localdb、blockchain 后落 statedb），
-      崩溃窗口内 localdb 可能领先于 statedb —— 那是正常形态（本校验只看共识 tip 高度那一条，
-      不受影响）。
+- BTC 头查询与状态布局（无静态配置项）
+  - 逐高度头只存在共识 StateDB 的 `mavl-lightclient-btc-header-<height>`（其中 `<height>` 是十进制
+    `%010d` 零填充，例如 `mavl-lightclient-btc-header-0000000001`），使用紧凑编码：只保存原始 80 字节
+    BTC 头（version/prevHash/merkleRoot/time/bits/nonce）与高度（约 90 B/高度，原 proto 完整头约
+    220–260 B/高度，改编码会改变 stateHash，需重置链状态）。读时重建完整 `BtcHeader`：
+    `Hash` / `PreviousHash` / `MerkleRoot` / `Version` / `Time` / `Bits` / `Nonce` 由原始头推导，
+    `Confirmations` 由 canonical tip 高度推导，`NextHash` 由相邻的 `height+1` 头推导，`Difficulty`
+    保持 0（提交路径不填充该字段）。`btc-lastheader` 仍保存完整 tip 头。
+  - `Query_GetBtcHeader` 直接读共识 StateDB，不读 LocalDB。高度高于 canonical tip
+    （`btc-lastheader.Height`）的一律按不存在处理（`ErrNotFound`）：reorg 降 tip 不删除状态里新 tip
+    之上的旧分支头（StateDB 无有效删除），由这条 tip 边界在查询与共识校验中隐藏它们；后续 canonical
+    链在该高度写入新头时自然覆盖旧值。
+  - LocalDB 只保留 `hash → height` 查询索引（`LODB-lightclient-btc-hash2height-<hash>`），
+    `ExecLocal_BtcHeaders` 不再保存逐高度完整头副本。`Query_GetBtcHeaderByHash` 用索引定位高度后从
+    共识 StateDB 读头并校验 hash 一致，不一致（含旧分支索引残留、index 丢失）返回 `ErrNotFound`；旧分支
+    hash 索引不主动删除，若后续切回该分支仍可命中。LocalDB 缺失不影响按高度查询，只让按 hash 查询返回
+    `ErrNotFound`。
+  - StateDB 值的 protobuf 只填 `rawHeader` + `height`（不是完整头），读取必须经
+    `lighttypes.DecodeBtcHeaderState`（执行器内统一走 `getBtcHeaderFromState`）；入站 `BtcHeaders`
+    交易若携带非空 `rawHeader` 会被 CheckTx 拒绝（`ErrInvalidParam`）。`btc-lastheader` 仍保存提交时
+    完整头，其 `Confirmations` 是提交期信息值（共识/中继只用 Height/Hash，且与按高度查询由 tip 推导的
+    `Confirmations` 不同步）。
+  - LocalDB 查询索引的恢复（`LODB-lightclient-btc-hash2height-*` 丢失时）：重启不会重放历史区块的
+    `ExecLocal`；现有重建通道都由版本升级触发（`blockchain.reindex` 在 `LocalDBMeta` 大版本变化时逐
+    高度重放，`delAllKeys` 不含 `LODB-<execer>-` 前缀；以及 `[blockchain] enableReExecLocal=true` 配合
+    `StoreDBMeta` 大版本变化触发的 `ReExecBlock`，见 chain33 `blockchain/reindex.go`、`restore.go` 与
+    `blockstore.AddTxs`），运维无法自行触发。索引丢失只影响 `GetBtcHeaderByHash`（返回
+    `ErrNotFound`），按高度查询与共识校验完全走 StateDB；另 localdb 与 statedb 是两次独立提交，崩溃
+    窗口内 localdb 可能领先于 statedb，按 hash 查询有 StateDB hash 校验兜底。
 
 ### 2.1.1 BTC 头链锚点（bootstrap 信任根）
 
@@ -114,8 +117,7 @@
 时的首个头必须锚定到**该网络的真实链**，满足以下之一才被接受：
 
 1. **直接接创世**：高度为 1 且 `previousHash` == 该网络创世 hash（由 btcd `chaincfg` 给出，无需维护）；
-2. **命中已知锚点**：`previousHash` == 锚点表中高度 `height-1` 的区块 hash；
-3. **localDB 可回溯**：沿 `previousHash` 逐级回查本地已存的头，最终到达创世或某个锚点。
+2. **命中已知锚点**：`previousHash` == 锚点表中高度 `height-1` 的区块 hash。
 
 锚点表定义在 `plugin/dapp/lightclient/executor/btcd_validate.go` 的 `btcCheckpointTable`，来源为
 **btcd 内置 chaincfg checkpoint + 部署期配置的锚点**：
@@ -784,10 +786,11 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 - 这份落盘产物是**性能缓存，不是重试的唯一依据**：产物丢了就重新签一轮，记录自己能走通，不会卡死。
   重签是安全的 —— 签的是 `C = sha256("rgbx/deposit/v1" || 0x00 || types.Encode(DepositAsset{thresholdSig:nil}))`，内容只有金额 /
   目标地址 / 资产符号 + SPV 证明，没有 nonce、时间戳或 UTXO 选择，所以同一笔充值每次重签得到的 `C`
-  逐字节相同；链上还按 `(btc txid, depositAddress)` 去重（`formatDepositUsedTxIDKey`）兜底，不会多铸
-  （一笔 BTC 交易付给多个已登记 P2WSH 地址时，每个地址可分别认领）。
+  逐字节相同；链上还按 `(btc txid, depositAddress, amount)` 去重（`formatDepositUsedTxIDKey`：原始身份字段做
+  长度前缀编码后取 sha256 的**定长 32 字节 key**，避免拼接碰撞且 key 长度不随输入变化）兜底，不会多铸
+  （一笔 BTC 交易付给多个已登记 P2WSH 地址时，每个地址可分别认领，金额是认领身份的一部分）。
 - 铸造成功后产物被清掉（不只增不删）。
-- 重发被链上按 `(btc txid, depositAddress)` 去重拒绝（`duplicate deposit proof`）时按**已铸造**处理：这是链上已认过这笔
+- 重发被链上按 `(btc txid, depositAddress, amount)` 去重拒绝（`duplicate deposit proof`）时按**已铸造**处理：这是链上已认过这笔
   付款交易的信号（多半是上次提交其实进了链、只是本地没记上 minted），否则会每 30s 重发一次、永远停在
   settled。
 - 重启/崩溃不影响：产物在盘上就继续重发。**落盘失败就不提交**（下一轮重试落盘）；进程若在落盘成功前

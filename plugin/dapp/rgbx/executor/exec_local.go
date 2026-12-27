@@ -129,9 +129,12 @@ func (r *rgbx) ExecLocal_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transactio
 		dbSet.KV = append(dbSet.KV,
 			&types.KeyValue{Key: formatPendingTxKey(confirm.TxBlockHeight, confirm.TxIndex),
 				Value: types.Encode(&rtypes.PendingTx{Confirmed: true})})
+		// The confirmed height watermark only advances on real confirmations. A timeout
+		// confirm is a no-op (Exec_Confirm returns an empty receipt) and must not rewind or
+		// pollute the local watermark used by the bridge to resume pending pulls.
+		dbSet.KV = append(dbSet.KV, &types.KeyValue{Key: []byte(confirmedHeightKey),
+			Value: types.Encode(&types.Int64{Data: confirm.ConfirmedBlockHeight})})
 	}
-	dbSet.KV = append(dbSet.KV, &types.KeyValue{Key: []byte(confirmedHeightKey),
-		Value: types.Encode(&types.Int64{Data: confirm.ConfirmedBlockHeight})})
 
 	//auto gen for localdb auto rollback
 	return r.addAutoRollBack(tx, dbSet.KV), nil

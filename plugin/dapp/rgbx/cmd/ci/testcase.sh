@@ -24,9 +24,9 @@ function testcase_entry() {
     # ---- RGB20 全部：env + 充值 + 提现 + sidecar smoke ----
     run_rgb20_all
 
-    # ---- E6(b)：BTC 头查询的共识权威校验必须"武装 + 在活跃路径上服务" ----
+    # ---- BTC 头查询：直接读共识 StateDB + canonical tip 边界 + 旧配置键已下线 ----
     # 放在 RGB20 之后：本场景直接查主链头链（lightcli btc last/header），要求头链已提交。
-    scenario_btc_header_guard_armed
+    scenario_btc_header_state_query
 
     # ---- P2WSH 充值（C1/C2 新流程）：向桥领派生地址 -> 用户付 BTC -> 桥按 program 归因 -> mint XBTC ----
     # 放在 RGB20 之后：本场景是新增覆盖（此前一直屏蔽），万一卡住也不该吞掉前面已验证过的用例结果。

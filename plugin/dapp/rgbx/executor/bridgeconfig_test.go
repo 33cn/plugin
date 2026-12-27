@@ -54,7 +54,8 @@ func setBridgeConfigForTest(t *testing.T, state kvSetter, symbol string, cfg *rt
 
 func setBridgeWindowForTest(t *testing.T, state kvSetter, symbol string, kind bridgeWindowKind, bucket, amount int64) {
 	t.Helper()
-	require.NoError(t, state.Set(formatBridgeWindowKey(symbol, kind, bucket), types.Encode(&types.Int64{Data: amount})))
+	require.NoError(t, state.Set(formatBridgeWindowKey(symbol, kind, bucket),
+		types.Encode(&bridgeWindowCounter{Bucket: bucket, Amount: amount})))
 }
 
 // newWithdrawConfigFixture registers an RGB20 asset and funds fromAddr, so checkWithdraw
@@ -268,6 +269,60 @@ func TestBridgeConfig_WithdrawWindow24h(t *testing.T) {
 	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(1)), ErrBridgeWithdrawLimitExceeded)
 	r.SetEnv(height+24*blocksPerHour, 0, 0)
 	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(1)))
+}
+
+// TestBridgeConfig_WindowFixedRingSlots covers the fixed 24-slot layout: buckets that are
+// 24 apart share one key, the value records the bucket number so a stale slot reads as zero,
+// and wrapping to a new day neither loses the current bucket nor resurrects an old one.
+func TestBridgeConfig_WindowFixedRingSlots(t *testing.T) {
+	r, state, from := newWithdrawConfigFixture(t, bridgeConfigTestChainCfg())
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{LimitsEnabled: true})
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		LimitsEnabled: true, MaxPerWindow1H: 100, MaxPerWindow24H: 100,
+	})
+
+	oldBucket := int64(100)
+	newBucket := oldBucket + h24WindowBuckets
+	require.Equal(t, formatBridgeWindowKey("usdt", bridgeWindowWithdraw, oldBucket),
+		formatBridgeWindowKey("usdt", bridgeWindowWithdraw, newBucket),
+		"buckets 24 apart share one fixed slot key")
+	require.NotEqual(t, formatBridgeWindowKey("usdt", bridgeWindowWithdraw, oldBucket),
+		formatBridgeWindowKey("usdt", bridgeWindowWithdraw, oldBucket+1),
+		"adjacent buckets occupy distinct slots")
+
+	// Seed the old bucket's slot; reading the new bucket in the reused slot must treat it as
+	// stale (bucket mismatch) and return zero.
+	setBridgeWindowForTest(t, state, "usdt", bridgeWindowWithdraw, oldBucket, 80)
+	stale, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, newBucket)
+	require.NoError(t, err)
+	require.Zero(t, stale, "a slot written by an older bucket reads as zero")
+
+	height := newBucket * blocksPerHour
+	r.SetEnv(height, 0, 0)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(100)),
+		"stale slot must not count against the new day's window")
+
+	// Writing the current bucket into the reused slot updates its value and bucket tag.
+	kv, err := r.bumpBridgeWindowCounter("usdt", bridgeWindowWithdraw, 100)
+	require.NoError(t, err)
+	require.NotNil(t, kv)
+	applyStateKV(t, state, []*types.KeyValue{kv})
+	got, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, newBucket)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), got)
+	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(1)), ErrBridgeWithdrawLimitExceeded)
+
+	// The old bucket no longer reads the overwritten slot either.
+	oldVal, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, oldBucket)
+	require.NoError(t, err)
+	require.Zero(t, oldVal)
+
+	// Crossing into the next hour resets the 1h bucket (different slot) even while 24h keeps it.
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		LimitsEnabled: true, MaxPerWindow1H: 100,
+	})
+	r.SetEnv(height+blocksPerHour, 0, 0)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(100)))
 }
 
 func TestBridgeConfig_DepositPauseAndMintLimit(t *testing.T) {
@@ -553,6 +608,33 @@ func TestBridgeConfig_TighteningAppliesImmediatelyAndCancelsPending(t *testing.T
 	require.True(t, effective.GetPauseWithdraw())
 	require.Equal(t, int64(100), effective.GetMaxPerTx(), "the scheduled raise was cancelled")
 	require.Nil(t, mustPending(t, r, "usdt"))
+
+	// Cancellation is stored as an explicit non-empty record (StateDB has no delete semantics).
+	raw, err := r.readBridgePendingConfig("usdt")
+	require.NoError(t, err)
+	require.NotNil(t, raw)
+	require.True(t, raw.Cancelled)
+
+	// A cancelled loosening must not activate even after its original timelock height.
+	r.SetEnv(2000+bridgeConfigTimelockBlocks+1, 0, 0)
+	effective, err = r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(100), effective.GetMaxPerTx(), "cancelled loosening must never take effect")
+	require.Nil(t, mustPending(t, r, "usdt"))
+
+	// A later loosening can still schedule a fresh pending record that activates normally.
+	baseHeight := r.GetHeight()
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", MaxPerTx: 700, Fields: []string{rtypes.BridgeConfigFieldMaxPerTx},
+	}, "raise-again")
+	pending := mustPending(t, r, "usdt")
+	require.NotNil(t, pending)
+	require.False(t, pending.Cancelled)
+	require.Equal(t, baseHeight+bridgeConfigTimelockBlocks, pending.ActivationHeight)
+	r.SetEnv(pending.ActivationHeight, 0, 0)
+	effective, err = r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(700), effective.GetMaxPerTx())
 }
 
 func mustPending(t *testing.T, r *rgbx, symbol string) *bridgePendingConfig {
@@ -1023,4 +1105,119 @@ func TestBridgeConfig_DepositAlternateSpellingSharesMintWindow(t *testing.T) {
 	installValidDepositProof(t, r, state, dogeDeposit, "deposit-doge", false)
 	_, err = r.Exec_Deposit(dogeDeposit, signedTestTx("deposit-doge"), 2)
 	require.ErrorIs(t, err, ErrGetCrossChainInfo)
+}
+
+// TestBridgeConfig_WindowCrossHourKeeps24hAndWrapReusesSlot covers two boundary properties of
+// the fixed-slot layout: crossing an hour resets 1h but 24h still counts the previous bucket,
+// and a full 24h wrap reuses the old slot while ignoring its stale bucket tag.
+func TestBridgeConfig_WindowCrossHourKeeps24hAndWrapReusesSlot(t *testing.T) {
+	r, state, from := newWithdrawConfigFixture(t, bridgeConfigTestChainCfg())
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{LimitsEnabled: true})
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		LimitsEnabled: true, MaxPerWindow1H: 100, MaxPerWindow24H: 100,
+	})
+
+	bucket := int64(50)
+	height := bucket * blocksPerHour
+	setBridgeWindowForTest(t, state, "usdt", bridgeWindowWithdraw, bucket, 60)
+	r.SetEnv(height, 0, 0)
+	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(41)), ErrBridgeWithdrawLimitExceeded)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(40)),
+		"1h and 24h both see 60 used, 60+40 = 100 is within limit")
+
+	// Next hour: the 1h bucket is fresh, but the 24h window still includes the previous bucket.
+	r.SetEnv(height+blocksPerHour, 0, 0)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(40)))
+	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(41)), ErrBridgeWithdrawLimitExceeded)
+
+	// 24h wrap: bucket+24 reuses bucket's slot. The stored bucket tag mismatches, so the old
+	// value reads as zero and the new day's window starts empty.
+	wrapBucket := bucket + h24WindowBuckets
+	require.Equal(t, formatBridgeWindowKey("usdt", bridgeWindowWithdraw, bucket),
+		formatBridgeWindowKey("usdt", bridgeWindowWithdraw, wrapBucket))
+	r.SetEnv(wrapBucket*blocksPerHour, 0, 0)
+	stale, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, wrapBucket)
+	require.NoError(t, err)
+	require.Zero(t, stale, "old bucket value must be ignored after slot reuse")
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(100)))
+
+	kv, err := r.bumpBridgeWindowCounter("usdt", bridgeWindowWithdraw, 100)
+	require.NoError(t, err)
+	applyStateKV(t, state, []*types.KeyValue{kv})
+	newVal, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, wrapBucket)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), newVal)
+	oldVal, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, bucket)
+	require.NoError(t, err)
+	require.Zero(t, oldVal, "the reused slot no longer belongs to the old bucket")
+	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(1)), ErrBridgeWithdrawLimitExceeded)
+}
+
+// TestBridgeConfig_WindowNegativeBucket pins negative bucket handling: slots normalize to
+// non-negative indices, bridgeWindowBucket clamps negative heights to zero, and negative
+// buckets read as empty (never matched against a slot).
+func TestBridgeConfig_WindowNegativeBucket(t *testing.T) {
+	require.Equal(t, int64(23), bridgeWindowSlot(-1))
+	require.Equal(t, int64(23), bridgeWindowSlot(-25))
+	require.Equal(t, int64(0), bridgeWindowSlot(-24))
+	require.Equal(t, int64(0), bridgeWindowBucket(-1))
+
+	r, state, from := newWithdrawConfigFixture(t, bridgeConfigTestChainCfg())
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{LimitsEnabled: true})
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{LimitsEnabled: true, MaxPerWindow24H: 100})
+	require.Equal(t, formatBridgeWindowKey("usdt", bridgeWindowWithdraw, -1),
+		formatBridgeWindowKey("usdt", bridgeWindowWithdraw, 23))
+
+	// Seed the slot of bucket -1 with an explicit negative bucket tag; loading it directly or
+	// as part of the 24h window at bucket 0 must return zero.
+	require.NoError(t, state.Set(formatBridgeWindowKey("usdt", bridgeWindowWithdraw, -1),
+		types.Encode(&bridgeWindowCounter{Bucket: -1, Amount: 80})))
+	got, err := r.loadBridgeWindowCounter("usdt", bridgeWindowWithdraw, -1)
+	require.NoError(t, err)
+	require.Zero(t, got)
+	r.SetEnv(-1, 0, 0)
+	require.Equal(t, int64(0), bridgeWindowBucket(r.GetHeight()))
+	r.SetEnv(0, 0, 0)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(100)),
+		"negative buckets must not contribute to the rolling window")
+}
+
+// TestBridgeConfig_GlobalPendingCancelAndReschedule covers the global (symbol="") record for
+// explicit pending cancellation and a subsequent fresh loosening.
+func TestBridgeConfig_GlobalPendingCancelAndReschedule(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	r.SetEnv(5000, 0, 0)
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{PauseWithdraw: true})
+
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{PauseWithdraw: false}, "global-unpause")
+	pending := mustPending(t, r, "")
+	require.NotNil(t, pending)
+	require.Equal(t, int64(5000)+bridgeConfigTimelockBlocks, pending.ActivationHeight)
+
+	// A tightening approval explicitly cancels the global pending loosening.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{PauseWithdraw: true}, "global-repause")
+	raw, err := r.readBridgePendingConfig("")
+	require.NoError(t, err)
+	require.NotNil(t, raw)
+	require.True(t, raw.Cancelled)
+	require.Nil(t, mustPending(t, r, ""))
+
+	// Past the original activation height the cancelled loosening never takes effect.
+	r.SetEnv(5000+bridgeConfigTimelockBlocks+1, 0, 0)
+	effective, err := r.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.True(t, effective.GetPauseWithdraw(), "cancelled global loosening must not activate")
+
+	// A new loosening can be scheduled and activates at its own height.
+	baseHeight := r.GetHeight()
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{PauseWithdraw: false}, "global-unpause-2")
+	pending = mustPending(t, r, "")
+	require.NotNil(t, pending)
+	require.False(t, pending.Cancelled)
+	require.Equal(t, baseHeight+bridgeConfigTimelockBlocks, pending.ActivationHeight)
+	r.SetEnv(pending.ActivationHeight, 0, 0)
+	effective, err = r.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.False(t, effective.GetPauseWithdraw())
 }

@@ -1144,36 +1144,38 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrInvalidGuardianCommitter
 	}
 
-	// Settlement dedup/terminal guard comes before the pending-record lookup: a successful
-	// settlement deletes the pending record, so a duplicate confirm/replay must be recognized
-	// by the consensus-state used/final key instead of failing as "pending not exist".
-	if !confirm.Timeout {
-		if confirm.GetActionType() == rtypes.TyWithdrawAsset {
-			if _, err := r.GetStateDB().Get(formatWithdrawFinalKey(confirm.GetTxHash())); !errors.Is(err, types.ErrNotFound) {
-				elog.Error("checkConfirm withdrawal already final", "action", action,
-					"txHash", txHash, "confirmTxHash", confirmTxHash,
-					"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
-				return ErrWithdrawAlreadyConfirmed
-			}
-		} else if err := r.checkConfirmNotUsed(confirm, txHash, confirmTxHash); err != nil {
-			return err
+	// Settlement dedup/terminal guard comes before the pending-record lookup: settlement is
+	// recorded by the consensus-state used/final key, and a duplicate confirm/replay must be
+	// recognized by that key instead of being misreported as a generic pending error.
+	// It applies to every Confirm including Timeout=true: a timeout confirm on an already
+	// settled tx must still be rejected (withdraw timeout remains rejected later as well).
+	if confirm.GetActionType() == rtypes.TyWithdrawAsset {
+		if _, err := r.GetStateDB().Get(formatWithdrawFinalKey(confirm.GetTxHash())); !errors.Is(err, types.ErrNotFound) {
+			elog.Error("checkConfirm withdrawal already final", "action", action,
+				"txHash", txHash, "confirmTxHash", confirmTxHash,
+				"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
+			return ErrWithdrawAlreadyConfirmed
 		}
+	} else if err := r.checkConfirmNotUsed(confirm, txHash, confirmTxHash); err != nil {
+		return err
 	}
 
-	// The pending record lives in consensus state (written by Exec_Mint / Exec_Transfer /
-	// Exec_Withdraw alongside the payload), indexed by the confirmed transaction hash. Reading
-	// it from stateDB — never from the node-local LocalDB — keeps block validity identical on
-	// every node even when LocalDB is missing, stale or disabled. Settlement dedup is checked
-	// against the consensus-state keys (formatConfirmUsedKey / formatWithdrawFinalKey) in
-	// checkConfirmNotUsed and checkWithdrawConfirm.
-	pendingTx := &rtypes.PendingTx{}
-	err = readDB(r.GetStateDB(), formatPendingTxStateKey(confirm.GetTxHash()), pendingTx)
-	if err != nil {
+	// The tx state record lives in consensus state (written by Exec_Mint / Exec_Transfer /
+	// Exec_Withdraw), indexed by the confirmed transaction hash, holding both the pending
+	// binding fields and the action payload. Reading it from stateDB — never from the
+	// node-local LocalDB — keeps block validity identical on every node even when LocalDB is
+	// missing, stale or disabled. Settlement dedup is checked against the consensus-state keys
+	// (formatConfirmUsedKey / formatWithdrawFinalKey) in checkConfirmNotUsed and
+	// checkWithdrawConfirm.
+	txState := &rtypes.RgbxTxState{}
+	err = readTxState(r.GetStateDB(), confirm.GetTxHash(), txState)
+	if err != nil || txState.GetPending() == nil {
 		elog.Error("checkConfirm read pending tx", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
 			"height", confirm.TxBlockHeight, "index", confirm.TxIndex, "err", err)
 		return ErrPendingTxNotExist
 	}
+	pendingTx := txState.GetPending()
 
 	// A2: bind Confirm.ActionType to the action that actually created the pending tx. The same
 	// payload bytes can decode as both MintAsset and TransferAsset (proto keeps mismatched
@@ -1187,10 +1189,9 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrConfirmActionTypeMismatch
 	}
 
-	_, err = r.GetStateDB().Get(formatPayloadKey(confirm.GetTxHash()))
-	if err != nil {
-		elog.Error("checkConfirm get payload", "action", action,
-			"txHash", txHash, "confirmTxHash", confirmTxHash, "err", err)
+	if len(txState.GetPayload()) == 0 {
+		elog.Error("checkConfirm empty payload", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash)
 		return ErrConfirmPayloadNotExist
 	}
 	if !bytes.Equal(confirm.GetTxHash(), pendingTx.GetTxHash()) {
@@ -1283,7 +1284,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		needsOwnerOutput := confirm.GetActionType() == rtypes.TyMintAction
 		if confirm.GetActionType() == rtypes.TyTransferAction {
 			transferPayload := &rtypes.TransferAsset{}
-			if terr := readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), transferPayload); terr == nil &&
+			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil &&
 				transferPayload.GetChangeAddr() == "" {
 				needsOwnerOutput = true
 			}
@@ -1339,7 +1340,7 @@ func (r *rgbx) checkUnlock(txHash string, unlock *rtypes.UnlockAsset) error {
 		return ErrInvalidUnlockRequest
 	}
 	withdraw := &rtypes.WithdrawAsset{}
-	if err := readDB(r.GetStateDB(), formatPayloadKey(burnTxHash), withdraw); err != nil {
+	if err := readTxPayload(r.GetStateDB(), burnTxHash, withdraw); err != nil {
 		elog.Error("checkUnlock read withdraw payload", "txHash", txHash,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
 		return ErrWithdrawNotExist

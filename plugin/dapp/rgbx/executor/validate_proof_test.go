@@ -387,13 +387,13 @@ func Test_rgbx_checkConfirm_ownerOutputMissing(t *testing.T) {
 		_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
 		rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 		require.NoError(t, err)
-		setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
+		hdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
 			Hash: "no-owner-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
 		})
 		f.confirm.BtcTxProof = &rtypes.BtcTxProof{
 			TxData:      buf.Bytes(),
 			BlockHeight: e14ProofHeight,
-			BlockHash:   "no-owner-block",
+			BlockHash:   hdr.GetHash(),
 			TxIndex:     0,
 			MerkleProof: branch,
 		}
@@ -446,14 +446,18 @@ func newBtcTxProofFixture(t *testing.T) (*rgbx, dbm.DB, *rtypes.BtcTxProof, stri
 	proof := &rtypes.BtcTxProof{
 		TxData:      buf.Bytes(),
 		BlockHeight: 100,
-		BlockHash:   "deadbeef",
 		TxIndex:     0,
 		MerkleProof: branch,
 	}
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
 		MerkleRoot: rootHash.String(),
+	})
+	proof.BlockHash = hdr.GetHash()
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash:   "tip",
+		Height: 100,
 	})
 	return r, state, proof, rootHash.String()
 }
@@ -475,35 +479,33 @@ func Test_rgbx_validateBtcTxProof_getHeaderError(t *testing.T) {
 
 func Test_rgbx_validateBtcTxProof_headerMismatch(t *testing.T) {
 	r, state, proof, rootStr := newBtcTxProofFixture(t)
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(100), types.Encode(&ltypes.BtcHeader{
-		Hash:       rootStr,
-		Height:     101,
-		MerkleRoot: rootStr,
-	})))
-	_, err := r.validateBtcTxProof("tx1", proof)
-	require.Equal(t, ErrInvalidBtcProofBlock, err)
+	// Store a compact header whose recorded height (101) differs from the requested key (100):
+	// getBtcHeader rejects the height mismatch as not-found -> validate fails closed.
+	setBtcHeaderStateForTest(t, state, 100, newTestBtcHeader(t, 101, rootStr, "header-mismatch"))
+	_, err := r.getBtcHeader(100)
+	require.Equal(t, types.ErrNotFound, err)
+	_, err = r.validateBtcTxProof("tx1", proof)
+	require.Equal(t, ErrGetBtcHeader, err)
 }
 
 func Test_rgbx_validateBtcTxProof_headerHashMismatch(t *testing.T) {
 	r, state, proof, rootStr := newBtcTxProofFixture(t)
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(100), types.Encode(&ltypes.BtcHeader{
-		Hash:       rootStr,
-		Height:     100,
-		MerkleRoot: rootStr,
-	})))
+	// Valid compact header at the same height with a different block hash than the proof.
+	setBtcHeaderStateForTest(t, state, 100, newTestBtcHeader(t, 100, rootStr, "header-hash-mismatch"))
 	_, err := r.validateBtcTxProof("tx1", proof)
 	require.Equal(t, ErrInvalidBtcProofBlock, err)
 }
 
-func Test_rgbx_validateBtcTxProof_invalidMerkleRootStr(t *testing.T) {
-	r, state, proof, _ := newBtcTxProofFixture(t)
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(100), types.Encode(&ltypes.BtcHeader{
-		Hash:       "deadbeef",
-		Height:     100,
-		MerkleRoot: "gg",
-	})))
-	_, err := r.validateBtcTxProof("tx1", proof)
-	require.Equal(t, ErrInvalidBtcProofMerkle, err)
+// Test_rgbx_validateBtcTxProof_legacyFullProtoHeaderRejected: a full-proto header left in
+// state (the old layout) is not a compact header; DecodeBtcHeaderState fails closed.
+func Test_rgbx_validateBtcTxProof_legacyFullProtoHeaderRejected(t *testing.T) {
+	r, state, proof, rootStr := newBtcTxProofFixture(t)
+	full := newTestBtcHeader(t, 100, rootStr, "legacy")
+	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(100), types.Encode(full)))
+	_, err := r.getBtcHeader(100)
+	require.ErrorIs(t, err, ltypes.ErrDecodeBtcHeaderState)
+	_, err = r.validateBtcTxProof("tx1", proof)
+	require.Equal(t, ErrGetBtcHeader, err)
 }
 
 func Test_rgbx_validateBtcTxProof_invalidHeaderType(t *testing.T) {
@@ -614,11 +616,12 @@ func Test_rgbx_validateBtcTxProof_twoLeafMerkle(t *testing.T) {
 	require.Len(t, branch1, 1)
 	require.Equal(t, tx0ID.CloneBytes(), branch1[0])
 
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
 		MerkleRoot: rootHash.String(),
 	})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 100})
 
 	serialize := func(tx wire.MsgTx) []byte {
 		buf := new(bytes.Buffer)
@@ -627,24 +630,24 @@ func Test_rgbx_validateBtcTxProof_twoLeafMerkle(t *testing.T) {
 	}
 
 	// Valid proof for the left leaf.
-	proof0 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch0}
+	proof0 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 0, MerkleProof: branch0}
 	gotTx, err := r.validateBtcTxProof("tx0", proof0)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), gotTx.Version)
 
 	// Valid proof for the right leaf.
-	proof1 := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch1}
+	proof1 := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1, MerkleProof: branch1}
 	gotTx, err = r.validateBtcTxProof("tx1", proof1)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), gotTx.Version)
 
 	// Negative: tx1 data proven at index 0 (using tx0's branch) must fail.
-	badProof := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch0}
+	badProof := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 0, MerkleProof: branch0}
 	_, err = r.validateBtcTxProof("bad", badProof)
 	require.Equal(t, ErrInvalidBtcProofMerkle, err)
 
 	// Negative: tx0 data proven at index 1 (using tx1's branch) must fail.
-	badProof2 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch1}
+	badProof2 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1, MerkleProof: branch1}
 	_, err = r.validateBtcTxProof("bad2", badProof2)
 	require.Equal(t, ErrInvalidBtcProofMerkle, err)
 }
@@ -674,8 +677,8 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 	})))
 	// S2：结算前置状态 —— payload + burn 台账记录 + 已铸造供应量（链上分别由 Exec_Withdraw /
 	// Exec_Deposit 写入；本用例直接调 checkWithdrawConfirm，故显式补齐）。
-	require.NoError(t, state.Set(formatPayloadKey(confirm.GetTxHash()),
-		types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "btc", Amount: pending.GetAmount()})))
+	setTxStatePayloadForTest(t, state, confirm.GetTxHash(),
+		&rtypes.WithdrawAsset{AssetSymbol: "btc", Amount: pending.GetAmount()})
 	recordBurnForTest(t, r.(*rgbx), state, "btc", pending.GetAmount(), confirm.GetTxHash())
 	mintForTest(t, r.(*rgbx), state, "btc", "depositor", pending.GetAmount(), "withdraw-confirm")
 
@@ -706,11 +709,12 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 	}
 	confirm.BtcTxProof = proof
 
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "dead",
 		Height:     1,
 		MerkleRoot: rootHash.String(),
 	})
+	proof.BlockHash = hdr.GetHash()
 	// B8：链上最小确认数（tip >= 1 + N - 1）。给足深度；深度规则本身见 btc_confirm_test.go。
 	tip := &ltypes.BtcHeader{Hash: "tip", Height: 1 + uint64(defaultMinBtcConfirmations) - 1}
 	setBtcLastHeaderForTest(t, state, tip)
@@ -722,12 +726,13 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 	err = r.(*rgbx).checkWithdrawConfirm("a", "b", confirmMismatch, pending)
 	require.Equal(t, ErrInvalidBtcProofCommitment, err)
 
-	// B8：承诺（OP_RETURN）是**永久性**判定、深度是**暂时性**判定；深度不足/头链回退时也必须先报承诺错误，
-	// 否则"这份证明永远无效"会被报成"确认不足"，把运维引向等待。
-	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 0})
+	// B8：承诺（OP_RETURN）是**永久性**判定、深度是**暂时性**判定；深度不足时也必须先报承诺错误，
+	// 否则"这份证明永远无效"会被报成"确认不足"，把运维引向等待。tip 仍不低于 proof 高度，
+	// 否则会被 getBtcHeader 的 canonical tip 边界先拒掉。
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 1})
 	require.Equal(t, ErrInvalidBtcProofCommitment, r.(*rgbx).checkWithdrawConfirm("a", "b", confirmMismatch, pending))
 
-	// 深度不足（tip = proof.Height - 1）时，合法证明同样被拒。
+	// 深度不足（tip = proof.Height）时，合法证明同样被拒。
 	require.ErrorIs(t, r.(*rgbx).checkWithdrawConfirm("a", "b", confirm, pending), ErrInsufficientBtcConfirmations)
 	// 刚好满足（tip == proof.Height + N - 1）→ 通过。
 	tip.Height = 1 + uint64(defaultMinBtcConfirmations) - 1
@@ -761,7 +766,7 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -772,14 +777,13 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 	for i, burn := range [][]byte{burnA, burnB} {
-		require.NoError(t, state.Set(formatPayloadKey(burn), types.Encode(withdraw)))
-		require.NoError(t, state.Set(formatPendingTxStateKey(burn), types.Encode(&rtypes.PendingTx{
+		setTxStateForTest(t, state, burn, withdraw, &rtypes.PendingTx{
 			ActionType:    rtypes.TyWithdrawAsset,
 			TxBlockHeight: 3,
 			TxIndex:       int64(i),
 			TxHash:        burn,
 			AssetSymbol:   rtypes.RGB20USDTSymbol,
-		})))
+		})
 		// S2：两笔 burn 的锁定时台账记录（链上由 Exec_Withdraw 登记）+ 已铸造供应量
 		recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burn)
 	}
@@ -798,7 +802,7 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 			BtcTxProof: &rtypes.BtcTxProof{
 				TxData:      buf.Bytes(),
 				BlockHeight: 100,
-				BlockHash:   "hash1",
+				BlockHash:   hdr.GetHash(),
 				TxIndex:     0,
 			},
 		}
@@ -868,7 +872,7 @@ func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
 	txid := payTx.TxHash()
 
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -876,7 +880,7 @@ func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
-	require.NoError(t, state.Set(formatPayloadKey(burn), types.Encode(withdraw)))
+	setTxStatePayloadForTest(t, state, burn, withdraw)
 	recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burn)
 	mintForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "f2")
 
@@ -887,7 +891,7 @@ func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
 		BtcTxProof: &rtypes.BtcTxProof{
 			TxData:      raw.Bytes(),
 			BlockHeight: 100,
-			BlockHash:   "hash1",
+			BlockHash:   hdr.GetHash(),
 			TxIndex:     0,
 		},
 	}

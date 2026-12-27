@@ -17,6 +17,7 @@ import (
 // meaningful for RGB20 assets.
 func Test_checkWithdrawConfirm_consignmentHashValidation(t *testing.T) {
 	f := newB8Fixture(t)
+	f.expectTip(testB8ProofHeight)
 
 	// 长度既不是 0 也不是 32：直接拒，不需要任何证明/台账（判据在函数最前面）。
 	badLen := &rtypes.ConfirmTx{TxHash: []byte("burn"), ConsignmentHash: make([]byte, 31)}
@@ -51,8 +52,8 @@ func Test_confirmWithdrawSettlement_consignmentHash(t *testing.T) {
 	// 链上登记为 RGB20：Exec 侧据此允许登记 consignment 哈希。
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, []byte{0x02})
-	require.NoError(t, state.Set(formatPayloadKey(burn),
-		types.Encode(&rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100})))
+	setTxStatePayloadForTest(t, state, burn,
+		&rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100})
 	recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, 100, burn)
 	mintForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, "depositor", 100, "consignment")
 	acc, err := r.(*rgbx).newAccount(ensureCrossChainSymbol(rtypes.RGB20USDTSymbol))
@@ -110,8 +111,8 @@ func Test_confirmWithdrawSettlement_consignmentHash(t *testing.T) {
 	btcBurn := []byte("burn-btc-consignment")
 	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc,
 		rtypes.BTCChainPrecision, []byte{0x02})
-	require.NoError(t, state.Set(formatPayloadKey(btcBurn),
-		types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100})))
+	setTxStatePayloadForTest(t, state, btcBurn,
+		&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100})
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 100, btcBurn)
 	mintForTest(t, r.(*rgbx), state, "BTC", "depositor", 100, "btc-consignment")
 	btcAcc, err := r.(*rgbx).newAccount(ensureCrossChainSymbol("BTC"))

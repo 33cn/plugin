@@ -130,7 +130,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 | 项 | 内容 |
 |---|---|
 | **存放位置** | `<paraN-data>/paradatadir/lightclient/neutrino.db` → bucket **`rgbx-tss`**，两条 key：<br>• **`cggmp-dkg-result`**（群公钥、各节点 Birkhoff 参数、DKG rid、partial pubkey；首次 refresh 成功后本节点根 share 被抹掉，只留公开参数）<br>• **`cggmp-refresh-result`**（refresh 后 share、**Paillier 私钥素数 `paillierP/Q`**、`ySecret`、Pedersen/ppk 参数）<br>✅ `tss.go:59,60,69,481,506,517,542` |
-| **格式 / 加密** | **明文 JSON**，无额外加密（✅ `CONFIG.md:412-413`、`tss.go:65-68` 注释）。**敏感度 = 私钥** |
+| **格式 / 加密** | **明文 JSON**，无额外加密（✅ `CONFIG.md` §4.3.2、`tss.go:65-68` 注释）。**敏感度 = 私钥** |
 | **是否独立** | 每节点一份，互不相同，缺一不可拼（✅ 4 个 para 各自 `initNeutrinoConfig` 开自己的 db） |
 | **丢失后果** | **不可逆**。丢 1–3 份：剩余 ≥ `threshold=3` 仍能签（可用性下降）；**丢到只剩 2 份 ⇒ 旧 TSS 地址下的 BTC 与 RGB20 的 `threshold_sig` 永久无法产出**。re-DKG 换群公钥，而链上 `CrossChainInfo` 每 symbol 一份、写死不可改（`ErrDuplicateDKGCommit`，✅ `rgbx/executor/checktx.go:327-330`、`:78`）⇒ **资金永久锁死** |
 | **能否靠重跑修复** | ❌ **不能**。首次 refresh 成功后根 share 已被抹掉（`stripDKGShare`），重跑 `ProcessRefresh` 缺少协议输入 ⇒ **"删掉 `cggmp-refresh-result` 再全员重启补跑"已不是恢复手段**。任何一份记录丢失/损坏，唯一处置是从**同一代**离线备份还原 |
@@ -198,7 +198,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 | `rgb20-receive` | receive ↔ chain33 请求映射，**含 `Consignment []byte`（用户上传的 consignment 原文）**（✅ `receive.go:18,27-33`） | **全仓唯一留存 consignment 原文的地方**。丢了：该笔充值无法重新验证/重放；⚠️ 若该笔尚未 mint 则永久卡住（需重新向用户索要 consignment）。**不可从链重建** | **P0**（列在这里是因为它是 B3 里唯一「不可再生」的一项） |
 | `rgb20-seal` | seal 索引状态机（`pending-mint`/`minted`/`consumed`）（✅ `seal.go:17-27`） | 待铸集合丢失 ⇒ 可能重复铸造或漏铸（⚠️ 链上 `deposited-txid-` 去重兜底，故多半是「漏」而非「重」） | P1 |
 | `rgb20-known-txid` | 已知 RGB txid 集合（避免 BTC 充值路径误判）（✅ `receive.go:19-21`） | 分类误判；可从 `rgb20-receive` 重建 | P1（可重建） |
-| `rgb20-deposit-sig` | 已签充值产物（**性能缓存**） | **可自愈**：丢了就重签一轮，`C` 逐字节相同、链上按 btc-txid 去重（✅ `CONFIG.md:470-484` 明确说明） | P2（不必备份） |
+| `rgb20-deposit-sig` | 已签充值产物（**性能缓存**） | **可自愈**：丢了就重签一轮，`C` 逐字节相同、链上按 btc-txid 去重（✅ `CONFIG.md` §4.4.2 明确说明） | P2（不必备份） |
 | `rgb20-withdraw-txid` | BTC 提现 txid → chain33 提现哈希 | 提现关联丢失，需人工核对 | P1 |
 | `rgb20-withdraw-sticky-seal` | chain33 提现哈希 → 绑定的 sticky seal | 重试可能换 seal ⇒ 与已广播交易冲突 | P1 |
 | `rgbx-withdraw-state` | 提现状态（`broadcasted`/`confirmed`/**`unrecoverable`**）（✅ `bitcoin.go:420-424`） | 重试语义错乱；`unrecoverable` 是「停在这里」的凭据，丢了会重新尝试必败路径 | P1 |
@@ -211,7 +211,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 
 | 项 | 内容 |
 |---|---|
-| **丢失后果** | **生日丢失**。钱包生日 = `btcwallet.db` **创建时刻 − 48 小时**（不是创建时刻本身：waddrmgr 留了 2 天安全宽限，`waddrmgr/manager.go:1994-1995`，连 `btcwallet.go:187` 打印出来的也是这个减过的值），neutrino 的 rescan 用 `StartTime=生日` 截断 ⇒ **生日之前的 BTC 块不会被下载 filter ⇒ 生日之前的充值永远看不见**。⚠️ 且旧 TSS UTXO 对钱包不可见，那部分 BTC 桥上花不出去。**没有任何配置能改变这一点**（✅ `CONFIG.md:259-266,659`） |
+| **丢失后果** | **生日丢失**。钱包生日 = `btcwallet.db` **创建时刻 − 48 小时**（不是创建时刻本身：waddrmgr 留了 2 天安全宽限，`waddrmgr/manager.go:1994-1995`，连 `btcwallet.go:187` 打印出来的也是这个减过的值），neutrino 的 rescan 用 `StartTime=生日` 截断 ⇒ **生日之前的 BTC 块不会被下载 filter ⇒ 生日之前的充值永远看不见**。⚠️ 且旧 TSS UTXO 对钱包不可见，那部分 BTC 桥上花不出去。**没有任何配置能改变这一点**（✅ `CONFIG.md` §4.1.2） |
 | **必须备份** | **P0**。这是「不备份 B3 也无所谓」论调的反例：`btcwallet.db` 无任何私钥（watch-only），但**丢了就永久看不见历史充值** |
 | **频率** | 同 `neutrino.db`（每日）。⚠️ **必须与 `neutrino.db` 同一时刻取样**（两者有跨文件状态，见 G4） |
 
@@ -221,7 +221,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 |---|---|---|
 | `rgbx` 合约状态（`CrossChainInfo`、`deposited-txid-`、`withdrawn-`、`confirm-used-`、`oprec-`、`opsupply-`、`opidx-`） | ✅ `mavl-rgbx-*` 在链上（✅ `kv.go:26-41`） | 不必备份，**但依赖「链还在」（= B4）** |
 | `lightclient` 合约状态（`btc-lastheader`、`btc-chainstate` 窗口） | ✅ `mavl-lightclient-*`（✅ `CONFIG.md` 与 plan 已核） | 不必备份 |
-| dapp **localdb**（`LODB-lightclient-*` 逐高度头、`LODB-rgbx-*`） | ❌ 节点私有、非共识 | 理论上可从链重放，但 ✅ **chain33 启动不重放历史 `ExecLocal`，现有重建通道都是「版本升级触发」，运维无法自行触发**（`CONFIG.md:56-66`）⇒ **不是「不必备份」，而是「没有重建入口」**（缺口 G5） |
+| dapp **localdb**（`LODB-lightclient-*` hash→height 查询索引、`LODB-rgbx-*`） | ❌ 节点私有、非共识 | 理论上可从链重放，但 ✅ **chain33 启动不重放历史 `ExecLocal`，现有重建通道都是「版本升级触发」，运维无法自行触发**（详见 `CONFIG.md` §2.1「BTC 头查询与状态布局」的 LocalDB 查询索引恢复说明）⇒ **不是「不必备份」，而是「没有重建入口」**（缺口 G5） |
 | para 链数据（`paradatadir` 的链部分） | ✅ 由主链 paracross 派生 | 可从主链重建；⚠️ 需要能重跑 nodegroup apply（推断） |
 | btcd/regtest 链数据 | ❌ | **测试环境专属：不备份**。regtest 每次启动无条件清链（✅ §1.3）⇒ CI 里「BTC 链」本就当可丢弃。**生产接真实 Bitcoin 网络，可从网络重同步，同样不备份** |
 | 侧车 `builds/` 归档（已裁剪的） | ❌ | ⚠️ 裁剪窗口由 `RGB_SIDECAR_BUILD_RETAIN_CONFIRMATIONS` 控制（✅ `engine.rs:2456-2461`）。**裁剪后只保留元数据，重放载荷永久消失** ⇒ 若某笔提现的广播失败且归档已裁剪，**无法重放出同一 txid**（✅ `build_store.rs:150-165` 的 `Ok(None)` / `Err` 语义）⇒ 建议**裁剪窗口设得保守**，且**备份须包含 `builds/`** |
@@ -275,7 +275,7 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 | **G2** | `stock/*.dat` 原子写 + 载入失败拒绝启动 | 三份文件按 tmp → `fsync` → `rename` → 目录 `fsync` 原子写入；载入/完整性失败一律拒绝启动，不再有 in-memory 空 Stock。损坏的文件集会让启动带路径、大小与原因失败；`ledger` 有资产而 Stock 没有时也拒启（除非该合约已声明，可重新 adopt 修复）。 |
 | **G3** | `RGB_SIDECAR_CONTRACTS` 声明文件纳入备份 | `cold_backup.sh` 的 `BACKUP_EXTRA_FILES` 把它按 `extra/<label>` 打包并计入清单校验，`restore_backup.sh` 用 `RESTORE_EXTRA_TARGETS` 放回。 |
 | **G4** | `/data` 一致性快照 | 冷备流程是「停 → 打包 → 起」，侧车在打包期间不写；备份前必须停侧车。`Snapshot` RPC / 在线一致性快照未实现，在线热备不可用。 |
-| **G5** | dapp localdb 无重建入口 | localdb 丢 ⇒ 掉队停机，只能等一次带版本升级的发布或临时开逃生阀。 |
+| **G5** | dapp localdb 无重建入口 | localdb 丢 ⇒ rgbx 同步/查询退化；lightclient 按高度查询直接读共识 StateDB 不受影响，仅按 hash 查询失效（返回 `ErrNotFound`），需等一次带版本升级的发布重建（重建通道均为版本升级触发，详见 `CONFIG.md` §2.1）。 |
 | **G6** | 生产主链拓扑 | 单主节点时 `main-data` 丢 = 链丢 = 全部合约状态丢，必须备份；多节点时可从 P2P 同步。 |
 | **G7** | `btcwallet.db` 生日自检 | 启动时 `checkWalletBirthday` 比对钱包生日与头链起点，覆盖不到历史时打印 `ALERT wallet birthday cannot cover chain history`。触发条件是「`btcwallet.db` 丢了/被重建」，**不是**「从旧备份恢复」。 |
 | **G8** | 恢复演练 | `rgbx/cmd/ci/scripts/backup_test.sh` 每次 E2E 执行完整链路：备 → 销毁卷 → 还原 → 起 → 断言 → 跑业务。覆盖面与不模拟的场景见 `docs/rgbx-bridge/02-2-备份与恢复.md` §4.2。 |
@@ -299,10 +299,10 @@ db, err := openWalletDB(dbPath, "neutrino.db")
 
 | 项 | 恢复方式 |
 |---|---|
-| `rgb20-deposit-sig` | 自动重签（✅ `CONFIG.md:481-484`） |
+| `rgb20-deposit-sig` | 自动重签（✅ `CONFIG.md` §4.4.2） |
 | `rgbx-deposit-scripts` / 侧车 `user_scripts.json` | 用户再要一次地址即重建（纯函数派生，✅ `deposit_address.go:191`） |
 | `min-pending-height` | 从钱包最早点重放（✅ `btcwallet.go:395-413`） |
-| dapp **localdb** | ⚠️ 名义上可从链重放，但**没有重建入口**（G5）⇒ 实际是「等一次版本升级」 |
+| dapp **localdb** | ⚠️ 名义上可从链重放，但**没有重建入口**（G5）⇒ 实际是「等一次版本升级」；lightclient 仅 hash→height 查询索引，按高度查询不受影响 |
 | neutrino SPV 头/过滤器 | 重同步（**真实 Bitcoin 网络下可行；regtest 下不可**） |
 | para 链数据 | 从主链重建（⚠️ 推断） |
 | 侧车 `builds/`（**未裁剪**的） | 重放可用；**已裁剪**的载荷永久消失（§2.4） |

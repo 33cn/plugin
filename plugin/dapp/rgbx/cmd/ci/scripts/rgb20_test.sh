@@ -213,31 +213,6 @@ function main_logs_since() {
     compose_cmd logs --no-color --since "${elapsed}s" main 2>&1 || true
 }
 
-# 主链节点**日志文件**的候选路径（相对 chain33 进程的 CWD；CI 镜像的 WORKDIR=/root，
-# 日志文件名来自 chain33.test.toml 的 logFile="logs/chain33.log"）。
-#
-# 为什么取证要读文件而不是 docker logs：CI 的日志配置是 loglevel=debug 但
-# logConsoleLevel=info —— Debug 行只进文件、不上 stdout，而 docker logs 抓的是 stdout。
-# 护栏的"进入"证据（窗口外查询的诊断）正是 Debug 级别，只在文件里。
-#
-# 已实机确认（2026-09-19 主会话跑的 E2E，非仅代码推导）：`/root/logs/chain33.log` 存在且可读，
-# 场景从它里面读到了护栏的窗口外诊断（scenario_btc_header_guard_armed 全绿）。
-# 保留候选列表只是兜底，不影响已验证的路径。
-MAIN_LOG_FILE_CANDIDATES="${MAIN_LOG_FILE_CANDIDATES:-/root/logs/chain33.log logs/chain33.log}"
-
-# 选中第一个可读且非空的日志文件路径（都读不到时输出空串，调用方据此判失败）。
-function main_log_file_path() {
-    local path n
-    for path in ${MAIN_LOG_FILE_CANDIDATES}; do
-        n=$(compose_cmd exec -T main sh -c "wc -l < '${path}'" 2>/dev/null | tr -d '[:space:]' || true)
-        if [[ "${n}" =~ ^[0-9]+$ ]] && [ "${n}" -gt 0 ]; then
-            echo "${path}"
-            return 0
-        fi
-    done
-    echo ""
-}
-
 # 本轮这笔提现在链上的 pending 金额（= CLI 换算出的最小单位数，= 实际 burn 额）。
 function query_pending_withdraw_amount() {
     local from_addr="$1"
@@ -1542,141 +1517,101 @@ function scenario_duplicate_confirm_rejected() {
 }
 
 # =====================================================================
-# E6(b) + #47 布防观测：BTC 头查询的共识权威校验必须处于"武装"状态且在活跃路径上服务
+# BTC 头查询：直接读共识 StateDB（紧凑编码）+ canonical tip 边界
 # =====================================================================
 #
-# 背景：E6(b) 的护栏（lightclient/executor/btc_index_guard.go 的 checkBtcLocalIndexTip +
-# checkBtcHeaderCanonical）用 statedb 的 canonical 窗口/tip 交叉校验 localdb 取到的头，
-# 默认 fail-closed；逃生阀 allowBtcIndexMismatch 默认 false。E2E 里 localdb 与 statedb
-# 从没分叉过，所以此前"全绿"不能说明这条护栏在活跃路径上、也没被打开逃生阀。
+# 旧 E6(b) 的 localdb 交叉校验护栏与 allowBtcIndexMismatch 逃生阀已下线：
+# Query_GetBtcHeader 直接读共识 StateDB 的逐高度头（紧凑编码：原始 80B BTC 头 + 高度），
+# LocalDB 只保留 hash→height 查询索引。reorg 后不删除状态里新 tip 之上的旧分支头，
+# 读侧按 canonical tip（btc-lastheader.Height）隐藏高于 tip 的高度。
 #
-# 本场景**能**证明的三件事（都是可判定的）：
-#   1. 护栏是"武装"的：CI 生成的 toml 里没有把 allowBtcIndexMismatch 打开（开启即等于
-#      关掉这条护栏 —— 这是文档里唯一的绕过方式，所以这条断言在"有人把 CI 改成绕过"时变红）；
-#   2. 护栏在**活跃路径**上服务且结论一致：直接向主链发起被护栏包住的查询
-#      （lightcli btc header → Query_GetBtcHeader），断言它与共识侧读到的 tip 完全一致；
-#   3. **护栏在活跃路径上执行过的直接证据**（本场景的主判据）：窗口外高度的查询会走
-#      checkBtcHeaderCanonical 的"维持原行为"分支，护栏自己会打一条 Debug 诊断
-#      （"height not in canonical window, keep unchanged"）。断言这条诊断出现 ⇒
-#      **把 checkBtcHeaderCanonical 的调用摘掉/绕过，本场景立刻变红**（这就是"注释掉护栏
-#      必须变红"的可判定形式）；同时它钉住了"窗口外不得因为校验不了就拒"这条语义。
-#      取证读的是**节点日志文件**：CI 的日志配置是 loglevel=debug + logConsoleLevel=info，
-#      Debug 行只进文件、不上 stdout，docker logs 抓不到。
+# 本场景验证：
+#   1. 生成的配置里不再出现已删除的 allowBtcIndexMismatch / btcHeaderStartHeight 键；
+#   2. lightcli btc header 按高度读到与共识 tip 一致的完整头（紧凑编码重建的
+#      hash/merkleRoot/previousHash 齐全，tip 的 confirmations 推导为 1）；
+#   3. 相邻高度 hash 衔接，且 tip-1 的 nextHash 由相邻的 tip 头推导；
+#   4. 高于 canonical tip 的高度查询不到头（ErrNotFound），钉住 reorg 降 tip 后隐藏旧头的读侧边界；
+#   5. 本轮主链日志不得出现紧凑头解码失败 / 高度不一致诊断。
 #
-# **本场景仍然不能证明的**（诚实记账，别读成"护栏的判定分支被验证了"）：
-#   判定分支（窗口内 hash 比对 ⇒ 不一致即拒）没有被触发过 —— 健康的 E2E 里 localdb 恒等于
-#   statedb，比对永远走"一致 ⇒ 放行"，不产生可观测差异；要构造出分叉，线上没有可行手段
-#   （localdb 与 statedb 由同一次执行写入，重组路径还会主动删掉残留的逐高度头），
-#   localdb 陈旧/丢库这类真实前提也无法在 E2E 里安全生产。该分支由
-#   lightclient/executor/btc_index_guard_test.go 的用例覆盖（那里直接构造分叉）。
-#   另外这里同时钉住 #47：生成的 toml 里不得再出现已删除的 btcHeaderStartHeight 键。
+# 说明：E2E 不构造真实 BTC 分叉（regtest 同难度下更矮分支不会胜出）；reorg 降 tip 隐藏旧头、
+# 后续同高度新头覆盖旧值、LocalDB 只含 hash 索引等语义由
+# lightclient/executor/btc_state_layout_test.go 与 lightclient/lighttypes/btc_header_state_test.go 覆盖。
 
-# scenario_btc_header_guard_armed 需要主链头链已提交（run_rgb20_env 之后）。
-function scenario_btc_header_guard_armed() {
-    log_step "scenario: btc header consensus guard armed + on the live path (E6(b)) + no stale config key (#47)"
+# scenario_btc_header_state_query 需要主链头链已提交（run_rgb20_env 之后）。
+function scenario_btc_header_state_query() {
+    log_step "scenario: btc header query reads consensus state + canonical tip boundary + no stale config keys"
 
-    # ---- 1. 武装 + #47：生成出来的配置不得绕过护栏 / 不得带已删除的键 ----
+    # ---- 1. 旧配置键不得再出现（guard 逃生阀 / #47 已删除的起点键）----
     local toml
     for toml in "${ROOT_DIR}"/chain33.test.toml "${ROOT_DIR}"/chain33.para*.toml; do
         [ -f "${toml}" ] || continue
-        if grep -qE '^[[:space:]]*allowBtcIndexMismatch[[:space:]]*=[[:space:]]*true' "${toml}"; then
-            fail "E6(b) 护栏被绕过：${toml} 里打开了 allowBtcIndexMismatch=true（那是文档里的冷修逃生阀，CI 必须保持关闭）"
+        if grep -qE '^[[:space:]]*allowBtcIndexMismatch[[:space:]]*=' "${toml}"; then
+            fail "生成的 ${toml} 里出现了已删除的配置键 allowBtcIndexMismatch（localdb 交叉校验护栏已下线）"
         fi
         if grep -qE '^[[:space:]]*[Bb]tcHeaderStartHeight[[:space:]]*=' "${toml}"; then
             fail "#47 回归：生成的 ${toml} 里又出现了已删除的配置键 btcHeaderStartHeight（该键已不存在，起点由 btcd 内置锚点本地推出）"
         fi
     done
-    log_step "  guard armed: no allowBtcIndexMismatch=true and no stale btcHeaderStartHeight key in generated configs"
+    log_step "  config clean: no allowBtcIndexMismatch / btcHeaderStartHeight keys"
 
-    # ---- 2. 活跃路径：被护栏包住的查询必须与共识侧的 tip 一致 ----
-    local started_at tip tip_height header header_hash
+    # ---- 2. 按高度查询：读共识 StateDB，字段齐全且与共识 tip 一致 ----
+    local started_at tip tip_height tip_header header header_hash
+    local field val
     started_at=$(date +%s)
     tip=$(${MAIN_CLI} lightcli btc last | jq -r '.hash // empty')
     tip_height=$(${MAIN_CLI} lightcli btc last | jq -r '.height // 0')
     assert_non_empty "${tip}" "lightcli btc last 为空：主链头链还没提交过头（本场景必须跑在 run_rgb20_env 之后）"
+    if ! [[ "${tip_height}" =~ ^[0-9]+$ ]] || [ "${tip_height}" -lt 2 ]; then
+        fail "BTC 头链太短（tip=${tip_height}）：至少需要 2 个高度验证相邻衔接"
+    fi
 
-    header=$(${MAIN_CLI} lightcli btc header -t "${tip_height}" || true)
+    tip_header=$(${MAIN_CLI} lightcli btc header -t "${tip_height}" || true)
+    assert_eq "$(echo "${tip_header}" | jq -r '.hash // empty' 2>/dev/null || echo "")" "${tip}" \
+        "Query_GetBtcHeader(tip) 返回的 hash 与 btc-lastheader 不一致"
+    assert_eq "$(echo "${tip_header}" | jq -r '.height // 0' 2>/dev/null || echo 0)" "${tip_height}" \
+        "Query_GetBtcHeader(tip) 返回的 height 不正确"
+    assert_eq "$(echo "${tip_header}" | jq -r '.confirmations // 0' 2>/dev/null || echo 0)" "1" \
+        "tip 头的 confirmations 应由 canonical tip 推导为 1"
+    for field in hash merkleRoot previousHash; do
+        val=$(echo "${tip_header}" | jq -r ".${field} // empty" 2>/dev/null || echo "")
+        if ! [[ "${val}" =~ ^[0-9a-f]{64}$ ]]; then
+            fail "Query_GetBtcHeader(tip) 的 ${field} 不是合法的 64 位 hex 哈希：'${val}'"
+        fi
+    done
+
+    # ---- 3. 相邻高度衔接：tip.previousHash == header(tip-1).hash，header(tip-1).nextHash == tip ----
+    header=$(${MAIN_CLI} lightcli btc header -t "$((tip_height - 1))" || true)
     header_hash=$(echo "${header}" | jq -r '.hash // empty' 2>/dev/null || echo "")
-    assert_eq "${header_hash}" "${tip}" \
-        "被护栏包住的 GetBtcHeader 返回的头与共识侧 tip 不一致：cross-check 的输入/结论已经不可信"
+    assert_non_empty "${header_hash}" "Query_GetBtcHeader(tip-1) 返回为空"
+    assert_eq "$(echo "${tip_header}" | jq -r '.previousHash // empty' 2>/dev/null || echo "")" "${header_hash}" \
+        "tip 头的 previousHash 应与 tip-1 头的 hash 一致（状态头表不连续或紧凑编码重建错误）"
+    assert_eq "$(echo "${header}" | jq -r '.nextHash // empty' 2>/dev/null || echo "")" "${tip}" \
+        "tip-1 头的 nextHash 应由相邻的 tip 头推导"
 
-    # 窗口大小 = btcWorkWindowSize = maxBtcReorgDepth + 1 = 25（statedb 里的 btc-chainstate 只留
-    # 最近 25 个**逐头**节点）。头链必须比窗口长，否则构造不出"窗口外"的高度，第 3 步没有证据 ——
-    # 那种情况下判失败并说明原因，而不是让断言静默失去意义。
-    if ! [[ "${tip_height}" =~ ^[0-9]+$ ]] || [ "${tip_height}" -le 26 ]; then
-        fail "E6(b) 取证失败：主链头链太短（tip=${tip_height}，窗口=最近 25 个逐头节点），构造不出窗口外的高度 —— 没有证据故判失败"
+    # ---- 4. canonical tip 边界：高于 tip 的高度按不存在处理（ErrNotFound）----
+    # reorg 降 tip 时旧分支头靠这条边界隐藏（不依赖 StateDB nil 删除）。
+    local above_out above_hash above_rc
+    set +e
+    above_out=$(${MAIN_CLI} lightcli btc header -t "$((tip_height + 1))" 2>&1)
+    above_rc=$?
+    set -e
+    above_hash=$(echo "${above_out}" | jq -r '.hash // empty' 2>/dev/null || true)
+    if [ -n "${above_hash}" ]; then
+        fail "高度 tip+1=$((tip_height + 1)) 高于 canonical tip ${tip_height} 却查询到了头（${above_hash}）：canonical tip 边界未生效"
     fi
-
-    # ---- 3. 护栏"进入过"的**直接证据**（本场景的主判据，可判定、可反向验证）----
-    #
-    # 窗口外（高度 < tip - btcWorkWindowSize）的查询走**维持原行为**那条分支：护栏函数
-    # checkBtcHeaderCanonical 会打一条 Debug 诊断（"height not in canonical window, keep
-    # unchanged"）然后放行。这条诊断有两个用处：
-    #   a) 证明护栏**确实在活跃路径上执行过**（把调用注释掉 ⇒ 诊断消失 ⇒ 本场景变红）；
-    #   b) 同时钉住"窗口外不得因为校验不了就拒"这条**语义**（放行而不是报错）。
-    # 它证明的是"护栏进入了并且放行了不可比的高度"，**不是**"判定分支（窗口内 hash 比对）
-    # 拒绝过什么"—— 后者在健康的 E2E 里不可构造（localdb 恒等于 statedb），见文件头注释。
-    local log_path log_dir probe_heights out_height probe_out probe_hash ok_probe guard_logs probe_height
-    local start_stamp
-    log_path=$(main_log_file_path)
-    assert_non_empty "${log_path}" \
-        "E6(b) 取证失败：读不到主链日志文件（候选：${MAIN_LOG_FILE_CANDIDATES}）。护栏的'进入'证据是 Debug 级、只写文件不上 stdout（CI 的 logConsoleLevel=info），没有它就没有证据，故判失败而不是静默通过"
-    log_dir=$(dirname "${log_path}")
-    log_step "  main log file: ${log_path}"
-    # 日志行首的时间戳（chain33 logfmt 的 t=YYYY-MM-DDTHH:MM:SS...，容器本地时区）；用来把
-    # 搜索限定在本场景开始之后，避免同容器重跑时读到上一轮的诊断而假绿。取不到时退回旧行为。
-    start_stamp=$(compose_cmd exec -T main sh -c "date -d '@${started_at}' +%Y-%m-%dT%H:%M:%S" 2>/dev/null |
-        tr -d '\r\n' || true)
-    [[ "${start_stamp}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || start_stamp=""
-
-    probe_heights="$((tip_height - 30)) 1"
-    ok_probe=""
-    for out_height in ${probe_heights}; do
-        if ! [[ "${out_height}" =~ ^[0-9]+$ ]] || [ "${out_height}" -lt 1 ] || [ "${out_height}" -ge "${tip_height}" ]; then
-            continue
-        fi
-        probe_out=$(${MAIN_CLI} lightcli btc header -t "${out_height}" || true)
-        probe_hash=$(echo "${probe_out}" | jq -r '.hash // empty' 2>/dev/null || echo "")
-        if [ -n "${probe_hash}" ]; then
-            ok_probe="${out_height}:${probe_hash}"
-            break
-        fi
-    done
-    assert_non_empty "${ok_probe}" \
-        "E6(b)：构造不出窗口外查询（tip=${tip_height}，试过 ${probe_heights}）—— 头链太短或 localdb 缺该高度，无法取证"
-
-    # The node's file logger flushes asynchronously, so the debug line can land a few ms after the
-    # query response. Poll briefly instead of reading once (avoids a race on loaded CI runners).
-    # Lumberjack rotates `chain33.log` to `chain33-<timestamp>.log` once it reaches maxFileSize
-    # (debug-level runs can cross that mid-scenario), so a line-offset tail can read the truncated
-    # new file and miss the diagnostic. Search every chain33*.log in the same directory for this
-    # probe height instead, and keep only lines logged at/after this scenario started so a rerun in
-    # the same container cannot match a previous run's diagnostic.
-    probe_height="${ok_probe%%:*}"
-    guard_logs=""
-    local guard_retries=40 guard_i
-    for ((guard_i = 0; guard_i < guard_retries; guard_i++)); do
-        guard_logs=$(compose_cmd exec -T main sh -c \
-            "grep -a -h 'checkBtcHeaderCanonical height not in canonical window' '${log_dir%/}'/chain33*.log 2>/dev/null | awk -v since='${start_stamp}' '{ ts = substr(\$0, index(\$0, \"t=\") + 2, 19); if (since == \"\" || ts >= since) print }'" 2>&1 || true)
-        guard_logs=$(grep -E "height=${probe_height}([^0-9]|$)" <<<"${guard_logs}" || true)
-        if grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
-            break
-        fi
-        sleep 0.25
-    done
-    if ! grep -q "checkBtcHeaderCanonical height not in canonical window" <<<"${guard_logs}"; then
-        fail "E6(b)：窗口外查询被服务了（${ok_probe}）但护栏没有留下诊断 —— 说明护栏没在活跃路径上执行（例如 checkBtcHeaderCanonical 被摘掉/绕过）。判失败。本窗口新日志：$(echo "${guard_logs}" | tail -5)"
+    if ! grep -qiE "ErrNotFound|not[ _-]?found" <<<"${above_out}"; then
+        fail "高度 tip+1=$((tip_height + 1)) 高于 canonical tip ${tip_height}：查询应返回 ErrNotFound（exit=${above_rc} 但输出无 ErrNotFound 诊断，不能把 RPC 故障当通过）。out=$(echo "${above_out}" | head -c 300)"
     fi
-    log_step "  guard entered: out-of-window probe ${ok_probe} left the guard's own diagnostic (window miss -> pass through)"
+    log_step "  state header query OK: tip=${tip_height}:${tip}, adjacent link + nextHash OK, above-tip hidden"
 
-    # ---- 4. 本轮不得出现护栏的分歧诊断（出现即说明 localdb 与共识状态真的分叉了）----
+    # ---- 5. 本轮不得出现紧凑头解码/高度不一致错误 ----
     local logs
     logs=$(main_logs_since "${started_at}")
-    if echo "${logs}" | grep -qE "disagrees with the on-chain canonical chain|no matching header at the on-chain btc tip"; then
-        fail "E6(b) 护栏报了 localdb/共识状态分叉：$(echo "${logs}" | grep -m1 -E 'disagrees with the on-chain canonical chain|no matching header at the on-chain btc tip')"
+    if echo "${logs}" | grep -qE "getBtcHeaderFromState decode compact header|getBtcHeaderFromState height mismatch"; then
+        fail "BTC 头状态读取出现解码错误：$(echo "${logs}" | grep -m1 -E 'getBtcHeaderFromState decode compact header|getBtcHeaderFromState height mismatch')"
     fi
 
-    log_step "btc header guard observation OK: armed, entered on the live path, served the live query, tip=${tip_height}:${tip}"
+    log_step "btc header state query OK: tip=${tip_height}:${tip}"
 }
 
 # =====================================================================

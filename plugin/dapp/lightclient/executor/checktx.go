@@ -85,6 +85,12 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 			elog.Error("checkBtcHeaders nil header", "index", i)
 			return types.ErrInvalidParam
 		}
+		// rawHeader 只属于共识 StateDB 的紧凑存储值，入站交易必须携带显式头字段。
+		if len(h.GetRawHeader()) != 0 {
+			elog.Error("checkBtcHeaders inbound header must not carry rawHeader", "index", i,
+				"height", h.GetHeight())
+			return types.ErrInvalidParam
+		}
 		if i > 0 && h.GetHeight() != list[i-1].GetHeight()+1 {
 			elog.Error("checkBtcHeaders", "err", "header heights are not strictly increasing by 1",
 				"prevHeight", list[i-1].GetHeight(), "height", h.GetHeight(), "index", i)
@@ -137,8 +143,8 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 	for _, h := range list {
 
 		// 本批与挂载点（首个头）以及批内头之间必须严格连续：高度逐个 +1 且 prevHash 对得上。
-		if prevHeader != nil && (prevHeader.Height+1 != h.GetHeight() || prevHeader.Hash != h.PreviousHash) {
-			elog.Error("checkBtcHeaders", "prevHeight", prevHeader.Height, "prevHash", prevHeader.Hash,
+		if prevHeader != nil && (prevHeader.GetHeight()+1 != h.GetHeight() || prevHeader.GetHash() != h.GetPreviousHash()) {
+			elog.Error("checkBtcHeaders", "prevHeight", prevHeader.GetHeight(), "prevHash", prevHeader.GetHash(),
 				"commitHeight", h.GetHeight(), "commitPrevHash", h.GetPreviousHash())
 			return ErrBtcHeaderDisorder
 		}
@@ -149,7 +155,7 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 			return ErrToBtcWireHeader
 		}
 		hash := btcHeader.BlockHash()
-		if hash.String() != h.Hash {
+		if hash.String() != h.GetHash() {
 			elog.Error("checkBtcHeaders", "expectHash", hash, "height", h.GetHeight(), "hash", h.GetHash(), "err", err)
 			return ErrInvalidBtcBlockHash
 		}

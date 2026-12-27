@@ -2,16 +2,23 @@ package neutrino
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"testing"
 
+	"github.com/33cn/chain33/types"
+	typesmocks "github.com/33cn/chain33/types/mocks"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/lightninglabs/neutrino"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -242,6 +249,170 @@ func Test_unlockSessionName(t *testing.T) {
 	other := proto.Clone(msg).(*rtypes.UnlockAsset)
 	other.Amount++
 	require.NotEqual(t, unlockSessionName(msg, 7), unlockSessionName(other, 7))
+}
+
+// newUnlockSignTestChain answers the three chain queries handleUnlockSign performs: transaction
+// detail (for the pending tx coordinates), GetPendingTx, and GetWithdrawFinalState.
+func newUnlockSignTestChain(t *testing.T, pending *rtypes.PendingTx, withdraw *rtypes.WithdrawAsset,
+	finalState string, finalErr error) *typesmocks.Chain33Client {
+	t.Helper()
+	action := &rtypes.RgbxAction{
+		Ty:    rtypes.TyWithdrawAsset,
+		Value: &rtypes.RgbxAction_Withdraw{Withdraw: withdraw},
+	}
+	detail := &types.TransactionDetail{
+		Tx:     &types.Transaction{Payload: types.Encode(action)},
+		Height: 5,
+		Index:  3,
+	}
+	chain := &typesmocks.Chain33Client{}
+	chain.On("QueryTransaction", mock.Anything, mock.Anything).Return(detail, nil)
+	chain.On("QueryChain", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+			switch in.GetFuncName() {
+			case "GetPendingTx":
+				return &types.Reply{IsOk: true, Msg: types.Encode(pending)}, nil
+			case "GetWithdrawFinalState":
+				if finalErr != nil {
+					return nil, finalErr
+				}
+				return &types.Reply{IsOk: true, Msg: types.Encode(&types.ReplyString{Data: finalState})}, nil
+			default:
+				t.Fatalf("unexpected chain query %q", in.GetFuncName())
+				return nil, nil
+			}
+		}, nil)
+	return chain
+}
+
+func newUnlockSignNotify(t *testing.T, pending *rtypes.PendingTx, withdraw *rtypes.WithdrawAsset) *ltypes.TssSignNotify {
+	t.Helper()
+	payload, err := json.Marshal(&unlockSignPayload{
+		BurnTxHash:  hex.EncodeToString(pending.GetTxHash()),
+		AssetSymbol: withdraw.GetAssetSymbol(),
+		Amount:      withdraw.GetAmount(),
+		Owner:       pending.GetFromAddress(),
+	})
+	require.NoError(t, err)
+	return &ltypes.TssSignNotify{
+		TxType:  transactionTypeRgbxUnlock,
+		Payload: payload,
+		Signers: []string{"signer-1"},
+	}
+}
+
+// Test_handleUnlockSign_refusesFinalBurn F1: an already settled/released burn must never be
+// signed again based on a stale LocalDB pending record, and a failed final-state query fails closed.
+func Test_handleUnlockSign_refusesFinalBurn(t *testing.T) {
+	pending := testWithdrawPending()
+	withdraw := testWithdrawPayload()
+	notify := newUnlockSignNotify(t, pending, withdraw)
+
+	for _, tc := range []struct {
+		name       string
+		finalState string
+		finalErr   error
+		wantErr    string
+	}{
+		{name: "settled", finalState: withdrawFinalSettled, wantErr: "already final on chain: settled"},
+		{name: "released", finalState: withdrawFinalReleased, wantErr: "already final on chain: released"},
+		{name: "query error fails closed", finalErr: errors.New("rpc down"), wantErr: "read withdraw final state: rpc down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := newUnlockSignTestChain(t, pending, withdraw, tc.finalState, tc.finalErr)
+			client := &neutrinoClient{
+				ctx:            context.Background(),
+				mainChainGrpc:  chain,
+				signedPayments: &memSignedPaymentStore{},
+			}
+			tss := &tssService{client: client}
+			err := tss.handleUnlockSign(notify)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// Test_handleUnlockSign_passesFinalGateWhenOpen proves the final-state gate is not blocking an
+// open burn: handleUnlockSign proceeds past it and reaches the next validation (session nonce).
+func Test_handleUnlockSign_passesFinalGateWhenOpen(t *testing.T) {
+	pending := testWithdrawPending()
+	withdraw := testWithdrawPayload()
+	chain := newUnlockSignTestChain(t, pending, withdraw, "", nil)
+	client := &neutrinoClient{
+		ctx:            context.Background(),
+		mainChainGrpc:  chain,
+		signedPayments: &memSignedPaymentStore{},
+	}
+	tss := &tssService{client: client}
+	err := tss.handleUnlockSign(newUnlockSignNotify(t, pending, withdraw))
+	require.ErrorContains(t, err, "no session nonce")
+	require.NotContains(t, err.Error(), "final")
+}
+
+// Test_ensureUnlockNotFinal covers the guard directly for open / settled / released / error.
+func Test_ensureUnlockNotFinal(t *testing.T) {
+	burn := bytes.Repeat([]byte{0x11}, 32)
+	openChain := newUnlockSignTestChain(t, testWithdrawPending(), testWithdrawPayload(), "", nil)
+	require.NoError(t, ensureUnlockNotFinal(&neutrinoClient{ctx: context.Background(), mainChainGrpc: openChain}, burn))
+
+	for _, state := range []string{withdrawFinalSettled, withdrawFinalReleased} {
+		chain := newUnlockSignTestChain(t, testWithdrawPending(), testWithdrawPayload(), state, nil)
+		err := ensureUnlockNotFinal(&neutrinoClient{ctx: context.Background(), mainChainGrpc: chain}, burn)
+		require.ErrorContains(t, err, "already final on chain: "+state)
+	}
+	errChain := newUnlockSignTestChain(t, testWithdrawPending(), testWithdrawPayload(), "", errors.New("rpc down"))
+	err := ensureUnlockNotFinal(&neutrinoClient{ctx: context.Background(), mainChainGrpc: errChain}, burn)
+	require.ErrorContains(t, err, "read withdraw final state")
+
+	require.ErrorContains(t, ensureUnlockNotFinal(nil, burn), "no chain33 bridge")
+}
+
+// Test_tryUnlockWithdraw_refusesFinalBurn covers the coordinator path: the final-state gate runs
+// before any CGGMP round or submission and fails closed on query errors. An open burn proceeds
+// past the gate to the next step (signer selection).
+func Test_tryUnlockWithdraw_refusesFinalBurn(t *testing.T) {
+	pending := testWithdrawPending()
+	withdraw := testWithdrawPayload()
+
+	for _, tc := range []struct {
+		name       string
+		finalState string
+		finalErr   error
+		wantErr    string
+	}{
+		{name: "settled", finalState: withdrawFinalSettled, wantErr: "already final on chain: settled"},
+		{name: "released", finalState: withdrawFinalReleased, wantErr: "already final on chain: released"},
+		{name: "query error fails closed", finalErr: errors.New("rpc down"), wantErr: "read withdraw final state: rpc down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := newUnlockSignTestChain(t, pending, withdraw, tc.finalState, tc.finalErr)
+			n := &neutrinoClient{
+				ctx:               context.Background(),
+				mainChainGrpc:     chain,
+				mainChainForkGate: newTestActiveForkGate(),
+				signedPayments:    &memSignedPaymentStore{},
+			}
+			n.tss = &tssService{client: n}
+			err := n.tryUnlockWithdraw(pending)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("open burn passes final gate", func(t *testing.T) {
+		chain := newUnlockSignTestChain(t, pending, withdraw, "", nil)
+		n := &neutrinoClient{
+			ctx:               context.Background(),
+			mainChainGrpc:     chain,
+			mainChainForkGate: newTestActiveForkGate(),
+			signedPayments:    &memSignedPaymentStore{},
+		}
+		// Non-empty materialsByGen with no DKG material makes signer selection return empty
+		// immediately instead of polling; reaching it proves the final-state gate passed.
+		n.tss = &tssService{client: n, materialsByGen: map[uint64]*generationKeyMaterial{0: {}}}
+		err := n.tryUnlockWithdraw(pending)
+		require.ErrorContains(t, err, "no tss signers available")
+		require.NotContains(t, err.Error(), "final")
+	})
 }
 
 // Test_handleUnrecoverableRgb20Withdraw_requestsUnlockAndRecordsState covers the bridge-side

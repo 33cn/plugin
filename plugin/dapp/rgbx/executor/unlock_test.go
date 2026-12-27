@@ -79,10 +79,10 @@ func newUnlockFixture(t *testing.T) *unlockFixture {
 		owner:    owner,
 		amount:   100,
 	}
-	require.NoError(t, state.Set(formatPayloadKey(f.burnHash), types.Encode(&rtypes.WithdrawAsset{
+	setTxStatePayloadForTest(t, state, f.burnHash, &rtypes.WithdrawAsset{
 		AssetSymbol: unlockTestSymbol,
 		Amount:      f.amount,
-	})))
+	})
 	symbol := ensureCrossChainSymbol(unlockTestSymbol)
 	opID, err := rtypes.BurnOperationID(symbol, f.burnHash)
 	require.NoError(t, err)

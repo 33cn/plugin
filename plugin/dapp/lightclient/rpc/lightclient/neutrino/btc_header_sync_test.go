@@ -202,7 +202,7 @@ func Test_btcHeaderReconciler_bootstrapUsesConfiguredStartHeight(t *testing.T) {
 }
 
 func Test_btcHeaderReconciler_skipsHeightsMissingOnChain(t *testing.T) {
-	// 链上 tip 记到 12，但 localdb 里 11、12 两个高度没有头（起点之下 / 被换链删除）：
+	// 链上 tip 记到 12，但链上视图里 11、12 两个高度没有头（起点之下 / 高于实际头表）：
 	// 对账要继续往下找，而不是把"查不到"当成不一致就报错。
 	chain := &fakeChainHeaderView{tipHeight: 12, hashes: testBtcChain(0xaa, 1, 10)}
 	local := &fakeLocalHeaderView{hashes: testBtcChain(0xaa, 1, 15)}

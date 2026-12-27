@@ -64,14 +64,6 @@ func decodeBtcWork(data []byte) *big.Int {
 	return new(big.Int).SetBytes(data)
 }
 
-// btcReadHeader 从 localDB 按高度读头；localDB 未设置时返回 ErrNotFound（测试与非节点环境）。
-func btcReadHeader(ldb dbm.KVDB, height uint64) (*ltypes.BtcHeader, error) {
-	if ldb == nil {
-		return nil, types.ErrNotFound
-	}
-	return getBtcHeader(ldb, height)
-}
-
 // getBtcChainState 读取 statedb 里的头链状态；全新链尚未写入时返回空状态。
 // 只存在节点私有 localdb 的旧状态不受支持（未上线，升级需要全新的链状态）。
 func getBtcChainState(sdb dbm.KV) (*ltypes.BtcChainState, error) {

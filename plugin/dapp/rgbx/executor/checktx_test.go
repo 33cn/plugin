@@ -294,25 +294,23 @@ func Test_checkConfirm(t *testing.T) {
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 	setGuardianStatusForTest(t, state, testCommitAddr)
-	// Consensus pending records live in stateDB, keyed by the confirmed tx hash.
-	require.Nil(t, state.Set(formatPayloadKey(nil), types.Encode(&rtypes.PendingTx{})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash")), types.Encode(&rtypes.MintAsset{Symbol: "x", TotalAmount: 1})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("wt")), types.Encode(&rtypes.WithdrawAsset{})))
-	require.Nil(t, state.Set(formatPendingTxStateKey(nil), types.Encode(&rtypes.PendingTx{
+	// Consensus tx-state records live in stateDB as one record per confirmed tx hash
+	// (pending binding fields + payload).
+	setTxStateForTest(t, state, nil, &rtypes.MintAsset{Symbol: "x", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 0, TxIndex: 0, Utxo: &rtypes.OutPoint{Hash: out.Hash.String()},
-	})))
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("confirmed")), types.Encode(&rtypes.PendingTx{
+	})
+	setTxStateRawForTest(t, state, []byte("confirmed"), nil, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 1, TxIndex: 0,
-	})))
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("wt")), types.Encode(&rtypes.PendingTx{
+	})
+	setTxStateForTest(t, state, []byte("wt"), &rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyWithdrawAsset, TxBlockHeight: 3, TxIndex: 0,
 		TxHash: []byte("wt"), Utxo: &rtypes.OutPoint{Hash: out.Hash.String()},
-	})))
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash")), types.Encode(&rtypes.PendingTx{
+	})
+	setTxStateForTest(t, state, []byte("hash"), &rtypes.MintAsset{Symbol: "x", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 2, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash: []byte("other"),
-	})))
+	})
 	// A stale localdb tombstone is ignored: consensus validation reads only stateDB.
 	require.Nil(t, local.Set(formatPendingTxKey(1, 0), types.Encode(&rtypes.PendingTx{ActionType: rtypes.TyMintAction, Confirmed: true})))
 
@@ -339,60 +337,64 @@ func Test_checkConfirm(t *testing.T) {
 	rootHash, err := chainhash.NewHash(root)
 	require.Nil(t, err)
 
-	// Pending / payload at (10, 0) for the valid proof case (consensus pending in stateDB).
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash10")), types.Encode(&rtypes.PendingTx{
+	// Tx state records at (10, 0) for the valid proof case.
+	setTxStateForTest(t, state, []byte("hash10"), &rtypes.MintAsset{Symbol: "y", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 10, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash: []byte("hash10"),
-	})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash10")), types.Encode(&rtypes.MintAsset{Symbol: "y", TotalAmount: 1})))
+	})
 
-	// Pending / payload at (11, 0) for block height mismatch case
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash11")), types.Encode(&rtypes.PendingTx{
+	// Tx state record at (11, 0) for block height mismatch case
+	setTxStateForTest(t, state, []byte("hash11"), &rtypes.MintAsset{Symbol: "z", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 11, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash: []byte("hash11"),
-	})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash11")), types.Encode(&rtypes.MintAsset{Symbol: "z", TotalAmount: 1})))
+	})
 
-	// Pending / payload at (12, 0) for merkle proof mismatch case
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash12")), types.Encode(&rtypes.PendingTx{
+	// Tx state record at (12, 0) for merkle proof mismatch case
+	setTxStateForTest(t, state, []byte("hash12"), &rtypes.MintAsset{Symbol: "w", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 12, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash: []byte("hash12"),
-	})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash12")), types.Encode(&rtypes.MintAsset{Symbol: "w", TotalAmount: 1})))
+	})
 
-	// Pending / payload at (13, 0) for spending input index out of range case
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash13")), types.Encode(&rtypes.PendingTx{
+	// Tx state record at (13, 0) for spending input index out of range case
+	setTxStateForTest(t, state, []byte("hash13"), &rtypes.MintAsset{Symbol: "x13", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 13, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
 		TxHash: []byte("hash13"),
-	})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash13")), types.Encode(&rtypes.MintAsset{Symbol: "x13", TotalAmount: 1})))
+	})
 
-	// Pending / payload at (14, 0) for spending input utxo mismatch case
-	require.Nil(t, state.Set(formatPendingTxStateKey([]byte("hash14")), types.Encode(&rtypes.PendingTx{
+	// Tx state record at (14, 0) for spending input utxo mismatch case
+	setTxStateForTest(t, state, []byte("hash14"), &rtypes.MintAsset{Symbol: "x14", TotalAmount: 1}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 14, TxIndex: 0,
 		Utxo:   &rtypes.OutPoint{Hash: "1111111111111111111111111111111111111111111111111111111111111111"},
 		TxHash: []byte("hash14"),
-	})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte("hash14")), types.Encode(&rtypes.MintAsset{Symbol: "x14", TotalAmount: 1})))
+	})
+
+	// Consensus-state headers (compact encoding) for each proof height.
+	hdr10 := newTestBtcHeader(t, 10, rootHash.String(), "dead10")
+	hdr11 := newTestBtcHeader(t, 10, rootHash.String(), "dead11") // stored at key 11, Height=10
+	hdr12 := newTestBtcHeader(t, 12, rootHash.String(), "dead12")
+	setBtcHeaderStateForTest(t, state, 10, hdr10)
+	setBtcHeaderStateForTest(t, state, 11, hdr11)
+	setBtcHeaderStateForTest(t, state, 12, hdr12)
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 14})
 
 	// Proof 1: valid proof for height 10
 	validProof := &rtypes.BtcTxProof{
 		TxData:      spendTxData,
 		BlockHeight: 10,
-		BlockHash:   "dead10",
+		BlockHash:   hdr10.GetHash(),
 		TxIndex:     0,
 		MerkleProof: branch,
 	}
 
-	// Proof 2: valid tx data + merkle proof but API returns wrong height (10 vs 11)
+	// Proof 2: valid tx data + merkle proof but header stored at height 11 has Height=10 (mismatch)
 	heightMismatchProof := &rtypes.BtcTxProof{
 		TxData:      spendTxData,
 		BlockHeight: 11,
-		BlockHash:   "dead11",
+		BlockHash:   hdr11.GetHash(),
 		TxIndex:     0,
 		MerkleProof: branch,
 	}
@@ -402,30 +404,10 @@ func Test_checkConfirm(t *testing.T) {
 	badMerkleProof := &rtypes.BtcTxProof{
 		TxData:      spendTxData,
 		BlockHeight: 12,
-		BlockHash:   "dead12",
+		BlockHash:   hdr12.GetHash(),
 		TxIndex:     0,
 		MerkleProof: badBranch,
 	}
-
-	// Consensus-state headers for each proof height.
-	// Height 10: exact match -> validateBtcTxProof should succeed.
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(10), types.Encode(&ltypes.BtcHeader{
-		Hash:       "dead10",
-		Height:     10,
-		MerkleRoot: rootHash.String(),
-	})))
-	// Height 11: stored header height is 10 (doesn't match proof.BlockHeight=11)
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(11), types.Encode(&ltypes.BtcHeader{
-		Hash:       "dead11",
-		Height:     10,
-		MerkleRoot: rootHash.String(),
-	})))
-	// Height 12: header returns valid data but merkle branch in proof is wrong
-	require.NoError(t, state.Set(ltypes.BtcHeaderStateKey(12), types.Encode(&ltypes.BtcHeader{
-		Hash:       "dead12",
-		Height:     12,
-		MerkleRoot: rootHash.String(),
-	})))
 
 	btcProofCases := []*testCase{
 		{
@@ -453,7 +435,7 @@ func Test_checkConfirm(t *testing.T) {
 			},
 		},
 		{
-			expectErr: ErrInvalidBtcProofBlock, // header height 10 != proof height 11
+			expectErr: ErrGetBtcHeader, // stored header height 10 != requested height 11 -> not found
 			action: &rtypes.ConfirmTx{
 				TxBlockHeight: 11,
 				TxIndex:       0,

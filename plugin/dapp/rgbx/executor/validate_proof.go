@@ -132,7 +132,7 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 	// "这份证明本身对不对"，是最有诊断价值的拒绝（桥发来的东西有问题）；台账判的是"链上允不允许
 	// 放这笔款"。两者都是**永久性**判据，故都排在最后的暂时性判据（确认深度）之前。
 	withdraw := &rtypes.WithdrawAsset{}
-	if err = readDB(r.GetStateDB(), formatPayloadKey(confirm.GetTxHash()), withdraw); err != nil {
+	if err = readTxPayload(r.GetStateDB(), confirm.GetTxHash(), withdraw); err != nil {
 		elog.Error("checkWithdrawConfirm read payload", "txHash", txHash, "confirmHash", confirmHash,
 			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
 		return ErrConfirmPayloadNotExist
@@ -285,7 +285,7 @@ func (r *rgbx) validateWithdrawTxContent(txHash string, pendingTx *rtypes.Pendin
 	generation := pendingTx.GetGeneration()
 	if len(pendingTx.GetTxHash()) > 0 {
 		payload := &rtypes.WithdrawAsset{}
-		if perr := readDB(r.GetStateDB(), formatPayloadKey(pendingTx.GetTxHash()), payload); perr == nil {
+		if perr := readTxPayload(r.GetStateDB(), pendingTx.GetTxHash(), payload); perr == nil {
 			generation = payload.GetGeneration()
 		}
 	}
@@ -602,11 +602,47 @@ func (r *rgbx) checkBtcConfirmations(action, txHash string, proof *rtypes.BtcTxP
 // getBtcHeader reads the canonical BTC header at height from the executing block's statedb
 // (lightclient's consensus header table). A missing entry fails closed: consensus validation
 // must never fall back to the node-private LocalDB index or a tip-state query.
+//
+// The canonical tip bounds the readable heights. The lightclient state layout no longer
+// deletes headers above the tip after a reorg; it only hides them by this read boundary.
+// Without the height <= tip.Height check a reorg that lowers the tip would still serve stale
+// headers from the abandoned branch to mint/transfer confirmations (which do not run the
+// confirmation-depth check). Missing/corrupt tip or a height above the tip fails closed.
 func (r *rgbx) getBtcHeader(height uint64) (*ltypes.BtcHeader, error) {
-	header := &ltypes.BtcHeader{}
-	if err := readDB(r.GetStateDB(), ltypes.BtcHeaderStateKey(height), header); err != nil {
+	tip := &ltypes.BtcHeader{}
+	if err := readDB(r.GetStateDB(), ltypes.BtcLastHeaderStateKey(), tip); err != nil {
+		elog.Error("getBtcHeader read canonical tip", "height", height, "err", err)
+		return nil, err
+	}
+	if tip.GetHash() == "" {
+		elog.Error("getBtcHeader empty canonical tip", "height", height)
+		return nil, types.ErrNotFound
+	}
+	if height > tip.GetHeight() {
+		elog.Error("getBtcHeader height above canonical tip", "height", height, "tipHeight", tip.GetHeight())
+		return nil, types.ErrNotFound
+	}
+	// Per-height headers are stored in lightclient's compact consensus-state encoding
+	// (raw 80-byte header + height); decode via DecodeBtcHeaderState to reconstruct the
+	// full header (hash / merkleRoot / height / version / time / bits / nonce / prevHash).
+	// Writing/reading the full proto layout here would fail closed on decode.
+	raw, err := r.GetStateDB().Get(ltypes.BtcHeaderStateKey(height))
+	if err != nil {
 		elog.Error("getBtcHeader read executing statedb", "height", height, "err", err)
 		return nil, err
+	}
+	if len(raw) == 0 {
+		elog.Error("getBtcHeader empty value in consensus state", "height", height)
+		return nil, types.ErrNotFound
+	}
+	header, err := ltypes.DecodeBtcHeaderState(raw)
+	if err != nil {
+		elog.Error("getBtcHeader decode compact btc header state", "height", height, "err", err)
+		return nil, err
+	}
+	if header.GetHeight() != height {
+		elog.Error("getBtcHeader height mismatch", "keyHeight", height, "storedHeight", header.GetHeight())
+		return nil, types.ErrNotFound
 	}
 	if header.GetHash() == "" {
 		elog.Error("getBtcHeader empty header in consensus state", "height", height)

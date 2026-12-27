@@ -51,10 +51,9 @@ func setupGuardianConfirmFixture(t *testing.T, members []string) (*rgbx, db.DB, 
 		TxHash:        []byte("guardian-confirm-tx"),
 		Timeout:       true,
 	}
-	require.NoError(t, state.Set(formatPendingTxStateKey(confirm.TxHash), types.Encode(&rtypes.PendingTx{
+	setTxStateForTest(t, state, confirm.TxHash, &rtypes.MintAsset{Symbol: "g"}, &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxBlockHeight: 1, TxIndex: 0, TxHash: confirm.TxHash,
-	})))
-	require.NoError(t, state.Set(formatPayloadKey(confirm.TxHash), types.Encode(&rtypes.MintAsset{Symbol: "g"})))
+	})
 	return r, state, confirm
 }
 

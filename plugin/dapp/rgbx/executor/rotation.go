@@ -47,8 +47,35 @@ const (
 // thresholdRotationConfirmations is the per-apply guardian confirmation record (JSON, same
 // shape as dkgConfirmations).
 type thresholdRotationConfirmations struct {
-	Addrs    []string `json:"addrs"`
-	Snapshot []byte   `json:"snapshot"`
+	Addrs []string `json:"addrs"`
+	// Guardians snapshots the guardian node group at the first apply submission. Completion
+	// requires every snapshotted guardian to confirm, so guardian join/quit during a rotation
+	// cannot move the threshold or let a replacement complete the record in place of a missing
+	// snapshotted guardian. Records written before this field existed fall back to the old
+	// live-count comparison.
+	Guardians []string `json:"guardians,omitempty"`
+	Snapshot  []byte   `json:"snapshot"`
+}
+
+// thresholdRotationGuardiansComplete reports whether every guardian snapshotted at the first
+// apply submission has confirmed. It mirrors dkgGuardiansComplete.
+func thresholdRotationGuardiansComplete(rec *thresholdRotationConfirmations, liveGuardianAddrs string) bool {
+	if rec == nil {
+		return false
+	}
+	if len(rec.Guardians) == 0 {
+		return guardianAddressCount(liveGuardianAddrs) == len(rec.Addrs)
+	}
+	committed := make(map[string]struct{}, len(rec.Addrs))
+	for _, addr := range rec.Addrs {
+		committed[strings.TrimSpace(addr)] = struct{}{}
+	}
+	for _, guardian := range rec.Guardians {
+		if _, ok := committed[strings.TrimSpace(guardian)]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // thresholdRotationRecord is the pending/approved apply record keyed by the deterministic id.
@@ -308,20 +335,31 @@ func (r *rgbx) Exec_ThresholdRotationApply(apply *rtypes.ThresholdRotationApply,
 	if err := r.checkThresholdRotationApply(txHash, tx.From(), apply); err != nil {
 		return nil, err
 	}
-	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
-	if err != nil {
-		return nil, ErrGetGuardianNodeAddress
-	}
 	id := thresholdRotationApplyID(apply)
 	confirmKey := formatThresholdRotationConfirmKey(id)
 	rec := &thresholdRotationConfirmations{}
-	err = readThresholdRotationConfirmations(r.GetStateDB(), confirmKey, rec)
+	err := readThresholdRotationConfirmations(r.GetStateDB(), confirmKey, rec)
 	if err != nil && !errors.Is(err, types.ErrNotFound) {
 		elog.Error("Exec_ThresholdRotationApply read confirmations", "txHash", txHash, "applyId", id, "err", err)
 		return nil, ErrGetDkgConfirmations
 	}
+	guardianAddrs := ""
 	if errors.Is(err, types.ErrNotFound) {
-		rec = &thresholdRotationConfirmations{Snapshot: types.Encode(apply)}
+		// First submission: snapshot the guardian set that must complete this rotation.
+		guardianAddrs, err = r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+		if err != nil {
+			return nil, ErrGetGuardianNodeAddress
+		}
+		guardians := guardianAddressList(guardianAddrs)
+		if len(guardians) == 0 {
+			elog.Error("Exec_ThresholdRotationApply empty guardian set", "txHash", txHash,
+				"applyId", id, "symbol", apply.GetAssetSymbol())
+			return nil, ErrGetGuardianNodeAddress
+		}
+		rec = &thresholdRotationConfirmations{
+			Guardians: guardians,
+			Snapshot:  types.Encode(apply),
+		}
 	} else {
 		// Defense in depth: the apply id is the sha256 of the payload, so two submissions share a
 		// confirmation record only on a hash collision or corrupted state. Keeping the check
@@ -338,13 +376,21 @@ func (r *rgbx) Exec_ThresholdRotationApply(apply *rtypes.ThresholdRotationApply,
 		}
 	}
 	rec.Addrs = append(rec.Addrs, tx.From())
+	// Legacy records (written before the guardian snapshot existed) fall back to counting the
+	// live guardian set.
+	if len(rec.Guardians) == 0 {
+		guardianAddrs, err = r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+		if err != nil {
+			return nil, ErrGetGuardianNodeAddress
+		}
+	}
 	encodedRec, err := json.Marshal(rec)
 	if err != nil {
 		return nil, ErrGetDkgConfirmations
 	}
 	receipt := &types.Receipt{Ty: types.ExecOk}
 	receipt.KV = append(receipt.KV, &types.KeyValue{Key: confirmKey, Value: encodedRec})
-	if guardianAddressCount(guardianAddrs) == len(rec.Addrs) {
+	if thresholdRotationGuardiansComplete(rec, guardianAddrs) {
 		record := &thresholdRotationRecord{
 			Snapshot:         types.Encode(apply),
 			Status:           thresholdRotationStatusPending,

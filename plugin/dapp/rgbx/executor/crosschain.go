@@ -14,16 +14,45 @@ import (
 
 const defaultGuardianParachainTitle = rtypes.DefaultGuardianParachainTitle
 
+// guardianAddressList splits the comma-separated guardian group status list into trimmed
+// non-empty addresses.
+func guardianAddressList(guardianAddrs string) []string {
+	var addrs []string
+	for _, item := range strings.Split(guardianAddrs, ",") {
+		if addr := strings.TrimSpace(item); addr != "" {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
 // guardianAddressCount counts the non-empty guardian node addresses in the comma-separated
 // group status list.
 func guardianAddressCount(guardianAddrs string) int {
-	n := 0
-	for _, item := range strings.Split(guardianAddrs, ",") {
-		if strings.TrimSpace(item) != "" {
-			n++
+	return len(guardianAddressList(guardianAddrs))
+}
+
+// dkgGuardiansComplete reports whether every guardian snapshotted at the first CommitDKG has
+// committed. It never uses the live guardian count for a snapshotted record, so a join or quit
+// during the DKG does not stall completion or allow a replacement to fill a missing member's slot.
+// Records written before the snapshot field existed fall back to the old live-count comparison.
+func dkgGuardiansComplete(rec *dkgConfirmations, liveGuardianAddrs string) bool {
+	if rec == nil {
+		return false
+	}
+	if len(rec.Guardians) == 0 {
+		return guardianAddressCount(liveGuardianAddrs) == len(rec.Addrs)
+	}
+	committed := make(map[string]struct{}, len(rec.Addrs))
+	for _, addr := range rec.Addrs {
+		committed[strings.TrimSpace(addr)] = struct{}{}
+	}
+	for _, guardian := range rec.Guardians {
+		if _, ok := committed[strings.TrimSpace(guardian)]; !ok {
+			return false
 		}
 	}
-	return n
+	return true
 }
 
 func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, index int) (*types.Receipt, error) {
@@ -53,9 +82,23 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "dkgAddr", commit.DkgAddress, "readDB err", err)
 		return nil, ErrGetDkgConfirmations
 	}
+	guardianAddrs := ""
 	if errors.Is(err, types.ErrNotFound) {
-		// First guardian to confirm: snapshot the fields that decide the asset class.
+		// First guardian to confirm: snapshot the fields that decide the asset class and the
+		// guardian set that must complete this DKG.
+		guardianAddrs, err = r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+		if err != nil {
+			elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "getGuardianNodeAddress err", err)
+			return nil, ErrGetGuardianNodeAddress
+		}
+		guardians := guardianAddressList(guardianAddrs)
+		if len(guardians) == 0 {
+			elog.Error("Exec_CommitDKG empty guardian set", "txHash", txHash, "symbol", symbol,
+				"dkgAddr", commit.DkgAddress)
+			return nil, ErrGetGuardianNodeAddress
+		}
 		rec = &dkgConfirmations{
+			Guardians: guardians,
 			Pubkey:    append([]byte(nil), commit.GetPubkey()...),
 			PkScript:  append([]byte(nil), commit.GetPkScript()...),
 			AssetKind: commit.GetAssetKind(),
@@ -73,10 +116,15 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 		}
 	}
 	rec.Addrs = append(rec.Addrs, commitAddr)
-	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
-	if err != nil {
-		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "getGuardianNodeAddress err", err)
-		return nil, ErrGetGuardianNodeAddress
+	// Only legacy records without a guardian snapshot need the live guardian count for the
+	// completion check; a snapshotted record completes from the snapshot alone (mirrors
+	// Exec_ThresholdRotationApply and avoids depending on the live table mid-DKG).
+	if len(rec.Guardians) == 0 {
+		guardianAddrs, err = r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+		if err != nil {
+			elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "getGuardianNodeAddress err", err)
+			return nil, ErrGetGuardianNodeAddress
+		}
 	}
 
 	encodeRec, err := json.Marshal(rec)
@@ -94,7 +142,7 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 		Log: types.Encode(&types.ReqAddrs{Addrs: rec.Addrs}),
 	})
 
-	if guardianAddressCount(guardianAddrs) == len(rec.Addrs) {
+	if dkgGuardiansComplete(rec, guardianAddrs) {
 
 		info := &rtypes.CrossChainInfo{
 			AssetSymbol:   symbol,
@@ -440,10 +488,6 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 	// Bind the withdrawal to the generation that is effective at lock time: settlement pays
 	// out from that generation's TSS script even after a later rotation activates.
 	withdrawPayload.Generation = info.GetGeneration()
-	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatPayloadKey(txHash),
-		Value: types.Encode(withdrawPayload),
-	})
 	pendingTx := &rtypes.PendingTx{
 		ActionType:    rtypes.TyWithdrawAsset,
 		Timestamp:     r.GetBlockTime(),
@@ -457,10 +501,7 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 		FeeRate:       withdraw.GetFeeRate(),
 		Generation:    info.GetGeneration(),
 	}
-	receipt.KV = append(receipt.KV, &types.KeyValue{
-		Key:   formatPendingTxStateKey(txHash),
-		Value: types.Encode(pendingTx),
-	})
+	receipt.KV = append(receipt.KV, makeTxStateKV(txHash, pendingTx, withdrawPayload))
 	receipt.Logs = append(receipt.Logs, &types.ReceiptLog{
 		Ty:  rtypes.TyPendingTxLog,
 		Log: types.Encode(pendingTx),

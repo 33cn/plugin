@@ -42,7 +42,7 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 		CommitHash:    commitHeader.GetHash(),
 		CommitHeight:  commitHeader.GetHeight(),
 		Confirmations: commitHeader.GetConfirmations(),
-		// B3/B4：本批的挂载点与选链结论，ExecLocal 靠它决定 localdb 的逐高度头怎么改。
+		// B3/B4：本批的挂载点与选链结论，ExecLocal 靠它决定是否写入 localdb hash→height 索引。
 		ForkHeight:        plan.forkHeight,
 		CanonicalSwitched: plan.switched,
 		TipWork:           encodeBtcWork(plan.tipWork),
@@ -62,14 +62,19 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 				Value: types.Encode(plan.state),
 			})
 		// 共识状态里的逐高度头表：MTP/难度调整/挂载点上下文与 SPV 证明校验都只读这里，
-		// 不允许回退到节点私有的 LocalDB。旧 canonical 分支在新 tip 之上的残留头一并删除。
-		for height := plan.tip.GetHeight() + 1; height <= prevHeader.GetHeight(); height++ {
-			receipt.KV = append(receipt.KV, &types.KeyValue{Key: btcHeaderStateKey(height)})
-		}
+		// 不允许回退到节点私有的 LocalDB。按高度存紧凑编码（原始 80B 头 + 高度）。
+		// reorg 降 tip 后不删除新 tip 之上的旧分支头（StateDB 无有效删除）；读侧按
+		// canonical tip 边界隐藏它们，后续同高度新头写入自然覆盖旧值。
 		for _, h := range plan.headers {
+			value, err := ltypes.EncodeBtcHeaderState(h)
+			if err != nil {
+				elog.Error("Exec_BtcHeaders encode compact header", "height", h.GetHeight(),
+					"hash", h.GetHash(), "err", err)
+				return nil, ErrToBtcWireHeader
+			}
 			receipt.KV = append(receipt.KV, &types.KeyValue{
 				Key:   btcHeaderStateKey(h.GetHeight()),
-				Value: types.Encode(h),
+				Value: value,
 			})
 		}
 		// 第一次写入头链时记录信任锚点高度（0=创世，>0=checkpoint），

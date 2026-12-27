@@ -2,10 +2,10 @@ package executor
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/33cn/chain33/common/address"
@@ -31,7 +31,8 @@ const (
 	// btcNetNameKeyPrefix pins the BTC network name (derived from the first CommitDKG
 	// address HRP) in rgbx consensus state.
 	btcNetNameKeyPrefix = KeyPrefixStateDB + "btc-netname"
-	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + btc txid + "-" + depositAddress + "-" + amount。
+	// depositUsedTxIDKeyPrefix 充值已消费集合前缀（E1 修复）：key = 前缀 + sha256(coin identity)。
+	// 值为定长 32 字节摘要，原始身份字段（txid / depositAddress / amount）经长度前缀编码后入哈希。
 	depositUsedTxIDKeyPrefix = KeyPrefixStateDB + "deposited-txid-"
 	// withdrawFinalKeyPrefix indexes the terminal state of a withdrawal burn (S3).
 	// key = prefix + sha256(burnTxHash), value = withdrawFinalSettled or withdrawFinalReleased.
@@ -42,10 +43,12 @@ const (
 	withdrawFinalKeyPrefix = KeyPrefixStateDB + "withdraw-final-"
 	// confirmUsedKeyPrefix Confirm 结算（mint / transfer 两类 utxo 花费确认）已消费集合前缀（E14）。
 	confirmUsedKeyPrefix = KeyPrefixStateDB + "confirm-used-"
-	// pendingTxStateKeyPrefix 待确认交易的共识状态记录前缀（按被确认交易的 chain33 哈希索引）。
-	// 与 LocalDB 里的 pendtx 记录内容相同，但落在 stateDB 上，所以 checkConfirm 不再依赖
-	// 节点私有且可能与共识状态不同步的 LocalDB。LocalDB 记录保留作查询/诊断用。
-	pendingTxStateKeyPrefix = KeyPrefixStateDB + "pendtx-"
+	// txStateKeyPrefix 待确认交易的共识状态记录前缀（按被确认交易的 chain33 哈希索引）。
+	// key = 前缀 + txHash，value = types.Encode(rgbxTxState)。payload 与确认所需的 pending
+	// 绑定字段合并为单条记录：StateDB 没有删除语义（写 nil 在 kvmvccmavl 下不生效），所以
+	// 终态不再靠删除记录表达，而是由 formatConfirmUsedKey / formatWithdrawFinalKey 表达。
+	// LocalDB 的 pendtx 记录保留作查询/诊断用。
+	txStateKeyPrefix = KeyPrefixStateDB + "txstate-"
 	// withdrawConsignmentKeyPrefix indexes the RGB20 consignment hash registered by a withdrawal
 	// Confirm (RGB20 payouts only). key = prefix + sha256(burnTxHash), value = the 32-byte sha256
 	// of the consignment bytes the bridge delivered. Same fixed-length shape as
@@ -79,7 +82,11 @@ func formatDkgConfirmationsKey(symbol, dkgAddress string) []byte {
 // commit must match that snapshot and the CrossChainInfo is built from it, so the last
 // submitter cannot decide the asset class (which gates deposit/withdraw validation).
 type dkgConfirmations struct {
-	Addrs     []string `json:"addrs"`
+	Addrs []string `json:"addrs"`
+	// Guardians snapshots the guardian node group at the first CommitDKG. Completion requires
+	// every snapshotted guardian to commit, so guardian join/quit during a DKG cannot move the
+	// threshold or prematurely complete the record with a different member set.
+	Guardians []string `json:"guardians,omitempty"`
 	Pubkey    []byte   `json:"pubkey,omitempty"`
 	PkScript  []byte   `json:"pkScript,omitempty"`
 	AssetKind uint32   `json:"assetKind"`
@@ -100,13 +107,23 @@ func formatCrossChainInfoKey(symbol string) []byte {
 // ErrDepositGenerationAmbiguous 拒绝，金额不同则由本键区分。txid 仍是交易的规范身份（不随
 // TxData 编码变化）。
 func formatDepositUsedTxIDKey(txID []byte, depositAddr string, amount int64) []byte {
-	key := make([]byte, 0, len(depositUsedTxIDKeyPrefix)+len(txID)+1+len(depositAddr)+1+20)
-	key = append(key, depositUsedTxIDKeyPrefix...)
-	key = append(key, txID...)
-	key = append(key, '-')
-	key = append(key, depositAddr...)
-	key = append(key, '-')
-	return append(key, []byte(strconv.FormatInt(amount, 10))...)
+	// Length-prefixed field encoding keeps the three identity fields unambiguous
+	// (no concatenation collisions between a txid/address/amount split). The result is
+	// a fixed-length key (32-byte sha256), so key length cannot leak or grow with input.
+	h := sha256.New()
+	h.Write([]byte("rgbx:deposit-used:v1:"))
+	writeLenPrefixedField := func(data []byte) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(data)))
+		h.Write(size[:])
+		h.Write(data)
+	}
+	writeLenPrefixedField(txID)
+	writeLenPrefixedField([]byte(depositAddr))
+	var amountBuf [8]byte
+	binary.BigEndian.PutUint64(amountBuf[:], uint64(amount))
+	writeLenPrefixedField(amountBuf[:])
+	return append([]byte(depositUsedTxIDKeyPrefix), h.Sum(nil)...)
 }
 
 // readDkgConfirmations reads the JSON-encoded DKG confirmation record for one (symbol, dkgAddress).
@@ -145,7 +162,7 @@ func formatWithdrawFinalKey(burnTxHash []byte) []byte {
 // 为什么键取 confirm.GetTxHash()（被确认交易）而不是 SpendingTx 的 btc txid：
 //   - 去重单位就是"待确认的那笔 chain33 交易"：它既是 localdb pendingTx 记录的主体、也是
 //     checkConfirm 用 (TxBlockHeight, TxIndex) 定位并与 TxHash 逐字比对的对象，加载 payload
-//     用的还是同一个 key（formatPayloadKey(confirm.GetTxHash())）。stateDB 键取同一身份 ⇒
+//     用的还是同一个 key（formatTxStateKey(confirm.GetTxHash())）。stateDB 键取同一身份 ⇒
 //     与它替换掉的那条非共识守卫（ExecLocal_Confirm 写的 localdb pendingTx.Confirmed）粒度完全一致，
 //     只是从"各节点私有"换成"全网共识"。
 //   - 反过来，**一笔 BTC 花费可以合法地同时结算多笔 chain33 交易**：一个 BTC 交易允许多个输入
@@ -299,10 +316,6 @@ func formatCrossChainSymbol(symbol string) string {
 	return rgbxCfg.CrossChainAssetPrefix + formatSymbol(symbol)
 }
 
-func formatPayloadKey(hash []byte) []byte {
-	return append([]byte(KeyPrefixStateDB+"payload-"), hash...)
-}
-
 func formatAssetKey(symbol string) []byte {
 	return append([]byte(KeyPrefixStateDB+"asset-"), formatSymbol(symbol)...)
 }
@@ -329,10 +342,40 @@ func formatPendingTxFromKey(fromAddr string) []byte {
 	return append([]byte(pendingTxByFromPrefix), address.FormatAddrKey(fromAddr)...)
 }
 
-// formatPendingTxStateKey 按被确认交易的 chain33 交易哈希索引共识状态里的 PendingTx 记录。
-// txHash 是交易哈希的原始字节（与 formatPayloadKey / formatConfirmUsedKey 的输入口径一致）。
-func formatPendingTxStateKey(txHash []byte) []byte {
-	return append([]byte(pendingTxStateKeyPrefix), txHash...)
+// ErrTxStatePayloadEmpty the consensus tx-state record exists but carries no action payload.
+var ErrTxStatePayloadEmpty = errors.New("tx state payload empty")
+
+// formatTxStateKey 按被确认交易的 chain33 交易哈希索引共识状态里的单条交易记录。
+func formatTxStateKey(txHash []byte) []byte {
+	return append([]byte(txStateKeyPrefix), txHash...)
+}
+
+// makeTxStateKV 构造一笔待确认交易在共识状态里的单条记录（pending 绑定字段 + payload）。
+func makeTxStateKV(txHash []byte, pending *rtypes.PendingTx, payload types.Message) *types.KeyValue {
+	return &types.KeyValue{
+		Key: formatTxStateKey(txHash),
+		Value: types.Encode(&rtypes.RgbxTxState{
+			Pending: pending,
+			Payload: types.Encode(payload),
+		}),
+	}
+}
+
+// readTxState 读出一笔待确认交易在共识状态里的单条记录。
+func readTxState(kdb db.KV, txHash []byte, out *rtypes.RgbxTxState) error {
+	return readDB(kdb, formatTxStateKey(txHash), out)
+}
+
+// readTxPayload 解码单条交易记录里保存的 action payload。
+func readTxPayload(kdb db.KV, txHash []byte, out types.Message) error {
+	state := &rtypes.RgbxTxState{}
+	if err := readTxState(kdb, txHash, state); err != nil {
+		return err
+	}
+	if len(state.GetPayload()) == 0 {
+		return ErrTxStatePayloadEmpty
+	}
+	return types.Decode(state.GetPayload(), out)
 }
 
 const confirmedHeightKey = KeyPrefixLocalDB + "confirmed-height"

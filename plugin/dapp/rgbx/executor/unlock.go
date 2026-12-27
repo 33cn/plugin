@@ -27,7 +27,7 @@ func (r *rgbx) Exec_Unlock(unlock *rtypes.UnlockAsset, tx *types.Transaction, _ 
 		return nil, ErrInvalidUnlockRequest
 	}
 	withdraw := &rtypes.WithdrawAsset{}
-	if err := readDB(r.GetStateDB(), formatPayloadKey(burnTxHash), withdraw); err != nil {
+	if err := readTxPayload(r.GetStateDB(), burnTxHash, withdraw); err != nil {
 		elog.Error("Exec_Unlock read withdraw payload", "txHash", txHash,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
 		return nil, ErrWithdrawNotExist

@@ -26,9 +26,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	r.SetStateDB(state)
 
 	var err error
-	require.NoError(t, state.Set(formatPayloadKey([]byte("xc")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("xc"), &rtypes.TransferAsset{
 		Symbol: "xn",
-	})))
+	})
 	_, err = r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{
 			TxHash:    []byte("xc"),
@@ -47,9 +47,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	)
 	require.Error(t, err)
 
-	require.NoError(t, state.Set(formatPayloadKey([]byte("p0")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("p0"), &rtypes.TransferAsset{
 		Symbol: "nosuch", Amount: 1, FromUtxo: utxoAddr, To: addr,
-	})))
+	})
 	_, err = r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{TxHash: []byte("p0"), UtxoProof: &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0}},
 		"txH", "cH", spendHash,
@@ -57,9 +57,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	require.Equal(t, ErrAssetNotExist, err)
 
 	require.NoError(t, state.Set(formatAssetKey("col"), types.Encode(&rtypes.RgbxAsset{Symbol: "col", Type: 1})))
-	require.NoError(t, state.Set(formatPayloadKey([]byte("p1")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("p1"), &rtypes.TransferAsset{
 		Symbol: "col", To: addr, Amount: 1,
-	})))
+	})
 	recp, err := r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{TxHash: []byte("p1"), UtxoProof: &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0}},
 		"txH", "cH", spendHash,
@@ -72,9 +72,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	require.NoError(t, err)
 	_, err = acc.Mint(utxoAddr, 5)
 	require.NoError(t, err)
-	require.NoError(t, state.Set(formatPayloadKey([]byte("p2")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("p2"), &rtypes.TransferAsset{
 		Symbol: "norm", Amount: 5, FromUtxo: utxoAddr, To: addr,
-	})))
+	})
 	recp, err = r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{TxHash: []byte("p2"), UtxoProof: &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0}},
 		"txH", "cH", spendHash,
@@ -82,9 +82,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, recp.KV)
 
-	require.NoError(t, state.Set(formatPayloadKey([]byte("p3")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("p3"), &rtypes.TransferAsset{
 		Symbol: "norm", Amount: 3, FromUtxo: utxoAddr, To: addr, ChangeAddr: addr,
-	})))
+	})
 	_, err = acc.Mint(utxoAddr, 10)
 	require.NoError(t, err)
 	recp, err = r.(*rgbx).transferAsset(
@@ -94,9 +94,9 @@ func Test_rgbx_transferAsset(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, recp.KV)
 
-	require.NoError(t, state.Set(formatPayloadKey([]byte("p4")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("p4"), &rtypes.TransferAsset{
 		Symbol: "norm", Amount: 9999, FromUtxo: utxoAddr, To: addr,
-	})))
+	})
 	_, err = r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{TxHash: []byte("p4"), UtxoProof: &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0}},
 		"txH", "cH", spendHash,
@@ -123,9 +123,9 @@ func Test_rgbx_transferAsset_defaultChangeUtxo(t *testing.T) {
 	require.NoError(t, err)
 	_, err = acc.Mint(utxoAddr, 10)
 	require.NoError(t, err)
-	require.NoError(t, state.Set(formatPayloadKey([]byte("pch")), types.Encode(&rtypes.TransferAsset{
+	setTxStatePayloadForTest(t, state, []byte("pch"), &rtypes.TransferAsset{
 		Symbol: "norm2", Amount: 3, FromUtxo: utxoAddr, To: addr,
-	})))
+	})
 	recp, err := r.(*rgbx).transferAsset(
 		&rtypes.ConfirmTx{
 			TxHash:    []byte("pch"),
@@ -157,7 +157,7 @@ func Test_rgbx_confirmWithdrawSettlement(t *testing.T) {
 
 	// confirmWithdrawSettlement 使用 newAccount，symbol 直接为 "BTC"
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100}
-	require.NoError(t, state.Set(formatPayloadKey(wHash), types.Encode(withdraw)))
+	setTxStatePayloadForTest(t, state, wHash, withdraw)
 	acc, err := r.(*rgbx).newAccount("xBTC")
 	require.NoError(t, err)
 	lockAddr := r.(*rgbx).crossChainLockAddress(acc)
@@ -175,7 +175,7 @@ func Test_rgbx_confirmWithdrawSettlement(t *testing.T) {
 	require.NotNil(t, recp)
 
 	wHash2 := []byte("withdraw2")
-	require.NoError(t, state.Set(formatPayloadKey(wHash2), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 500})))
+	setTxStatePayloadForTest(t, state, wHash2, &rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 500})
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 500, wHash2)
 	_, err = r.(*rgbx).confirmWithdrawSettlement(
 		&rtypes.ConfirmTx{TxHash: wHash2},
@@ -198,14 +198,12 @@ func Test_rgbx_confirmWithdrawSettlement_usedKey(t *testing.T) {
 	r.SetStateDB(state)
 
 	// 两笔待结算提现共用锁仓地址：A=100, B=150
-	require.NoError(t, state.Set(formatPayloadKey(burnA), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100})))
-	require.NoError(t, state.Set(formatPayloadKey(burnB), types.Encode(&rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 150})))
-	require.NoError(t, state.Set(formatPendingTxStateKey(burnA), types.Encode(&rtypes.PendingTx{
+	setTxStateForTest(t, state, burnA, &rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 100}, &rtypes.PendingTx{
 		ActionType: rtypes.TyWithdrawAsset, TxHash: burnA, AssetSymbol: "BTC",
-	})))
-	require.NoError(t, state.Set(formatPendingTxStateKey(burnB), types.Encode(&rtypes.PendingTx{
+	})
+	setTxStateForTest(t, state, burnB, &rtypes.WithdrawAsset{AssetSymbol: "BTC", Amount: 150}, &rtypes.PendingTx{
 		ActionType: rtypes.TyWithdrawAsset, TxHash: burnB, AssetSymbol: "BTC",
-	})))
+	})
 	// S2：两笔 burn 的台账记录（链上由 Exec_Withdraw 登记；本用例直接调结算函数，故显式补上）
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 100, burnA)
 	recordBurnForTest(t, r.(*rgbx), state, "BTC", 150, burnB)
@@ -225,9 +223,12 @@ func Test_rgbx_confirmWithdrawSettlement_usedKey(t *testing.T) {
 	used, err := state.Get(formatWithdrawFinalKey(burnA))
 	require.NoError(t, err)
 	require.Equal(t, withdrawFinalSettled, used)
-	// The pending consensus record is removed once settled; the final key remains.
-	_, err = state.Get(formatPendingTxStateKey(burnA))
-	require.ErrorIs(t, err, types.ErrNotFound)
+	// The consensus tx-state record is kept (StateDB has no delete); terminal dedup is the final key.
+	st, err := state.Get(formatTxStateKey(burnA))
+	require.NoError(t, err)
+	require.NotEmpty(t, st)
+	_, err = state.Get(formatWithdrawFinalKey(burnA))
+	require.NoError(t, err)
 
 	// 守卫：同一 burn 被拒（明确错误码）；不同 burn 放行（继续走 SPV 校验）
 	err = r.(*rgbx).checkWithdrawConfirm("txA2", "cA2", &rtypes.ConfirmTx{TxHash: burnA}, &rtypes.PendingTx{AssetSymbol: "BTC"})

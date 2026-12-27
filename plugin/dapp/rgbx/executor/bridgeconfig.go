@@ -41,7 +41,9 @@ const (
 	bridgeConfigApplyKeyPrefix = KeyPrefixStateDB + "bridge-config-apply-"
 
 	// bridgeConfigPendingKeyPrefix prefixes a scheduled (timelocked) loosening. One slot per
-	// record: a newer approval replaces it; a tightening approval cancels it.
+	// record: a newer approval replaces it; a tightening approval marks it cancelled. Cancellation
+	// is an explicit state in the record (never a nil-value delete), because StateDB has no
+	// delete semantics.
 	bridgeConfigPendingKeyPrefix = KeyPrefixStateDB + "bridge-config-pending-"
 
 	// bridgeWindowKeyPrefix prefixes the rolling window counters used by the numeric limits.
@@ -170,6 +172,10 @@ type bridgePendingConfig struct {
 	Snapshot         []byte `protobuf:"bytes,1,opt,name=snapshot,proto3"`
 	ActivationHeight int64  `protobuf:"varint,2,opt,name=activationHeight,proto3"`
 	ApplyID          string `protobuf:"bytes,3,opt,name=applyId,proto3"`
+	// Cancelled marks a scheduled loosening superseded by a tightening approval. Cancelled
+	// records are ignored by readers (never applied) and overwritten by a later scheduling;
+	// StateDB has no delete, so the tombstone is an explicit non-empty state.
+	Cancelled bool `protobuf:"varint,4,opt,name=cancelled,proto3"`
 }
 
 func (m *bridgePendingConfig) Reset()         { *m = bridgePendingConfig{} }
@@ -183,9 +189,33 @@ func formatBridgeConfigPendingKey(symbol string) []byte {
 	return []byte(bridgeConfigPendingKeyPrefix + formatSymbol(symbol))
 }
 
-// formatBridgeWindowKey indexes one hourly counter bucket for (symbol, direction).
+// bridgeWindowCounter is the value stored in a fixed rolling-window slot. The stored bucket
+// number lets readers detect a stale value left in the slot by an earlier 24h cycle. It is
+// executor-private state and never crosses the transaction boundary.
+type bridgeWindowCounter struct {
+	Bucket int64 `protobuf:"varint,1,opt,name=bucket,proto3"`
+	Amount int64 `protobuf:"varint,2,opt,name=amount,proto3"`
+}
+
+func (m *bridgeWindowCounter) Reset()         { *m = bridgeWindowCounter{} }
+func (m *bridgeWindowCounter) String() string { return proto.CompactTextString(m) }
+func (*bridgeWindowCounter) ProtoMessage()    {}
+
+// bridgeWindowSlot maps an hourly bucket onto one of the fixed 24 ring slots.
+func bridgeWindowSlot(bucket int64) int64 {
+	slot := bucket % h24WindowBuckets
+	if slot < 0 {
+		slot += h24WindowBuckets
+	}
+	return slot
+}
+
+// formatBridgeWindowKey indexes one of the fixed 24 hourly counter slots for (symbol,
+// direction). The key only carries (bucket % 24); the bucket number itself lives in the value
+// (bridgeWindowCounter) so a slot reused by a later day is recognised as stale by readers.
 func formatBridgeWindowKey(symbol string, kind bridgeWindowKind, bucket int64) []byte {
-	return []byte(fmt.Sprintf("%s%s-%c-%020d", bridgeWindowKeyPrefix, formatSymbol(symbol), byte(kind), bucket))
+	return []byte(fmt.Sprintf("%s%s-%c-%02d", bridgeWindowKeyPrefix, formatSymbol(symbol), byte(kind),
+		bridgeWindowSlot(bucket)))
 }
 
 // bridgeWindowBucket maps a block height onto an hourly bucket.
@@ -279,8 +309,9 @@ func (r *rgbx) loadBridgeConfigRecord(symbol string) (*rtypes.BridgeConfigApply,
 	return cfg, nil
 }
 
-// loadBridgePendingConfig reads a scheduled loosening, if any (both spellings accepted).
-func (r *rgbx) loadBridgePendingConfig(symbol string) (*bridgePendingConfig, error) {
+// readBridgePendingConfig reads the raw pending-config record (both spellings accepted),
+// including cancelled records. A missing record returns (nil, nil).
+func (r *rgbx) readBridgePendingConfig(symbol string) (*bridgePendingConfig, error) {
 	if r.GetStateDB() == nil {
 		return nil, nil
 	}
@@ -293,15 +324,27 @@ func (r *rgbx) loadBridgePendingConfig(symbol string) (*bridgePendingConfig, err
 	}
 	pending := &bridgePendingConfig{}
 	if err = types.Decode(value, pending); err != nil {
-		elog.Error("loadBridgePendingConfig decode", "symbol", symbol, "err", err)
+		elog.Error("readBridgePendingConfig decode", "symbol", symbol, "err", err)
 		return nil, err
 	}
 	return pending, nil
 }
 
-// loadBridgeWindowCounter reads one hourly bucket; a missing bucket counts as zero.
+// loadBridgePendingConfig reads a scheduled loosening, if any (both spellings accepted).
+// Cancelled records are ignored: they no longer schedule anything.
+func (r *rgbx) loadBridgePendingConfig(symbol string) (*bridgePendingConfig, error) {
+	pending, err := r.readBridgePendingConfig(symbol)
+	if err != nil || pending == nil || pending.Cancelled {
+		return nil, err
+	}
+	return pending, nil
+}
+
+// loadBridgeWindowCounter reads one hourly bucket; a missing bucket counts as zero. The slot
+// holds a bucket number: if it belongs to a different (older) bucket, the slot is stale and
+// reads as zero. This is how the 24 fixed slots preserve the rolling-window boundary semantics.
 func (r *rgbx) loadBridgeWindowCounter(symbol string, kind bridgeWindowKind, bucket int64) (int64, error) {
-	if r.GetStateDB() == nil {
+	if r.GetStateDB() == nil || bucket < 0 {
 		return 0, nil
 	}
 	value, err := r.GetStateDB().Get(formatBridgeWindowKey(symbol, kind, bucket))
@@ -311,12 +354,15 @@ func (r *rgbx) loadBridgeWindowCounter(symbol string, kind bridgeWindowKind, buc
 	if err != nil {
 		return 0, err
 	}
-	counter := &types.Int64{}
+	counter := &bridgeWindowCounter{}
 	if err = types.Decode(value, counter); err != nil {
 		elog.Error("loadBridgeWindowCounter decode", "symbol", symbol, "bucket", bucket, "err", err)
 		return 0, err
 	}
-	return counter.GetData(), nil
+	if counter.Bucket != bucket {
+		return 0, nil
+	}
+	return counter.Amount, nil
 }
 
 // bumpBridgeWindowCounter returns the receipt KV that adds amount to the current bucket.
@@ -328,7 +374,7 @@ func (r *rgbx) bumpBridgeWindowCounter(symbol string, kind bridgeWindowKind, amo
 	}
 	return &types.KeyValue{
 		Key:   formatBridgeWindowKey(symbol, kind, bucket),
-		Value: types.Encode(&types.Int64{Data: current + amount}),
+		Value: types.Encode(&bridgeWindowCounter{Bucket: bucket, Amount: current + amount}),
 	}, nil
 }
 
@@ -761,10 +807,14 @@ func (r *rgbx) Exec_BridgeConfigApprove(approve *rtypes.BridgeConfigApprove, _ *
 			recordKV,
 			{Key: formatBridgeConfigKey(effective.GetAssetSymbol()), Value: types.Encode(effective)},
 		}
-		if wasPending, perr := r.loadBridgePendingConfig(effective.GetAssetSymbol()); perr != nil {
+		// Cancel any scheduled loosening with an explicit cancelled record (StateDB has no
+		// delete semantics; a nil-value write would leave the old loosening readable).
+		if wasPending, perr := r.readBridgePendingConfig(effective.GetAssetSymbol()); perr != nil {
 			return nil, perr
-		} else if wasPending != nil {
-			kvs = append(kvs, &types.KeyValue{Key: pendingKey, Value: nil})
+		} else if wasPending != nil && !wasPending.Cancelled {
+			cancelled := *wasPending
+			cancelled.Cancelled = true
+			kvs = append(kvs, &types.KeyValue{Key: pendingKey, Value: types.Encode(&cancelled)})
 		}
 		return &types.Receipt{Ty: types.ExecOk, KV: kvs}, nil
 	}

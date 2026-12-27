@@ -48,7 +48,7 @@ func TestConfirmActionTypeMismatchRejected(t *testing.T) {
 		require.Equal(t, f.pendingUtxo, transfer.FromUtxo)
 		require.Equal(t, "atkasset", transfer.To)
 
-		require.NoError(t, f.state.Set(formatPayloadKey(f.txHash), payload))
+		f.setRawPayload(t, payload)
 		f.confirm.ActionType = rtypes.TyTransferAction
 		require.ErrorIs(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
 			ErrConfirmActionTypeMismatch)
@@ -57,7 +57,7 @@ func TestConfirmActionTypeMismatchRejected(t *testing.T) {
 	t.Run("mint confirm against pending transfer", func(t *testing.T) {
 		f := newE14ConfirmFixture(t, "victimxfer", rtypes.TyTransferAction)
 		payload := doubleViewPayload("victimxfer", "atkasset", f.pendingUtxo, 3)
-		require.NoError(t, f.state.Set(formatPayloadKey(f.txHash), payload))
+		f.setRawPayload(t, payload)
 		f.confirm.ActionType = rtypes.TyMintAction
 		require.ErrorIs(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
 			ErrConfirmActionTypeMismatch)
@@ -142,7 +142,7 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		dir, state, local := util.CreateTestDB()
 		defer util.CloseTestDB(dir, state)
 		api := mockGuardianAPI(t, state, testCommitAddr)
-		setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+		hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
 		r.SetAPI(api)
 		r.SetStateDB(state)
 		r.SetLocalDB(local)
@@ -150,7 +150,6 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 		setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 			rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
-		require.NoError(t, state.Set(formatPayloadKey(burnTxHash), types.Encode(withdraw)))
 		pending := &rtypes.PendingTx{
 			ActionType:    rtypes.TyWithdrawAsset,
 			TxBlockHeight: 3,
@@ -159,7 +158,7 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 			AssetSymbol:   rtypes.RGB20USDTSymbol,
 		}
 		// Leave LocalDB empty on purpose: the consensus pending record in stateDB must suffice.
-		require.NoError(t, state.Set(formatPendingTxStateKey(burnTxHash), types.Encode(pending)))
+		setTxStateForTest(t, state, burnTxHash, withdraw, pending)
 		recordBurnForTest(t, r, state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burnTxHash)
 		mintForTest(t, r, state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "legal")
 
@@ -172,7 +171,7 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 				BtcTxProof: &rtypes.BtcTxProof{
 					TxData:      buf.Bytes(),
 					BlockHeight: 100,
-					BlockHash:   "hash1",
+					BlockHash:   hdr.GetHash(),
 					TxIndex:     0,
 				},
 			},
@@ -195,8 +194,7 @@ func TestMintAssetRejectsDuplicateAsset(t *testing.T) {
 
 	confirmHash := []byte("dup-mint-tx")
 	require.NoError(t, state.Set(formatAssetKey("dup"), types.Encode(&rtypes.RgbxAsset{Symbol: "DUP"})))
-	require.NoError(t, state.Set(formatPayloadKey(confirmHash),
-		types.Encode(&rtypes.MintAsset{Symbol: "dup", TotalAmount: 1})))
+	setTxStatePayloadForTest(t, state, confirmHash, &rtypes.MintAsset{Symbol: "dup", TotalAmount: 1})
 
 	_, err := r.mintAsset(&rtypes.ConfirmTx{
 		TxHash:    confirmHash,

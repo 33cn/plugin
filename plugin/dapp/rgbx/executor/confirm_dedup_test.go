@@ -37,7 +37,8 @@ type e14ConfirmFixture struct {
 	local db.KVDB
 
 	confirm *rtypes.ConfirmTx
-	txHash  []byte // 被确认交易的 chain33 哈希（payload 键与 stateDB 去重键的身份）
+	txHash  []byte // 被确认交易的 chain33 哈希（stateDB 交易记录与去重键的身份）
+	pending *rtypes.PendingTx
 
 	pendingUtxo string          // 被花费的 rgbx utxo（= pendingTx.Utxo.ToString()）
 	ownerUtxo   string          // mint/transfer 的归属 utxo（解析后花费交易的 txid + opRetOutIdx + 1）
@@ -94,8 +95,11 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	e14Hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e14-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+	})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash: "e14-tip", Height: e14ProofHeight,
 	})
 
 	f.pendingUtxo = rtypes.FormatUtxo(prevHash.String(), 0)
@@ -109,7 +113,7 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 		BtcTxProof: &rtypes.BtcTxProof{
 			TxData:      txData,
 			BlockHeight: e14ProofHeight,
-			BlockHash:   "e14-block",
+			BlockHash:   e14Hdr.GetHash(),
 			TxIndex:     0,
 			MerkleProof: branch,
 		},
@@ -122,9 +126,12 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 		TxHash:        f.txHash,
 		Utxo:          &rtypes.OutPoint{Hash: prevHash.String(), Index: 0},
 	}
-	// Consensus pending record (checkConfirm reads this) and a stale, unconfirmed localdb
+	// Consensus tx-state record (checkConfirm reads this) and a stale, unconfirmed localdb
 	// mirror (the old guard's input, which must not be required).
-	require.NoError(t, state.Set(formatPendingTxStateKey(f.txHash), types.Encode(pendingTx)))
+	f.pending = pendingTx
+	require.NoError(t, state.Set(formatTxStateKey(f.txHash), types.Encode(&rtypes.RgbxTxState{
+		Pending: pendingTx,
+	})))
 	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(pendingTx)))
 	return f
 }
@@ -132,7 +139,16 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 // setPayload 写入被确认交易的 payload（checkConfirm 与 Exec_Confirm 都要读它）。
 func (f *e14ConfirmFixture) setPayload(t *testing.T, payload types.Message) {
 	t.Helper()
-	require.NoError(t, f.state.Set(formatPayloadKey(f.txHash), types.Encode(payload)))
+	f.setRawPayload(t, types.Encode(payload))
+}
+
+// setRawPayload writes raw payload bytes into the single consensus tx-state record.
+func (f *e14ConfirmFixture) setRawPayload(t *testing.T, payload []byte) {
+	t.Helper()
+	require.NoError(t, f.state.Set(formatTxStateKey(f.txHash), types.Encode(&rtypes.RgbxTxState{
+		Pending: f.pending,
+		Payload: payload,
+	})))
 }
 
 // fundAsset 给 transfer 分支预备余额：asset key + 被花费 utxo 上的账户余额。
@@ -173,9 +189,11 @@ func Test_rgbx_confirmDedup_mint(t *testing.T) {
 	used, err := f.state.Get(formatConfirmUsedKey(f.txHash))
 	require.NoError(t, err)
 	require.Equal(t, []byte("used"), used)
-	// The pending consensus record is removed once settled.
-	_, err = f.state.Get(formatPendingTxStateKey(f.txHash))
-	require.ErrorIs(t, err, types.ErrNotFound)
+	// Settlement does not delete the tx-state record (StateDB has no delete semantics);
+	// the used key alone carries the terminal state.
+	txState := &rtypes.RgbxTxState{}
+	require.NoError(t, readTxState(f.state, f.txHash, txState))
+	require.NotEmpty(t, txState.GetPayload(), "settlement must not rely on deleting the tx-state record")
 
 	// 铸币生效（Normal 资产落在归属 utxo 的账户余额上）
 	acc, err := f.r.newAccount(symbol)
@@ -212,8 +230,9 @@ func Test_rgbx_confirmDedup_transfer(t *testing.T) {
 	used, err := f.state.Get(formatConfirmUsedKey(f.txHash))
 	require.NoError(t, err)
 	require.Equal(t, []byte("used"), used)
-	_, err = f.state.Get(formatPendingTxStateKey(f.txHash))
-	require.ErrorIs(t, err, types.ErrNotFound)
+	txState := &rtypes.RgbxTxState{}
+	require.NoError(t, readTxState(f.state, f.txHash, txState))
+	require.NotEmpty(t, txState.GetPayload(), "settlement must not rely on deleting the tx-state record")
 
 	acc, err := f.r.newAccount(symbol)
 	require.NoError(t, err)
@@ -302,13 +321,16 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
 	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
 	require.NoError(t, err)
-	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+	multiHdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "e14-multi-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+	})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash: "e14-multi-tip", Height: e14ProofHeight,
 	})
 
 	btcProof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
-			TxData: buf.Bytes(), BlockHeight: e14ProofHeight, BlockHash: "e14-multi-block",
+			TxData: buf.Bytes(), BlockHeight: e14ProofHeight, BlockHash: multiHdr.GetHash(),
 			TxIndex: 0, MerkleProof: branch,
 		}
 	}
@@ -327,16 +349,15 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, state.Set(formatPayloadKey(mintHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 5})))
 	mintPending := &rtypes.PendingTx{
 		ActionType: rtypes.TyMintAction, TxHash: mintHash,
 		Utxo: &rtypes.OutPoint{Hash: prevA.String(), Index: 0},
 	}
 	require.NoError(t, local.Set(formatPendingTxKey(0, 0), types.Encode(mintPending)))
-	require.NoError(t, state.Set(formatPendingTxStateKey(mintHash), types.Encode(mintPending)))
+	setTxStateForTest(t, state, mintHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 5}, mintPending)
 	// transfer 的账户 id 与被花费的 btc utxo 对齐（prevB:0）
-	require.NoError(t, state.Set(formatPayloadKey(transferHash),
-		types.Encode(&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: rtypes.FormatUtxo(prevB.String(), 0), To: addr})))
+	setTxStateForTest(t, state, transferHash,
+		&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: rtypes.FormatUtxo(prevB.String(), 0), To: addr}, nil)
 	acc, err := r.newAccount(symbol)
 	require.NoError(t, err)
 	_, err = acc.Mint(rtypes.FormatUtxo(prevB.String(), 0), 5)
@@ -347,7 +368,10 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 		Utxo: &rtypes.OutPoint{Hash: prevB.String(), Index: 0},
 	}
 	require.NoError(t, local.Set(formatPendingTxKey(1, 0), types.Encode(transferPending)))
-	require.NoError(t, state.Set(formatPendingTxStateKey(transferHash), types.Encode(transferPending)))
+	// Re-write the transfer record with its pending binding fields (payload would be lost if
+	// written twice separately, so use the single merged record).
+	setTxStateForTest(t, state, transferHash,
+		&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: rtypes.FormatUtxo(prevB.String(), 0), To: addr}, transferPending)
 
 	// 第一笔：mint（输入 0 / OP_RETURN 输出 0）—— 放行并结算，键登记在 mintHash 上
 	require.NoError(t, r.checkConfirm(testCommitAddr, "txH1", mintConfirm()))
@@ -369,4 +393,46 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("used"), usedTransfer)
 	require.Equal(t, ErrTransferAlreadyConfirmed, r.checkConfirm(testCommitAddr, "txH4", transferConfirm()))
+}
+
+// Test_rgbx_confirmDedup_timeoutRejected: a timeout Confirm must not bypass the terminal
+// used/final dedup keys — replaying a settled tx with Timeout=true is rejected with the same
+// already-confirmed error (and withdraw timeout remains rejected as well).
+func Test_rgbx_confirmDedup_timeoutRejected(t *testing.T) {
+	t.Run("mint", func(t *testing.T) {
+		const symbol = "e14timeoutmint"
+		f := newE14ConfirmFixture(t, symbol, rtypes.TyMintAction)
+		f.setPayload(t, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 7})
+		require.NoError(t, f.r.checkConfirm(testCommitAddr, "txH1", f.confirm))
+		applyStateKV(t, f.state, testExec(t, f.r, rtypes.NameConfirmAction, f.confirm, nil, 0).KV)
+
+		timeout := proto.Clone(f.confirm).(*rtypes.ConfirmTx)
+		timeout.Timeout = true
+		require.Equal(t, ErrMintAlreadyConfirmed, f.r.checkConfirm(testCommitAddr, "txH2", timeout))
+	})
+
+	t.Run("transfer", func(t *testing.T) {
+		const symbol = "e14timeoutxfer"
+		addr, _ := util.Genaddress()
+		f := newE14ConfirmFixture(t, symbol, rtypes.TyTransferAction)
+		f.setPayload(t, &rtypes.TransferAsset{
+			Symbol: symbol, Amount: 3, FromUtxo: f.pendingUtxo, To: addr,
+		})
+		f.fundAsset(t, symbol, 10)
+		require.NoError(t, f.r.checkConfirm(testCommitAddr, "txH1", f.confirm))
+		applyStateKV(t, f.state, testExec(t, f.r, rtypes.NameConfirmAction, f.confirm, nil, 0).KV)
+
+		timeout := proto.Clone(f.confirm).(*rtypes.ConfirmTx)
+		timeout.Timeout = true
+		require.Equal(t, ErrTransferAlreadyConfirmed, f.r.checkConfirm(testCommitAddr, "txH2", timeout))
+	})
+
+	t.Run("withdraw", func(t *testing.T) {
+		f := newE14ConfirmFixture(t, "e14timeoutwd", rtypes.TyWithdrawAsset)
+		require.NoError(t, f.state.Set(formatWithdrawFinalKey(f.txHash), withdrawFinalSettled))
+
+		timeout := proto.Clone(f.confirm).(*rtypes.ConfirmTx)
+		timeout.Timeout = true
+		require.Equal(t, ErrWithdrawAlreadyConfirmed, f.r.checkConfirm(testCommitAddr, "txH2", timeout))
+	})
 }

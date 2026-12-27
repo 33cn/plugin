@@ -17,14 +17,17 @@ func TestBtcHeaderValidationIndependentOfLocalDB(t *testing.T) {
 	_, _, err := e.submit(chain)
 	require.NoError(t, err)
 
-	// Replace LocalDB with a divergent attacker chain at every height already stored.
+	// Replace LocalDB with a divergent attacker hash -> height index at every height (LocalDB
+	// no longer stores per-height headers; only StateDB does).
 	for height := uint64(1); height <= 5; height++ {
 		fake := mineBtcHeaderFrom(t, "0000000000000000000000000000000000000000000000000000000000000001",
 			height, btcTestBits, e.nextTimestamp())
-		require.NoError(t, e.localDB.Set(btcHeaderKey(height), types.Encode(fake)))
+		require.NoError(t, e.localDB.Set(btcHeaderHashHeightKey(fake.GetHash()),
+			types.Encode(&types.Int64{Data: int64(height)})))
 	}
-	// Truncate part of LocalDB as well: a node with a partial index must not validate differently.
-	applyKV(t, e.localDB, []*types.KeyValue{{Key: btcHeaderKey(3)}})
+	// Pollute LocalDB as well: a node with a stale/partial index must not validate differently.
+	require.NoError(t, e.localDB.Set(btcHeaderHashHeightKey("stale-branch-hash"),
+		types.Encode(&types.Int64{Data: 1})))
 
 	// Next batch spans heights 6..15: median-time-past for its first header needs the full
 	// ancestor chain from consensus state, never the (now corrupted) LocalDB.
@@ -53,10 +56,11 @@ func TestBtcHeaderValidationIndependentOfLocalDB(t *testing.T) {
 // A LocalDB that contains a chain back to genesis must not be accepted as bootstrap anchor.
 func TestBtcBootstrapRequiresConsensusAnchor(t *testing.T) {
 	e := newBtcReorgTester(t)
-	// Seed LocalDB with a real-looking chain but leave consensus state empty.
+	// Seed LocalDB with a real-looking hash -> height index but leave consensus state empty.
 	chain := e.mineBootstrapChain(1, 3)
 	for _, h := range chain {
-		require.NoError(t, e.localDB.Set(btcHeaderKey(h.GetHeight()), types.Encode(h)))
+		require.NoError(t, e.localDB.Set(btcHeaderHashHeightKey(h.GetHash()),
+			types.Encode(&types.Int64{Data: int64(h.GetHeight())})))
 	}
 	next := mineBtcHeader(t, chain[len(chain)-1], 4, btcTestBits, e.nextTimestamp())
 	_, _, err := e.submit([]*ltypes.BtcHeader{next})

@@ -30,10 +30,10 @@ func newAbandonFixture(t *testing.T) *abandonFixture {
 	r, state, _ := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
 	owner, _ := util.Genaddress()
 	f := &abandonFixture{r: r, state: state, burnHash: []byte("abandon-burn-tx"), owner: owner}
-	require.NoError(t, state.Set(formatPayloadKey(f.burnHash), types.Encode(&rtypes.WithdrawAsset{
+	setTxStatePayloadForTest(t, state, f.burnHash, &rtypes.WithdrawAsset{
 		AssetSymbol: "usdt",
 		Amount:      100,
-	})))
+	})
 	symbol := ensureCrossChainSymbol("usdt")
 	opID, err := rtypes.BurnOperationID(symbol, f.burnHash)
 	require.NoError(t, err)
