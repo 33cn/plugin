@@ -46,11 +46,11 @@
   - **para 节点可选本地配置（必须与主链一致）**：若某个节点（如 para）的 `[exec.sub.lightclient]`
     也配了这两个字段，会在中继里与主链锚点比对（fork 已激活时在启动期比对，未激活时在激活后解析锚点时
     比对）：**高度与哈希必须完全一致，否则节点 fail-closed 报错退出（不会静默覆盖）**。para 节点即使
-    `[fork.sub.lightclient] Enable=-1`，配了该段也不会被 `commitAddress` 校验拒绝（执行器仅在启用时要求
-    `commitAddress` 非空）。**前提**：`Enable=-1` 要真正生效，para 配置必须设置
-    `EnableParaFork=true` 或提供完整 `[fork.system]`（chain33 的 `needSetForkZero()` 在 `isPara()`
-    且无 `[fork.system]` 且未设 `EnableParaFork=true` 时会走 `setForkForParaZero()`，把
-    `[fork.sub.lightclient] Enable=-1` 静默压成 0；生产 `chain33.para.toml` 已满足该前提）。
+    `[fork.sub.lightclient] Enable=-1`，配了该段也可供 neutrino 读取（执行器禁用时不要求执行器启动校验）。
+    **前提**：`Enable=-1` 要真正生效，para 配置必须设置 `EnableParaFork=true` 或提供完整
+    `[fork.system]`（chain33 的 `needSetForkZero()` 在 `isPara()` 且无 `[fork.system]` 且未设
+    `EnableParaFork=true` 时会走 `setForkForParaZero()`，把 `[fork.sub.lightclient] Enable=-1`
+    静默压成 0；生产 `chain33.para.toml` 已满足该前提）。
   - **主链配置是共识关键**：所有节点实际使用的锚点都来自主链配置（或主链的 btcd 内置锚点）。主链
     `btcCheckpointHeight/Hash` 改动后，已有 BTC 头链不会回写历史；只能在**全新链/全新头链状态**下设置或
     调整。bityuan 部署仓库模板只需用同一组变量写进主链 `chain33.toml`；para 配置无需复制该段。
@@ -59,24 +59,23 @@
     # 主链 chain33.toml
     [exec.sub.lightclient]
     btcNetName="mainnet"
-    commitAddress="..."
     btcCheckpointHeight=<height>
     btcCheckpointHash="<hash>"
     ```
-- `commitAddress`
-  - 含义：提交 BTC 区块头交易（等 lightclient 交易）的唯一授权地址
-  - **必填（执行器启用时）**：执行器启用且配置了 `[exec.sub.lightclient]` 段时，`commitAddress` 为空将
-    导致**节点启动失败**（启动期直接报错退出），错误信息里会给出配置方法；执行器禁用
-    （`[fork.sub.lightclient] Enable=-1`，且在 para 上需满足 `EnableParaFork=true` 或完整 `[fork.system]`
-    使 `-1` 不被 `needSetForkZero()` 压成 0，见上）且该段仅用于 neutrino 读取时不做必填校验。
-  - 原因：BTC 头链是充值的信任根，链上没有任何原生锚点，"谁能写头链"完全由该地址决定；
-    留空等于向全网开放 BTC 头写入权（任何人可提交任意头 → 可伪造充值）。因此启动期与
-    运行期（`CheckTx`）都按 fail-closed 处理：留空即拒绝一切头部提交。
-  - 要求：应为受控地址，且与运维密钥管理策略一致
-  - 停用方式：确实不需要该执行器时，**删除 `[exec.sub.lightclient]` 段**并保持
-    `[fork.sub.lightclient] Enable=-1`（此时不做必填校验；para 上需同时满足 `EnableParaFork=true` 或完整
-    `[fork.system]`，否则 `-1` 会被 chain33 压成 0、执行器按启用处理并要求 `commitAddress`）。
-  - 过渡说明：本校验是过渡兜底，待头链锚点/治理方案（B4）落地后 `commitAddress` 计划降级为可选。
+- 提交者授权（无静态配置项）
+  - 本执行器不再读取 `[exec.sub.lightclient].commitAddress`。`checkBtcHeaders` 从执行状态读取
+    paracross 动态 guardian 节点成员表 `mavl-paracross-nodes-title-<title>`（`types.ConfigItem` 的
+    `Arr.Value`；与 `para node join/quit` + 投票维护、与 paracross `getConfigNodes` /
+    `Query_GetNodeGroupAddrs` 同源），校验 `tx.From()` 是当前成员。
+  - `title` 不在 `[exec.sub.lightclient]` 单独配置：Init 时读取链配置
+    `[exec.sub.rgbx].guardianParachainTitle`（trim），为空时取默认值 `user.p.rgbxguardians.`，与 rgbx
+    执行器保持同一个取值来源。
+  - 成员表缺失、解出为空或解码失败返回 `ErrGuardianNodeGroupUnavailable`；提交者不是当前成员返回
+    `ErrIllegalCommitAddress`。两者均 fail-closed，但中继侧不把它们当作永久拒收（授权来源是可变链上
+    状态：nodegroup 稍后建立或成员 join/quit 后同一批头可恢复提交），按 transient 重试。
+  - 停用方式：确实不需要该执行器时，删除 `[exec.sub.lightclient]` 段并保持
+    `[fork.sub.lightclient] Enable=-1`（para 上需同时满足 `EnableParaFork=true` 或完整 `[fork.system]`，
+    否则 `-1` 会被 chain33 压成 0、执行器按启用处理）。
 - `allowRegtestTimeWarp`
   - 含义：仅用于 regtest 测试场景的时间容错开关
   - 建议：仅在 regtest 打开，生产网络关闭
@@ -173,17 +172,23 @@ bootstrap（链上还没有任何 BTC 头）时，首个头的父块必须正好
 
 ### 2.2 `[exec.sub.rgbx]`
 
-- `commitAddress`
-  - 含义：提交 RGBX 关键交易（如确认交易）的授权地址
-  - **必填**：只要配置了 `[exec.sub.rgbx]` 段，`commitAddress` 必须非空且为合法的 chain33 地址；
-    留空或非法将导致**节点启动失败**（与 `[exec.sub.lightclient].commitAddress` 同一校验口径）
-  - 要求：应与对应签名私钥匹配
+- 提交者授权（无静态配置项）
+  - `[exec.sub.rgbx]` 不再有 `commitAddress` 配置项。`CommitDKG`、`CrossChainMeta`、`Confirm`、
+    `ThresholdRotationApply` 等动作的提交者授权均从执行状态的 paracross 动态 guardian 成员表
+    `mavl-paracross-nodes-title-<guardianParachainTitle>` 读取（`types.ConfigItem` 的 `Arr.Value`，
+    由 `para node join/quit` + 投票维护），而不是读取只在建组/改参数时写入的
+    `mavl-paracross-nodegroup-apply-title-<title>` 的 `ParaNodeGroupStatus.TargetAddrs`。
+  - 成员表缺失/为空时返回 `ErrGetGuardianNodeAddress`（fail-closed）；提交者不是当前成员时拒绝
+    （`ErrInvalidGuardianCommitter`）。
+  - 授权随节点组加入/退出即时变化，无需改配置或重启。
 - `crossChainAssetPrefix`
   - 含义：跨链映射资产前缀
   - 示例：`X`，则 BTC 映射资产为 `XBTC`
 - `guardianParachainTitle`
-  - 含义：受信平行链标题（para title）
-  - 要求：与平行链 `Title` 完全一致
+  - 含义：受信平行链标题（para title），同时是读取链上 guardian 动态成员表的 key 后缀
+    （`mavl-paracross-nodes-title-<guardianParachainTitle>`）；lightclient 执行器也从本段读取该值
+  - 默认：未配置或为空时取 `user.p.rgbxguardians.`
+  - 要求：与平行链 `Title` 完全一致，且该平行链节点组动态成员表非空
 - `minBtcConfirmations` (int64)
   - 含义：**链上最小确认数 N（B8）**。充值证明 / 提现确认证明所在 BTC 区块，必须在 lightclient 的
     canonical 头链里被确认至少 N 个块，否则执行器拒绝该交易（`ErrInsufficientBtcConfirmations`）。
@@ -299,8 +304,10 @@ Enable=<height>
   - 含义：light client 插件列表
   - RGBX 场景固定为：`["neutrino"]`
 - `commitAddr`
-  - 含义：light RPC 使用的提交地址
+  - 含义：light RPC（para1 本地中继）提交交易时使用的**本地签名地址**
   - 要求：与对应提交私钥匹配
+  - 注意：它不是链上共识授权来源。BTC 头 / RGBX 动作的链上提交者授权由 paracross 动态 guardian
+    节点成员表决定（见 2.1 / 2.2），`commitAddr` 对应的地址必须本身是当前 guardian 节点成员
 
 ## 4. Neutrino 配置项（平行链）
 
@@ -1352,11 +1359,11 @@ peerblockfilters=1
   - **`btcNetName` 是共识级配置**：除了决定 BTC 头校验，它还决定 `RegisterDepositScript` 写进共识状态的
     充值地址串。各节点取值不一致会让同一笔绑定交易写出不同的状态，直接造成状态不一致。
 - 主链 `guardianParachainTitle == 平行链 Title`
-- `commitAddress/commitAddr/authAccount` 与私钥管理匹配
-- 主链 `[exec.sub.lightclient].commitAddress` **非空**（执行器启用时留空节点起不来；para 节点
-  `[fork.sub.lightclient] Enable=-1` 且只保留该段供 neutrino 读取时，不强制 `commitAddress`）
-- 主链 `[exec.sub.rgbx].commitAddress` **非空且为合法 chain33 地址**（留空或非法节点起不来，
-  与 `[exec.sub.lightclient].commitAddress` 对齐）
+- `commitAddr/authAccount` 与私钥管理匹配；且中继节点地址属于链上 guardian 节点组
+- 主链 `[exec.sub.rgbx].guardianParachainTitle` 与平行链 `Title` 一致；该平行链的 paracross 动态
+  guardian 节点成员表 `mavl-paracross-nodes-title-<title>` 非空且仅包含受控节点（执行器提交者授权
+  以此为准，`[exec.sub.lightclient]` / `[exec.sub.rgbx]` 均不再使用 `commitAddress`）
+- `[rpc.sub.light] commitAddr` 只是 para1 本地中继签名地址，不是链上共识授权来源
 - **所有节点同一个 build**（锚点表由 btcd 内置 + 部署期配置，见 2.1.1；不同 build 的锚点集合不同，
   头链会在某个高度静默停滞）
 - **部署期 BTC 锚点（如启用）只需在主链配置**：主链 `[exec.sub.lightclient]` 配
@@ -1383,7 +1390,6 @@ peerblockfilters=1
 # main
 [exec.sub.lightclient]
 btcNetName="regtest"
-commitAddress="1xxxxxxxxxxxxxxxx"
 allowRegtestTimeWarp=true
 # 可选（主网在主链配置填；必须成对；para 无需复制，中继自动跟随主链锚点。
 # 此处 regtest 示例留空 = 使用默认无锚点）
@@ -1391,7 +1397,6 @@ allowRegtestTimeWarp=true
 # btcCheckpointHash="<hash>"
 
 [exec.sub.rgbx]
-commitAddress="1xxxxxxxxxxxxxxxx"
 crossChainAssetPrefix="X"
 guardianParachainTitle="user.p.rgbx."
 
@@ -1456,12 +1461,13 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - TSS 不一致：节点间 `peers/threshold` 不一致导致 DKG 或签名异常
 - 多官方节点：多个 `isOfficialNode=true` 节点并行处理，导致重复提交/状态竞争
 - 确认数过低：测试通过但生产抗重组能力不足
-- 授权地址不匹配：`commitAddress/commitAddr/authAccount` 与私钥不对应
+- 授权地址不匹配：`commitAddr/authAccount` 与私钥不对应，或该地址不在链上 guardian 节点组成员表中
 - 侧车 gRPC 返回 `Unauthenticated` / 启动报 `sidecar auth token not configured`：桥节点与侧车的
   `RGB_SIDECAR_AUTH_TOKEN`（或 TOML `rgb20.sidecarAuthToken`）缺失或不一致，见 4.4.12
-- `commitAddress` 留空或非法：节点启动失败（`[exec.sub.lightclient].commitAddress must not be empty` /
-  `[exec.sub.rgbx].commitAddress must not be empty`），见 2.1 / 2.2；不是 bug，是防止头链写入权
-  或确认交易提交权对全网开放
+- 交易被拒 `ErrGuardianNodeGroupUnavailable` / `ErrIllegalCommitAddress` / `ErrGetGuardianNodeAddress` / `ErrInvalidGuardianCommitter`：
+  链上 guardian 动态成员表缺失/为空，或提交者不是当前 guardian 节点组（paracross 动态成员表
+  `mavl-paracross-nodes-title-<title>`）成员；按 2.1 / 2.2 核对平行链节点组状态与
+  `guardianParachainTitle`。不再是 `commitAddress` 配置缺失问题（该配置项已移除）
 - 首个 BTC 头被拒（`ErrBtcHeaderNoAnchor`）：bootstrap 起点既不是创世、也没命中锚点表；按 2.1.1 的锚点
   规则处置（错误信息已给出本网络已知锚点与期望的首个提交高度）
 - 启动期 ERROR "the locally derived bootstrap start height does not match the on-chain btc checkpoint,

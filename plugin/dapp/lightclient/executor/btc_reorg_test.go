@@ -45,7 +45,7 @@ func newBtcReorgTester(t *testing.T) *btcReorgTester {
 	cli.SetLocalDB(localDB)
 
 	commitAddr, commitPriv := util.Genaddress()
-	lightCfg.CommitAddress = commitAddr
+	useTestGuardianNodes(t, stateDB, commitAddr)
 	lightCfg.BtcNetName = "regtest"
 
 	return &btcReorgTester{

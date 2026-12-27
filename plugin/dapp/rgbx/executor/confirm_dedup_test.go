@@ -77,6 +77,7 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 	f.r.SetAPI(api)
 	f.r.SetStateDB(state)
 	f.r.SetLocalDB(local)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 
 	// BTC 花费交易：input[0] 花掉 pending utxo，output[0] 是承诺该 chain33 交易的 OP_RETURN，
 	// output[1] 是所有者输出（归属 utxo / 默认找零地址取 opRetOutIdx + 1）。
@@ -274,6 +275,7 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 
 	// 一笔 BTC 交易：两个输入各花一个 rgbx utxo，两个 OP_RETURN 各承诺一笔 chain33 交易
 	mintHash, transferHash := []byte("multi-mint"), []byte("multi-transfer")

@@ -279,7 +279,6 @@ Enable=-1
 
 [exec.sub.lightclient]
 btcNetName="mainnet"
-commitAddress="14KEKbYtKKQm4wMthSK9J4La4nAiidGozt"
 btcCheckpointHeight=900000
 btcCheckpointHash="` + strings.ToUpper(hash) + `"
 `

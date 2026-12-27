@@ -655,11 +655,9 @@ render_configs() {
 
 [exec.sub.lightclient]
 btcNetName="${SIGNET_BTC_NETWORK}"
-commitAddress="${AUTH_ADDR1}"
 allowRegtestTimeWarp=${timewarp}${cp_block}
 
 [exec.sub.rgbx]
-commitAddress="${AUTH_ADDR1}"
 crossChainAssetPrefix="X"
 guardianParachainTitle="${PARA_TITLE}"
 # Signet-only low depth: waiting the production N=6 would take ~60 minutes per deposit.

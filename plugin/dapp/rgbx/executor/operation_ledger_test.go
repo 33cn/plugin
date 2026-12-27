@@ -427,7 +427,7 @@ func Test_Exec_Deposit_rejectsInvalidProofFailClosed(t *testing.T) {
 func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	r := newRgbx()
 	tx := &types.Transaction{}
-	tx.Sign(types.SECP256K1, testPriv) // from == rgbxCfg.CommitAddress
+	tx.Sign(types.SECP256K1, testPriv) // from == testCommitAddr (guardian)
 
 	burnTxHash := []byte("ledger-gate-burn")
 	// 单交易区块的有效 SPV：header.merkleRoot == btc txid

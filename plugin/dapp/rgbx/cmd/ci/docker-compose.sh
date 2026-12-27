@@ -349,11 +349,9 @@ EOF
 
 [exec.sub.lightclient]
 btcNetName="regtest"
-commitAddress="${AUTH_ADDR1}"
 allowRegtestTimeWarp=true
 
 [exec.sub.rgbx]
-commitAddress="${AUTH_ADDR1}"
 crossChainAssetPrefix="X"
 guardianParachainTitle="${PARA_TITLE}"
 # CI 显式用 1：本 harness 的 BTC 确认数整体是 1（blockConfirmations=1），E2E 依赖"1 个后续块即确认"

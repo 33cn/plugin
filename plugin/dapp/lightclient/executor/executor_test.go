@@ -14,6 +14,8 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
+	rgbxtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -23,8 +25,7 @@ import (
 
 func TestLightclientCheckTxBasic(t *testing.T) {
 	cli := newLightclient().(*lightclient)
-	addr, priv := util.Genaddress()
-	lightCfg.CommitAddress = addr
+	_, priv := util.Genaddress()
 	lightCfg.BtcNetName = "regtest"
 
 	tx := &types.Transaction{Payload: []byte("invalid")}
@@ -87,7 +88,7 @@ func TestLightclientCheckBtcHeaders(t *testing.T) {
 
 	commitAddr, commitPriv := util.Genaddress()
 	_, illegalPriv := util.Genaddress()
-	lightCfg.CommitAddress = commitAddr
+	useTestGuardianNodes(t, stateDB, commitAddr)
 	lightCfg.BtcNetName = "regtest"
 
 	regtest := &chaincfg.RegressionNetParams
@@ -173,7 +174,7 @@ func TestLightclientCheckBtcHeadersBootstrap(t *testing.T) {
 	cli.SetLocalDB(localDB)
 
 	commitAddr, commitPriv := util.Genaddress()
-	lightCfg.CommitAddress = commitAddr
+	useTestGuardianNodes(t, stateDB, commitAddr)
 	lightCfg.BtcNetName = "regtest"
 
 	regtest := &chaincfg.RegressionNetParams
@@ -194,24 +195,22 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	ts := types.Now().Add(-time.Hour)
 
 	// 每轮用独立的 DB，避免状态互相污染。
-	newCli := func(t *testing.T) (*lightclient, dbm.KV, func()) {
+	newCli := func(t *testing.T) (*lightclient, dbm.DB, dbm.KV) {
 		t.Helper()
 		dir, stateDB, localDB := util.CreateTestDB()
 		cli := newLightclient().(*lightclient)
 		setupTestDriver(t, cli)
 		cli.SetStateDB(stateDB)
 		cli.SetLocalDB(localDB)
-		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
 		lightCfg.BtcNetName = "regtest"
 		t.Cleanup(func() { util.CloseTestDB(dir, stateDB) })
-		return cli, localDB, func() { _ = commitPriv }
+		return cli, stateDB, localDB
 	}
 
 	t.Run("self-mined first header on a bogus parent is rejected", func(t *testing.T) {
-		cli, _, _ := newCli(t)
+		cli, stateDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 		// 攻击者自造链：Bits 直接取网络最大目标（powLimit），秒挖出头，且父块不是创世。
 		orphan := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 1, regtest.PowLimitBits, ts)
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{orphan}}, commitPriv)
@@ -219,18 +218,18 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	})
 
 	t.Run("first header directly on regtest genesis is accepted", func(t *testing.T) {
-		cli, _, _ := newCli(t)
+		cli, stateDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
 		require.NoError(t, cli.CheckTx(tx, 0))
 	})
 
 	t.Run("first header on a known checkpoint is accepted", func(t *testing.T) {
-		cli, _, _ := newCli(t)
+		cli, stateDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 
 		checkpoint := mineBtcHeaderFrom(t, genesisHash, 4, regtest.PowLimitBits, ts)
 		btcCheckpointTable[regtest.Net] = map[uint64]string{4: checkpoint.Hash}
@@ -243,9 +242,9 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	})
 
 	t.Run("first header found on a different checkpoint hash is rejected", func(t *testing.T) {
-		cli, _, _ := newCli(t)
+		cli, stateDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 
 		checkpoint := mineBtcHeaderFrom(t, genesisHash, 4, regtest.PowLimitBits, ts)
 		btcCheckpointTable[regtest.Net] = map[uint64]string{4: checkpoint.Hash}
@@ -258,9 +257,9 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	})
 
 	t.Run("first header traceable only through localdb is rejected", func(t *testing.T) {
-		cli, localDB, _ := newCli(t)
+		cli, stateDB, localDB := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 
 		// localDB 里伪造一条回到创世的连续头链：不能作为 bootstrap 锚点（信任根只有创世/checkpoint）。
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
@@ -277,9 +276,9 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	})
 
 	t.Run("broken localdb chain does not anchor", func(t *testing.T) {
-		cli, localDB, _ := newCli(t)
+		cli, stateDB, localDB := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 
 		// localDB 在高度 3 处断链（缺一个头），回溯必须失败。
 		h1 := mineBtcHeaderFrom(t, genesisHash, 1, regtest.PowLimitBits, ts)
@@ -295,9 +294,9 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 	})
 
 	t.Run("first header on a non-genesis network is rejected", func(t *testing.T) {
-		cli, _, _ := newCli(t)
+		cli, stateDB, _ := newCli(t)
 		commitAddr, commitPriv := util.Genaddress()
-		lightCfg.CommitAddress = commitAddr
+		useTestGuardianNodes(t, stateDB, commitAddr)
 
 		// 用 mainnet 创世 hash 冒充 regtest 链的父块：网络不匹配，同样拒绝。
 		h1 := mineBtcHeaderFrom(t, chaincfg.MainNetParams.GenesisHash.String(), 1, regtest.PowLimitBits, ts)
@@ -423,7 +422,7 @@ func TestBtcHeadersPerTxLimit(t *testing.T) {
 	cli.SetLocalDB(localDB)
 
 	commitAddr, commitPriv := util.Genaddress()
-	lightCfg.CommitAddress = commitAddr
+	useTestGuardianNodes(t, stateDB, commitAddr)
 	lightCfg.BtcNetName = "regtest"
 
 	// 高度逐个 +1 但不挖矿：上限校验发生在 PoW/锚点校验之前，只要求 hash 非空。
@@ -467,7 +466,7 @@ func TestBtcHeadersDuplicateHeight(t *testing.T) {
 	cli.SetLocalDB(localDB)
 
 	commitAddr, commitPriv := util.Genaddress()
-	lightCfg.CommitAddress = commitAddr
+	useTestGuardianNodes(t, stateDB, commitAddr)
 	lightCfg.BtcNetName = "regtest"
 
 	t.Run("duplicate height in one tx", func(t *testing.T) {
@@ -489,35 +488,119 @@ func TestBtcHeadersDuplicateHeight(t *testing.T) {
 	})
 }
 
-// TestCommitAddressRequired 覆盖 B2：commitAddress 留空时运行期也必须拒绝写头链。
-func TestCommitAddressRequired(t *testing.T) {
-	require.Error(t, validateCommitAddress(""))
-	require.Contains(t, validateCommitAddress("").Error(), "commitAddress")
-	require.NoError(t, validateCommitAddress("1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4"))
-
-	dir, stateDB, localDB := util.CreateTestDB()
-	defer util.CloseTestDB(dir, stateDB)
-
-	cli := newLightclient().(*lightclient)
-	setupTestDriver(t, cli)
-	cli.SetStateDB(stateDB)
-	cli.SetLocalDB(localDB)
-
-	commitAddr, commitPriv := util.Genaddress()
-	lightCfg.BtcNetName = "regtest"
-	lightCfg.CommitAddress = commitAddr
-	defer func() { lightCfg.CommitAddress = commitAddr }()
-
-	// 留空后，任何人都不得再提交头（fail-closed），即便交易由原授权地址签名。
-	lightCfg.CommitAddress = ""
+// TestCheckBtcHeadersGuardianAuthorization covers the chain-state guardian authorization:
+// missing/empty tables and non-members fail closed, members pass, and membership changes
+// (join/quit) take effect on the same state. It also proves the dynamic membership table is
+// authoritative over a stale ParaNodeGroupStatus.TargetAddrs record.
+func TestCheckBtcHeadersGuardianAuthorization(t *testing.T) {
 	regtest := &chaincfg.RegressionNetParams
 	h1 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 1, regtest.PowLimitBits, types.Now().Add(-time.Hour))
-	tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
-	require.Equal(t, ErrIllegalCommitAddress, cli.CheckTx(tx, 0))
 
-	lightCfg.CommitAddress = commitAddr
-	tx = buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
-	require.NoError(t, cli.CheckTx(tx, 0))
+	newCli := func(t *testing.T) (*lightclient, dbm.DB) {
+		t.Helper()
+		dir, stateDB, localDB := util.CreateTestDB()
+		t.Cleanup(func() { util.CloseTestDB(dir, stateDB) })
+		cli := newLightclient().(*lightclient)
+		setupTestDriver(t, cli)
+		cli.SetStateDB(stateDB)
+		cli.SetLocalDB(localDB)
+		lightCfg.BtcNetName = "regtest"
+		return cli, stateDB
+	}
+
+	commitAddr, commitPriv := util.Genaddress()
+	other, otherPriv := util.Genaddress()
+
+	t.Run("missing guardian table fails closed", func(t *testing.T) {
+		cli, _ := newCli(t)
+		prev := lightGuardianParachainTitle
+		lightGuardianParachainTitle = rgbxtypes.DefaultGuardianParachainTitle
+		t.Cleanup(func() { lightGuardianParachainTitle = prev })
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
+		require.Equal(t, ErrGuardianNodeGroupUnavailable, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("empty guardian table fails closed", func(t *testing.T) {
+		cli, stateDB := newCli(t)
+		useTestGuardianNodes(t, stateDB, "", " ")
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
+		require.Equal(t, ErrGuardianNodeGroupUnavailable, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("non-member rejected, guardian passes, membership change takes effect", func(t *testing.T) {
+		cli, stateDB := newCli(t)
+		useTestGuardianNodes(t, stateDB, commitAddr)
+
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
+		require.NoError(t, cli.CheckTx(tx, 0))
+
+		txOther := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, otherPriv)
+		require.Equal(t, ErrIllegalCommitAddress, cli.CheckTx(txOther, 0))
+
+		// Simulate join/quit: old member leaves, new member joins on the same state.
+		setLightGuardianNodesForTest(t, stateDB, lightGuardianParachainTitle, other)
+		require.Equal(t, ErrIllegalCommitAddress, cli.CheckTx(tx, 0))
+		require.NoError(t, cli.CheckTx(txOther, 0))
+	})
+
+	t.Run("reads dynamic membership not stale ParaNodeGroupStatus.TargetAddrs", func(t *testing.T) {
+		cli, stateDB := newCli(t)
+		useTestGuardianNodes(t, stateDB, commitAddr)
+		staleKey := []byte("mavl-paracross-nodegroup-apply-title-" + lightGuardianParachainTitle)
+		require.NoError(t, stateDB.Set(staleKey,
+			types.Encode(&paratypes.ParaNodeGroupStatus{TargetAddrs: other})))
+
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
+		require.NoError(t, cli.CheckTx(tx, 0))
+		txOther := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, otherPriv)
+		require.Equal(t, ErrIllegalCommitAddress, cli.CheckTx(txOther, 0))
+
+		// Removing the dynamic table fails closed even though the stale status exists.
+		require.NoError(t, stateDB.Delete(rgbxtypes.GuardianNodeGroupKey(lightGuardianParachainTitle)))
+		require.Equal(t, ErrGuardianNodeGroupUnavailable, cli.CheckTx(tx, 0))
+		require.Equal(t, ErrGuardianNodeGroupUnavailable, cli.CheckTx(txOther, 0))
+	})
+
+	t.Run("uses guardianParachainTitle from rgbx config", func(t *testing.T) {
+		cli, stateDB := newCli(t)
+		cfg := types.NewChain33Config(types.MergeCfg(types.GetDefaultCfgstring(),
+			"\n[exec.sub.rgbx]\nguardianParachainTitle=\"  user.p.custom.  \"\n"))
+		title := guardianParachainTitleFromCfg(cfg)
+		require.Equal(t, "user.p.custom.", title)
+		prev := lightGuardianParachainTitle
+		lightGuardianParachainTitle = title
+		t.Cleanup(func() { lightGuardianParachainTitle = prev })
+		setLightGuardianNodesForTest(t, stateDB, title, commitAddr)
+
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h1}}, commitPriv)
+		require.NoError(t, cli.CheckTx(tx, 0))
+	})
+
+	t.Run("title defaults when rgbx config is absent", func(t *testing.T) {
+		cfg := types.NewChain33Config(types.GetDefaultCfgstring())
+		require.Equal(t, rgbxtypes.DefaultGuardianParachainTitle, guardianParachainTitleFromCfg(cfg))
+		require.Equal(t, rgbxtypes.DefaultGuardianParachainTitle, guardianParachainTitleFromCfg(nil))
+	})
+}
+
+func setLightGuardianNodesForTest(t *testing.T, state dbm.KV, title string, addrs ...string) {
+	t.Helper()
+	key := rgbxtypes.GuardianNodeGroupKey(title)
+	item := &types.ConfigItem{
+		Key:   string(key),
+		Value: &types.ConfigItem_Arr{Arr: &types.ArrayConfig{Value: addrs}},
+	}
+	require.NoError(t, state.Set(key, types.Encode(item)))
+}
+
+// useTestGuardianNodes resets the package guardian title to the default and writes the given
+// guardian list into state. Tests restore the previous title automatically.
+func useTestGuardianNodes(t *testing.T, state dbm.DB, addrs ...string) {
+	t.Helper()
+	prev := lightGuardianParachainTitle
+	lightGuardianParachainTitle = rgbxtypes.DefaultGuardianParachainTitle
+	t.Cleanup(func() { lightGuardianParachainTitle = prev })
+	setLightGuardianNodesForTest(t, state, lightGuardianParachainTitle, addrs...)
 }
 
 // TestBtcChainContextCheckpoints 覆盖 B5 的锚点表：VerifyCheckpoint / FindPreviousCheckpoint 返回真实值。

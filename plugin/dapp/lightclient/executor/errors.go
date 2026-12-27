@@ -3,11 +3,15 @@ package executor
 import "errors"
 
 var (
-	ErrDecodeAction         = errors.New("ErrDecodeAction")
-	ErrNilBtcHeader         = errors.New("ErrNilBtcHeader")
-	ErrBtcGetLastHeader     = errors.New("ErrBtcGetLastHeader")
+	ErrDecodeAction     = errors.New("ErrDecodeAction")
+	ErrNilBtcHeader     = errors.New("ErrNilBtcHeader")
+	ErrBtcGetLastHeader = errors.New("ErrBtcGetLastHeader")
+	// ErrIllegalCommitAddress 提交者不是当前 guardian（paracross 动态成员表）
 	ErrIllegalCommitAddress = errors.New("ErrIllegalCommitAddress")
-	ErrBtcHeaderDisorder    = errors.New("ErrBtcHeaderDisorder")
+	// ErrGuardianNodeGroupUnavailable guardian 动态成员表缺失、为空、解码失败或状态不可读
+	// （授权来源是可变链上状态；成员表建立或成员变动后可恢复）
+	ErrGuardianNodeGroupUnavailable = errors.New("ErrGuardianNodeGroupUnavailable")
+	ErrBtcHeaderDisorder            = errors.New("ErrBtcHeaderDisorder")
 	// ErrBtcHeadersTooMany 单笔交易提交的头数超过上限
 	ErrBtcHeadersTooMany = errors.New("ErrBtcHeadersTooMany")
 	// ErrBtcHeaderDuplicateHeight 同一笔交易内的头高度不是逐个 +1（重复高度或跳高）

@@ -133,7 +133,7 @@ func TestDefaultBtcCheckpointUnchanged(t *testing.T) {
 	oldCfg := lightCfg
 	defer func() { lightCfg = oldCfg }()
 
-	require.NoError(t, applyBtcCheckpointConfig([]byte(`{"btcNetName":"mainnet","commitAddress":"x"}`), "mainnet"))
+	require.NoError(t, applyBtcCheckpointConfig([]byte(`{"btcNetName":"mainnet"}`), "mainnet"))
 	table := btcCheckpointTable[wire.MainNet]
 	height, hash, ok := highestCheckpoint(table)
 	require.True(t, ok)
@@ -183,41 +183,28 @@ func TestBuildBtcCheckpointTableWithConfig(t *testing.T) {
 	})
 }
 
-// TestInitCfgParaNodeWithDisabledExecutor permits the shared [exec.sub.lightclient] section on
-// para nodes where [fork.sub.lightclient] Enable=-1: commitAddress is not required there, while
-// the checkpoint is still validated and applied. An enabled executor still requires commitAddress.
-func TestInitCfgParaNodeWithDisabledExecutor(t *testing.T) {
+// TestInitCfgWithoutCommitAddress verifies startup no longer requires a static commitAddress:
+// the section decodes without it and a valid checkpoint is still validated and applied, while
+// an invalid checkpoint still panics (fail-closed startup).
+func TestInitCfgWithoutCommitAddress(t *testing.T) {
 	defer func() { require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints)) }()
 	oldCfg := lightCfg
 	defer func() { lightCfg = oldCfg }()
 
 	sub := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":860000,` +
 		`"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
-
-	// Para node: executor disabled by fork, section carries no commitAddress.
-	require.NotPanics(t, func() { initCfgOnce(sub, false) })
+	require.NotPanics(t, func() { initCfgOnce(sub) })
 	require.Equal(t, "mainnet", lightCfg.BtcNetName)
 	height, hash, ok := highestCheckpoint(btcCheckpointTable[wire.MainNet])
 	require.True(t, ok)
 	require.Equal(t, uint64(860000), height)
 	require.Equal(t, testConfiguredHashType1, hash)
 
-	// Enabled executor without commitAddress still fails closed.
-	require.Panics(t, func() { initCfgOnce(sub, true) })
-
-	// Enabled executor with commitAddress + valid checkpoint starts normally.
-	require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints))
-	full := []byte(`{"btcNetName":"mainnet","commitAddress":"14KEKbYtKKQm4wMthSK9J4La4nAiidGozt",` +
-		`"btcCheckpointHeight":860000,"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
-	require.NotPanics(t, func() { initCfgOnce(full, true) })
-	_, _, ok = highestCheckpoint(btcCheckpointTable[wire.MainNet])
-	require.True(t, ok)
-
-	// Invalid checkpoint panics even when the executor is disabled (fail-closed startup).
+	// Invalid checkpoint still panics (fail-closed startup), independent of fork enabled state.
 	require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints))
 	bad := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":810000,` +
 		`"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
-	require.Panics(t, func() { initCfgOnce(bad, false) })
+	require.Panics(t, func() { initCfgOnce(bad) })
 }
 
 // TestMainChainExecutorEnabled pins the fork-height -> enabled conversion: chain33 turns toml
@@ -230,9 +217,9 @@ func TestMainChainExecutorEnabled(t *testing.T) {
 	}
 }
 
-// TestInitFromRealChain33ConfigDisabledFork pins the real Init path: a para node with
-// [fork.sub.lightclient] Enable=-1 carries [exec.sub.lightclient] (for the neutrino relay)
-// without commitAddress and must not panic. This fails if the conversion regresses to fork >= 0.
+// TestInitFromRealChain33ConfigDisabledFork pins the fork-height conversion used by Init:
+// a para node with [fork.sub.lightclient] Enable=-1 is still detected as disabled, and its
+// shared [exec.sub.lightclient] section (for the neutrino relay) initializes without panic.
 func TestInitFromRealChain33ConfigDisabledFork(t *testing.T) {
 	defer func() { require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints)) }()
 	oldCfg := lightCfg
@@ -251,9 +238,6 @@ btcNetName="mainnet"
 	require.Equal(t, int64(types.MaxHeight), fork, "chain33 converts Enable=-1 to MaxHeight")
 	sub := cfg.GetSubConfig().Exec[driverName]
 	require.NotEmpty(t, sub)
-	require.False(t, mainChainExecutorEnabled(fork), "disabled fork must not require commitAddress")
-	require.NotPanics(t, func() { initCfgOnce(sub, mainChainExecutorEnabled(fork)) })
-
-	// And an enabled fork without commitAddress still fails closed.
-	require.Panics(t, func() { initCfgOnce(sub, mainChainExecutorEnabled(0)) })
+	require.False(t, mainChainExecutorEnabled(fork))
+	require.NotPanics(t, func() { initCfgOnce(sub) })
 }

@@ -48,15 +48,15 @@
 
 ### 1.1.1 Confirm 的信任假设（RGB20）
 
-- 链上 `Confirm`（`checkWithdrawConfirm`，`validate_proof.go`）核对的是：提交者为 `commitAddress`、
+- 链上 `Confirm`（`checkWithdrawConfirm`，`validate_proof.go`）核对的是：提交者为当前 guardian 节点（paracross 动态成员表 `mavl-paracross-nodes-title-<guardianParachainTitle>`，见 `checktx.go` 的 `checkConfirm`）、
   SPV/merkle 证明有效、BTC 放款交易带 `rgbx:withdraw:<burn>` OP_RETURN 承诺、台账/供应量一致、
   确认深度足够；非 RGB20 提现额外核对输出金额与收款脚本，**RGB20 提现有意不核对发票/交付内容**。
 - 因此 Confirm **不能证明用户确实收到了对应的 RGB 资产**（或 consignment 已被用户接受）；它只证明
   「一笔绑定到本 burn 的 BTC 交易已上链并达到确认数」。
-- 链上依赖 `commitAddress` 的诚实性：它被信任为**只对已实际付款的提现**提交 `Confirm`（放款交易已
+- 链上依赖 guardian 节点组的诚实性：guardian 被信任为**只对已实际付款的提现**提交 `Confirm`（放款交易已
   广播/确认且 RGB 资产已按 invoice 交付）。桥侧 fail-closed 流程（BuildWithdrawal → 签名节点
   `ValidateWithdrawPsbt` 交叉核对 → 签名 → 广播 → 提交 Confirm）是这条假设的落地，而不是链上可验证
-  的约束；`commitAddress` 密钥泄露或被滥用即可在未付款时销毁锁定余额，故必须是受控地址。
+  的约束；guardian 节点密钥泄露或被滥用即可在未付款时销毁锁定余额，故 guardian 节点必须是受控节点。
 - 可选未来加固：`Confirm.ConsignmentHash` 字段已预留（目前只做 32 字节结构校验、仅 RGB20 携带，链上
   不校验内容）；若未来要求提交并核对 consignment 摘要，可把「这份 consignment 与该笔 burn 的绑定」
   变成可判定事实，但链上仍无法验证 consignment 内部交付内容。
@@ -112,7 +112,7 @@
 | from | to | 触发者 | 授权要求 | 链上判据 |
 |---|---|---|---|---|
 | — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:678-749` |
-| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From() == rgbxCfg.CommitAddress`（`checktx.go:1150-1154`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
+| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From()` 为链上 guardian 节点组成员（paracross 动态成员表，见 `checktx.go` 的 `checkConfirm`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
 | `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 
 ### 2.3 禁止的迁移
@@ -362,7 +362,7 @@ Unlock 成功后链上终态键为 `released`（`Query_GetWithdrawFinalState` �
 
 > **触发范围**：解锁只覆盖「**后验必然失败**」。瞬时的网络 / 时序失败（侧车暂不可用、签名轮次中断、广播失败、确认慢）一律无限重试，不进入解锁流程。触发信号是**可判定的**：侧车明确判为 permanent（`classifyWithdrawSidecarError` → `withdrawStatusUnrecoverable`）且该 pending **尚未产生任何签名**。不按时间判——「超时」分不清「永远成不了」和「确认慢」。
 
-**Q1 —— 解锁的授权者**：链上验门限组签名（`unlockSig`），**不用 `CommitAddress` 单点授权**——那会把风险从「协议防作恶」降成「运维不出错」。
+**Q1 —— 解锁的授权者**：链上验门限组签名（`unlockSig`），**不用单个静态提交地址授权**——那会把风险从「协议防作恶」降成「运维不出错」。
 
 - 签名内容必须绑定用途与参数：`用途标签 || pending tx hash || 金额 || 收款人`，否则与充值签名可互相挪用（域分隔）。
 - 不需要把签名送到用户手里的渠道：链上验的是组签名，提交者是谁无关紧要；桥自行收集后提交即可。

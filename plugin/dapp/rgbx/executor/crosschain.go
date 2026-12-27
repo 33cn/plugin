@@ -8,12 +8,11 @@ import (
 	"strings"
 
 	"github.com/33cn/chain33/types"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/golang/protobuf/proto"
 )
 
-const defaultGuardianParachainTitle = "user.p.rgbxguardians."
+const defaultGuardianParachainTitle = rtypes.DefaultGuardianParachainTitle
 
 // guardianAddressCount counts the non-empty guardian node addresses in the comma-separated
 // group status list.
@@ -148,7 +147,7 @@ func (r *rgbx) Exec_CrossChainMeta(meta *rtypes.CrossChainAssetMeta, tx *types.T
 		elog.Error("Exec_CrossChainMeta getGuardianNodeAddress", "txHash", txHash, "err", err)
 		return nil, ErrGetGuardianNodeAddress
 	}
-	if !isGuardianAddress(guardianAddrs, tx.From()) {
+	if !rtypes.IsGuardianAddress(guardianAddrs, tx.From()) {
 		elog.Error("Exec_CrossChainMeta invalid committer", "txHash", txHash, "fromAddr", tx.From())
 		return nil, ErrInvalidGuardianCommitter
 	}
@@ -469,22 +468,16 @@ func (r *rgbx) Exec_Withdraw(withdraw *rtypes.WithdrawAsset, tx *types.Transacti
 	return receipt, nil
 }
 
-// paraNodeGroupStatusKeyPrefix is paracross's consensus-state key for a node group status
-// record (plugin/dapp/paracross/executor/kv.go: paraNodeGroupStatusAddrs + title).
-const paraNodeGroupStatusKeyPrefix = "mavl-paracross-nodegroup-apply-title-"
-
-// getGuardianNodeAddress reads the guardian node group from the executing block's statedb.
+// getGuardianNodeAddress reads the guardian node group from the paracross dynamic node
+// membership table in the executing block's statedb (same source as para node join/quit).
 //
-// The previous implementation called GetAPI().Query(ParaX, "GetNodeGroupStatus"), which does
-// not set StateHash and therefore answers from the node's current tip state; DKG-commit
-// authorization and cross-chain-meta admission then depended on the tip rather than on the
-// block being validated (not replay-stable). Reading the consensus-state key directly binds
-// admission to the executing state; a missing record fails closed.
+// Reading the consensus-state key directly binds admission to the executing state instead of
+// the node's tip; a missing or empty record fails closed.
 func (r *rgbx) getGuardianNodeAddress(title string) (string, error) {
-	status := &paratypes.ParaNodeGroupStatus{}
-	if err := readDB(r.GetStateDB(), []byte(paraNodeGroupStatusKeyPrefix+title), status); err != nil {
+	addrs, err := rtypes.GetGuardianNodeAddrsString(r.GetStateDB(), title)
+	if err != nil {
 		elog.Error("getGuardianNodeAddress read executing statedb", "title", title, "err", err)
 		return "", err
 	}
-	return status.GetTargetAddrs(), nil
+	return addrs, nil
 }

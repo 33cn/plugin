@@ -317,8 +317,12 @@ const (
 
 // btcHeaderRejectedErrs 执行器（plugin/dapp/lightclient/executor/errors.go）里"重试同一批永远不会成功"
 // 的错误码。命中即判定不可自愈。
+//
+// 授权类错误（ErrIllegalCommitAddress / ErrGuardianNodeGroupUnavailable）刻意不在此列：
+// 授权来源是可变链上状态（paracross 动态 guardian 成员表），nodegroup 稍后建立或成员
+// join/quit 后，同一批头仍可提交，必须按 transient 重试（日志由 submitReport 去重），
+// 不能永久 halt。
 var btcHeaderRejectedErrs = []string{
-	"ErrIllegalCommitAddress",     // commitAddress 未配置，或提交者不是它
 	"ErrBtcReorgTooDeep",          // 分叉点比链上 tip 旧超过 maxBtcReorgDepth
 	"ErrBtcHeaderUnknownAncestor", // 父块不在 canonical 链的已知窗口里
 	"ErrBtcHeaderDisorder",        // 高度跳高 / 与挂载点不连续

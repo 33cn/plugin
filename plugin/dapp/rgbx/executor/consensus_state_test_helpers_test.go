@@ -1,21 +1,37 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/33cn/chain33/types"
 	auty "github.com/33cn/plugin/plugin/dapp/autonomy/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/require"
 )
 
-// setGuardianStatusForTest writes the paracross node-group status record into consensus state,
-// which is where rgbx now reads the guardian address set from.
+// setGuardianStatusForTest writes the paracross dynamic node membership table into consensus
+// state, which is where rgbx reads the guardian address set from.
 func setGuardianStatusForTest(t *testing.T, state kvSetter, addrs string) {
 	t.Helper()
-	key := []byte(paraNodeGroupStatusKeyPrefix + rgbxCfg.GuardianParachainTitle)
-	require.NoError(t, state.Set(key, types.Encode(&paratypes.ParaNodeGroupStatus{TargetAddrs: addrs})))
+	var list []string
+	for _, item := range strings.Split(addrs, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			list = append(list, item)
+		}
+	}
+	setGuardianNodesForTest(t, state, rgbxCfg.GuardianParachainTitle, list)
+}
+
+func setGuardianNodesForTest(t *testing.T, state kvSetter, title string, addrs []string) {
+	t.Helper()
+	key := rtypes.GuardianNodeGroupKey(title)
+	item := &types.ConfigItem{
+		Key:   string(key),
+		Value: &types.ConfigItem_Arr{Arr: &types.ArrayConfig{Value: addrs}},
+	}
+	require.NoError(t, state.Set(key, types.Encode(item)))
 }
 
 // setBtcLastHeaderForTest writes the lightclient canonical BTC tip into consensus state.

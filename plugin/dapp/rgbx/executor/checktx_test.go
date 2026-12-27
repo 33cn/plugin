@@ -31,7 +31,6 @@ var testCfg *types.Chain33Config
 
 func init() {
 	testCommitAddr, testPriv = util.Genaddress()
-	rgbxCfg.CommitAddress = testCommitAddr
 	testCfg = types.NewChain33Config(types.GetDefaultCfgstring())
 	Init(driverName, testCfg, nil)
 }
@@ -294,6 +293,7 @@ func Test_checkConfirm(t *testing.T) {
 	api.On("GetConfig").Return(testCfg)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 	// Consensus pending records live in stateDB, keyed by the confirmed tx hash.
 	require.Nil(t, state.Set(formatPayloadKey(nil), types.Encode(&rtypes.PendingTx{})))
 	require.Nil(t, state.Set(formatPayloadKey([]byte("hash")), types.Encode(&rtypes.MintAsset{Symbol: "x", TotalAmount: 1})))
@@ -1047,7 +1047,7 @@ func Test_checkCommitDKG(t *testing.T) {
 	r.SetStateDB(state)
 	setBtcNetNameForTest(t, state, "testnet3")
 	setGuardianStatusForTest(t, state, testCommitAddr)
-	guardianKey := []byte(paraNodeGroupStatusKeyPrefix + rgbxCfg.GuardianParachainTitle)
+	guardianKey := rtypes.GuardianNodeGroupKey(rgbxCfg.GuardianParachainTitle)
 
 	for idx, tc := range tcArr {
 		switch idx {

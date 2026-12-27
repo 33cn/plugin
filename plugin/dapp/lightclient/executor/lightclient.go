@@ -1,7 +1,7 @@
 package executor
 
 import (
-	"errors"
+	"strings"
 	"sync"
 
 	"github.com/33cn/chain33/common/db"
@@ -9,6 +9,7 @@ import (
 	drivers "github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	rgbxtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 /*
@@ -17,7 +18,6 @@ import (
  */
 
 type config struct {
-	CommitAddress        string `json:"commitAddress"`
 	BtcNetName           string `json:"btcNetName"`
 	AllowRegtestTimeWarp bool   `json:"allowRegtestTimeWarp"`
 	// AllowBtcIndexMismatch 逃生阀（默认 false）：localdb 的逐高度头与 statedb 的 canonical 窗口/tip
@@ -36,6 +36,10 @@ var (
 	elog        = log.New("module", "lightclient.exec")
 	lightCfg    config
 	cfgInitOnce sync.Once
+	// lightGuardianParachainTitle is the rgbx guardianParachainTitle read from the chain33
+	// config in Init; checkBtcHeaders authorizes header submitters against this title's
+	// paracross dynamic node group.
+	lightGuardianParachainTitle = rgbxtypes.DefaultGuardianParachainTitle
 )
 
 var driverName = ltypes.LightclientX
@@ -43,9 +47,40 @@ var driverName = ltypes.LightclientX
 // Init register dapp
 func Init(_ string, cfg *types.Chain33Config, sub []byte) {
 	fork := cfg.GetDappFork(driverName, "Enable")
-	initCfg(sub, mainChainExecutorEnabled(fork))
+	initFromConfig(cfg, sub)
 	drivers.Register(cfg, GetName(), newLightclient, fork)
 	InitExecType()
+}
+
+// initFromConfig initializes both the executor sub-config and the guardian title wiring.
+// Split from Init so tests can verify the [exec.sub.rgbx].guardianParachainTitle -> package
+// guardian title path without registering the driver.
+func initFromConfig(cfg *types.Chain33Config, sub []byte) {
+	initCfg(sub)
+	// The guardian set is owned by rgbx ([exec.sub.rgbx].guardianParachainTitle); reuse the
+	// same value instead of duplicating a lightclient-specific config key.
+	setGuardianParachainTitle(guardianParachainTitleFromCfg(cfg))
+}
+
+// guardianParachainTitleFromCfg reads rgbx's guardianParachainTitle from the chain33 config,
+// falling back to the same default as rgbx when absent.
+func guardianParachainTitleFromCfg(cfg *types.Chain33Config) string {
+	if cfg == nil {
+		return rgbxtypes.DefaultGuardianParachainTitle
+	}
+	title := strings.TrimSpace(types.ConfSub(cfg, rgbxtypes.RgbxX).GStr("guardianParachainTitle"))
+	if title == "" {
+		return rgbxtypes.DefaultGuardianParachainTitle
+	}
+	return title
+}
+
+func setGuardianParachainTitle(title string) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = rgbxtypes.DefaultGuardianParachainTitle
+	}
+	lightGuardianParachainTitle = title
 }
 
 // mainChainExecutorEnabled reports whether a configured dapp fork height enables the executor.
@@ -57,58 +92,28 @@ func mainChainExecutorEnabled(forkHeight int64) bool {
 	return forkHeight >= 0 && forkHeight < types.MaxHeight
 }
 
-func initCfg(sub []byte, execEnabled bool) {
+func initCfg(sub []byte) {
 
 	cfgInitOnce.Do(func() {
-		initCfgOnce(sub, execEnabled)
+		initCfgOnce(sub)
 	})
 }
 
 // initCfgOnce decodes and validates [exec.sub.lightclient] and rebuilds btcCheckpointTable with
 // the deploy-time checkpoint. Separated from initCfg so tests can exercise it without cfgInitOnce.
-func initCfgOnce(sub []byte, execEnabled bool) {
+func initCfgOnce(sub []byte) {
 	types.MustDecode(sub, &lightCfg)
 	if lightCfg.BtcNetName == "" {
 		lightCfg.BtcNetName = "mainnet"
 	}
 	// sub 为空 = 本链没有 [exec.sub.lightclient] 段（例如平行链只跑 neutrino RPC、不提交
-	// BTC 头），执行器不会用来写头链，因此不做必填校验。
+	// BTC 头），执行器不会用来写头链，无需校验 checkpoint 配置。
 	if len(sub) == 0 {
 		return
-	}
-	// commitAddress only gates who may submit headers, so only require it when the executor is
-	// enabled. Para nodes carry the same [exec.sub.lightclient] section (btcNetName + checkpoint)
-	// for the neutrino relay while [fork.sub.lightclient] Enable=-1 (loaded by chain33 as
-	// types.MaxHeight), where mainChainExecutorEnabled reports disabled.
-	if execEnabled {
-		if err := validateCommitAddress(lightCfg.CommitAddress); err != nil {
-			panic(err)
-		}
 	}
 	if err := applyBtcCheckpointConfig(sub, lightCfg.BtcNetName); err != nil {
 		panic(err)
 	}
-}
-
-// validateCommitAddress 校验 [exec.sub.lightclient].commitAddress 是否已配置。
-//
-// 过渡兜底：头链目前没有原生锚点（B5 只保证 bootstrap 起点与已知 checkpoint 一致，链一旦长起来
-// 仍是"谁能写谁说了算"），commitAddress 就是唯一决定"谁能写头链"的开关，留空等于向全网开放
-// BTC 头写入权（任何人可提交任意头，进而伪造充值），因此在启动期直接拒绝。
-// 待 B4（头链锚点/治理）落地后可放宽为可选。
-func validateCommitAddress(commitAddress string) error {
-	if commitAddress != "" {
-		return nil
-	}
-	return errors.New("lightclient: [exec.sub.lightclient].commitAddress must not be empty\n" +
-		"  配置方法：在 chain33.toml 的 [exec.sub.lightclient] 段填写一个受控地址，例如\n" +
-		"      [exec.sub.lightclient]\n" +
-		"      btcNetName=\"mainnet\"\n" +
-		"      commitAddress=\"1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4\"\n" +
-		"  该地址的私钥由运维持有，是唯一有权提交 BTC 区块头的账户。\n" +
-		"  为什么必须填：BTC 头链是充值的信任根，链上没有任何原生锚点，\n" +
-		"  \"谁能写头链\"完全由这个地址决定；留空即任何人可提交任意头，可伪造充值。\n" +
-		"  如需彻底停用该执行器：删除 [exec.sub.lightclient] 段并保持 [fork.sub.lightclient] Enable=-1。")
 }
 
 // InitExecType Init Exec Type

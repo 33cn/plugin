@@ -348,6 +348,7 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,

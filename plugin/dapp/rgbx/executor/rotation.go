@@ -247,7 +247,7 @@ func (r *rgbx) checkThresholdRotationApply(txHash, fromAddr string, apply *rtype
 			"symbol", apply.GetAssetSymbol(), "err", err)
 		return ErrGetGuardianNodeAddress
 	}
-	if !isGuardianAddress(guardianAddrs, fromAddr) {
+	if !rtypes.IsGuardianAddress(guardianAddrs, fromAddr) {
 		elog.Error("checkThresholdRotationApply invalid committer", "txHash", txHash,
 			"symbol", apply.GetAssetSymbol(), "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter

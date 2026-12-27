@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
-	"strings"
 
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/types"
@@ -45,7 +44,6 @@ var (
 	ErrTxAlreadyConfirmed               = errors.New("tx already confirmed")
 	ErrConfirmedHashNotEqual            = errors.New("confirmed hash not equal")
 	ErrSpendingInputNotEqual            = errors.New("spending input not equal")
-	ErrInvalidCommitAddress             = errors.New("ErrInvalidCommitAddress")
 	ErrFromUtxoPkScriptNotSet           = errors.New("ErrFromUtxoPkScriptNotSet")
 	ErrInvalidAssetPrecision            = errors.New("ErrInvalidAssetPrecision")
 	ErrInvalidAssetSender               = errors.New("ErrInvalidAssetSender")
@@ -468,7 +466,7 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 		elog.Error("checkCommitDKG getGuardianNodeAddress", "txHash", txHash, "symbol", symbol, "err", err)
 		return ErrGetGuardianNodeAddress
 	}
-	if !isGuardianAddress(guardianAddrs, fromAddr) {
+	if !rtypes.IsGuardianAddress(guardianAddrs, fromAddr) {
 		elog.Error("checkCommitDKG invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter
 	}
@@ -602,21 +600,6 @@ func checkCommitDKGPrecision(kind rtypes.CrossChainAssetKind, precision uint32) 
 //
 // 提交者受与 CommitDKG 相同的 guardian 白名单约束：精度在链上无法自证（没有预言机、也不该有），
 // 只能由受信集合提交 —— 否则任何人都能把某个资产的精度改成别的值，让前端/CLI 静默算错金额。
-// isGuardianAddress reports whether addr is one of the comma-separated guardian node
-// addresses returned by the parachain group status query. Compare whole addresses: a raw
-// substring match would let a shorter address match inside a longer one.
-func isGuardianAddress(guardianAddrs, addr string) bool {
-	if addr == "" {
-		return false
-	}
-	for _, item := range strings.Split(guardianAddrs, ",") {
-		if strings.TrimSpace(item) == addr {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossChainAssetMeta) error {
 	symbol := meta.GetAssetSymbol()
 	if !isValidSymbolCharset(symbol) {
@@ -634,7 +617,7 @@ func (r *rgbx) checkCrossChainMeta(txHash, fromAddr string, meta *rtypes.CrossCh
 		elog.Error("checkCrossChainMeta getGuardianNodeAddress", "txHash", txHash, "symbol", symbol, "err", err)
 		return ErrGetGuardianNodeAddress
 	}
-	if !isGuardianAddress(guardianAddrs, fromAddr) {
+	if !rtypes.IsGuardianAddress(guardianAddrs, fromAddr) {
 		elog.Error("checkCrossChainMeta invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter
 	}
@@ -1146,12 +1129,19 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 			"actionType", confirm.GetActionType())
 		return ErrInvalidConfirmActionType
 	}
-	// A3: fail closed when commitAddress is missing, not just skip the authorization check.
-	if rgbxCfg.CommitAddress == "" || fromAddr != rgbxCfg.CommitAddress {
-		elog.Error("checkConfirm fromAddr", "action", action,
+	// A3: only a current guardian node (paracross dynamic membership table) may submit
+	// confirms; a missing/empty guardian set or a non-member fails closed.
+	guardianAddrs, err := r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
+	if err != nil {
+		elog.Error("checkConfirm getGuardianNodeAddress", "action", action,
+			"txHash", txHash, "confirmTxHash", confirmTxHash, "err", err)
+		return ErrGetGuardianNodeAddress
+	}
+	if !rtypes.IsGuardianAddress(guardianAddrs, fromAddr) {
+		elog.Error("checkConfirm invalid committer", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,
-			"fromAddr", fromAddr, "commitAddr", rgbxCfg.CommitAddress)
-		return ErrInvalidCommitAddress
+			"fromAddr", fromAddr, "guardians", guardianAddrs)
+		return ErrInvalidGuardianCommitter
 	}
 
 	// Settlement dedup/terminal guard comes before the pending-record lookup: a successful
@@ -1177,7 +1167,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 	// against the consensus-state keys (formatConfirmUsedKey / formatWithdrawFinalKey) in
 	// checkConfirmNotUsed and checkWithdrawConfirm.
 	pendingTx := &rtypes.PendingTx{}
-	err := readDB(r.GetStateDB(), formatPendingTxStateKey(confirm.GetTxHash()), pendingTx)
+	err = readDB(r.GetStateDB(), formatPendingTxStateKey(confirm.GetTxHash()), pendingTx)
 	if err != nil {
 		elog.Error("checkConfirm read pending tx", "action", action,
 			"txHash", txHash, "confirmTxHash", confirmTxHash,

@@ -87,9 +87,9 @@ func Test_CommitDKG_rejectsMismatchedSubsequentCommits(t *testing.T) {
 }
 
 func Test_isGuardianAddress_exactMatch(t *testing.T) {
-	require.True(t, isGuardianAddress("addr-one, addr-two", "addr-one"))
-	require.True(t, isGuardianAddress("addr-one,addr-two", "addr-two"))
-	require.False(t, isGuardianAddress("addr-one-long,addr-two", "addr-one"))
-	require.False(t, isGuardianAddress("addr-one,addr-two", "addr"))
-	require.False(t, isGuardianAddress("", "addr-one"))
+	require.True(t, rtypes.IsGuardianAddress("addr-one, addr-two", "addr-one"))
+	require.True(t, rtypes.IsGuardianAddress("addr-one,addr-two", "addr-two"))
+	require.False(t, rtypes.IsGuardianAddress("addr-one-long,addr-two", "addr-one"))
+	require.False(t, rtypes.IsGuardianAddress("addr-one,addr-two", "addr"))
+	require.False(t, rtypes.IsGuardianAddress("", "addr-one"))
 }

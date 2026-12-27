@@ -8,6 +8,7 @@ import (
 	dbm "github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	rgbxtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 )
@@ -43,15 +44,17 @@ const maxBtcHeadersPerTx = 64
 
 func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.BtcHeaders) error {
 
-	// commitAddress 为空时一律拒绝。启动期校验（见 initCfg）已保证正常部署不会留空，
-	// 这里是 fail-closed 兜底：留空意味着"任何人可写头链"，绝不能靠配置疏漏把它打开。
-	if lightCfg.CommitAddress == "" {
-		elog.Error("checkBtcHeaders", "err", "commitAddress not configured, refuse to write btc header chain")
-		return ErrIllegalCommitAddress
+	// 授权来源是链上 guardian 节点组：paracross 动态成员表（para node join/quit 维护）。
+	// 成员表缺失/为空/解码失败与提交者非成员分别返回可区分的错误（均 fail-closed）：前者是
+	// 可变链上状态暂时不可用，后者是授权拒绝。
+	guardianAddrs, err := rgbxtypes.GetGuardianNodeAddrsString(l.GetStateDB(), lightGuardianParachainTitle)
+	if err != nil {
+		elog.Error("checkBtcHeaders get guardian node addrs", "title", lightGuardianParachainTitle, "err", err)
+		return ErrGuardianNodeGroupUnavailable
 	}
-	if tx.From() != lightCfg.CommitAddress {
-
-		elog.Error("checkBtcHeaders", "from", tx.From(), "configAddress", lightCfg.CommitAddress)
+	if !rgbxtypes.IsGuardianAddress(guardianAddrs, tx.From()) {
+		elog.Error("checkBtcHeaders invalid committer", "from", tx.From(),
+			"title", lightGuardianParachainTitle, "guardians", guardianAddrs)
 		return ErrIllegalCommitAddress
 	}
 

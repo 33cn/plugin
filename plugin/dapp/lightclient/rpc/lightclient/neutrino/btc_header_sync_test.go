@@ -291,7 +291,8 @@ func Test_classifyBtcHeaderSubmitErr(t *testing.T) {
 		{name: "unknown ancestor", err: errors.New("ErrBtcHeaderUnknownAncestor"), want: btcHeaderSubmitRejected},
 		{name: "no anchor (起点配置错位)", err: errors.New("ErrBtcHeaderNoAnchor"), want: btcHeaderSubmitRejected},
 		{name: "duplicate height", err: errors.New("ErrBtcHeaderDuplicateHeight"), want: btcHeaderSubmitRejected},
-		{name: "illegal commit address", err: errors.New("ErrIllegalCommitAddress"), want: btcHeaderSubmitRejected},
+		{name: "guardian node group unavailable", err: errors.New("ErrGuardianNodeGroupUnavailable"), want: btcHeaderSubmitTransient},
+		{name: "not a guardian (mutable chain state)", err: errors.New("ErrIllegalCommitAddress"), want: btcHeaderSubmitTransient},
 		{name: "network error", err: errors.New("connection refused"), want: btcHeaderSubmitTransient},
 		{name: "timeout", err: errors.New("context deadline exceeded"), want: btcHeaderSubmitTransient},
 	}
@@ -409,6 +410,37 @@ func Test_btcHeaderSubmitCycle_stopsAfterUnrecoverableRejection(t *testing.T) {
 	moved := &btcHeaderSyncPlan{nextSubmitHeight: 100, chainTipHeight: 105}
 	_, _, reason = st.beginSubmit(moved, 200, now.Add(4*time.Hour))
 	require.Equal(t, btcHeaderSubmitReady, reason)
+}
+
+// Test_btcHeaderSubmitCycle_authTransientDoesNotHalt covers the mutable authorization source:
+// ErrGuardianNodeGroupUnavailable (nodegroup not created yet) and ErrIllegalCommitAddress
+// (member has not joined or has quit) are transient, so the same plan stays submittable after
+// the chain state changes instead of being permanently halted.
+func Test_btcHeaderSubmitCycle_authTransientDoesNotHalt(t *testing.T) {
+	for _, errCode := range []string{"ErrGuardianNodeGroupUnavailable", "ErrIllegalCommitAddress"} {
+		t.Run(errCode, func(t *testing.T) {
+			st := &btcHeaderSyncState{}
+			now := time.Now()
+			plan := &btcHeaderSyncPlan{nextSubmitHeight: 100, chainTipHeight: 99}
+
+			result := classifyBtcHeaderSubmitErr(errors.New(errCode))
+			require.Equal(t, btcHeaderSubmitTransient, result)
+
+			from, to, reason := st.beginSubmit(plan, 200, now)
+			require.Equal(t, btcHeaderSubmitReady, reason)
+			st.finishSubmit(plan, from, to, now, result)
+			require.False(t, st.halted(plan), "认证 transient 拒收不得设置 halt")
+
+			// 成员表建立/成员 join 后，同一计划（起点与链上 tip 都没变）下一轮仍可提交。
+			from, to, reason = st.beginSubmit(plan, 200, now.Add(time.Minute))
+			require.Equal(t, btcHeaderSubmitReady, reason)
+			require.Equal(t, uint64(100), from)
+			require.Equal(t, uint64(163), to)
+			st.finishSubmit(plan, from, to, now.Add(time.Minute), btcHeaderSubmitAccepted)
+			require.Equal(t, uint64(100), st.pendingBottom)
+			require.Equal(t, uint64(163), st.pendingTop)
+		})
+	}
 }
 
 func Test_btcHeaderSyncState_haltOnlyUntilPlanChanges(t *testing.T) {

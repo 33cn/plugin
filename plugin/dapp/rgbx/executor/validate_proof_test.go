@@ -745,7 +745,7 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	r := newRgbx()
 	tx := &types.Transaction{}
-	tx.Sign(types.SECP256K1, testPriv) // from == rgbxCfg.CommitAddress
+	tx.Sign(types.SECP256K1, testPriv) // from == testCommitAddr (guardian)
 
 	burnA := []byte("burnA")
 	burnB := []byte("burnB")

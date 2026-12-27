@@ -75,7 +75,7 @@ func Test_getGuardianNodeAddress_readsExecutingStateOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "state-a,state-b", addrs)
 
-	require.NoError(t, state.Delete([]byte(paraNodeGroupStatusKeyPrefix+rgbxCfg.GuardianParachainTitle)))
+	require.NoError(t, state.Delete(rtypes.GuardianNodeGroupKey(rgbxCfg.GuardianParachainTitle)))
 	_, err = r.getGuardianNodeAddress(rgbxCfg.GuardianParachainTitle)
 	require.Error(t, err, "missing consensus guardian record must fail closed")
 }
