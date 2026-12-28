@@ -1221,3 +1221,126 @@ func TestBridgeConfig_GlobalPendingCancelAndReschedule(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, effective.GetPauseWithdraw())
 }
+
+// TestBridgeConfig_ActivatedPendingMaterializedBeforeNewPending covers an activated loosening
+// that is replaced by a new pending record and then superseded by a tightening approval: the
+// activated values must be written to the effective key so they survive the pending rewrite.
+func TestBridgeConfig_ActivatedPendingMaterializedBeforeNewPending(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+	r.SetEnv(1000, 0, 0)
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		AssetSymbol:                   "usdt",
+		LimitsEnabled:                 true,
+		MaxPerTx:                      100,
+		PauseDeposit:                  true,
+		WithdrawMaxFeeRateSatPerVbyte: 50,
+	})
+
+	// P1 loosens the per-tx limit and waits out its timelock.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", MaxPerTx: 500, Fields: []string{rtypes.BridgeConfigFieldMaxPerTx},
+	}, "p1")
+	p1 := mustPending(t, r, "usdt")
+	require.NotNil(t, p1)
+
+	// At its activation height P1 is effective through the pending slot only.
+	r.SetEnv(p1.ActivationHeight, 0, 0)
+	effective, err := r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(500), effective.GetMaxPerTx())
+
+	// P2 loosens the fee-rate cap while P1 is activated. Approving it must materialize P1
+	// into the effective key and schedule P2 on top.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", WithdrawMaxFeeRateSatPerVbyte: 80,
+		Fields: []string{rtypes.BridgeConfigFieldWithdrawMaxFeeRateSatPerVbyte},
+	}, "p2")
+	p2 := mustPending(t, r, "usdt")
+	require.NotNil(t, p2)
+	require.False(t, p2.Cancelled)
+
+	stored, err := r.loadBridgeConfigRecord("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(500), stored.GetMaxPerTx(), "activated P1 must be materialized into the effective key")
+	effective, err = r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(500), effective.GetMaxPerTx(), "P1 remains visible while P2 waits out its timelock")
+	require.Equal(t, uint32(50), effective.GetWithdrawMaxFeeRateSatPerVbyte(), "P2 is not effective before activation")
+	require.True(t, effective.GetPauseDeposit())
+
+	// P3 tightening cancels P2 and applies immediately; the activated P1 values survive the
+	// pending cancellation.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", PauseWithdraw: true, Fields: []string{rtypes.BridgeConfigFieldPauseWithdraw},
+	}, "p3")
+	require.Nil(t, mustPending(t, r, "usdt"))
+	effective, err = r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.True(t, effective.GetPauseWithdraw())
+	require.Equal(t, int64(500), effective.GetMaxPerTx(), "P1 must not be dropped by the tightening cancellation")
+	require.Equal(t, uint32(50), effective.GetWithdrawMaxFeeRateSatPerVbyte(), "cancelled P2 must not apply")
+	require.True(t, effective.GetPauseDeposit())
+}
+
+// TestBridgeConfig_PendingDuringTimelockNotLost covers a second loosening approved while an
+// earlier loosening is still inside its timelock: the earlier fields must be composed into the
+// replacement pending record instead of disappearing with it.
+func TestBridgeConfig_PendingDuringTimelockNotLost(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+	r.SetEnv(2000, 0, 0)
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		AssetSymbol:                   "usdt",
+		LimitsEnabled:                 true,
+		MaxPerTx:                      100,
+		MaxPerWindow1H:                1000,
+		PauseDeposit:                  true,
+		WithdrawMaxFeeRateSatPerVbyte: 50,
+	})
+
+	// P1 loosens the per-tx limit and waits out its timelock.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", MaxPerTx: 500, Fields: []string{rtypes.BridgeConfigFieldMaxPerTx},
+	}, "p1")
+	p1 := mustPending(t, r, "usdt")
+	require.NotNil(t, p1)
+
+	// P2 loosens another field during P1's timelock: it replaces the pending slot but must
+	// retain P1's field.
+	r.SetEnv(3000, 0, 0)
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", WithdrawMaxFeeRateSatPerVbyte: 80,
+		Fields: []string{rtypes.BridgeConfigFieldWithdrawMaxFeeRateSatPerVbyte},
+	}, "p2")
+	p2 := mustPending(t, r, "usdt")
+	require.NotNil(t, p2)
+	require.Equal(t, int64(3000)+bridgeConfigTimelockBlocks, p2.ActivationHeight)
+
+	// Before activation the effective config is still the original one.
+	effective, err := r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(100), effective.GetMaxPerTx())
+	require.Equal(t, uint32(50), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+
+	// A third loosening on another field replaces the pending slot again; P1 and P2 fields
+	// must both still be composed into it.
+	r.SetEnv(3500, 0, 0)
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", MaxPerWindow1H: 2000, Fields: []string{rtypes.BridgeConfigFieldMaxPerWindow1H},
+	}, "p3")
+	p3 := mustPending(t, r, "usdt")
+	require.NotNil(t, p3)
+
+	// Once the pending record activates, every relaxed field is present and earlier loosening
+	// fields were not lost.
+	r.SetEnv(p3.ActivationHeight, 0, 0)
+	effective, err = r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, int64(500), effective.GetMaxPerTx(), "P1 must survive P2/P3 pending replacement")
+	require.Equal(t, uint32(80), effective.GetWithdrawMaxFeeRateSatPerVbyte(), "P2 must survive P3 pending replacement")
+	require.Equal(t, int64(2000), effective.GetMaxPerWindow1H())
+	require.True(t, effective.GetPauseDeposit())
+}

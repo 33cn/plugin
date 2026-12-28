@@ -237,11 +237,11 @@ func (r *rgbx) loadBridgeConfig(symbol string) (*rtypes.BridgeConfigApply, error
 	if r.GetStateDB() == nil {
 		return cfg, nil
 	}
-	pending, err := r.loadBridgePendingConfig(symbol)
+	pending, err := r.activatedBridgePending(symbol)
 	if err != nil {
 		return nil, err
 	}
-	if pending != nil && r.GetHeight() >= pending.ActivationHeight {
+	if pending != nil {
 		activated := &rtypes.BridgeConfigApply{}
 		if err = types.Decode(pending.Snapshot, activated); err != nil {
 			elog.Error("loadBridgeConfig decode activated pending config", "symbol", symbol, "err", err)
@@ -250,6 +250,22 @@ func (r *rgbx) loadBridgeConfig(symbol string) (*rtypes.BridgeConfigApply, error
 		return activated, nil
 	}
 	return cfg, nil
+}
+
+// activatedBridgePending returns the scheduled loosening once its activation height has been
+// reached at the current block height, and nil while it is missing, cancelled or still waiting.
+func (r *rgbx) activatedBridgePending(symbol string) (*bridgePendingConfig, error) {
+	if r.GetStateDB() == nil {
+		return nil, nil
+	}
+	pending, err := r.loadBridgePendingConfig(symbol)
+	if err != nil || pending == nil {
+		return nil, err
+	}
+	if r.GetHeight() < pending.ActivationHeight {
+		return nil, nil
+	}
+	return pending, nil
 }
 
 // effectiveBridgeConfig returns the merged config the executor enforces for symbol
@@ -793,47 +809,70 @@ func (r *rgbx) Exec_BridgeConfigApprove(approve *rtypes.BridgeConfigApprove, _ *
 	if err = r.checkBridgeConfigApply(effective); err != nil {
 		return nil, err
 	}
+	symbol := effective.GetAssetSymbol()
 	record.Status = bridgeConfigStatusApproved
 	recordKV := &types.KeyValue{Key: recordKey, Value: types.Encode(record)}
-	pendingKey := formatBridgeConfigPendingKey(effective.GetAssetSymbol())
+	pendingKey := formatBridgeConfigPendingKey(symbol)
+	pendingRecord, err := r.readBridgePendingConfig(symbol)
+	if err != nil {
+		return nil, err
+	}
+	activatedPending := pendingRecord != nil && !pendingRecord.Cancelled &&
+		r.GetHeight() >= pendingRecord.ActivationHeight
 	if bridgeConfigTightens(base, effective) {
 		// Tightening (or the bootstrap config) applies now. It also cancels a loosening that
 		// was waiting out its timelock: a protective vote supersedes a pending relaxation.
+		// base already includes an activated pending snapshot, so writing effective keeps the
+		// activated values that the cancellation tombstone stops loadBridgeConfig from reading.
 		elog.Info("Exec_BridgeConfigApprove approved", "applyId", id, "itemId", approve.GetAutonomyItemId(),
-			"symbol", effective.GetAssetSymbol(), "limitsEnabled", effective.GetLimitsEnabled(),
+			"symbol", symbol, "limitsEnabled", effective.GetLimitsEnabled(),
 			"pauseDeposit", effective.GetPauseDeposit(), "pauseWithdraw", effective.GetPauseWithdraw(),
 			"activationHeight", r.GetHeight())
 		kvs := []*types.KeyValue{
 			recordKV,
-			{Key: formatBridgeConfigKey(effective.GetAssetSymbol()), Value: types.Encode(effective)},
+			{Key: formatBridgeConfigKey(symbol), Value: types.Encode(effective)},
 		}
 		// Cancel any scheduled loosening with an explicit cancelled record (StateDB has no
 		// delete semantics; a nil-value write would leave the old loosening readable).
-		if wasPending, perr := r.readBridgePendingConfig(effective.GetAssetSymbol()); perr != nil {
-			return nil, perr
-		} else if wasPending != nil && !wasPending.Cancelled {
-			cancelled := *wasPending
+		if pendingRecord != nil && !pendingRecord.Cancelled {
+			cancelled := *pendingRecord
 			cancelled.Cancelled = true
 			kvs = append(kvs, &types.KeyValue{Key: pendingKey, Value: types.Encode(&cancelled)})
 		}
 		return &types.Receipt{Ty: types.ExecOk, KV: kvs}, nil
 	}
+	kvs := []*types.KeyValue{recordKV}
+	// Materialize an activated pending snapshot into the effective key before the pending slot
+	// is replaced, so it stays in force once the slot no longer points at it.
+	if activatedPending {
+		kvs = append(kvs, &types.KeyValue{Key: formatBridgeConfigKey(symbol), Value: types.Encode(base)})
+	}
+	scheduled := effective
+	// A loosening approved while an earlier loosening is still waiting out its timelock must
+	// compose with it instead of dropping its fields when the single pending slot is replaced.
+	if pendingRecord != nil && !pendingRecord.Cancelled && !activatedPending {
+		earlier := &rtypes.BridgeConfigApply{}
+		if err = types.Decode(pendingRecord.Snapshot, earlier); err != nil {
+			elog.Error("Exec_BridgeConfigApprove decode pending snapshot", "applyId", pendingRecord.ApplyID, "err", err)
+			return nil, err
+		}
+		scheduled = mergeBridgeConfig(earlier, snapshot)
+		scheduled.Fields = nil
+		if err = r.checkBridgeConfigApply(scheduled); err != nil {
+			return nil, err
+		}
+	}
 	activation := r.GetHeight() + bridgeConfigTimelockBlocks
 	pending := &bridgePendingConfig{
-		Snapshot:         types.Encode(effective),
+		Snapshot:         types.Encode(scheduled),
 		ActivationHeight: activation,
 		ApplyID:          id,
 	}
 	elog.Info("Exec_BridgeConfigApprove scheduled loosening after timelock", "applyId", id,
-		"itemId", approve.GetAutonomyItemId(), "symbol", effective.GetAssetSymbol(),
+		"itemId", approve.GetAutonomyItemId(), "symbol", symbol,
 		"activationHeight", activation)
-	return &types.Receipt{
-		Ty: types.ExecOk,
-		KV: []*types.KeyValue{
-			recordKV,
-			{Key: pendingKey, Value: types.Encode(pending)},
-		},
-	}, nil
+	kvs = append(kvs, &types.KeyValue{Key: pendingKey, Value: types.Encode(pending)})
+	return &types.Receipt{Ty: types.ExecOk, KV: kvs}, nil
 }
 
 // numericLimitsEnabled decides whether an asset's numeric limits apply. The asset record's
