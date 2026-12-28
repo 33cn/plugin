@@ -74,7 +74,7 @@ paracross 的跨链权限模型把「节点组（super node group）」当作唯
 
 1. **`ValidatorSetChange` 状态机**（paracross 执行器内，主链与平行链各执行一份）：
    提案 →（可选治理批准）→ 时间锁 → 激活；激活时改写节点组地址集合与每节点状态（含 BLS 公钥），并递增集合版本号。
-2. **治理闸门**：复用 autonomy（`IsAutonomyApprovedItem`）与超级管理员；治理判定**只在主链做**，平行链按主链执行结果跟随（与现有 `NodeGroupApprove` 完全相同的模式）。
+2. **治理闸门**：复用 autonomy（`IsAutonomyApprovedItem`）与超级管理员；治理判定**只在主链做**，平行链按主链执行结果跟随（沿用 `NodeGroupApprove` 的主链判定/平行链跟随模式）。
 3. **跨链急停（circuit breaker）**：title 维度的双向跨链开关，治理可切断/恢复。
 4. **分叉与升级**：主链新分叉高度；平行链按既有 `mainFork*` 约定配置同一主链高度。
 
@@ -87,14 +87,14 @@ paracross 的跨链权限模型把「节点组（super node group）」当作唯
 ### 5.3 数据流
 
 ```
-平行链治理（现有节点组内部 2/3 投票，或平行链链上治理合约）
-   └─> 主链交易 op=Propose(execer = user.p.<title>.paracross, 新集合 + BLS 公钥)
-         ├─ 快照该链锁定资产 → 定档
+现有节点组内部 2/3 投票达成（NodeConfig / SupervisionNodeConfig）
+   └─> 执行器内部写入 Pending 提案（不开放外部 Propose op；新集合 = 当前集合 ± 成员）
+         ├─ 主链快照该链锁定资产 → 定档（平行链不按镜像余额重算）
          ├─ 高价值档(>阈值): 必须 op=Approve(autonomy 项) → 生效高度 = 批准高度 + 1 天
          ├─ 低价值档(≤阈值): 无需批准      → 生效高度 = 提案高度 + 7 天
          └─ 窗口内: op=Cancel(治理或提案人) 可撤销
    └─> 到点后 op=Activate(任何人可发)
-         └─ 改写 mavl-paracross-nodes-title-<title> 与每节点状态, 版本号 +1
+         └─ 专用写入函数全量覆盖集合与每节点 BLS 状态，写入提案目标版本（当前版本+1）
 ```
 
 ## 6. 数据结构与接口
@@ -105,41 +105,45 @@ paracross 的跨链权限模型把「节点组（super node group）」当作唯
 
 ```go
 // plugin/dapp/paracross/types/paracross.go 的 ParacrossNodeGroup* 常量后追加
+// op=5/11 的 Propose 常量保留但不得对外分发；提案只由既有 2/3 投票完成路径内部产生
 ParacrossValidatorSetPropose  = 5
 ParacrossValidatorSetApprove  = 6
 ParacrossValidatorSetCancel   = 7
 ParacrossValidatorSetActivate = 8
 ParacrossCrossChainDisable    = 9
 ParacrossCrossChainEnable     = 10
-// 监督节点组：Propose=11 / Approve=12 / Cancel=13 / Activate=14
+// 监督节点组：Propose=11（保留，不开放外部入口）/ Approve=12 / Cancel=13 / Activate=14
 // 分档阈值治理：ParamPropose=15 / ParamApply=16
 ParacrossValidatorSetParamPropose = 15
 ParacrossValidatorSetParamApply   = 16
 ```
 
-字段映射：`Title`=平行链 title；`Addrs`=新集合地址（逗号分隔）；`BlsPubKeys`=与 `Addrs` 一一对应的 BLS 公钥；`Id`=提案 id；`AutonomyItemID`=治理批准项 id。
+字段映射：`Title`=平行链 title；`Addrs`=新集合地址（逗号分隔，op=9/10 时改为承载必填 UTF-8 原因文本，至多 256 字节）；`BlsPubKeys`=与 `Addrs` 一一对应的 BLS 公钥；`CoinsFrozen`=op=15 的新阈值；`Id`=提案 id / 治理绑定 id；`AutonomyItemID`=治理批准项 id。
+
+**Propose 授权边界**：`NodeGroupConfig` / `SupervisionNodeConfig` 不得向外部分发 op=5/11（必须返回 `ErrParaUnSupportNodeOper`）；`proposeValidatorSetChange` 只是既有 2/3 投票完成路径的内部 helper。否则任意地址可绕过现有验证人投票，提交任意新集合（低价值档无治理批准，等待 7 天后可由任何人激活）。
 
 ### 6.2 新增 KV（沿用 `mavl-paracross-` 前缀）
 
 | Key | 值 | 写入者 |
 |---|---|---|
-| `mavl-paracross-valset-change-<title>` | 当前待生效提案（第 6.3 节结构） | Propose/Approve/Cancel |
-| `mavl-paracross-valset-version-<title>` | 当前生效版本号 `uint64` | Activate |
-| `mavl-paracross-valset-history-<title>-<version>` | 该版本的集合与 `ActiveFromMainHeight` | Activate（供 Phase 2 追责） |
+| `mavl-paracross-valset-<kind>-change-<title>` | 当前待生效提案（第 6.3 节结构） | Propose/Approve/Cancel |
+| `mavl-paracross-valset-<kind>-version-<title>` | 当前生效版本号 `uint64` | Activate |
+| `mavl-paracross-valset-<kind>-history-<title>-<version>` | 该版本的集合与生效高度（供 Phase 2 追责） | Activate |
 | `mavl-paracross-valset-threshold` | 全局分档阈值（int64，coin 精度） | ParamApply |
 | `mavl-paracross-valset-paramchange` | 待应用阈值提案 `{id, value}` | ParamPropose（Apply 后删除） |
-| `mavl-paracross-crosschain-switch-<title>` | 急停状态结构 | Disable/Enable |
+| `mavl-paracross-crosschain-switchinfo-<title>` | `{reason, autonomyItemID}`；reason 由 `config.Addrs` 传入 | Disable；Enable 删除 |
+| `mavl-paracross-crosschain-switch-<title>` | 急停状态结构（key 存在即禁用） | Disable/Enable |
 | `mavl-paracross-nodes-title-<title>` | **现有 key，仅 Activate 改写** | Activate |
-| `mavl-paracross-nodes-titleAddr-<title>-<addr>` | **现有 key**，每节点状态与 BLS 公钥 | Activate（复用 `nodeGroupCreate` 的写入逻辑） |
+| `mavl-paracross-nodes-titleAddr-<title>-<addr>` | **现有 key**，每节点状态与 BLS 公钥 | Activate（必须用专用全量写入函数，不得直接复用 `nodeGroupCreate`） |
 
 ### 6.3 状态对象
 
 ```go
 type ParaValidatorSetChange struct {
-    Id                  string // 提案 id（Propose 交易 hash）
+    Id                  string // 触发内部 Propose 的既有投票交易 hash
     Title               string
-    NewAddrs            string // "addr1,addr2,..."
-    NewBlsPubKeys       string // "pub1,pub2,..."
+    NewAddrs            []string
+    NewBlsPubKeys       []string
     ProposeMainHeight   int64
     LockedAssets        int64  // Propose 时快照
     Tier                int32  // 0=低价值(≤阈值) 1=高价值(>阈值)
@@ -148,7 +152,7 @@ type ParaValidatorSetChange struct {
     AutonomyItemID      string
     EffectiveMainHeight int64  // 见 6.4
     Status              int32  // 0=Pending 1=Approved 2=Cancelled 3=Activated
-    Version             uint64 // 激活后版本号
+    Version             uint64 // 目标版本号：Propose 时 = 当前版本 + 1
 }
 
 type ParaCrossChainSwitch struct {
@@ -175,15 +179,17 @@ type ParaCrossChainSwitch struct {
 - 未批准且低价值档：`EffectiveMainHeight = ProposeMainHeight + validatorSetDelayBlocksLow`
 - 高价值档未获批准：**不可激活**（`Activate` 失败）
 
+**分档主链权威**：`LockedAssets`、`Tier`、治理批准与时间锁只在主链判定。平行链的资产账户以主链镜像方式记账，`execTransfer`/`execWithdraw` 会按 `cfg.IsPara()` 对调执行账户地址，余额口径与主链不同；平行链不得用本地镜像余额重算 `Tier`/`EffectiveMainHeight`，也不得把字段缺省值 0 当作低价值档独立放行。平行链只对主链成功执行并经 `filtertxs.go:checkReceiptExecOk` 保留的交易，跟随写入提案/批准/激活结果；主链失败的交易不会进入平行链。
+
 ### 6.5 阈值治理化（两段式）
 
-分档阈值由主链治理投票决定，流程复用现有 autonomy `PropItem`（董事会对某笔交易 hash 投票），与现有 `NodeGroupApply → autonomy item → NodeGroupApprove` 完全同构：
+分档阈值由主链治理投票决定，流程复用现有 autonomy `PropItem`（董事会对某笔交易 hash 投票）：
 
 1. `ParamPropose`（op=15）：新阈值承载于 `ParaNodeGroupConfig.CoinsFrozen`，写入 `{id = 本交易 hash, value}`；**不改生效阈值**；
 2. 董事会针对该提案交易 hash 发起 autonomy item 并投票通过；
 3. `ParamApply`（op=16）：携带 `AutonomyItemID` 与 `Id`（= 提案交易 hash），校验 `IsAutonomyApprovedItem` 通过后写入 `mavl-paracross-valset-threshold`，并删除待应用提案。
 
-**必须两段式的原因**：autonomy item 只能绑定一个交易 hash；若只用一笔交易（数值写在 item 描述里），链上无法证明董事会批准的就是该数值，任何持有该 itemID 的人都能提交任意阈值。两段式让「提案交易 hash」同时绑定「新数值」。
+**必须两段式的原因**：autonomy item 只能绑定一个交易 hash；若只用一笔交易（数值写在 item 描述里），链上无法证明董事会批准的就是该数值，任何持有该 itemID 的人都能提交任意阈值。两段式让「提案交易 hash」同时绑定「新数值」。该安全边界来自提案 hash 绑定；`ForkParaFreeRegister` 后现有 `NodeGroupApprove` 已由申请人自审批，不能作为佐证（只与自由注册前的旧两级路径同构）。
 
 阈值变更**立即生效**，但**只影响此后新提交的提案**——提案在 `Propose` 时已快照 `Tier`，阈值变化不得改变已存在提案的档位（否则等于绕过时间锁）。阈值变更不影响任何链的锁定资产，因此不设额外时间锁。
 
@@ -203,19 +209,20 @@ type ParaCrossChainSwitch struct {
                                                                  │
                                                                  ▼
                                                              ACTIVATED
-                                        (改写集合 + 每节点状态, 版本号 +1)
+                                        (改写集合 + 每节点状态, 写入提案目标版本 = 当前+1)
 ```
 
 ### 7.2 规则与幂等
 
-1. **Propose 前置**：`title` 必须已有生效集合（首次建组仍走既有 op=1/2 流程，见第 8 节）；同一 title 只允许一个 `PENDING/APPROVED` 提案，重复 Propose 直接失败；`Addrs` 与 `BlsPubKeys` 数量必须相等且非空；地址去重后排序，保证两侧写入字节一致；新集合与当前生效集合完全相同则 Propose 失败（空变更）。
+1. **Propose 前置与入口**：只由既有 `NodeConfig`/`SupervisionNodeConfig` 在内部 2/3 投票完成后调用内部 helper；`NodeGroupConfig`/`SupervisionNodeConfig` 不得分发 op=5/11，外部直调必须返回不支持。`title` 必须已有生效集合（首次建组仍走既有 op=1/2 流程，见第 8 节）；同一 title（同组别）只允许一个 `PENDING/APPROVED` 提案，重复 Propose 直接失败；`Addrs` 与 `BlsPubKeys` 数量必须相等且非空；地址去重后排序，保证两侧写入字节一致；新集合与当前生效集合完全相同则 Propose 失败（空变更）。提案 `Version = validatorSetVersion()+1`，链上无版本 key 时返回 0（已有旧集合为 version 0）；`Id` 为触发投票交易哈希。`LockedAssets`/`Tier` 只在主链计算快照，平行链不得重算（见 6.4）。
    提案携带的是**绝对新集合**（不是增量）。由于同一时刻只有一个待生效提案、且生效集合只能由 `Activate` 改写，提案期间当前集合不会变化，`Activate` 写入的集合与提案内容必然一致。
 2. **Approve 前置**：提案存在且为 `PENDING`；`IsAutonomyApprovedItem(AutonomyItemID, Id)` 通过（仅主链判定）；记录 `Approved=true` 与 `ApprovalMainHeight`。
 3. **Cancel**：治理（autonomy 或超级管理员）可在任意时刻撤销未激活提案；提案人（`Id` 对应的原始提案地址）同样可撤销。Cancel 后状态置 `CANCELLED`，不影响当前生效集合。
-4. **Activate**：任何人可发；必须同时满足 —— 提案状态为 `PENDING/APPROVED`、`mainHeight ≥ EffectiveMainHeight`、`tier==0 || Approved`、目标版本号 > 当前版本号。执行内容：写入集合与每节点状态（复用 `nodeGroupCreate` 的写入路径）、`valset-version+1`、`valset-history` 记录、提案状态置 `ACTIVATED`。
-5. **幂等**：同版本重复 Activate 失败；`Activated/Cancelled` 状态的提案不可再 Approve/Activate。
+4. **Activate**：任何人可发；必须同时满足 —— 提案状态为 `PENDING/APPROVED`、`mainHeight ≥ EffectiveMainHeight`、`tier==0 || Approved`、`c.Version == 当前版本号+1`。治理批准、分档门槛与时间锁只在主链判定；平行链不按镜像余额或本地配置重算，只跟随主链成功执行的交易写入。执行内容：用新增专用写入函数（不得复用 `nodeGroupCreate`/`updateNodeAddrStatus`/`updateSupervisionNodeAddrStatus`，它们不更新已有地址的 BLS 公钥，按新状态走还会报 `ErrParaNodeOpStatusWrong`）全量覆盖集合与每节点状态（含 BLS 公钥）、把 `valset-version` 写成 `c.Version`、写 `valset-history`、提案状态置 `ACTIVATED`。被移除地址不再在集合中，结束验证资格。
+5. **幂等**：同版本重复 Activate 失败；`Activated/Cancelled` 状态的提案不可再 Approve/Activate。已有旧集合有效版本按 0 计，首个成功 Activate 的版本为 1。
 6. 所有状态变更都产生独立的 receipt log（含 title、提案 id、新版本号、生效高度），便于索引与监控。
 7. **阈值状态机**：`ParamPropose` 要求新阈值 > 0、与当前生效阈值不同、且当前无待应用提案；`ParamApply` 要求待应用提案存在、`Id` 与其绑定、治理校验通过；应用后阈值立即对**此后**的 `Propose` 生效，已存在提案的 `Tier` 不变。
+8. **BLS 公钥轮换入口**：分叉后 `NodeConfig`/`SupervisionNodeConfig` 的 Modify 不得再把新公钥直接写入 `ParaNodeAddrIdStatus`（当前 `nodeModify`/`supervisionNodeModify` 就是这样绕开投票与时间锁的）。保留“仅地址本人可发起”的原鉴权，但通过后只能以“当前集合 + 该地址的新 BLS 公钥”生成 Pending 提案，仍须走分档、治理（高价值）与 `Activate`。
 
 ## 8. 变更入口接管
 
@@ -223,10 +230,12 @@ type ParaCrossChainSwitch struct {
 |---|---|---|
 | `NodeGroupConfig` op=1/2（Apply/Approve） | **首次建立集合**（自由注册 + 自审批） | **保持不变**（本期决策：不收紧开链；缺口见第 13 节） |
 | `NodeGroupConfig` op=3/4（Quit/Modify） | 撤销未批准申请 / 修改冻结参数 | 不涉及成员集合，保持不变 |
-| `NodeConfig` op=NewApply/Vote/Quit/Cancel/Modify | **已有集合的成员变更**（内部 2/3 投票达成后直接改写集合） | **被状态机接管**：投票达成后不再改写集合，而是生成/更新 `PENDING` 提案（新集合 = 当前集合 ± 成员） |
+| `NodeConfig` op=NewApply/Vote/Quit/Cancel/Modify | **已有集合的成员变更**（加入/退出在内部 2/3 投票达成后直接改写集合；Modify 仅地址本人可改自己的 BLS 公钥并立即写入） | **被状态机接管**：加入/退出投票达成后不再直接改写集合，而是生成 `PENDING` 提案（新集合 = 当前集合 ± 成员）；Modify 仍只允许地址本人发起，但只能生成 Pending 提案（新集合 = 当前集合 + 新公钥），不得直接写 `ParaNodeAddrIdStatus` |
 | `SupervisionNodeConfig` | 监督节点组（第二组验证人，同样需要 2/3） | 同样接管 |
 
 即：**内部 2/3 投票达成 ≠ 生效**。平行链侧投票仍由平行链自己完成（保留"平行链自身治理发起"的自主性），主链侧新增的是治理闸门与时间锁。
+
+`NodeGroupConfig`/`SupervisionNodeConfig` 对 op=5/11 必须返回不支持，不得将内部 helper 暴露为任意签名交易入口；否则绕过上述 2/3 投票，单个地址即可在低价值档替换整个集合。BLS 公钥轮换入口必须一并接管（7.2.8），不能只在 `updateNodeGroup` 调用点接线而遗漏 `nodeModify`/`supervisionNodeModify` 的直接写入。
 
 ## 9. 治理闸门
 
@@ -240,13 +249,13 @@ type ParaCrossChainSwitch struct {
 ## 10. 跨链急停
 
 - 状态：`mavl-paracross-crosschain-switch-<title>`，per 平行链；
-- 操作：op=9 `CrossChainDisable` / op=10 `CrossChainEnable`，均需治理批准（autonomy 项，超级管理员兜底），链上记录原因与高度；
+- 操作：op=9 `CrossChainDisable` / op=10 `CrossChainEnable`，均需治理批准（autonomy 项，超级管理员兜底），链上记录原因与高度；不新增 protobuf，由现有 `ParaNodeGroupConfig.Addrs` 承载必填 UTF-8 原因文本（至多 256 字节），`AutonomyItemID`/`Id` 仍用于治理校验；
 - 生效范围（**双向**，已确认）：
   1. 新提交：`CrossAssetTransfer` / `AssetWithdraw` / 存款类跨链动作（execer = `user.p.<title>.paracross`）直接失败；
-  2. 已挂起：commit 触发 `execCrossTxs` 时，被禁用链的挂起提现（ExecPack）不执行、不改状态；
-  3. 恢复：`Enable` 后挂起提现可正常执行，不额外延迟；
+   2. 已挂起：commit 触发 `execCrossTxs` 时，被禁用链的挂起提现（ExecPack）不执行、不改状态，commit 仍成功；
+   3. 恢复：`Enable` 只恢复此后新提交；被跳过的旧挂起项不补执行、不重放。`commitTxDoneStep2` 在 `procCrossTxs` 之前已推进 `titleStatus.Height`，同高度后续 commit 只记 record，`loopCommitTxDone` 从下一高度继续，且链上无重放队列。原挂起项需按资产流程重新提交/补偿，资金仍留在该链 paracross 池内，不能承诺“无需重新提交”；
   4. 不影响：历史已验证状态、验证人变更流程（两者独立，急停期间仍可走变更流程）。
-- 安全性：急停只能"停"不能"取"，滥用最多造成跨链暂停（拒绝服务），不会造成资金损失；开关变化全程有事件与原因字段。
+- 安全性：急停只能"停"不能"取"，不直接转走资金；但停用期间跳过挂起项会造成跨链暂停/需重新提交的活性影响，必须纳入运维预案与告警。开关变化全程有事件与原因字段。
 
 ## 11. 共识安全
 
@@ -255,7 +264,8 @@ type ParaCrossChainSwitch struct {
 - **分叉**：主链注册 `ForkParaValidatorSet`；平行链在 `[fork.sub.paracross]` 配置同一主链高度（与既有 `ForkParaAssetTransferRbk`/`ForkParaSupervision` 等分叉一致）。使用 `cfg.IsDappFork(mainHeight, pt.ParaX, fork)` 判定，不使用 `IsParaForkHeight`（后者对未映射 key 在平行链上会 panic）。
 - **升级要求**：分叉高度前必须完成主链与**全部平行链节点**的升级，否则未升级节点在分叉高度后与本设计判断不一致。
 - **回滚**：Activate/Disable 只写 receipt KV，框架自动回滚，无需额外逻辑。
-- **参数一致性**：第 6.4 节参数必须全网一致（进链配置并纳入升级检查清单）。
+- **主链权威**：`LockedAssets`/`Tier`/治理批准/时间锁只在主链判定；平行链不按镜像余额重算分档，只跟随 `filtertxs.go:checkReceiptExecOk` 保留的主链成功交易写入，避免两侧按不同账户口径得出不同档位。
+- **参数一致性**：第 6.4 节参数及治理兜底使用的 `config.exec.sub.manage.superManager` 必须在主链各节点一致（进链配置并纳入升级检查清单）；阈值由链上治理，不读节点配置。
 
 ## 12. Phase 2 演进路线（主链也能验证平行链状态）
 
@@ -277,7 +287,8 @@ type ParaCrossChainSwitch struct {
 | 首次建组仍自由注册（本期决策 C） | 无生效集合的平行链仍可能被他人抢先建立集合，此后才受 1/7 天保护 | 治理急停可止血；监控"已有平行链 title 出现新节点组/自审批"；后续可选：对"无有效集合"的链要求一次性治理批准开链 |
 | 治理被控 | board 被控可批准恶意变更、可滥用急停 | 变更仍有最短窗口且可撤销；急停只能停不能取；board 门槛 + 超级管理员兜底 + 全程事件审计 |
 | 现有集合私钥被控 | 本设计不改变签名验证，被控私钥仍能按旧规则出块/commit | 变更被强制延迟 1/7 天，治理可在窗口内撤销并急停；彻底解决依赖 Phase 2 的"可证明作恶 + 罚没" |
-| 参数/配置不一致 | 阈值与延迟区块数若各节点不同 → 两侧判断分叉 | 参数进链配置；纳入升级检查清单；后续用治理参数/mver 固化 |
+| 参数/配置不一致 | 延迟区块数、`superManager`（本地配置，参与治理校验）若各主链节点不同 → 判断分叉 | 参数进链配置并保持全网一致；纳入升级检查清单；阈值已由链上治理不读节点配置 |
+| 急停后旧挂起项不重放 | `execCrossTxs` 被跳过时 title 高度已推进，Enable 后不会补执行；用户需按资产流程重新提交/补偿 | 上线前演练与 Enable 前盘点；明确不承诺自动恢复，补充告警与运维流程 |
 | 未升级节点 | 分叉后两侧集合判断不一致 | 强制升级窗口 + 分叉高度留足；启动校验 |
 | `Activate` 无人发送 | 低价值档不会自动生效 | 任何人可发（提案人/节点/浏览器/脚本）；CLI 与监控提示；**不**改为 commit 时顺带激活（会动读路径，违背方案取舍） |
 
@@ -285,7 +296,7 @@ type ParaCrossChainSwitch struct {
 
 1. 发布新版本（主链 + 全部平行链节点），`ForkParaValidatorSet` 设在部署后若干区块；
 2. 平行链按 `mainFork*` 约定配置同一主链高度；
-3. 分叉后已有节点组自动视为 version 1，无需迁移；此后成员变更走状态机；
+3. 分叉后已有节点组无需迁移：链上尚无版本 key 时有效版本为 0（旧集合为 version 0），首个 Activate 写入 version 1；此后成员变更走状态机；
 4. 配套交付：查询接口（提案状态、生效高度、当前版本、急停状态）、CLI 命令、监控指标与告警；
 5. 运维文档：急停与恢复的操作流程、变更提案的生命周期说明。
 
@@ -293,12 +304,14 @@ type ParaCrossChainSwitch struct {
 
 **单元测试**
 
-- 状态机全部合法/非法转移：重复 Propose、缺治理批准的高价值 Activate、批准后 Cancel、Cancel 后 Activate、已完成提案再操作；
+- 状态机全部合法/非法转移：重复 Propose、外部直调 op=5/11 被拒、BLS Modify 只能生成 Pending、缺治理批准的高价值 Activate、批准后 Cancel、Cancel 后 Activate、已完成提案再操作；目标版本从 0 到 1、重复 Activate 与回退失败；
 - 分档边界：锁定资产 = 阈值、阈值 + 1；
 - 延迟边界：`EffectiveMainHeight - 1`（失败）、`EffectiveMainHeight`（成功）；
 - 幂等：同版本重复 Activate 失败；
-- 急停：新提交被拒（双向）、挂起提现不执行、恢复后可执行、无治理批准不可切换；
+- 急停：新提交被拒（双向）、挂起提现被跳过且 commit 不失败、Enable 后旧挂起项不重放而新提交可执行、无治理批准不可切换；
 - 阈值治理：未批准 `ParamApply` 失败、`Id` 与提案不匹配失败、重复 `ParamPropose` 失败、应用后新提案按新阈值分档且已有提案档位不变、链上无 key 时回落到代码默认值。
+- BLS 公钥轮换：保留地址但换公钥时，专用 Activate 写入函数必须覆盖已有地址的 `BlsPubKey`，不得复用不更新已有地址公钥的 `nodeGroupCreate`；验证移除地址不再参与 commit 验签。
+- 分档权威：主链余额高价值、平行链镜像余额低价值（或相反）时，平行链不得按本地余额重算 `Tier`；主链拒绝的激活不得在平行链落状态。
 
 **集成测试（testnode，主链 + 平行链）**
 
@@ -329,7 +342,7 @@ type ParaCrossChainSwitch struct {
 | 4 | 分档规则 | 锁定资产 > 10 万：必须治理批准，批准后锁 1 天且窗口内可取消；≤ 10 万且无批准：锁 7 天 |
 | 5 | 实现方案 | 验证人集合状态机 + 延迟到点后显式激活（commit 读路径不变） |
 | 6 | 首次建集合 | 保持现有自由注册（状态机只管"已有集合的更换"） |
-| 7 | 急停 | 治理可控、**双向**切断跨链（含入金），恢复后挂起提现可执行 |
+| 7 | 急停 | 治理可控、**双向**切断跨链（含入金）；恢复后新提交可执行，停用期间被跳过的旧挂起项不重放 |
 | 8 | 分档阈值 | 由**主链治理投票**决定（链上参数，初始 10 万 coins），两段式 ParamPropose/ParamApply 绑定数值；批准后立即生效、只影响此后新提案 |
 
 ## 17. 假设与默认口径（如需变更请在实施前提出）
@@ -337,7 +350,7 @@ type ParaCrossChainSwitch struct {
 1. **治理主体** = autonomy 自治 board（`IsAutonomyApprovedItem`），超级管理员兜底；
 2. **锁定资产口径** = `dapp.ExecAddress("user.p.<name>.paracross")` 的 coin 余额（token 暂不计入），在 `Propose` 时快照定档；
 3. **同一时刻仅一个待生效提案**，新提案必须等前一个 Activate/Cancel 之后；
-4. **提案 id** = `Propose` 交易的 hash；`Cancel` 权限 = 治理或提案发起地址；
+4. **提案 id** = 触发内部 Propose 的既有投票交易 hash（不设对外 Propose op=5/11）；`Cancel` 权限 = 治理或提案发起地址；
 5. **延迟参数**（1 天/7 天）走链配置；**分档阈值**由主链治理投票决定（第 6.5 节），代码默认值仅在链上无该 key 时生效；
 6. **监督节点组** 与超级节点组同样纳入本状态机；
-7. **版本号** 从 1 开始，已有节点组视为 version 1。
+7. **版本号** 链上无版本 key 的旧集合视为 version 0，首个成功 Activate 写入 version 1，此后每次 Activate 加 1。

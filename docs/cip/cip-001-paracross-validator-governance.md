@@ -59,15 +59,18 @@ paracross 的跨链权限模型把「节点组（super node group）」当作唯
 
 | op | 名称 | 作用 |
 |---|---|---|
-| 5 | `ParacrossValidatorSetPropose` | 提交节点组变更提案 |
+| 5 | 保留，不得作为外部入口 | 禁止直接分发 Propose；提案只由既有 2/3 投票完成路径在内部产生 |
 | 6 | `ParacrossValidatorSetApprove` | 治理批准（校验并记录） |
 | 7 | `ParacrossValidatorSetCancel` | 撤销提案 |
 | 8 | `ParacrossValidatorSetActivate` | 到点后激活（任何人可发） |
 | 9 | `ParacrossCrossChainDisable` | 急停：切断该链跨链资金来往 |
 | 10 | `ParacrossCrossChainEnable` | 解除急停 |
-| 11–14 | `ParacrossSupValidatorSet{Propose,Approve,Cancel,Activate}` | 监督节点组的同一状态机 |
+| 11 | 保留，不得作为外部入口 | 监督节点组的 Propose；只由既有监督组 2/3 投票完成路径在内部产生 |
+| 12–14 | `ParacrossSupValidatorSet{Approve,Cancel,Activate}` | 监督节点组的同一状态机 |
 | 15 | `ParacrossValidatorSetParamPropose` | 提交分档阈值修改提案（值随交易绑定） |
 | 16 | `ParacrossValidatorSetParamApply` | 治理批准后应用新阈值 |
+
+**Propose 授权边界**：`NodeGroupConfig`/`SupervisionNodeConfig` 不得向外部交易分发 op=5/11，必须返回不支持；提案只由既有节点组投票在内部 2/3 达成时写入。否则任意地址都能直接指定新集合，在低价值档无须治理批准、也无须现有验证人投票，等待 7 天后即可替换整个集合。
 
 - 提案状态常量：`ParaValidatorSetPending=0`、`Approved=1`、`Cancelled=2`、`Activated=3`；分档常量：`ParaValidatorSetTierLow=0`、`TierHigh=1`。
 - 新增错误：`ErrValidatorSetNotEffective`、`ErrValidatorSetPendingExists`、`ErrValidatorSetNoActive`、`ErrCrossChainDisabled`。
@@ -102,14 +105,14 @@ type paraValidatorSetChange struct {
 | `mavl-paracross-crosschain-switch-<title>` | 急停高度；**key 存在即禁用** | Disable/Enable（Enable 时删除） |
 | `mavl-paracross-crosschain-switchinfo-<title>` | `{reason, autonomyItemID}` | Disable |
 
-- 提案状态的编码**必须**确定性：版本字节 `=1`，其后依次为大端长度前缀字符串 `Id`、`FromAddr`、`AutonomyItemID`，`u32` 计数 + 逐项长度前缀的 `NewAddrs` 与 `NewBlsPubKeys`，`i64 × 5`（`ProposeMainHeight`/`LockedAssets`/`ApprovalMainHeight`/`EffectiveMainHeight`/版本号），`u8 tier`、`u8 status`、`u8 approved`；`Title` 不进编码，由 key 推导。解码**必须**校验版本字节与长度上限（64KB），异常输入返回错误而非 panic。
+- 提案状态的编码**必须**确定性：版本字节 `=1`，其后依次为大端长度前缀字符串 `Id`、`FromAddr`、`AutonomyItemID`，`u32` 计数 + 逐项长度前缀的 `NewAddrs` 与 `NewBlsPubKeys`，`i64 × 4`（`ProposeMainHeight`/`LockedAssets`/`ApprovalMainHeight`/`EffectiveMainHeight`），`u64` 版本号，`u8 tier`、`u8 status`、`u8 approved`；`Title` 不进编码，由 key 推导。解码**必须**校验版本字节与长度上限（64KB），异常输入返回错误而非 panic。
 - 新增日志类型 `TyLogParaValidatorSetConfig`，用于索引提案与激活事件。
 
 ### 规则
 
 **锁定资产口径**：某 title 的锁定资产 = `LoadExecAccount(ExecAddress(title + "paracross"), ExecAddress("paracross")).Balance`（主链视角，与 `executor/asset.go` 的入金账户一致），在 `Propose` 时快照定档。
 
-**Propose** 必须满足：
+**Propose（内部状态机步骤）**：由既有 `NodeConfig`/`SupervisionNodeConfig` 在内部 2/3 投票达成后触发，不对应可外部调用的 op=5/11。必须满足：
 
 1. 分叉已生效；
 2. `Title` 为规范形式 `user.p.<name>.` 且与交易 execer 精确对应（PR #1326 的 `IsValidParaTitle` + `checkParaTitleExecMatch`）；
@@ -118,7 +121,7 @@ type paraValidatorSetChange struct {
 5. `Addrs` 与 `BlsPubKeys` 数量相等且非空；地址去重并按地址排序（BLS 公钥随地址同步重排），保证主链与平行链写入字节一致；
 6. 新集合与当前生效集合不得完全相同。
 
-提案 `Id` = 提案交易哈希，`FromAddr` = 交易发起地址。`Tier` 按锁定资产是否**严格大于**阈值判定；未获治理批准前 `EffectiveMainHeight = 0`。
+提案 `Id` = 触发该提案的投票交易哈希，`FromAddr` = 该交易发起地址；`Version = 当前生效版本号 + 1`（链上尚无版本 key 时当前版本为 0，已有旧集合视为 version 0）。`LockedAssets` 与 `Tier` 只在主链按主链视角余额计算并快照；平行链的镜像账户地址对调，不得在平行链重算分档，平行链只按主链成功执行的交易结果跟随写入。`Tier` 按锁定资产是否**严格大于**阈值判定。未获治理批准时：低价值档 `EffectiveMainHeight = ProposeMainHeight + validatorSetDelayBlocksLow`；高价值档 `EffectiveMainHeight = 0`，待 Approve 后设为 `ApprovalMainHeight + validatorSetDelayBlocksHigh`。
 
 **Approve**：提案必须为 `Pending`；治理判定**仅在主链执行**（`if !cfg.IsPara()`），平行链跟随主链结果。治理通过 = autonomy `IsAutonomyApprovedItem(AutonomyItemID, Id)` 成功，或 `isSuperManager(fromaddr)`；否则返回 `ErrNotAllow`。成功后记录 `Approved=true`、`ApprovalMainHeight = 当前主链高度`、`EffectiveMainHeight = ApprovalMainHeight + validatorSetDelayBlocksHigh`。
 
@@ -128,9 +131,11 @@ type paraValidatorSetChange struct {
 
 1. 提案状态为 `Pending` 或 `Approved`；
 2. 当前主链高度 ≥ `EffectiveMainHeight`；未获批准的 `TierHigh` 提案 `EffectiveMainHeight` 恒为 0，但**不得**因此被激活——`Tier == TierHigh && !Approved` 时**必须**拒绝并返回 `ErrValidatorSetNotEffective`；
-3. 提案版本号 > 当前生效版本号。
+3. 提案的 `Version` 恰等于当前生效版本号 + 1（目标版本在 Propose 时确定，防止重复激活或版本回退）。
 
-执行内容：写入该组别的集合 KV 与每节点状态（含 BLS 公钥，复用现有 `nodeGroupCreate` / 监督组写入路径）、版本号加一、写 history、状态置 `Activated`。**重复 Activate 必须失败**（幂等）。
+执行内容：新增专用写入函数，对目标组别的集合 KV 与每节点状态做全量覆盖（含 BLS 公钥）、写入提案目标版本号、写 history、状态置 `Activated`；**不得复用 `nodeGroupCreate`/`updateNodeAddrStatus`/`updateSupervisionNodeAddrStatus`**：它们对已有地址不更新 `BlsPubKey`，按新状态走还会报 `ErrParaNodeOpStatusWrong`，会导致“保留地址、仅轮换 BLS 公钥”无法生效。被移除的地址从生效集合移除，不再参与验证。**重复 Activate 必须失败**（幂等）。
+
+治理批准、分档门槛和时间锁只在主链判定；平行链不读取本地镜像余额或本地 `superManager` 重算分档/治理，不得把字段缺省值 0 当作低价值档独立放行。主链失败的交易不会进入平行链（`filtertxs.go` 的 `checkReceiptExecOk`），平行链只对主链成功执行的提案/批准/激活写入本地状态。
 
 ### 入口接管
 
@@ -151,17 +156,18 @@ type paraValidatorSetChange struct {
 2. 董事会针对该提案交易 hash 发起 autonomy item 并投票通过；
 3. `ParacrossValidatorSetParamApply`（op=16）：携带 `AutonomyItemID` 与 `Id`（= 提案交易 hash），校验 `IsAutonomyApprovedItem(AutonomyItemID, Id)` 成功后写入 `mavl-paracross-valset-threshold`。
 
-**为什么必须两段式**：autonomy item 只能绑定一个交易 hash。若只允许一笔交易（把新数值放在 item 描述中），链上无法证明董事会批准的就是该数值——任何持有同一 itemID 的人都能提交任意阈值。两段式让「提案交易 hash」同时绑定「新数值」，与现有 `NodeGroupApply → autonomy item → NodeGroupApprove` 的安全边界一致。
+**为什么必须两段式**：autonomy item 只能绑定一个交易 hash。若只允许一笔交易（把新数值放在 item 描述中），链上无法证明董事会批准的就是该数值——任何持有同一 itemID 的人都能提交任意阈值。两段式让「提案交易 hash」同时绑定「新数值」。这一绑定来自提案 hash；`ForkParaFreeRegister` 之后现有 `NodeGroupApprove` 已是申请人自审批，不能作为安全边界依据（只与自由注册前的旧两级路径同构）。
 
 阈值变更**立即生效**，但**只影响此后新提交的提案**：提案在 `Propose` 时已快照其 `Tier`，阈值变化**不得**改变已存在提案的档位。变更本身不改变任何链的锁定资产，因此不设额外时间锁。
 
 ### 跨链急停
 
 - 粒度：per 平行链 title。触发与解除**必须**经治理批准（autonomy 项或超级管理员），并链上记录原因与设置高度。
+- 原因承载：不新增 protobuf，op=9/10 使用现有 `ParaNodeGroupConfig.Addrs` 字段传递 UTF-8 原因文本（必填，至多 256 字节）；`Title`、`Op`、`Id`、`AutonomyItemID` 语义不变。
 - 生效范围（**双向**）：
   1. 新提交：该链的 `AssetTransfer`、`AssetWithdraw`、`CrossAssetTransfer`（execer 为 `user.p.<title>.paracross`）**必须**失败并返回 `ErrCrossChainDisabled`；
   2. 已挂起：`execCrossTxs` 执行挂起提现（ExecPack）时，被禁用 title 的交易**必须**跳过——不执行、不改状态，且**不得**让 commit 交易失败（避免停链）；
-  3. 解除后挂起提现可正常执行，无需重新提交；
+  3. 被跳过的挂起项**不会补执行或重放**：`commitTxDoneStep2` 在 `procCrossTxs` 之前已推进 `titleStatus.Height`，后续同高度 commit 只记 record，`loopCommitTxDone` 从下一高度继续，链上也没有重放队列。`Enable` 只恢复后续新提交，原挂起项需按资产流程重新提交或补偿，资金仍留在该链的 paracross 池中，规范**不得**承诺“无需重新提交”；
   4. 不影响已验证历史与验证人变更流程（两者独立）。
 - 被禁用的 parallel chain 状态**不得**影响其它 title。
 
@@ -182,7 +188,7 @@ type paraValidatorSetChange struct {
 
 - 未达分叉高度：行为与现状完全一致，无需迁移。
 - 分叉高度后：**必须**先升级主链与**全部**平行链节点。未升级的平行链节点会与主链对"有效集合"的判断不一致，导致共识停摆或分叉——与既有 paracross 分叉的升级要求相同。
-- 已存在的节点组视为 version 1，无需迁移；其后续成员变更走本状态机。
+- 已存在的节点组无需迁移：链上尚无版本 key 时有效版本为 0（旧集合视为 version 0），首个成功 Activate 写入 version 1；其后续成员变更走本状态机。
 - 现有查询与 CLI 保持可用；新增查询与命令为增量。
 
 ## 安全考虑
@@ -207,22 +213,24 @@ type paraValidatorSetChange struct {
 **残留风险**
 
 - 首次建组仍为自由注册：无生效集合的平行链仍可能被他人抢先建立集合，此后才受时间锁保护。缓解：急停止血；监控"已有平行链 title 出现新节点组/自审批"。
-- 参数（阈值、延迟区块数）若各节点配置不一致，会造成两侧判断不一致。缓解：纳入升级检查清单，后续可迁移为治理参数/mver 固化。
+- 参数（延迟区块数）及治理兜底使用的 `config.exec.sub.manage.superManager` 若各主链节点配置不一致，会造成治理/状态判断不一致。缓解：纳入升级检查清单并保持全网一致；阈值已经链上治理，不来自节点配置。
+- 急停期间被跳过的挂起跨链项不会自动重放，可能令用户在 Enable 后仍需重新提交或运营补偿。缓解：部署前演练与核对流程、Enable 前盘点；本期不引入重放队列。
 - `Activate` 需要有人发送（低价值链不会自动生效）。缓解：任何人可发；CLI 与监控提示。
 
 ## 测试与参考实现
 
-参考实现：`docs/superpowers/plans/2026-10-14-paracross-validator-governance.md`（12 个 TDD 任务），设计工作稿：`docs/superpowers/specs/2026-10-14-paracross-validator-governance-design.md`。
+参考实现：`docs/superpowers/plans/2026-10-14-paracross-validator-governance.md`（13 个 TDD 任务），设计工作稿：`docs/superpowers/specs/2026-10-14-paracross-validator-governance-design.md`。
 
 必须覆盖的用例：
 
-- 状态机全部合法/非法转移：重复 Propose、缺治理批准的高价值 Activate、批准后 Cancel、已激活提案再操作、重复 Activate、版本回退；
+- 状态机全部合法/非法转移：重复 Propose、外部直调 op=5/11 被拒、缺治理批准的高价值 Activate、批准后 Cancel、已激活提案再操作、重复 Activate、版本回退；首个版本号从 0 增至 1；
 - 分档边界：锁定资产 = 阈值、阈值 + 1；
 - 延迟边界：`EffectiveMainHeight - 1` 失败、`EffectiveMainHeight` 成功；
-- 主链/平行链一致性：同一批交易在两侧执行后集合 KV 与 BLS 公钥逐字节相同；
+- 主链/平行链一致性：主链与平行链镜像余额分档相反时，平行链不得按本地余额重算分档；同一批主链成功交易在两侧执行后集合 KV 与 BLS 公钥逐字节相同；
+- 地址保留但 BLS 公钥轮换时必须写入新公钥并生效（覆盖专用写入函数，不能直接复用 `nodeGroupCreate`）；
 - 回滚：丢弃 Activate 的 receipt KV 后版本号与集合回到旧值；
 - 阈值治理：未经治理批准的 `ParamApply` 必须失败；携带与提案交易 hash 不匹配的 `Id` 必须失败；应用后新提案按新阈值分档、**已有提案档位不变**；
-- 急停：双向提交被拒、挂起提现不执行且 commit 不失败、解除后恢复；
+- 急停：双向提交被拒、挂起提现不执行且 commit 不失败、解除后旧挂起项不重放而新提交恢复；
 - 回归：现有 nodegroup/node/supervision/asset/rollup 测试全绿；
 - 配置：所有含 `[fork.sub.paracross]` 的配置文件补键后可正常解析（缺键会 panic）。
 

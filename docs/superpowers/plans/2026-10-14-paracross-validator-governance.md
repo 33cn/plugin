@@ -50,7 +50,7 @@
 | `plugin/dapp/paracross/executor/query.go`（改） | 查询接口 |
 | `plugin/dapp/paracross/commands/paracross.go`（改） | CLI |
 | `plugin/dapp/paracross/executor/{valsetstore,valset,circuitbreaker,valsetparam}_test.go`（新） | 单元测试 |
-| `chain33.fork.toml` 等 11 个含 `[fork.sub.paracross]` 的配置（改） | 分叉高度 |
+| 6 个受版本控制的含 `[fork.sub.paracross]` 的配置文件（改，清单见 Task 11） | 分叉高度 |
 
 ---
 
@@ -66,9 +66,9 @@
 - Consumes: 无
 - Produces:
   - `pt.ForkParaValidatorSet = "ForkParaValidatorSet"`（`InitFork` 中 `RegisterDappFork(ParaX, ForkParaValidatorSet, 0)`）
-  - `pt.ParacrossValidatorSetPropose=5`、`ParacrossValidatorSetApprove=6`、`ParacrossValidatorSetCancel=7`、`ParacrossValidatorSetActivate=8`
+  - `pt.ParacrossValidatorSetPropose=5`（保留常量，不得对外分发）、`ParacrossValidatorSetApprove=6`、`ParacrossValidatorSetCancel=7`、`ParacrossValidatorSetActivate=8`
   - `pt.ParacrossCrossChainDisable=9`、`ParacrossCrossChainEnable=10`
-  - `pt.ParacrossSupValidatorSetPropose=11`、`...Approve=12`、`...Cancel=13`、`...Activate=14`
+  - `pt.ParacrossSupValidatorSetPropose=11`（保留常量，不得对外分发）、`...Approve=12`、`...Cancel=13`、`...Activate=14`
   - `pt.ParaValidatorSetPending=0`、`ParaValidatorSetApproved=1`、`ParaValidatorSetCancelled=2`、`ParaValidatorSetActivated=3`
   - `pt.ParacrossValidatorSetParamPropose=15`、`pt.ParacrossValidatorSetParamApply=16`（分档阈值治理）
   - `pt.ParaValidatorSetTierLow=0`、`ParaValidatorSetTierHigh=1`
@@ -130,7 +130,7 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
   - `(a *action) validatorSetVersion(kind, title string) uint64`（不存在返回 0）
   - `(a *action) validatorSetThreshold() int64`（读 `mavl-paracross-valset-threshold`，缺失回落 `validatorSetThresholdDefault(cfg)`）
   - `(a *action) getValidatorSetParamChange() (id string, value int64, ok bool)` / `(a *action) saveValidatorSetParamChange(id string, value int64) *types.KeyValue`
-  - 编码格式 v1（全部大端）：`u8 version=1`，随后依次为长度前缀字符串 `Id`、`FromAddr`、`AutonomyItemID`，`u32 count` + 逐项长度前缀 `NewAddrs`，`u32 count` + 逐项长度前缀 `NewBlsPubKeys`，`i64` × 5（`ProposeMainHeight`、`LockedAssets`、`ApprovalMainHeight`、`EffectiveMainHeight`、版本号），`u8 tier`、`u8 status`、`u8 approved`。`Title` 不进编码（由 key 推导，读取时回填）。
+  - 编码格式 v1（全部大端）：`u8 version=1`，随后依次为长度前缀字符串 `Id`、`FromAddr`、`AutonomyItemID`，`u32 count` + 逐项长度前缀 `NewAddrs`，`u32 count` + 逐项长度前缀 `NewBlsPubKeys`，`i64` × 4（`ProposeMainHeight`、`LockedAssets`、`ApprovalMainHeight`、`EffectiveMainHeight`），`u64` 版本号，`u8 tier`、`u8 status`、`u8 approved`。`Title` 不进编码（由 key 推导，读取时回填）。
 
 - [ ] **Step 1: 写失败测试** — `TestValidatorSetChangeEncodeDecodeRoundTrip`（构造含 2 个 addr/blspub 的完整结构，编码→解码，`assert.Equal` 全字段）、`TestValidatorSetChangeDecodeRejectsBadVersion`（首字节改 9 → 返回 error）、`TestValidatorSetChangeDecodeRejectsTruncated`（截断一半 → error）、`TestValidatorSetChangeKeyLayout`（断言三个 key 的字符串前缀为 `mavl-paracross-valset-super-`）。
 - [ ] **Step 2: 运行确认失败** — `go test ./plugin/dapp/paracross/executor/ -run TestValidatorSetChange -v` → FAIL（undefined）。
@@ -140,7 +140,7 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 
 ---
 
-### Task 3: Propose
+### Task 3: Propose（内部状态机 helper）
 
 **Files:**
 - Create: `plugin/dapp/paracross/executor/valset.go`
@@ -149,20 +149,20 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 **Interfaces:**
 - Consumes: Task 1/2；`a.checkParaTitleExecMatch(title string) error`、`a.getNodesGroup(title) (map[string]struct{}, []string, error)`（现状）、`getSupervisionNodeGroupAddrs`（现状）
 - Produces:
-  - `(a *action) validatorSetChangePropose(kind string, config *pt.ParaNodeGroupConfig) (*types.Receipt, error)`
   - `(a *action) proposeValidatorSetChange(kind, title, id string, addrs, blsPubKeys []string) (*types.Receipt, error)`（Task 6 复用）
   - `(a *action) lockedAssets(title string) (int64, error)`
   - `(a *action) activeValidatorSet(kind, title string) (map[string]struct{}, []string, error)`
 
 - [ ] **Step 1: 写失败测试** — `valset_test.go` 用 `chain33TestMainCfg` + memdb + `apimock`（参考 `superaccount_test.go` 的 `NodeManageTestSuite` 装配），先 `setNodeGroupAddrs(Title, Account14K,...)` 造出生效集合：
-  - `TestValidatorSetProposeOK`：addrs 乱序 + 重复 → 断言写入的提案 `NewAddrs` 已去重排序、`Status==ParaValidatorSetPending`、`Tier==ParaValidatorSetTierLow`（锁定资产 0）、`EffectiveMainHeight==ProposeMainHeight+60480`。
+  - `TestValidatorSetProposeOK`：addrs 乱序 + 重复 → 断言写入的提案 `NewAddrs` 已去重排序、`Status==ParaValidatorSetPending`、`Tier==ParaValidatorSetTierLow`（锁定资产 0）、`EffectiveMainHeight==ProposeMainHeight+60480`、`Version==1`（旧集合无版本 key 视为 0）。
   - `TestValidatorSetProposeRejectsSecondPending`：连续两次 Propose → 第二次 `errors.Cause(err)==pt.ErrValidatorSetPendingExists` 且第一次的提案未变。
   - `TestValidatorSetProposeRejectsNonCanonicalTitle`：`Title="user.p.test"`（无结尾点）→ `errors.Cause(err)==pt.ErrInvalidTitle`。
   - `TestValidatorSetProposeRejectsEmptyChange`：新集合与当前集合相同 → error。
   - `TestValidatorSetProposeRejectsWhenNoActiveSet`：该 title 无生效集合 → `errors.Cause(err)==pt.ErrValidatorSetNoActive`。
   - `TestValidatorSetProposeHighTier`：`setExecAccountBalance(Title+pt.ParaX, 100000*precision+1)` → `Tier==ParaValidatorSetTierHigh` 且 `EffectiveMainHeight==0`（未批准前为 0）。
+  - `TestValidatorSetProposeMainChainOnlyTier`：平行链镜像账户余额与主链相反时，不得在平行链按本地余额重算或改写主链定档。
 - [ ] **Step 2: 运行确认失败** — `go test ./plugin/dapp/paracross/executor/ -run TestValidatorSetPropose -v` → FAIL。
-- [ ] **Step 3: 实现** — 前置校验顺序：fork → `checkParaTitleExecMatch` → 已有生效集合（`activeValidatorSet` 非空）→ 无 pending/approved 提案 → addrs/blspubs 数量相等非空 → 去重排序（addr 与 bls 配对后按 addr 排序）→ 与当前集合不同；随后 `lockedAssets` 与 `a.validatorSetThreshold()` 比较定档（阈值来自链上治理参数，缺失时用代码默认值），写提案 KV、发 log `pt.TyLogParaValidatorSetConfig`（log 结构沿用现有 `pt.ReceiptParaNodeGroupConfig`）。
+- [ ] **Step 3: 实现** — 本操作仅是既有 2/3 投票完成后的内部 helper，不得作为对外 op=5/11 分发。前置校验顺序：fork → `checkParaTitleExecMatch` → 已有生效集合（`activeValidatorSet` 非空）→ 同 title（同组别）无 pending/approved 提案 → addrs/blspubs 数量相等非空 → 去重排序（addr 与 bls 配对后按 addr 排序）→ 与当前集合不同；随后 `Version = validatorSetVersion()+1`（无版本 key 返回 0），**仅主链**用 `lockedAssets` 与 `a.validatorSetThreshold()` 比较定档；平行链只跟随主链成功交易，不得按镜像余额重算 `Tier`。写提案 KV、发 log `pt.TyLogParaValidatorSetConfig`（log 结构沿用现有 `pt.ReceiptParaNodeGroupConfig`）。
 - [ ] **Step 4: 运行确认通过** — 同上 → PASS。
 - [ ] **Step 5: 提交** — `git commit -m "feat(paracross): add validator set change proposal"`
 
@@ -201,7 +201,7 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 - Test: `plugin/dapp/paracross/executor/valset_test.go`
 
 **Interfaces:**
-- Consumes: Task 2/3/4；`nodeGroupCreate`（super 写集合+每节点 BLS 状态的现有实现）、`supervisionNodeGroupCreate`/`updateSupervisionNodeAddrStatus`
+- Consumes: Task 2/3/4；新增专用写入函数来全量覆盖集合与每节点状态（**不得直接复用** `nodeGroupCreate`/`updateNodeAddrStatus`/`updateSupervisionNodeAddrStatus`：它们不更新已有地址的 BLS 公钥，按新状态走还会报 `ErrParaNodeOpStatusWrong`）
 - Produces:
   - `(a *action) validatorSetChangeActivate(kind string, config *pt.ParaNodeGroupConfig) (*types.Receipt, error)`
   - `(a *action) writeActiveValidatorSet(kind string, c *paraValidatorSetChange) (*types.Receipt, error)`
@@ -212,8 +212,10 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
   - `TestValidatorSetActivateHighTierWithoutApprovalFails`（写死在断言里，对应 Review Focus 1）。
   - `TestValidatorSetActivateTwiceFails`（Review Focus 6）。
   - `TestValidatorSetActivateRejectsVersionRegression`：手工把版本号设为 2 后再 Activate 版本 1 的提案 → error。
+  - `TestValidatorSetActivateRotatesBlsPubKey`：保留已有地址、仅替换其 BLS 公钥，成功激活后状态 KV 中必须是新公钥；移除一个地址后验证其不再有 commit 验签资格。
+  - `TestValidatorSetVersionStartsFromZero`：旧集合无版本 key 时有效版本为 0；首个 Activate 写 1，不能重复激活或跳过目标版本。
 - [ ] **Step 2: 运行确认失败** → FAIL。
-- [ ] **Step 3: 实现** — 校验顺序：fork → title/execer → 提案存在且 `Status∈{Pending,Approved}` → `mainHeight ≥ EffectiveMainHeight` → `Tier==Low || Approved` → `c.Version > validatorSetVersion()`；通过后 `writeActiveValidatorSet`（super 复用 `nodeGroupCreate`，supervision 复用监督组写入）+ 版本+1 + 写 history + 状态置 Activated。
+- [ ] **Step 3: 实现** — 校验顺序：fork → title/execer → 提案存在且 `Status∈{Pending,Approved}` → 主链执行 `mainHeight ≥ EffectiveMainHeight` 与 `Tier==Low || Approved`（平行链不按镜像余额/本地 superManager 重算分档或治理）→ `c.Version == validatorSetVersion()+1`。通过后 `writeActiveValidatorSet` 用专用全量写入函数覆盖该组别地址集合与每个新集合成员的 `ParaNodeAddrIdStatus.BlsPubKey`，写 `valset-version=c.Version`、history，状态置 Activated；不要直接复用旧的 Apply/Approve 写入路径。
 - [ ] **Step 4: 运行确认通过** → PASS。
 - [ ] **Step 5: 提交** — `git commit -m "feat(paracross): activate validator set changes after timelock"`
 
@@ -227,19 +229,21 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 - Test: `plugin/dapp/paracross/executor/valset_test.go`
 
 **Interfaces:**
-- Consumes: Task 3 `proposeValidatorSetChange`
+- Consumes: Task 3 `proposeValidatorSetChange`（仅内部 helper）
 - Produces:
-  - `NodeGroupConfig` 新增 op 分发：5/6/7/8 → super 状态机；9/10 → 急停；11/12/13/14 → supervision 状态机
+  - `NodeGroupConfig` 新增 op 分发：6/7/8 → super 状态机；9/10 → 急停；12/13/14 → supervision 状态机；op=5/11 必须返回 `ErrParaUnSupportNodeOper`，不得分发
   - `NodeConfig` 成员变更在 2/3 达成后，**分叉后**改为调用 `proposeValidatorSetChange`（新集合 = 当前集合 ± 成员，proposal id = 当前 tx hash），不再直接 `updateNodeGroup`
   - `SupervisionNodeConfig` 同理（kind=`validatorGroupSupervision`）
 
 - [ ] **Step 1: 写失败测试**
-  - `TestNodeGroupConfigDispatchesValidatorSetOps`：op=5 走状态机（断言写入提案），op=1 仍走旧流程。
+  - `TestNodeGroupConfigDispatchesValidatorSetOps`：op=6/7/8 走状态机，op=1 仍走旧流程。
+  - `TestDirectProposeOpRejected`：外部交易用 op=5/11 必须失败且不写提案，不能绕过 2/3 投票。
   - `TestNodeVoteCompletionCreatesProposal`：用现有 `nodeVote` 测试辅助把票数推到 2/3 → 断言 `mavl-paracross-nodes-title-<title>` **未变**、而 `valset-super-change-<title>` 已写入新集合（Review Focus 3 的前置条件）。
   - `TestBootstrapStillWritesSetDirectly`：op=1/2 首次建组仍直接写集合（回归，确保没被接管）。
   - `TestSupervisionChangeCreatesProposal`：监督组变更同样只产生提案。
+  - `TestBLSModifyCreatesProposal`：分叉后 NodeConfig / SupervisionNodeConfig 的 Modify 仍只允许地址本人发起，但只生成 Pending 提案，`ParaNodeAddrIdStatus.BlsPubKey` 不得立即改变；高价值档未批准不能 Activate。
 - [ ] **Step 2: 运行确认失败** → FAIL。
-- [ ] **Step 3: 实现** — 在 `NodeGroupConfig` 的 op switch 末尾加分支；把 `nodeJoin`/`nodeQuit`/`nodeVote` 中调用 `updateNodeGroup` 的位置改为"若 fork 生效 → 计算新集合后 `proposeValidatorSetChange`，否则保持原逻辑"；`SupervisionNodeConfig` 同构。
+- [ ] **Step 3: 实现** — 在 `NodeGroupConfig` / `SupervisionNodeConfig` 的 op switch 中只增加 6/7/8、9/10、12/13/14 分支，op=5/11 明确拒绝。把 `nodeJoin`/`nodeQuit`/`nodeVote` 中调用 `updateNodeGroup` 的位置改为"若 fork 生效 → 计算新集合后 `proposeValidatorSetChange`，否则保持原逻辑"；同时接管 `nodeModify`/`supervisionNodeModify`：保留自授权校验，但分叉后只生成 Pending（当前集合 + 该地址新公钥），不直接写 BLS 状态；`SupervisionNodeConfig` 同构。
 - [ ] **Step 4: 运行确认通过** → PASS（并跑 `go test ./plugin/dapp/paracross/executor/` 全量）。
 - [ ] **Step 5: 提交** — `git commit -m "feat(paracross): route member changes through validator set state machine"`
 
@@ -304,16 +308,18 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
   - `(a *action) isCrossChainDisabled(title string) bool`
   - `calcCrossChainSwitchKey(title string) []byte` → `mavl-paracross-crosschain-switch-<title>`（值 = `types.Encode(&types.Int64{Data: setMainHeight})`，**key 存在即禁用**）
   - `calcCrossChainSwitchInfoKey(title string) []byte` → `mavl-paracross-crosschain-switchinfo-<title>`（值 = `types.Encode(&types.ReqMultiStrings{Datas: []string{reason, autonomyItemID}})`)
+  - `reason` 复用 `ParaNodeGroupConfig.Addrs` 承载（必填 UTF-8，长度 ≤256 字节）；`CoinsFrozen` 只给阈值提案使用，不新增 protobuf 字段。
   - `Enable` 用 `Set(key, nil)` 删除两个 key。
 
 - [ ] **Step 1: 写失败测试**
   - `TestCrossChainDisableRequiresGovernance`：非治理地址 → `types.ErrNotAllow`。
   - `TestCrossChainDisableSetsSwitch`：治理地址 → `isCrossChainDisabled==true`、info 含 reason。
+  - `TestCrossChainDisableRejectsEmptyOrOversizeReason`（`config.Addrs` 为空或超过 256 字节 → error）。
   - `TestCrossChainEnableClearsSwitch`：`Enable` 后 `isCrossChainDisabled==false`。
   - `TestCrossChainDisableTwiceFails` / `TestCrossChainEnableWhenEnabledFails`（幂等边界）。
   - `TestCrossChainDisableRejectsNonCanonicalTitle`。
 - [ ] **Step 2: 运行确认失败** → FAIL。
-- [ ] **Step 3: 实现** — 复用 Task 4 的 `checkValidatorSetGovernance` 逻辑（抽成 `checkValidatorSetGovernance(config *pt.ParaNodeGroupConfig) error` 供两者共用）。
+- [ ] **Step 3: 实现** — 复用 Task 4 的 `checkValidatorSetGovernance` 逻辑（抽成 `checkValidatorSetGovernance(config *pt.ParaNodeGroupConfig) error` 供两者共用），并只在主链执行治理校验；平行链按主链成功交易跟随。Disable 从 `config.Addrs` 读取并校验 reason，写入 switchinfo；Enable 删除 switch 与 switchinfo 两个 key。
 - [ ] **Step 4: 运行确认通过** → PASS。
 - [ ] **Step 5: 提交** — `git commit -m "feat(paracross): governance controlled cross chain circuit breaker"`
 
@@ -326,20 +332,21 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 - Test: `plugin/dapp/paracross/executor/circuitbreaker_test.go`
 
 **Interfaces:**
-- Consumes: Task 8
+- Consumes: Task 1/9
 - Produces:
   - `(a *action) checkCrossChainEnabled(title string) error`（禁用时返回 `pt.ErrCrossChainDisabled`，Task 1 定义）
   - 提交入口：`AssetTransfer`、`AssetWithdraw`、`CrossAssetTransfer` 三个 action 在 fork 生效时先调 `checkCrossChainEnabled(title)`；title 用 chain33 的 `types.GetParaExecTitleName(string(a.tx.Execer))` 推导；若解析失败（非 `user.p.<name>.paracross` execer）则不做拦截并保持现状（这三个 action 在主链本来就只能以该形态提交）
-  - 执行入口：`execCrossTxs` 对禁用 title **跳过**（返回空 receipt，不报错）
+  - 执行入口：`execCrossTxs` 对禁用 title **跳过**（返回空 receipt，不报错）；不改变现有 `titleStatus.Height` 推进、无重放队列，Enable 后旧挂起项不补执行
 
 - [ ] **Step 1: 写失败测试**
   - `TestDisabledChainRejectsCrossAssetTransferSubmit`：设置 switch 后提交 `CrossAssetTransfer` → 失败且无 KV 变化。
   - `TestDisabledChainRejectsAssetTransferAndWithdrawSubmit`（双向：入金与出金都拒）。
   - `TestDisabledChainSkipsPendingCrossTxExecution`：构造 `crossTxs` 调 `a.execCrossTxs(title, ...)` → 返回空 receipt、无错误、账户余额不变（Review Focus 4）。
   - `TestDisabledChainCommitDoesNotFail`：走 `procCrossTxs` 路径断言 commit 仍成功。
-  - `TestEnabledChainUnaffected`（回归）。
+  - `TestDisabledChainSkippedTxNotReplayedAfterEnable`：禁用期间提交被跳过 → Enable 后同一 old pending 不会被自动执行；重新提交的新跨链提现才是新入口。
+  - `TestEnabledChainNewCrossTransferWorks`（回归）。
 - [ ] **Step 2: 运行确认失败** → FAIL。
-- [ ] **Step 3: 实现** — 提交入口三个 action 加检查；`execCrossTxs` 循环前判断 `isCrossChainDisabled(title)`，为真直接返回 `&types.Receipt{}, nil`。
+- [ ] **Step 3: 实现** — 提交入口三个 action 加检查；`execCrossTxs` 循环前判断 `isCrossChainDisabled(title)`，为真直接返回 `&types.Receipt{}, nil`。在规范/注释和测试中明确旧挂起项不会补执行，不实现自动重放。
 - [ ] **Step 4: 运行确认通过** → PASS。
 - [ ] **Step 5: 提交** — `git commit -m "feat(paracross): enforce cross chain circuit breaker on submit and execution"`
 
@@ -348,7 +355,9 @@ func TestValidatorSetParamsFromConf(t *testing.T) {
 ### Task 11: 配置文件补分叉键
 
 **Files:**
-- Modify: `chain33.fork.toml`、`chain33.para.toml`、`chain33.para.toml.readme`、`plugin/dapp/evm/cmd/ci2/chain33.proxyminer.toml`、`plugin/dapp/ticket/executor/testdata/chain33.cfg.toml`、`plugin/dapp/ticket/rpc/rpc_test.go`、`build/ci/{cross2eth,bridgevmxgo,rollup,rgbx}/chain33.para.toml`、`build/ci/evm2/chain33.proxyminer.toml`
+- Modify: `chain33.fork.toml`、`chain33.para.toml`、`chain33.para.toml.readme`、`plugin/dapp/evm/cmd/ci2/chain33.proxyminer.toml`、`plugin/dapp/ticket/executor/testdata/chain33.cfg.toml`、`plugin/dapp/ticket/rpc/rpc_test.go`
+
+> 以上是当前树内受版本控制且包含 `[fork.sub.paracross]` 的 6 个文件；`build/ci/**` 为 `make reset` 生成的未跟踪文件，不能作为 Task 11 的提交目标。
 
 **Interfaces:**
 - Consumes: Task 1 的 `ForkParaValidatorSet`
@@ -380,9 +389,9 @@ Expected: 列出全部文件为 MISSING。
 - Produces: 端到端用例，证明主链与平行链执行同一批交易后状态一致
 
 - [ ] **Step 1: 写失败测试**
-  - `TestValidatorSetChangeMainParaConsistency`：同一批交易（Propose→Approve→Activate）分别在 `chain33TestMainCfg`（主链）与 `chain33TestCfg`（平行链，`Title="user.p.test."`）构造的 executor 上按相同顺序执行，断言两侧 `mavl-paracross-nodes-title-<title>` 内容与每节点 BLS 公钥**逐字节相同**。
+  - `TestValidatorSetChangeMainParaConsistency`：同一批主链成功交易（Approve→Activate）分别在 `chain33TestMainCfg`（主链）与 `chain33TestCfg`（平行链，`Title="user.p.test."`）构造的 executor 上按相同顺序执行，断言两侧 `mavl-paracross-nodes-title-<title>` 内容与每节点 BLS 公钥**逐字节相同**；并覆盖两侧镜像余额相反时不改变主链 `Tier`、平行链不按本地余额重算。
   - `TestValidatorSetRollbackRestoresActiveSet`：Activate 产生 receipt 后丢弃 receipt KV（模拟回滚），断言版本号与集合仍是旧值。
-  - `TestCircuitBreakerEndToEnd`：建组 → 禁用 → 提交被拒 → 挂起提现不执行 → 恢复 → 提现可执行。
+  - `TestCircuitBreakerEndToEnd`：建组 → 禁用 → 提交被拒 → 已挂起提现不执行且 commit 成功 → 恢复 → 旧挂起项不重放、新提交的提现可执行。
 - [ ] **Step 2: 运行确认失败** → FAIL（用例先写，实现已就绪时应只剩断言问题；若直接通过，说明用例无效，必须重写为能捕获上述断言的形态）。
 - [ ] **Step 3: 修正实现中的不一致**（若测试暴露主链/平行链差异）。
 - [ ] **Step 4: 运行确认通过** — `go test ./plugin/dapp/paracross/... -count=1` 全绿。
@@ -399,13 +408,13 @@ Expected: 列出全部文件为 MISSING。
 **Interfaces:**
 - Consumes: Task 7/8/9 的查询与 op
 - Produces:
-  - `paracross valset propose|approve|cancel|activate`（参数：paraName、addrs、blspubs、id、autonomyItemID）
+  - `paracross valset approve|cancel|activate`（参数：paraName、id、autonomyItemID；不提供外部 propose，变更提案只由既有节点投票完成产生）
   - `paracross crosschain disable|enable --paraName --reason`
   - `paracross valset threshold propose --coins <newThreshold> --autonomyItemID <id>` / `paracross valset threshold apply --id <proposalTxHash> --autonomyItemID <id>`
   - `paracross valset status --paraName`
-  - 运维文档：变更生命周期、急停/恢复 SOP、监控项（`valset pending` 年龄、`tier`、紧停开关状态）
+  - 运维文档：变更生命周期、急停/恢复 SOP、监控项（`valset pending` 年龄、`tier`、急停开关状态）；明确恢复后旧挂起项不自动重放，需核对并重新提交
 
-- [ ] **Step 1: 写失败测试** — `plugin/dapp/paracross/commands/paracross_test.go`：`TestValidatorSetCmdBuildsPayload` 断言 `CreateTx` 的 `Execer=="user.p.test.paracross"`、`Payload` 解码后 `Op==pt.ParacrossValidatorSetPropose`。
+- [ ] **Step 1: 写失败测试** — `plugin/dapp/paracross/commands/paracross_test.go`：`TestValidatorSetCmdBuildsPayload` 断言 `CreateTx` 的 `Execer=="user.p.test.paracross"`、`Payload` 解码后 `Op==pt.ParacrossValidatorSetApprove`；CLI 不暴露外部 Propose。
 - [ ] **Step 2: 运行确认失败** → FAIL。
 - [ ] **Step 3: 实现命令与文档**（复用现有 `nodeGroupApply` 的 flag/`rpctypes.CreateTxIn` 写法）。
 - [ ] **Step 4: 运行确认通过** — `go test ./plugin/dapp/paracross/commands/ -count=1` → PASS。
