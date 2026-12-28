@@ -581,19 +581,22 @@ render_configs() {
     require_phase1_deposit_source
     log "render chain33 configs (netName=${SIGNET_BTC_NETWORK})"
     local chain33_dir main_cfg
-    local cp_height cp_hash cp_block="" fork_height
+    local cp_height cp_hash cp_header cp_block="" fork_height
     cp_height="${SIGNET_BTC_CHECKPOINT_HEIGHT:-}"
     cp_hash="${SIGNET_BTC_CHECKPOINT_HASH:-}"
-    if [ -n "$cp_height" ] || [ -n "$cp_hash" ]; then
-        if [ -z "$cp_height" ] || [ -z "$cp_hash" ]; then
-            fail "SIGNET_BTC_CHECKPOINT_HEIGHT and SIGNET_BTC_CHECKPOINT_HASH must both be set (or both unset)"
+    cp_header="${SIGNET_BTC_CHECKPOINT_HEADER:-}"
+    if [ -n "$cp_height" ] || [ -n "$cp_hash" ] || [ -n "$cp_header" ]; then
+        if [ -z "$cp_height" ] || [ -z "$cp_hash" ] || [ -z "$cp_header" ]; then
+            fail "SIGNET_BTC_CHECKPOINT_HEIGHT, SIGNET_BTC_CHECKPOINT_HASH and SIGNET_BTC_CHECKPOINT_HEADER must all be set (or all unset)"
         fi
         [[ "$cp_height" =~ ^[0-9]+$ ]] && [ $((10#$cp_height)) -gt 0 ] ||
             fail "SIGNET_BTC_CHECKPOINT_HEIGHT must be a positive integer (got '${cp_height}')"
         [[ "$cp_hash" =~ ^[0-9a-fA-F]{64}$ ]] ||
             fail "SIGNET_BTC_CHECKPOINT_HASH must be 64 hex characters (got '${cp_hash}')"
+        [[ "$cp_header" =~ ^[0-9a-fA-F]{160}$ ]] ||
+            fail "SIGNET_BTC_CHECKPOINT_HEADER must be 160 hex characters (80-byte raw header, got ${#cp_header} chars)"
         cp_height="$((10#$cp_height))"
-        cp_block="$(printf '\nbtcCheckpointHeight=%s\nbtcCheckpointHash="%s"' "$cp_height" "$cp_hash")"
+        cp_block="$(printf '\nbtcCheckpointHeight=%s\nbtcCheckpointHash="%s"\nbtcCheckpointHeader="%s"' "$cp_height" "$cp_hash" "$cp_header")"
     fi
     fork_height="${SIGNET_MAIN_FORK_ENABLE_HEIGHT:-}"
     if [ -n "$fork_height" ]; then

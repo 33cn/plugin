@@ -27,24 +27,31 @@
 - `btcNetName`
   - 含义：BTC 网络类型
   - 常用值：`regtest`、`testnet`、`mainnet`
-- `btcCheckpointHeight` (int) / `btcCheckpointHash` (string)
+- `btcCheckpointHeight` (int) / `btcCheckpointHash` (string) / `btcCheckpointHeader` (string)
   - 含义：**部署期配置的 BTC 区块头锚点**（高度 + 该高度区块的 `getblockhash` 哈希，64 位十六进制，
-    输出统一小写，输入大小写均可）。不配置或两者都为空 = 关闭，只使用 btcd `chaincfg` 内置锚点。
+    输出统一小写，输入大小写均可；以及该区块完整的 80 字节原始区块头序列化 hex，160 位十六进制）。
+    不配置或高度/哈希都为空 = 关闭，只使用 btcd `chaincfg` 内置锚点。
+  - `btcCheckpointHeader` 是执行器 bootstrap 校验难度与上下文所需的受信任锚点头：
+    配置了 checkpoint 时**必填**；其推导出的区块 hash 必须等于 `btcCheckpointHash`；高度必须落在
+    难度调整周期边界（`height % (TargetTimespan/TargetTimePerBlock) == 0`，mainnet/testnet 为 `2016`）。
+    可用 `bitcoin-cli getblockheader <hash> false` 获取该 hex。
   - **生产上只需在主链节点配置这一处**（`[exec.sub.lightclient]`）：主链执行器把它作为共识信任根
     `btcCheckpointTable` 的最高锚点（`Query_GetBtcCheckpoint` 返回它）；**`isOfficialNode=true` 的
     para 官方节点**的 neutrino 中继启动时向主链查询同一个锚点并自动采用（bootstrap 起点 = `height + 1`，
     写入自己的 `ChainParams.Checkpoints`），**para 节点通常不需要配置本段**。非 official 节点不运行
     neutrino 中继（不调用 `initOfficialNeutrinoRuntime`/`submitBitcoinHeaders`），只在 `initNeutrinoConfig`
     里按本地 `[exec.sub.lightclient]` + 内置 chaincfg 校验。**不要**在
-    `[rpc.sub.light.neutrino]` 里配置这两个字段。
-  - **必须成对出现**：只配高度或只配哈希、高度 ≤ 0、非法 hex / 长度不为 64、或（网络有内置锚点时）
-    高度不严格高于内置最高锚点，都会让节点**启动失败**（fail-closed）。没有内置锚点的网络
-    （signet/testnet4/regtest/simnet）允许配置任意 `height > 0` + 合法哈希（供测试网使用）。
+    `[rpc.sub.light.neutrino]` 里配置这组字段。
+  - **必须成对/成组出现**：只配高度或只配哈希、缺少 `btcCheckpointHeader`、高度 ≤ 0、非法 hex / 长度不为 64、
+    高度不在难度周期边界（`height % 2016 != 0`，mainnet/testnet）、锚点头 hash 与 `btcCheckpointHash` 不符、
+    或（网络有内置锚点时）高度不严格高于内置最高锚点，都会让节点**启动失败**（fail-closed）。
+    没有内置锚点的网络（signet/testnet4/regtest/simnet）允许配置任意边界高度 + 合法哈希与对应头
+    （供测试网使用）。
   - **与内置锚点的关系**：配置的锚点必须是 synced 之后**最高**的锚点（严格高于 btcd 内置最高锚点；
     mainnet 内置最高 `810000`、testnet3 `2344474`）。它会成为执行器的最高锚点（`Query_GetBtcCheckpoint`
     返回它）和中继的 bootstrap 起点（`configuredHeight + 1`），因此不要填一个链上没有/深度不足的块。
   - **para 节点可选本地配置（必须与主链一致）**：若某个节点（如 para）的 `[exec.sub.lightclient]`
-    也配了这两个字段，会在中继里与主链锚点比对（fork 已激活时在启动期比对，未激活时在激活后解析锚点时
+    也配了这组字段，会在中继里与主链锚点比对（fork 已激活时在启动期比对，未激活时在激活后解析锚点时
     比对）：**高度与哈希必须完全一致，否则节点 fail-closed 报错退出（不会静默覆盖）**。para 节点即使
     `[fork.sub.lightclient] Enable=-1`，配了该段也可供 neutrino 读取（执行器禁用时不要求执行器启动校验）。
     **前提**：`Enable=-1` 要真正生效，para 配置必须设置 `EnableParaFork=true` 或提供完整
@@ -59,8 +66,9 @@
     # 主链 chain33.toml
     [exec.sub.lightclient]
     btcNetName="mainnet"
-    btcCheckpointHeight=<height>
+    btcCheckpointHeight=<height>          # 必须是 2016 的整数倍
     btcCheckpointHash="<hash>"
+    btcCheckpointHeader="<raw-80-byte-header-hex>"
     ```
 - 提交者授权（无静态配置项）
   - 本执行器不再读取 `[exec.sub.lightclient].commitAddress`。`checkBtcHeaders` 从执行状态读取
@@ -114,10 +122,16 @@
 头链在链上**没有原生锚点**，若放任不管就是"谁先提交谁定义这条链"：攻击者把难度位设成网络最大目标
 （PoW sanity 只校验"自己的 hash ≤ 自己声明的 Bits"，必过）即可秒挖出第一个头，并在同一个难度调整
 窗口内一路自造头，凭空造出承载伪造充值交易的"比特币链"。因此 bootstrap（链上还没有任何 BTC 头）
-时的首个头必须锚定到**该网络的真实链**，满足以下之一才被接受：
+时的首个头必须锚定到**该网络的真实链**：
 
-1. **直接接创世**：高度为 1 且 `previousHash` == 该网络创世 hash（由 btcd `chaincfg` 给出，无需维护）；
-2. **命中已知锚点**：`previousHash` == 锚点表中高度 `height-1` 的区块 hash。
+1. **本网络存在锚点时**：首个头必须正好是 `height == 最高锚点高度 + 1` 且 `previousHash == 最高锚点
+   hash`；该最高锚点必须有受信任的锚点头上下文（部署期 `btcCheckpointHeader`，否则 fail-closed 报错）。
+   创世入口与旧锚点子块一律拒绝；
+2. **本网络没有任何锚点时**：只接受直接接创世——高度为 1 且 `previousHash` == 该网络创世 hash
+   （或创世块本身；由 btcd `chaincfg` 给出，无需维护）。
+
+受信任锚点头在 bootstrap 时按紧凑编码写入共识 StateDB，作为后续批次的难度/上下文父链；
+锚点后第一个头即强制校验期望难度（不再跳过 context），MTP 样本不足的锚点边界窗口仅跳过 MTP。
 
 锚点表定义在 `plugin/dapp/lightclient/executor/btcd_validate.go` 的 `btcCheckpointTable`，来源为
 **btcd 内置 chaincfg checkpoint + 部署期配置的锚点**：
@@ -126,7 +140,7 @@
   口径），键为 btcd 的 `wire.BitcoinNet`，由 `init()` 按 `ltypes.GetBtcChainParams`（中继侧共用同一份
   net→params 映射）从 `chaincfg.*.Checkpoints` 生成。当前各网络最高锚点：**mainnet `810000`**、
   **testnet3 `2344474`**（regtest/testnet4/signet/simnet 无内置锚点）。
-- **部署期锚点 = `[exec.sub.lightclient]` 的 `btcCheckpointHeight` + `btcCheckpointHash`**（见 2.1）：
+- **部署期锚点 = `[exec.sub.lightclient]` 的 `btcCheckpointHeight` + `btcCheckpointHash` + `btcCheckpointHeader`**（见 2.1；高度须为 2016 周期边界）：
   这是**主网上线推荐的更新鲜起点**做法，不需要改插件代码。配置在主链节点后：
   - 执行器把它追加进 `btcCheckpointTable`（必须是最高锚点，`Query_GetBtcCheckpoint` 返回它）；
   - **`isOfficialNode=true` 的 para 官方节点**才启动 neutrino 中继：中继启动时向主链查询
@@ -160,8 +174,9 @@
 - **regtest 默认不要填**：regtest 链每次启动都会重建（btcd `removeRegressionDB`），chaincfg 对它没有锚点；
   仅测试场景需要固定锚点时才配置（必须用全新状态）。signet/testnet4 无内置锚点，允许部署期配置，供测试网使用。
 
-bootstrap（链上还没有任何 BTC 头）时，首个头的父块必须正好是上表里的某个锚点（或能沿 `prevHash` 回溯到
-创世/锚点），否则报 `ErrBtcHeaderNoAnchor` 并拒收；**错误与日志会一并给出照做就能过的信息**：本网络已知
+bootstrap（链上还没有任何 BTC 头）时，有锚点的网络首个头必须正好悬在**最高锚点**上（高度 +1、父 hash
+= 最高锚点 hash，且该锚点配置了受信任 `btcCheckpointHeader`），无锚点网络只接受接创世，否则报
+`ErrBtcHeaderNoAnchor` 并拒收；**错误与日志会一并给出照做就能过的信息**：本网络已知
 锚点高度列表、首个头的高度、以及期望的中继提交起点（= 最高锚点 + 1）。注意执行器侧这条信息里的日志键名
 是 `expectedRelayStartHeight`（诊断值，其来源是生效锚点表，见 4.1.1）——它给出的值应当与中继本地推出
 的起点一致；两边对不上说明中继与执行器的 checkpoint 集不同源（para 本地配置了与主链不同的
@@ -393,7 +408,8 @@ Enable=<height>
   `[exec.sub.lightclient]` 配置的 `btcCheckpointHeight/Hash`（见 2.1 / 2.1.1）：
   - 主链未配置部署期锚点时：mainnet `810000` → `810001`、testnet3 `2344474` → `2344475`；没有内置锚点的
     网络（regtest/testnet4/signet/simnet）→ `1`（创世之后第一个块）；
-  - 主链配置了部署期锚点时：**`btcCheckpointHeight + 1`**（例如配置 `900000` → 起点 `900001`）。
+  - 主链配置了部署期锚点时：**`btcCheckpointHeight + 1`**（例如配置 `901152` → 起点 `901153`；
+    高度须为 2016 的整数倍）。
 - **没有单独的 `rpc.sub.light.neutrino` 配置项**：中继启动时向主链执行器查询 `Query_GetBtcCheckpoint`
   取其最高锚点（内置或主链 `[exec.sub.lightclient]` 部署期配置），据此构造本地
   `ChainParams.Checkpoints` 并推出起点（见 2.1 / 2.1.1）。启动期主链查询失败（不可达/超时）会持续重试
@@ -1370,7 +1386,7 @@ peerblockfilters=1
 - **所有节点同一个 build**（锚点表由 btcd 内置 + 部署期配置，见 2.1.1；不同 build 的锚点集合不同，
   头链会在某个高度静默停滞）
 - **部署期 BTC 锚点（如启用）只需在主链配置**：主链 `[exec.sub.lightclient]` 配
-  `btcCheckpointHeight` + `btcCheckpointHash`；para 节点无需复制，中继启动时自动向主链查询并跟随。
+  `btcCheckpointHeight` + `btcCheckpointHash` + `btcCheckpointHeader`（高度为 2016 周期边界）；para 节点无需复制，中继启动时自动向主链查询并跟随。
   若某 para 本地也配了，必须与主链锚点完全一致（否则启动失败）。不要在
   `[rpc.sub.light.neutrino]` 重复配；bityuan 模板用同一组变量写进主链配置（见 2.1）
 - 头链提交起点 = 生效锚点表最高锚点 + 1（主链配置了部署期锚点时为 `btcCheckpointHeight + 1`），由主链
@@ -1396,8 +1412,9 @@ btcNetName="regtest"
 allowRegtestTimeWarp=true
 # 可选（主网在主链配置填；必须成对；para 无需复制，中继自动跟随主链锚点。
 # 此处 regtest 示例留空 = 使用默认无锚点）
-# btcCheckpointHeight=<height>
+# btcCheckpointHeight=<height>   # 必须是 2016 的整数倍
 # btcCheckpointHash="<hash>"
+# btcCheckpointHeader="<raw-80-byte-header-hex>"
 
 [exec.sub.rgbx]
 crossChainAssetPrefix="X"
@@ -1481,8 +1498,9 @@ rank=0 # 官方节点；第三方节点配置为 rank=1，且 isOfficialNode=fal
 - 启动失败 `btc checkpoint mismatch: local [exec.sub.lightclient] configures ... but the main-chain
   lightclient executor anchor is ...`：para 本地配置的锚点与主链不一致，按 fail-closed 拒绝启动；删除
   para 本地该段（自动跟随主链）或改为主链同值后重启
-- `btcCheckpointHeight/Hash` 配错或只配一个：节点启动失败（校验见 2.1）；高度必须严格高于内置最高锚点、
-  哈希为 64 位 hex，且只在全新链/头链状态下设置
+- `btcCheckpointHeight/Hash/Header` 配错或缺失：节点启动失败（校验见 2.1）；高度必须严格高于内置最高锚点、
+  为 2016 的整数倍（难度周期边界），哈希为 64 位 hex，`btcCheckpointHeader` 为 80 字节原始头的 160 位 hex
+  且推导 hash 与 `btcCheckpointHash` 一致，且只在全新链/头链状态下设置
 - 读不到历史充值（重启后/换机后老充值不出现）：中继只重放钱包自己看得见的交易，而钱包能看见哪些由它的
   生日（`btcwallet.db` 创建时刻）决定 —— 全新节点首启、或 `btcwallet.db` 被清/重建，都看不到更早的充值，
   且**没有任何配置能改变这一点**（唯一恢复途径是从备份还原 `btcwallet.db`，见 4.1.2）

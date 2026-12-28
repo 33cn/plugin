@@ -169,8 +169,9 @@ starting anything.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SIGNET_BTC_CHECKPOINT_HEIGHT` | empty | BTC checkpoint anchor height rendered into main `[exec.sub.lightclient]` as `btcCheckpointHeight`. Must be set together with `SIGNET_BTC_CHECKPOINT_HASH` (one set without the other fails the render). Recommended signet example: `336000`. |
-| `SIGNET_BTC_CHECKPOINT_HASH` | empty | 64-hex checkpoint hash rendered as `btcCheckpointHash`. Recommended signet example: `000000049e7e4599da37de93d119fe66a3bf28224330a06755916a6532fd6668`. |
+| `SIGNET_BTC_CHECKPOINT_HEIGHT` | empty | BTC checkpoint anchor height rendered into main `[exec.sub.lightclient]` as `btcCheckpointHeight`. Must be set together with `SIGNET_BTC_CHECKPOINT_HASH` and `SIGNET_BTC_CHECKPOINT_HEADER` (any one without the others fails the render). The height must be a difficulty-period boundary (`height % 2016 == 0`). |
+| `SIGNET_BTC_CHECKPOINT_HASH` | empty | 64-hex checkpoint hash rendered as `btcCheckpointHash`. |
+| `SIGNET_BTC_CHECKPOINT_HEADER` | empty | 160-hex full 80-byte raw block header rendered as `btcCheckpointHeader`; its derived block hash must match `SIGNET_BTC_CHECKPOINT_HASH` (the executor also validates this at startup). |
 | `SIGNET_MAIN_FORK_ENABLE_HEIGHT` | empty / `0` | Empty or `0` renders no `[fork.sub.*]` tables. A positive height `H` appends the fork block (see below); recommended example: `100`. |
 | `SIGNET_MAIN_FORK_HOLD_SECONDS` | `60` | Pre-fork observation window used when the fork simulation is enabled; `0` disables the hold (see below). |
 

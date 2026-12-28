@@ -3,6 +3,7 @@ package executor
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -14,6 +15,12 @@ import (
 
 const testConfiguredHashType1 = "0000000011111111111111111111111111111111111111111111111111111111"
 
+func mainnetCheckpointHeader(t *testing.T, seed byte, height uint64) *ltypes.BtcHeader {
+	t.Helper()
+	return makeCheckpointHeader(t, seed, height, chaincfg.MainNetParams.PowLimitBits,
+		time.Unix(1700000000, 0))
+}
+
 // TestConfiguredBtcCheckpointMainnet verifies the deploy-time checkpoint is validated against
 // chaincfg, appended above the built-in anchors, and returned by Query_GetBtcCheckpoint.
 func TestConfiguredBtcCheckpointMainnet(t *testing.T) {
@@ -21,17 +28,24 @@ func TestConfiguredBtcCheckpointMainnet(t *testing.T) {
 	oldCfg := lightCfg
 	defer func() { lightCfg = oldCfg }()
 
-	sub := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":860000,` +
-		`"btcCheckpointHash":"` + "0000000011111111111111111111111111111111111111111111111111111111" + `"}`)
+	// 810432 = 402 * 2016: above mainnet's highest built-in anchor (810000) and a boundary.
+	const height = 810432
+	header := mainnetCheckpointHeader(t, 1, height)
+	sub := checkpointConfigJSON("mainnet", height, header.GetHash(), rawHeaderHex(t, header))
 	require.NoError(t, applyBtcCheckpointConfig(sub, "mainnet"))
 
 	params := ltypes.GetBtcChainParams("mainnet")
 	table := btcCheckpointTable[params.Net]
 	require.Len(t, table, len(params.Checkpoints)+1)
-	height, hash, ok := highestCheckpoint(table)
+	top, hash, ok := highestCheckpoint(table)
 	require.True(t, ok)
-	require.Equal(t, uint64(860000), height)
-	require.Equal(t, testConfiguredHashType1, hash)
+	require.Equal(t, uint64(height), top)
+	require.Equal(t, header.GetHash(), hash)
+
+	// The trusted anchor header is registered for the configured checkpoint.
+	stored, ok := lookupBtcAnchorHeader(params.Net, height, hash)
+	require.True(t, ok)
+	require.Equal(t, header.GetHash(), stored.GetHash())
 
 	lightCfg.BtcNetName = "mainnet"
 	cli := newLightclient().(*lightclient)
@@ -39,15 +53,15 @@ func TestConfiguredBtcCheckpointMainnet(t *testing.T) {
 	require.NoError(t, err)
 	anchor, ok := msg.(*ltypes.BtcHeader)
 	require.True(t, ok)
-	require.Equal(t, uint64(860000), anchor.GetHeight())
-	require.Equal(t, testConfiguredHashType1, anchor.GetHash())
+	require.Equal(t, uint64(height), anchor.GetHeight())
+	require.Equal(t, header.GetHash(), anchor.GetHash())
 
 	// The configured checkpoint is also enforced during header verification at that height.
 	ctx := newBtcChainContext(params)
-	h, err := chainhash.NewHashFromStr(testConfiguredHashType1)
+	h, err := chainhash.NewHashFromStr(header.GetHash())
 	require.NoError(t, err)
-	require.True(t, ctx.VerifyCheckpoint(860000, h))
-	require.False(t, ctx.VerifyCheckpoint(860000, &chainhash.Hash{}))
+	require.True(t, ctx.VerifyCheckpoint(int32(height), h))
+	require.False(t, ctx.VerifyCheckpoint(int32(height), &chainhash.Hash{}))
 }
 
 // TestConfiguredBtcCheckpointUppercaseHashIsNormalized accepts upper/lowercase hex input and
@@ -55,32 +69,57 @@ func TestConfiguredBtcCheckpointMainnet(t *testing.T) {
 func TestConfiguredBtcCheckpointUppercaseHashIsNormalized(t *testing.T) {
 	defer func() { require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints)) }()
 
-	sub := []byte(`{"btcCheckpointHeight":870000,"btcCheckpointHash":"00000000AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`)
+	const height = 812448 // 403 * 2016
+	header := mainnetCheckpointHeader(t, 2, height)
+	sub := checkpointConfigJSON("mainnet", height, strings.ToUpper(header.GetHash()),
+		strings.ToUpper(rawHeaderHex(t, header)))
 	require.NoError(t, applyBtcCheckpointConfig(sub, "mainnet"))
-	height, hash, ok := highestCheckpoint(btcCheckpointTable[wire.MainNet])
+	top, hash, ok := highestCheckpoint(btcCheckpointTable[wire.MainNet])
 	require.True(t, ok)
-	require.Equal(t, uint64(870000), height)
-	require.Equal(t, "00000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hash)
+	require.Equal(t, uint64(height), top)
+	require.Equal(t, header.GetHash(), hash)
 }
 
-// TestConfiguredBtcCheckpointRejectsInvalid covers half config, bad hash, non-positive height and
-// heights not strictly above the highest built-in chaincfg checkpoint.
+// TestConfiguredBtcCheckpointRejectsInvalid covers half config, bad hash/header, non-boundary
+// height, hash mismatch and heights not strictly above the highest built-in checkpoint.
 func TestConfiguredBtcCheckpointRejectsInvalid(t *testing.T) {
-	const validHash = testConfiguredHashType1
+	const (
+		validHeight = 862848 // 428 * 2016
+		validHash   = testConfiguredHashType1
+	)
+	validHeader := makeCheckpointHeader(t, 3, validHeight, chaincfg.MainNetParams.PowLimitBits,
+		time.Unix(1700000000, 0))
+	validHeaderHex := rawHeaderHex(t, validHeader)
+	otherHeader := makeCheckpointHeader(t, 4, validHeight, chaincfg.MainNetParams.PowLimitBits,
+		time.Unix(1700000100, 0))
+	nonBoundaryHeader := makeCheckpointHeader(t, 5, 862849, chaincfg.MainNetParams.PowLimitBits,
+		time.Unix(1700000000, 0))
+	nonBoundaryHex := rawHeaderHex(t, nonBoundaryHeader)
+
+	validFields := func(height int64, hash, headerHex string) string {
+		return string(checkpointConfigJSON("mainnet", height, hash, headerHex))
+	}
 	cases := []struct {
 		name string
 		sub  string
 	}{
-		{"height only", `{"btcCheckpointHeight":860000}`},
+		{"height only", `{"btcCheckpointHeight":862848}`},
 		{"hash only", `{"btcCheckpointHash":"` + validHash + `"}`},
 		{"zero height with hash", `{"btcCheckpointHeight":0,"btcCheckpointHash":"` + validHash + `"}`},
 		{"negative height", `{"btcCheckpointHeight":-5,"btcCheckpointHash":"` + validHash + `"}`},
-		{"non-numeric height", `{"btcCheckpointHeight":"860000","btcCheckpointHash":"` + validHash + `"}`},
-		{"short hash", `{"btcCheckpointHeight":860000,"btcCheckpointHash":"abcd"}`},
-		{"non-hex hash", `{"btcCheckpointHeight":860000,"btcCheckpointHash":"` + "zz" + validHash[2:] + `"}`},
-		{"hash with 0x prefix", `{"btcCheckpointHeight":860000,"btcCheckpointHash":"0x` + validHash + `"}`},
-		{"height equal to builtin max", `{"btcCheckpointHeight":810000,"btcCheckpointHash":"` + validHash + `"}`},
-		{"height below builtin max", `{"btcCheckpointHeight":800000,"btcCheckpointHash":"` + validHash + `"}`},
+		{"non-numeric height", `{"btcCheckpointHeight":"862848","btcCheckpointHash":"` + validHash + `"}`},
+		{"short hash", `{"btcCheckpointHeight":862848,"btcCheckpointHash":"abcd","btcCheckpointHeader":"` + validHeaderHex + `"}`},
+		{"non-hex hash", `{"btcCheckpointHeight":862848,"btcCheckpointHash":"` + "zz" + validHash[2:] + `","btcCheckpointHeader":"` + validHeaderHex + `"}`},
+		{"hash with 0x prefix", `{"btcCheckpointHeight":862848,"btcCheckpointHash":"0x` + validHash + `","btcCheckpointHeader":"` + validHeaderHex + `"}`},
+		{"height equal to builtin max", validFields(810000, validHeader.GetHash(), validHeaderHex)},
+		{"height below builtin max", `{"btcCheckpointHeight":800000,"btcCheckpointHash":"` + validHeader.GetHash() + `","btcCheckpointHeader":"` + validHeaderHex + `"}`},
+		{"missing header", `{"btcCheckpointHeight":862848,"btcCheckpointHash":"` + validHeader.GetHash() + `"}`},
+		{"header without checkpoint", `{"btcCheckpointHeader":"` + validHeaderHex + `"}`},
+		{"short header hex", validFields(validHeight, validHeader.GetHash(), "abcd")},
+		{"non-hex header", validFields(validHeight, validHeader.GetHash(), strings.Repeat("z", 160))},
+		{"header hash mismatch", validFields(validHeight, validHash, validHeaderHex)},
+		{"non-boundary height", validFields(862849, nonBoundaryHeader.GetHash(), nonBoundaryHex)},
+		{"header from another header at same height", validFields(validHeight, otherHeader.GetHash(), validHeaderHex)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,6 +129,7 @@ func TestConfiguredBtcCheckpointRejectsInvalid(t *testing.T) {
 	// Table must be unchanged after failed validation.
 	params := ltypes.GetBtcChainParams("mainnet")
 	require.Len(t, btcCheckpointTable[params.Net], len(params.Checkpoints))
+	require.Nil(t, btcCheckpointHeaderTable[params.Net])
 }
 
 // TestConfiguredBtcCheckpointAllowedWithoutBuiltinAnchors allows a configured checkpoint on
@@ -99,26 +139,31 @@ func TestConfiguredBtcCheckpointAllowedWithoutBuiltinAnchors(t *testing.T) {
 	oldCfg := lightCfg
 	defer func() { lightCfg = oldCfg }()
 
+	const height = 149184 // 74 * 2016
+	header := makeCheckpointHeader(t, 6, height, chaincfg.RegressionNetParams.PowLimitBits,
+		time.Unix(1700000000, 0))
 	for _, netName := range []string{"signet", "testnet4", "regtest", "simnet"} {
 		t.Run(netName, func(t *testing.T) {
-			sub := []byte(`{"btcNetName":"` + netName + `","btcCheckpointHeight":150000,` +
-				`"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
+			sub := checkpointConfigJSON(netName, height, header.GetHash(), rawHeaderHex(t, header))
 			require.NoError(t, applyBtcCheckpointConfig(sub, netName))
 			params := ltypes.GetBtcChainParams(netName)
 			table := btcCheckpointTable[params.Net]
 			require.Len(t, table, 1)
-			height, hash, ok := highestCheckpoint(table)
+			top, hash, ok := highestCheckpoint(table)
 			require.True(t, ok)
-			require.Equal(t, uint64(150000), height)
-			require.Equal(t, testConfiguredHashType1, hash)
+			require.Equal(t, uint64(height), top)
+			require.Equal(t, header.GetHash(), hash)
+			stored, ok := lookupBtcAnchorHeader(params.Net, height, hash)
+			require.True(t, ok)
+			require.Equal(t, header.GetHash(), stored.GetHash())
 
 			lightCfg.BtcNetName = netName
 			cli := newLightclient().(*lightclient)
 			msg, err := cli.Query_GetBtcCheckpoint(nil)
 			require.NoError(t, err)
 			anchor := msg.(*ltypes.BtcHeader)
-			require.Equal(t, uint64(150000), anchor.GetHeight())
-			require.Equal(t, testConfiguredHashType1, anchor.GetHash())
+			require.Equal(t, uint64(height), anchor.GetHeight())
+			require.Equal(t, header.GetHash(), anchor.GetHash())
 
 			// Restore for the next network.
 			require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints))
@@ -140,6 +185,7 @@ func TestDefaultBtcCheckpointUnchanged(t *testing.T) {
 	require.Equal(t, uint64(810000), height)
 	require.Equal(t, chaincfg.MainNetParams.Checkpoints[len(chaincfg.MainNetParams.Checkpoints)-1].Hash.String(), hash)
 	require.Len(t, table, len(chaincfg.MainNetParams.Checkpoints))
+	require.Nil(t, btcCheckpointHeaderTable[wire.MainNet])
 
 	lightCfg.BtcNetName = "mainnet"
 	cli := newLightclient().(*lightclient)
@@ -191,20 +237,24 @@ func TestInitCfgWithoutCommitAddress(t *testing.T) {
 	oldCfg := lightCfg
 	defer func() { lightCfg = oldCfg }()
 
-	sub := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":860000,` +
-		`"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
+	const height = 862848 // 428 * 2016
+	header := mainnetCheckpointHeader(t, 7, height)
+	sub := checkpointConfigJSON("mainnet", height, header.GetHash(), rawHeaderHex(t, header))
 	require.NotPanics(t, func() { initCfgOnce(sub) })
 	require.Equal(t, "mainnet", lightCfg.BtcNetName)
-	height, hash, ok := highestCheckpoint(btcCheckpointTable[wire.MainNet])
+	top, hash, ok := highestCheckpoint(btcCheckpointTable[wire.MainNet])
 	require.True(t, ok)
-	require.Equal(t, uint64(860000), height)
-	require.Equal(t, testConfiguredHashType1, hash)
+	require.Equal(t, uint64(height), top)
+	require.Equal(t, header.GetHash(), hash)
 
 	// Invalid checkpoint still panics (fail-closed startup), independent of fork enabled state.
 	require.NoError(t, reloadBtcCheckpointTable(extraBtcCheckpoints))
-	bad := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":810000,` +
-		`"btcCheckpointHash":"` + testConfiguredHashType1 + `"}`)
+	bad := checkpointConfigJSON("mainnet", 810000, header.GetHash(), rawHeaderHex(t, header))
 	require.Panics(t, func() { initCfgOnce(bad) })
+	// Missing header also panics.
+	missingHeader := []byte(`{"btcNetName":"mainnet","btcCheckpointHeight":862848,"btcCheckpointHash":"` +
+		header.GetHash() + `"}`)
+	require.Panics(t, func() { initCfgOnce(missingHeader) })
 }
 
 // TestMainChainExecutorEnabled pins the fork-height -> enabled conversion: chain33 turns toml

@@ -23,8 +23,12 @@ type config struct {
 	// BtcCheckpointHeight / BtcCheckpointHash: deploy-time BTC checkpoint anchor under
 	// [exec.sub.lightclient]. Both must be set together (or both absent); 0/absent disables.
 	// Read from the same sub-config by the neutrino relay, so executor and relay share one value.
+	// BtcCheckpointHeader: hex of the full 80-byte raw BTC block header for the checkpoint
+	// (required by the executor when a checkpoint is configured; its derived hash must match
+	// BtcCheckpointHash and the height must be a difficulty-period boundary).
 	BtcCheckpointHeight int64  `json:"btcCheckpointHeight"`
 	BtcCheckpointHash   string `json:"btcCheckpointHash"`
+	BtcCheckpointHeader string `json:"btcCheckpointHeader"`
 }
 
 var (

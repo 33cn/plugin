@@ -40,6 +40,11 @@ import (
 //     chaincfg 对它是 nil。
 var btcCheckpointTable = map[wire.BitcoinNet]map[uint64]string{}
 
+// btcCheckpointHeaderTable holds the trusted full header for the deploy-time configured
+// checkpoint (net → height → header). Built-in chaincfg checkpoints have no header context;
+// bootstrapping onto an anchor without a trusted header fails closed (see checkBootstrapAnchor).
+var btcCheckpointHeaderTable = map[wire.BitcoinNet]map[uint64]*ltypes.BtcHeader{}
+
 // btcCheckpointNetNames 本执行器维护锚点的网络名，取值与 ltypes.GetBtcChainParams 一一对应。
 //
 // 这里用"网络名"而不是 wire.BitcoinNet 列表，是为了让锚点表与中继共用**同一个** net→params 映射
@@ -85,44 +90,75 @@ func init() {
 // 生产上 init() 调用一次（只含编译期扩展层）；initCfg 再调一次合入部署期配置的锚点；
 // 单测用它验证注入路径，用完必须用 extraBtcCheckpoints 再调一次恢复原状。
 func reloadBtcCheckpointTable(extra map[wire.BitcoinNet]map[uint64]string) error {
-	return reloadBtcCheckpointTableWithCheckpoint(extra, "", nil)
+	return reloadBtcCheckpointTableWithCheckpoint(extra, "", nil, nil)
 }
 
 // reloadBtcCheckpointTableWithCheckpoint rebuilds btcCheckpointTable from chaincfg built-ins,
 // the compile-time extra layer and (when configured != nil) the deploy-time checkpoint for
 // netName. The full table is built before swapping so a validation error never leaves a
-// partially-updated global table behind.
+// partially-updated global table behind. header (when non-nil) is stored as the trusted anchor
+// header for the configured checkpoint and must match its height and hash.
 func reloadBtcCheckpointTableWithCheckpoint(extra map[wire.BitcoinNet]map[uint64]string,
-	netName string, configured *chaincfg.Checkpoint) error {
+	netName string, configured *chaincfg.Checkpoint, header *ltypes.BtcHeader) error {
 	var configuredNet wire.BitcoinNet
 	if configured != nil {
 		configuredNet = ltypes.GetBtcChainParams(netName).Net
 	}
 	next := make(map[wire.BitcoinNet]map[uint64]string, len(btcCheckpointNetNames))
+	nextHeaders := make(map[wire.BitcoinNet]map[uint64]*ltypes.BtcHeader)
 	for _, name := range btcCheckpointNetNames {
 		params := ltypes.GetBtcChainParams(name)
 		var cp *chaincfg.Checkpoint
+		var hdr *ltypes.BtcHeader
 		if configured != nil && params.Net == configuredNet {
 			cp = configured
+			hdr = header
 		}
 		checkpoints, err := buildBtcCheckpointTableWithConfig(params, extra[params.Net], cp)
 		if err != nil {
 			return err
 		}
+		if hdr != nil {
+			if cp == nil || cp.Hash == nil || hdr.GetHeight() != uint64(cp.Height) ||
+				hdr.GetHash() != cp.Hash.String() {
+				return fmt.Errorf("btc checkpoint: trusted header does not match configured checkpoint for %s",
+					params.Name)
+			}
+			nextHeaders[params.Net] = map[uint64]*ltypes.BtcHeader{uint64(cp.Height): hdr}
+		}
 		next[params.Net] = checkpoints
 	}
 	btcCheckpointTable = next
+	btcCheckpointHeaderTable = nextHeaders
 	return nil
 }
 
-// applyBtcCheckpointConfig validates the deploy-time checkpoint in the raw
-// [exec.sub.lightclient] sub-config and rebuilds btcCheckpointTable with it.
+// applyBtcCheckpointConfig validates the deploy-time checkpoint (including its required raw
+// block header and difficulty-period boundary) in the raw [exec.sub.lightclient] sub-config
+// and rebuilds btcCheckpointTable with it.
 func applyBtcCheckpointConfig(sub []byte, netName string) error {
-	cp, err := ltypes.ParseBtcCheckpointConfig(sub, netName)
+	anchor, err := ltypes.ParseBtcCheckpointConfigWithAnchor(sub, netName)
 	if err != nil {
 		return err
 	}
-	return reloadBtcCheckpointTableWithCheckpoint(extraBtcCheckpoints, netName, cp)
+	if anchor == nil {
+		return reloadBtcCheckpointTableWithCheckpoint(extraBtcCheckpoints, netName, nil, nil)
+	}
+	return reloadBtcCheckpointTableWithCheckpoint(extraBtcCheckpoints, netName, anchor.Checkpoint, anchor.Header)
+}
+
+// lookupBtcAnchorHeader returns the trusted header for the configured anchor at height, but
+// only when its hash matches the anchor hash in btcCheckpointTable.
+func lookupBtcAnchorHeader(net wire.BitcoinNet, height uint64, hash string) (*ltypes.BtcHeader, bool) {
+	headers := btcCheckpointHeaderTable[net]
+	if headers == nil {
+		return nil, false
+	}
+	header := headers[height]
+	if header == nil || header.GetHash() != hash {
+		return nil, false
+	}
+	return header, true
 }
 
 // buildBtcCheckpointTable 把 chaincfg 的内置锚点与扩展层合并成本网络的有效锚点表，并执行扩展层断言。
@@ -322,16 +358,25 @@ func newBtcHeaderContext(header *ltypes.BtcHeader, parent blockchain.HeaderCtx, 
 	}
 }
 
-// newBtcGenesisHeaderContext builds the synthetic height-0 context from chaincfg. It lets
-// chains bootstrapped from genesis validate median-time-past from height 1 onward.
-func newBtcGenesisHeaderContext(params *chaincfg.Params, stateDB dbm.KV) *btcHeaderContext {
-	genesis := &ltypes.BtcHeader{
-		Hash:   params.GenesisHash.String(),
-		Height: 0,
-		Time:   params.GenesisBlock.Header.Timestamp.Unix(),
-		Bits:   int64(params.GenesisBlock.Header.Bits),
+// btcGenesisHeader builds the synthetic height-0 header from chaincfg parameters.
+func btcGenesisHeader(params *chaincfg.Params) *ltypes.BtcHeader {
+	genesis := &params.GenesisBlock.Header
+	return &ltypes.BtcHeader{
+		Hash:         params.GenesisHash.String(),
+		Height:       0,
+		Version:      uint32(genesis.Version),
+		MerkleRoot:   genesis.MerkleRoot.String(),
+		Time:         genesis.Timestamp.Unix(),
+		Nonce:        uint64(genesis.Nonce),
+		Bits:         int64(genesis.Bits),
+		PreviousHash: genesis.PrevBlock.String(),
 	}
-	return newBtcHeaderContext(genesis, nil, stateDB, params)
+}
+
+// newBtcGenesisHeaderContext builds the synthetic height-0 context from chaincfg. It lets
+// chains bootstrapped from genesis validate difficulty and median-time-past from height 1 onward.
+func newBtcGenesisHeaderContext(params *chaincfg.Params, stateDB dbm.KV) *btcHeaderContext {
+	return newBtcHeaderContext(btcGenesisHeader(params), nil, stateDB, params)
 }
 
 func (h *btcHeaderContext) Height() int32 {
@@ -388,48 +433,68 @@ func (h *btcHeaderContext) RelativeAncestorCtx(distance int32) blockchain.Header
 	return curr
 }
 
-// checkBootstrapAnchor 校验 bootstrap（链上还没有任何 BTC 头）时的首个头是否锚定在该网络的真实链上。
-//
-// 为什么必须做：没有任何锚点时，"谁先提交谁就定义这条链"——攻击者把 Bits 设成网络最大目标
-// （= powLimit，PoW sanity 只校验"自己的 hash ≤ 自己声明的 Bits"，因此必过），可以秒挖出一个头
-// 作为链的起点，随后在同一个难度调整窗口内难度不变，一路自造出一条承载伪造充值交易的"比特币链"。
-// 唯一的根治办法是要求首个头必须落在真实链上。信任根只有两处（都是共识常量，不依赖任何节点私有状态）：
-//
-//	① 直接接创世：高度 1 且 prevHash == 该网络创世 hash（由 btcd chaincfg 给出，无需维护数据）；
-//	② 命中已知锚点：prevHash == btcCheckpointTable 中 (height-1) 的区块 hash。
-//
-// 不再提供"沿 localDB 回溯"的第三条路径：localdb 是节点私有查询索引（非共识），被替换后
-// 就能把任意首个头伪装成"可回溯到创世/锚点"。
-func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) error {
+// btcTrustedAnchor is the bootstrap trust root: the anchor height/hash and, when the network
+// has anchors, the trusted full header context of the highest anchor.
+type btcTrustedAnchor struct {
+	Height uint64
+	Hash   string
+	Header *ltypes.BtcHeader
+}
+
+// resolveBootstrapAnchor validates that the first header of a bootstrap batch (no BTC headers
+// in consensus state yet) is anchored to the network's real chain and returns the trusted
+// anchor context:
+//   - networks WITH anchors: the first header MUST be exactly highestAnchorHeight+1 with
+//     previousHash == highestAnchorHash, and the highest anchor MUST have a trusted raw header
+//     configured ([exec.sub.lightclient].btcCheckpointHeader). Genesis entry (height 0/1) is
+//     rejected once anchors exist.
+//   - networks WITHOUT anchors: only genesis (height 0 with genesis hash) or its direct child
+//     (height 1 with prevHash == genesis hash) are accepted.
+func resolveBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) (*btcTrustedAnchor, error) {
 	height := first.GetHeight()
 	genesisHash := params.GenesisHash.String()
 	checkpoints := btcCheckpointTable[params.Net]
 
 	// reject 拒绝时把"照做就能过"的信息一并给出（L1）：原来的 ErrBtcHeaderNoAnchor 只说被拒了，
 	// 运维既看不到本网络有哪些锚点，也不知道中继本该从哪个高度起 —— 只能猜。
-	reject := func() error {
-		detail := anchorRejectDetail(first, params, checkpoints)
-		elog.Error("checkBootstrapAnchor first btc header cannot be anchored to the real chain "+
-			"(neither genesis nor a known checkpoint)", "detail", detail)
+	reject := func(detail string) error {
+		elog.Error("checkBootstrapAnchor first btc header cannot be anchored to the real chain",
+			"detail", detail)
 		return fmt.Errorf("%w: %s", ErrBtcHeaderNoAnchor, detail)
 	}
 
-	// 高度 0 只可能是创世块本身。
+	if topHeight, topHash, ok := highestCheckpoint(checkpoints); ok {
+		if height != topHeight+1 || first.GetPreviousHash() != topHash {
+			return nil, reject(anchorRejectDetail(first, params, checkpoints))
+		}
+		header, ok := lookupBtcAnchorHeader(params.Net, topHeight, topHash)
+		if !ok {
+			detail := anchorRejectDetail(first, params, checkpoints) +
+				" highestCheckpointHasTrustedHeader=false: configure the deploy-time checkpoint header " +
+				"[exec.sub.lightclient] btcCheckpointHeight/btcCheckpointHash plus btcCheckpointHeader " +
+				"(hex of the full 80-byte raw BTC block header) at a difficulty-period boundary height"
+			return nil, reject(detail)
+		}
+		return &btcTrustedAnchor{Height: topHeight, Hash: topHash, Header: header}, nil
+	}
+
+	// 本网络没有任何锚点：只接受创世块本身或直接接创世的首个头。
 	if height == 0 {
 		if first.GetHash() != genesisHash {
-			return reject()
+			return nil, reject(anchorRejectDetail(first, params, checkpoints))
 		}
-		return nil
+		return &btcTrustedAnchor{Height: 0, Hash: genesisHash}, nil
 	}
-	// ① 直接接创世。
 	if height == 1 && first.GetPreviousHash() == genesisHash {
-		return nil
+		return &btcTrustedAnchor{Height: 0, Hash: genesisHash}, nil
 	}
-	// ② 首个头的父块刚好是一个已知锚点。
-	if hash, ok := checkpoints[height-1]; ok && hash == first.GetPreviousHash() {
-		return nil
-	}
-	return reject()
+	return nil, reject(anchorRejectDetail(first, params, checkpoints))
+}
+
+// checkBootstrapAnchor validates the bootstrap anchor rule and discards the context.
+func checkBootstrapAnchor(first *ltypes.BtcHeader, params *chaincfg.Params) error {
+	_, err := resolveBootstrapAnchor(first, params)
+	return err
 }
 
 // anchorRejectDetail 组装 bootstrap 锚点被拒时的可操作信息（错误信息与日志同源）：
@@ -460,7 +525,8 @@ func anchorRejectDetail(first *ltypes.BtcHeader, params *chaincfg.Params, checkp
 // same source): the relay derives the start height from its effective btc checkpoint table, so a
 // mismatch means the relay and executor do not share the same checkpoint set (config keys differ
 // across nodes, different btcd builds, or extraBtcCheckpoints).
-const anchorMismatchHint = " (configure btcCheckpointHeight/btcCheckpointHash once on the main chain in " +
+const anchorMismatchHint = " (configure btcCheckpointHeight/btcCheckpointHash plus btcCheckpointHeader (hex of the " +
+	"full 80-byte raw BTC block header at a difficulty-period boundary) once on the main chain in " +
 	"[exec.sub.lightclient]; the relay follows the on-chain lightclient anchor, so remove any conflicting local " +
 	"btcCheckpointHeight/btcCheckpointHash on para nodes, use the same btcd build on both sides, or check the " +
 	"executor's extraBtcCheckpoints)"

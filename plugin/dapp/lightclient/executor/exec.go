@@ -52,6 +52,16 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 	// 未切换（本批是一条合法的、但累积工作量不占优的分叉）：不改 canonical 链，
 	// 也不写任何状态——只留日志，运维据此能看到"收到了更轻的分叉"。
 	if plan.switched {
+		isBootstrap := len(state.GetNodes()) == 0
+		var anchor *btcTrustedAnchor
+		if isBootstrap {
+			params := ltypes.GetBtcChainParams(lightCfg.BtcNetName)
+			anchor, err = resolveBootstrapAnchor(headers.GetHeaders()[0], params)
+			if err != nil {
+				elog.Error("Exec_BtcHeaders resolve bootstrap anchor err", err)
+				return nil, err
+			}
+		}
 		receipt.KV = append(receipt.KV,
 			&types.KeyValue{
 				Key:   btcLastHeaderKey(),
@@ -65,6 +75,20 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 		// 不允许回退到节点私有的 LocalDB。按高度存紧凑编码（原始 80B 头 + 高度）。
 		// reorg 降 tip 后不删除新 tip 之上的旧分支头（StateDB 无有效删除）；读侧按
 		// canonical tip 边界隐藏它们，后续同高度新头写入自然覆盖旧值。
+		// bootstrap 时把受信任锚点头也写入同一张表（高度 = 锚点高度），供后续批次的
+		// MTP/重调难度窗口把它当作父上下文读取；创世锚点（高度 0）由 chaincfg 合成，不落盘。
+		if anchor != nil && anchor.Height > 0 {
+			value, err := ltypes.EncodeBtcHeaderState(anchor.Header)
+			if err != nil {
+				elog.Error("Exec_BtcHeaders encode compact anchor header", "height", anchor.Height,
+					"hash", anchor.Hash, "err", err)
+				return nil, ErrToBtcWireHeader
+			}
+			receipt.KV = append(receipt.KV, &types.KeyValue{
+				Key:   btcHeaderStateKey(anchor.Height),
+				Value: value,
+			})
+		}
 		for _, h := range plan.headers {
 			value, err := ltypes.EncodeBtcHeaderState(h)
 			if err != nil {
@@ -80,9 +104,13 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 		// 第一次写入头链时记录信任锚点高度（0=创世，>0=checkpoint），
 		// 作为 context 校验的确定性边界。
 		if _, ok, aerr := getBtcContextAnchor(l.GetStateDB()); aerr == nil && !ok {
+			anchorHeight := plan.forkHeight
+			if anchor != nil {
+				anchorHeight = anchor.Height
+			}
 			receipt.KV = append(receipt.KV, &types.KeyValue{
 				Key:   btcContextAnchorKey(),
-				Value: types.Encode(&types.Int64{Data: int64(plan.forkHeight)}),
+				Value: types.Encode(&types.Int64{Data: int64(anchorHeight)}),
 			})
 		}
 	}

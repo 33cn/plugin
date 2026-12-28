@@ -267,13 +267,13 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 		commitAddr, commitPriv := util.Genaddress()
 		useTestGuardianNodes(t, stateDB, commitAddr)
 
-		checkpoint := mineBtcHeaderFrom(t, genesisHash, 4, regtest.PowLimitBits, ts)
-		btcCheckpointTable[regtest.Net] = map[uint64]string{4: checkpoint.Hash}
-		defer delete(btcCheckpointTable, regtest.Net)
+		// Anchors must sit on a difficulty-period boundary and carry a trusted raw header.
+		checkpoint := mineBtcHeaderFrom(t, genesisHash, 2016, regtest.PowLimitBits, ts)
+		installTestBtcCheckpoints(t, regtest.Net, map[uint64]*ltypes.BtcHeader{2016: checkpoint})
 
-		// 高度 5、父块正好是锚点 4，且 localDB 里没有任何历史头。
-		h5 := mineBtcHeader(t, checkpoint, 5, regtest.PowLimitBits, ts.Add(5*time.Minute))
-		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h5}}, commitPriv)
+		// Height 2017, parent is the anchor, and no historical headers exist in StateDB/LocalDB.
+		h2017 := mineBtcHeader(t, checkpoint, 2017, regtest.PowLimitBits, ts.Add(5*time.Minute))
+		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{h2017}}, commitPriv)
 		require.NoError(t, cli.CheckTx(tx, 0))
 	})
 
@@ -282,12 +282,11 @@ func TestBtcHeadersBootstrapAnchor(t *testing.T) {
 		commitAddr, commitPriv := util.Genaddress()
 		useTestGuardianNodes(t, stateDB, commitAddr)
 
-		checkpoint := mineBtcHeaderFrom(t, genesisHash, 4, regtest.PowLimitBits, ts)
-		btcCheckpointTable[regtest.Net] = map[uint64]string{4: checkpoint.Hash}
-		defer delete(btcCheckpointTable, regtest.Net)
+		checkpoint := mineBtcHeaderFrom(t, genesisHash, 2016, regtest.PowLimitBits, ts)
+		installTestBtcCheckpoints(t, regtest.Net, map[uint64]*ltypes.BtcHeader{2016: checkpoint})
 
 		// 父块 hash 与锚点不符：锚点表命中失败，且 localDB 无历史可回溯。
-		other := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 5, regtest.PowLimitBits, ts.Add(5*time.Minute))
+		other := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 2017, regtest.PowLimitBits, ts.Add(5*time.Minute))
 		tx := buildCheckTx(t, &ltypes.BtcHeaders{Headers: []*ltypes.BtcHeader{other}}, commitPriv)
 		require.ErrorIs(t, cli.CheckTx(tx, 0), ErrBtcHeaderNoAnchor)
 	})
@@ -761,7 +760,7 @@ func mineBtcHeaderFrom(t *testing.T, prevHash string, height uint64, bits uint32
 	merkle := chainhash.DoubleHashH([]byte{byte(height), byte(height >> 8)})
 
 	head := &wire.BlockHeader{
-		Version:    1,
+		Version:    4,
 		PrevBlock:  *pre,
 		MerkleRoot: merkle,
 		Timestamp:  ts,

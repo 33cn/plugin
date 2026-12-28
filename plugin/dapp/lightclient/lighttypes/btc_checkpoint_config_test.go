@@ -1,9 +1,16 @@
 package lighttypes
 
 import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,6 +49,108 @@ func TestParseBtcCheckpointConfig(t *testing.T) {
 	cp, err = ParseBtcCheckpointConfig(sub, "signet")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
+}
+
+func testBtcRawHeader(t *testing.T, seed byte, height uint64, bits uint32) (*BtcHeader, string) {
+	t.Helper()
+	var prev chainhash.Hash
+	prev[0] = seed
+	merkle := chainhash.DoubleHashH([]byte{seed, byte(height), byte(height >> 8)})
+	w := &wire.BlockHeader{
+		Version:    4,
+		PrevBlock:  prev,
+		MerkleRoot: merkle,
+		Timestamp:  time.Unix(1700000000+int64(seed), 0),
+		Bits:       bits,
+		Nonce:      uint32(seed),
+	}
+	var buf bytes.Buffer
+	require.NoError(t, w.Serialize(&buf))
+	require.Len(t, buf.Bytes(), 80)
+	header := &BtcHeader{
+		Hash:         w.BlockHash().String(),
+		Height:       height,
+		Version:      uint32(w.Version),
+		MerkleRoot:   w.MerkleRoot.String(),
+		Time:         w.Timestamp.Unix(),
+		Nonce:        uint64(w.Nonce),
+		Bits:         int64(w.Bits),
+		PreviousHash: w.PrevBlock.String(),
+	}
+	return header, hex.EncodeToString(buf.Bytes())
+}
+
+func TestParseBtcCheckpointConfigWithAnchor(t *testing.T) {
+	const height = 862848 // 428 * 2016
+	header, headerHex := testBtcRawHeader(t, 1, height, chaincfg.MainNetParams.PowLimitBits)
+	sub := []byte(fmt.Sprintf(`{"btcCheckpointHeight":%d,"btcCheckpointHash":%q,"btcCheckpointHeader":%q}`,
+		height, header.GetHash(), headerHex))
+
+	anchor, err := ParseBtcCheckpointConfigWithAnchor(sub, "mainnet")
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+	require.EqualValues(t, height, anchor.Checkpoint.Height)
+	require.Equal(t, header.GetHash(), anchor.Checkpoint.Hash.String())
+	require.Equal(t, header.GetHash(), anchor.Header.GetHash())
+	require.Equal(t, uint64(height), anchor.Header.GetHeight())
+	require.Equal(t, header.GetBits(), anchor.Header.GetBits())
+	require.Equal(t, header.GetTime(), anchor.Header.GetTime())
+	require.Equal(t, header.GetPreviousHash(), anchor.Header.GetPreviousHash())
+
+	// Uppercase header hex and hash are accepted and normalized.
+	upperSub := []byte(fmt.Sprintf(`{"btcCheckpointHeight":%d,"btcCheckpointHash":%q,"btcCheckpointHeader":%q}`,
+		height, strings.ToUpper(header.GetHash()), strings.ToUpper(headerHex)))
+	upper, err := ParseBtcCheckpointConfigWithAnchor(upperSub, "mainnet")
+	require.NoError(t, err)
+	require.Equal(t, header.GetHash(), upper.Checkpoint.Hash.String())
+
+	// Absent/disabled config keeps returning nil.
+	anchor, err = ParseBtcCheckpointConfigWithAnchor([]byte(`{"btcNetName":"mainnet"}`), "mainnet")
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+	anchor, err = ParseBtcCheckpointConfigWithAnchor(nil, "mainnet")
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+
+	// Old helper stays compatible without the header key.
+	cp, err := ParseBtcCheckpointConfig([]byte(fmt.Sprintf(
+		`{"btcCheckpointHeight":%d,"btcCheckpointHash":%q}`, height, header.GetHash())), "mainnet")
+	require.NoError(t, err)
+	require.EqualValues(t, height, cp.Height)
+}
+
+func TestParseBtcCheckpointConfigWithAnchorRejectsInvalid(t *testing.T) {
+	const height = 862848 // 428 * 2016
+	header, headerHex := testBtcRawHeader(t, 2, height, chaincfg.MainNetParams.PowLimitBits)
+	otherHeader, otherHex := testBtcRawHeader(t, 3, height, chaincfg.MainNetParams.PowLimitBits)
+	_ = otherHeader
+	nonBoundaryHeader, nonBoundaryHex := testBtcRawHeader(t, 4, 862849, chaincfg.MainNetParams.PowLimitBits)
+
+	makeSub := func(h int64, hash, hexHeader string) []byte {
+		return []byte(fmt.Sprintf(`{"btcCheckpointHeight":%d,"btcCheckpointHash":%q,"btcCheckpointHeader":%q}`,
+			h, hash, hexHeader))
+	}
+	cases := []struct {
+		name string
+		sub  []byte
+	}{
+		{"missing header", []byte(fmt.Sprintf(
+			`{"btcCheckpointHeight":%d,"btcCheckpointHash":%q}`, height, header.GetHash()))},
+		{"header without checkpoint", []byte(fmt.Sprintf(`{"btcCheckpointHeader":%q}`, headerHex))},
+		{"short header hex", makeSub(height, header.GetHash(), "abcd")},
+		{"non-hex header", makeSub(height, header.GetHash(), strings.Repeat("z", 160))},
+		{"header hash mismatch", makeSub(height, otherHeader.GetHash(), headerHex)},
+		{"non-boundary height", makeSub(862849, nonBoundaryHeader.GetHash(), nonBoundaryHex)},
+		{"boundary at builtin max", makeSub(810000, header.GetHash(), headerHex)},
+		{"trailing header bytes", makeSub(height, header.GetHash(), headerHex+strings.Repeat("00", 2))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseBtcCheckpointConfigWithAnchor(tc.sub, "mainnet")
+			require.Error(t, err)
+		})
+	}
+	_ = otherHex
 }
 
 func TestBtcChainParamsWithCheckpointDoesNotMutateGlobal(t *testing.T) {

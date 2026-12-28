@@ -264,19 +264,20 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 	})
 
 	t.Run("net with anchors tells the operator the expected start height", func(t *testing.T) {
-		cp100 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 100, regtest.PowLimitBits, ts)
-		cp200 := mineBtcHeader(t, cp100, 200, regtest.PowLimitBits, ts.Add(time.Minute))
-		btcCheckpointTable[regtest.Net] = map[uint64]string{100: cp100.Hash, 200: cp200.Hash}
-		defer delete(btcCheckpointTable, regtest.Net)
+		cp2016 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 2016, regtest.PowLimitBits, ts)
+		cp4032 := mineBtcHeader(t, cp2016, 4032, regtest.PowLimitBits, ts.Add(time.Minute))
+		installTestBtcCheckpoints(t, regtest.Net, map[uint64]*ltypes.BtcHeader{
+			2016: cp2016, 4032: cp4032,
+		})
 
 		first := mineBtcHeaderFrom(t, chainhash.Hash{}.String(), 5, regtest.PowLimitBits, ts)
 		err := checkBootstrapAnchor(first, regtest)
 		require.ErrorIs(t, err, ErrBtcHeaderNoAnchor)
 
 		msg := err.Error()
-		require.Contains(t, msg, "knownCheckpointHeights=[100 200]")
-		require.Contains(t, msg, "highestCheckpoint=200:"+cp200.Hash)
-		require.Contains(t, msg, "expectedRelayStartHeight=201")
+		require.Contains(t, msg, "knownCheckpointHeights=[2016 4032]")
+		require.Contains(t, msg, "highestCheckpoint=4032:"+cp4032.Hash)
+		require.Contains(t, msg, "expectedRelayStartHeight=4033")
 		require.Contains(t, msg, "btcCheckpointHeight/btcCheckpointHash")
 		require.Contains(t, msg, "firstHeight=5")
 	})
@@ -291,12 +292,22 @@ func TestCheckBootstrapAnchorRejectDetail(t *testing.T) {
 	})
 
 	t.Run("a header on the highest anchor is accepted", func(t *testing.T) {
-		// L1 只改拒绝路径的信息，不改判定：父块正好是最高锚点仍然通过。
-		cp100 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 100, regtest.PowLimitBits, ts)
-		btcCheckpointTable[regtest.Net] = map[uint64]string{100: cp100.Hash}
-		defer delete(btcCheckpointTable, regtest.Net)
+		cp2016 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 2016, regtest.PowLimitBits, ts)
+		installTestBtcCheckpoints(t, regtest.Net, map[uint64]*ltypes.BtcHeader{2016: cp2016})
 
-		h101 := mineBtcHeader(t, cp100, 101, regtest.PowLimitBits, ts.Add(time.Minute))
-		require.NoError(t, checkBootstrapAnchor(h101, regtest))
+		h2017 := mineBtcHeader(t, cp2016, 2017, regtest.PowLimitBits, ts.Add(time.Minute))
+		require.NoError(t, checkBootstrapAnchor(h2017, regtest))
+	})
+
+	t.Run("highest anchor without trusted header fails closed with actionable error", func(t *testing.T) {
+		cp2016 := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), 2016, regtest.PowLimitBits, ts)
+		btcCheckpointTable[regtest.Net] = map[uint64]string{2016: cp2016.Hash}
+		t.Cleanup(func() { delete(btcCheckpointTable, regtest.Net); delete(btcCheckpointHeaderTable, regtest.Net) })
+
+		h2017 := mineBtcHeader(t, cp2016, 2017, regtest.PowLimitBits, ts.Add(time.Minute))
+		err := checkBootstrapAnchor(h2017, regtest)
+		require.ErrorIs(t, err, ErrBtcHeaderNoAnchor)
+		require.Contains(t, err.Error(), "btcCheckpointHeader")
+		require.Contains(t, err.Error(), "highestCheckpointHasTrustedHeader=false")
 	})
 }

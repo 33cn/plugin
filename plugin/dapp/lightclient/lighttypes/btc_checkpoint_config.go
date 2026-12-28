@@ -1,6 +1,7 @@
 package lighttypes
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -10,20 +11,30 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 )
 
-// BtcCheckpointHeightKey and BtcCheckpointHashKey are the deploy-time BTC checkpoint keys
-// under [exec.sub.lightclient]. They are read by both the lightclient executor (consensus trust
-// root) and the neutrino relay (bootstrap start height / chaincfg checkpoints) from the same node
-// sub-config, so the two sides cannot diverge unless the node configs diverge.
+// BtcCheckpointHeightKey, BtcCheckpointHashKey and BtcCheckpointHeaderKey are the deploy-time
+// BTC checkpoint keys under [exec.sub.lightclient]. They are read by both the lightclient
+// executor (consensus trust root) and the neutrino relay (bootstrap start height / chaincfg
+// checkpoints) from the same node sub-config, so the two sides cannot diverge unless the node
+// configs diverge.
 const (
 	BtcCheckpointHeightKey = "btcCheckpointHeight"
 	BtcCheckpointHashKey   = "btcCheckpointHash"
+	BtcCheckpointHeaderKey = "btcCheckpointHeader"
 )
 
 type btcCheckpointConfig struct {
 	Height int64  `json:"btcCheckpointHeight"`
 	Hash   string `json:"btcCheckpointHash"`
+	Header string `json:"btcCheckpointHeader"`
+}
+
+// BtcCheckpointAnchor is the deploy-time checkpoint with its trusted raw block header.
+type BtcCheckpointAnchor struct {
+	Checkpoint *chaincfg.Checkpoint
+	Header     *BtcHeader
 }
 
 // ParseBtcCheckpointConfig parses the deploy-time BTC checkpoint from the raw
@@ -81,6 +92,101 @@ func ParseBtcCheckpointConfigForParams(sub []byte, params *chaincfg.Params) (*ch
 		}
 	}
 	return &chaincfg.Checkpoint{Height: int32(raw.Height), Hash: hash}, nil
+}
+
+// ParseBtcCheckpointConfigWithAnchor parses the deploy-time BTC checkpoint together with its
+// full 80-byte raw block header from the [exec.sub.lightclient] sub-config. It extends
+// ParseBtcCheckpointConfig (whose signature/semantics are kept for the neutrino relay) with the
+// executor's consensus needs:
+//   - when a checkpoint is configured, btcCheckpointHeader is required: hex of the serialized
+//     80-byte wire.BlockHeader (160 hex characters), whose derived block hash must equal
+//     btcCheckpointHash;
+//   - the configured height must fall on a difficulty-period boundary
+//     (height % (TargetTimespan/TargetTimePerBlock) == 0), so the anchor header is the first
+//     block of its difficulty window and the next retarget has complete context.
+func ParseBtcCheckpointConfigWithAnchor(sub []byte, netName string) (*BtcCheckpointAnchor, error) {
+	return ParseBtcCheckpointConfigWithAnchorForParams(sub, GetBtcChainParams(netName))
+}
+
+// ParseBtcCheckpointConfigWithAnchorForParams is ParseBtcCheckpointConfigWithAnchor against
+// explicit chaincfg params.
+func ParseBtcCheckpointConfigWithAnchorForParams(sub []byte, params *chaincfg.Params) (*BtcCheckpointAnchor, error) {
+	if len(sub) == 0 {
+		return nil, nil
+	}
+	var raw btcCheckpointConfig
+	if err := json.Unmarshal(sub, &raw); err != nil {
+		return nil, fmt.Errorf("lightclient btc checkpoint: decode [exec.sub.lightclient] sub-config: %w", err)
+	}
+	cp, err := ParseBtcCheckpointConfigForParams(sub, params)
+	if err != nil {
+		return nil, err
+	}
+	headerHex := strings.TrimSpace(raw.Header)
+	if cp == nil {
+		if headerHex != "" {
+			return nil, fmt.Errorf("lightclient btc checkpoint: %s requires %s and %s",
+				BtcCheckpointHeaderKey, BtcCheckpointHeightKey, BtcCheckpointHashKey)
+		}
+		return nil, nil
+	}
+	if headerHex == "" {
+		return nil, fmt.Errorf("lightclient btc checkpoint: %s=%d requires %s (hex of the full 80-byte raw "+
+			"Bitcoin block header)", BtcCheckpointHeightKey, cp.Height, BtcCheckpointHeaderKey)
+	}
+	if params == nil {
+		return nil, fmt.Errorf("lightclient btc checkpoint: nil chaincfg params")
+	}
+	blocksPerRetarget := int64(params.TargetTimespan / params.TargetTimePerBlock)
+	if blocksPerRetarget <= 0 {
+		return nil, fmt.Errorf("lightclient btc checkpoint: invalid retarget interval for %s", params.Name)
+	}
+	if int64(cp.Height)%blocksPerRetarget != 0 {
+		return nil, fmt.Errorf("lightclient btc checkpoint: %s %d must be a difficulty-period boundary for %s "+
+			"(height %% %d == 0)", BtcCheckpointHeightKey, cp.Height, params.Name, blocksPerRetarget)
+	}
+	header, err := ParseBtcCheckpointHeaderHex(headerHex, int64(cp.Height))
+	if err != nil {
+		return nil, fmt.Errorf("lightclient btc checkpoint: %s: %w", BtcCheckpointHeaderKey, err)
+	}
+	if header.GetHash() != cp.Hash.String() {
+		return nil, fmt.Errorf("lightclient btc checkpoint: %s block hash %s does not match %s %s",
+			BtcCheckpointHeaderKey, header.GetHash(), BtcCheckpointHashKey, cp.Hash.String())
+	}
+	return &BtcCheckpointAnchor{Checkpoint: cp, Header: header}, nil
+}
+
+// ParseBtcCheckpointHeaderHex decodes a hex-encoded serialized 80-byte Bitcoin block header
+// and returns it as a populated *BtcHeader at the given height. The derived block hash must be
+// matched against the configured checkpoint hash by the caller.
+func ParseBtcCheckpointHeaderHex(headerHex string, height int64) (*BtcHeader, error) {
+	headerHex = strings.TrimSpace(headerHex)
+	if len(headerHex) != 160 {
+		return nil, fmt.Errorf("must be 160 hex characters (80-byte raw Bitcoin block header), got %d characters",
+			len(headerHex))
+	}
+	raw, err := hex.DecodeString(headerHex)
+	if err != nil {
+		return nil, fmt.Errorf("not valid hex: %w", err)
+	}
+	var w wire.BlockHeader
+	reader := bytes.NewReader(raw)
+	if err := w.Deserialize(reader); err != nil {
+		return nil, fmt.Errorf("deserialize block header: %w", err)
+	}
+	if reader.Len() != 0 {
+		return nil, fmt.Errorf("serialized block header has %d trailing bytes", reader.Len())
+	}
+	return &BtcHeader{
+		Hash:         w.BlockHash().String(),
+		Height:       uint64(height),
+		Version:      uint32(w.Version),
+		MerkleRoot:   w.MerkleRoot.String(),
+		Time:         w.Timestamp.Unix(),
+		Nonce:        uint64(w.Nonce),
+		Bits:         int64(w.Bits),
+		PreviousHash: w.PrevBlock.String(),
+	}, nil
 }
 
 // ParseBtcCheckpointHash validates a 64-character hex SHA256 block hash (upper/lower case
