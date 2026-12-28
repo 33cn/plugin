@@ -439,6 +439,151 @@ func TestRgbxPrecompileTransferAndRevert(t *testing.T) {
 	require.Equal(t, int64(350), env.balance("XBTC", to))
 }
 
+func TestRgbxPrecompileRequiredGas(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	addr := ethAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	for _, tc := range []struct {
+		name   string
+		input  []byte
+		expect uint64
+	}{
+		{"balanceOf", env.pack("balanceOf", addr), 3000},
+		{"decimals", env.pack("decimals"), 3000},
+		{"totalSupply", env.pack("totalSupply"), 3000},
+		{"register", env.pack("register", "XBTC"), 50000},
+		{"transfer", env.pack("transfer", addr, addr, big.NewInt(1)), 30000},
+		{"empty input", nil, 3000},
+		{"short input", []byte{0x70, 0xa0, 0x82}, 3000},
+		{"unknown selector", []byte{0xde, 0xad, 0xbe, 0xef}, 3000},
+		{"unknown selector with args", append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 64)...), 3000},
+	} {
+		require.Equal(t, tc.expect, env.precompile.RequiredGas(tc.input), tc.name)
+	}
+}
+
+// stubStatefulPrecompile records the gas handed to Run to verify shared gas
+// charging logic without depending on a concrete precompile's state.
+type stubStatefulPrecompile struct {
+	requiredGas uint64
+	gotGas      uint64
+	ret         []byte
+	err         error
+}
+
+func (s *stubStatefulPrecompile) RequiredGas([]byte) uint64 { return s.requiredGas }
+
+func (s *stubStatefulPrecompile) Run(_ *EVM, _ ContractRef, _ []byte, suppliedGas uint64) ([]byte, uint64, error) {
+	s.gotGas = suppliedGas
+	return s.ret, suppliedGas, s.err
+}
+
+func TestRunStateFulPrecompiledContractGas(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+	require.NoError(t, env.register(env.wrapper, "XBTC"))
+	user := ethAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	env.seedBalance("XBTC", user, 12345)
+
+	input := env.pack("balanceOf", user)
+	required := env.precompile.RequiredGas(input)
+	require.Equal(t, uint64(3000), required)
+
+	// Insufficient gas fails before Run and burns all supplied gas.
+	ret, remaining, err := RunStateFulPrecompiledContract(env.evm, AccountRef(env.wrapper), env.precompile, input, required-1)
+	require.ErrorIs(t, err, ErrOutOfGas)
+	require.Zero(t, remaining)
+	require.Nil(t, ret)
+
+	// Exact gas succeeds with zero remaining.
+	ret, remaining, err = RunStateFulPrecompiledContract(env.evm, AccountRef(env.wrapper), env.precompile, input, required)
+	require.NoError(t, err)
+	require.Zero(t, remaining)
+	require.Equal(t, big.NewInt(12345), decodeUint256(t, ret))
+
+	// Excess gas is decremented by exactly RequiredGas.
+	const supplied = uint64(100_000)
+	ret, remaining, err = RunStateFulPrecompiledContract(env.evm, AccountRef(env.wrapper), env.precompile, input, supplied)
+	require.NoError(t, err)
+	require.Equal(t, supplied-required, remaining)
+	require.Equal(t, big.NewInt(12345), decodeUint256(t, ret))
+
+	// Zero-cost stateful precompiles (e.g. token) still receive the full supplied gas.
+	token := NewTokenPrecompile(&TokenContract{})
+	require.Zero(t, token.RequiredGas(append([]byte{0x70, 0xa0, 0x82, 0x31}, make([]byte, 32)...)))
+	stub := &stubStatefulPrecompile{requiredGas: 0, ret: []byte{0x01}}
+	ret, remaining, err = RunStateFulPrecompiledContract(env.evm, AccountRef(env.wrapper), stub, input, 12345)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x01}, ret)
+	require.Equal(t, uint64(12345), remaining)
+	require.Equal(t, uint64(12345), stub.gotGas)
+}
+
+func TestRgbxPrecompileEVMGasAccounting(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+	require.NoError(t, env.register(env.wrapper, "XBTC"))
+	user := ethAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	other := ethAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	env.seedBalance("XBTC", user, 1000)
+	precompileAddr := common.BytesToAddress(common.FromHex(RgbxPrecompileAddr))
+
+	// Read through EVM Call: used gas equals RequiredGas(input).
+	balanceInput := env.pack("balanceOf", user)
+	balanceGas := env.precompile.RequiredGas(balanceInput)
+	require.Equal(t, uint64(3000), balanceGas)
+	const gasLimit = uint64(100_000)
+	ret, _, leftGas, err := env.evm.Call(AccountRef(env.wrapper), precompileAddr, balanceInput, gasLimit, 0)
+	require.NoError(t, err)
+	require.Equal(t, gasLimit-balanceGas, leftGas)
+	require.Equal(t, uint64(gasLimit-leftGas), balanceGas)
+	require.Equal(t, big.NewInt(1000), decodeUint256(t, ret))
+
+	// StaticCall uses the same accounting; exact gas leaves zero, one less is OOG.
+	ret, leftGas, err = env.evm.StaticCall(AccountRef(env.wrapper), precompileAddr, balanceInput, balanceGas)
+	require.NoError(t, err)
+	require.Zero(t, leftGas)
+	require.Equal(t, big.NewInt(1000), decodeUint256(t, ret))
+	_, leftGas, err = env.evm.StaticCall(AccountRef(env.wrapper), precompileAddr, balanceInput, balanceGas-1)
+	require.ErrorIs(t, err, ErrOutOfGas)
+	require.Zero(t, leftGas)
+
+	// Transfer through EVM Call charges the transfer schedule and applies state.
+	transferInput := env.pack("transfer", user, other, big.NewInt(250))
+	transferGas := env.precompile.RequiredGas(transferInput)
+	require.Equal(t, uint64(30000), transferGas)
+	ret, _, leftGas, err = env.evm.Call(AccountRef(env.wrapper), precompileAddr, transferInput, transferGas+5000, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5000), leftGas)
+	require.Equal(t, byte(1), ret[31])
+	require.Equal(t, int64(750), env.balance("XBTC", user))
+	require.Equal(t, int64(250), env.balance("XBTC", other))
+
+	// Transfer with insufficient precompile gas fails with OOG and buys no gas back.
+	ret, _, leftGas, err = env.evm.Call(AccountRef(env.wrapper), precompileAddr,
+		env.pack("transfer", user, other, big.NewInt(100)), transferGas-1, 0)
+	require.ErrorIs(t, err, ErrOutOfGas)
+	require.Zero(t, leftGas)
+	require.Nil(t, ret)
+	require.Equal(t, int64(750), env.balance("XBTC", user))
+	require.Equal(t, int64(250), env.balance("XBTC", other))
+}
+
+func TestRgbxPrecompileEVMForkInactiveGasUnchanged(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, ctypes.MaxHeight, 0)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+	env.seedBalance("XBTC", env.wrapper, 1000)
+	precompileAddr := common.BytesToAddress(common.FromHex(RgbxPrecompileAddr))
+
+	// Before the fork the address is an ordinary empty account: Call returns empty
+	// success with the full gas budget (no precompile gas charged, no precompile run).
+	const gasLimit = uint64(100_000)
+	ret, _, leftGas, err := env.evm.Call(AccountRef(env.wrapper), precompileAddr, env.pack("balanceOf", env.wrapper), gasLimit, 0)
+	require.NoError(t, err)
+	require.Empty(t, ret)
+	require.Equal(t, gasLimit, leftGas)
+}
+
 func TestRgbxPrecompileTransferRequiresTransferRevertFork(t *testing.T) {
 	env := newRgbxPrecompileEnv(t, 0, ctypes.MaxHeight)
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"math/big"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	dbmock "github.com/33cn/chain33/common/db/mocks"
 	ctypes "github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/evm/types"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/33cn/chain33/common"
 	evmAbi "github.com/33cn/plugin/plugin/dapp/evm/executor/abi"
@@ -300,4 +303,50 @@ func gasMultipleFromTOML(t *testing.T, cfg string) interface{} {
 		t.Fatalf("decode toml failed: %v", err)
 	}
 	return parsed.Gasmultiple
+}
+
+// TestQueryEstimateGasIncludesRgbxPrecompileGas verifies that the estimate gas
+// execution path (innerExec -> EVM.Call -> RunStateFulPrecompiledContract) charges
+// the rgbx precompile's fixed RequiredGas into the reported usedGas.
+func TestQueryEstimateGasIncludesRgbxPrecompileGas(t *testing.T) {
+	driver, err := address.LoadDriver(2, -1)
+	assert.Equal(t, nil, err)
+	prevDriver := vcomm.GetEvmAddressDriver()
+	vcomm.InitEvmAddressDriver(driver)
+	t.Cleanup(func() { vcomm.InitEvmAddressDriver(prevDriver) })
+
+	cfg := newTestConfig(t)
+	cfg.SetDappFork(types.ExecutorName, types.ForkEVMRgbxMapping, 0)
+	// Disable intrinsic gas so usedGas equals the precompile's fixed gas alone.
+	cfg.SetDappFork("evm", types.ForkIntrinsicGas, ctypes.MaxHeight)
+	exec := newTestExecutor(t, cfg, 0)
+
+	require.NoError(t, exec.mStateDB.StateDB.Set(rtypes.FormatCrossChainInfoKey("BTC"), ctypes.Encode(&rtypes.CrossChainInfo{
+		AssetSymbol:   "BTC",
+		WrappedSymbol: "XBTC",
+		AssetKind:     uint32(rtypes.CrossChainAssetBtc),
+		Precision:     rtypes.BTCChainPrecision,
+	})))
+
+	from := addrFromRole(cfg, roleLegitUser)
+	callerAddr := vcomm.StringToAddress(from)
+	require.NotNil(t, callerAddr)
+	require.NoError(t, exec.mStateDB.StateDB.Set(
+		[]byte("mavl-evm-rgbx-token-"+callerAddr.String()), []byte("XBTC")))
+
+	user := vcomm.HexToAddr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	precompileAddr := "0x0000000000000000000000000000000000200003"
+	balanceInput := append(vcomm.FromHex("70a08231"), vcomm.LeftPadBytes(user.Bytes(), 32)...)
+	tx := makeCallTx(cfg, roleLegitUser, precompileAddr, balanceInput, 0)
+
+	msg, err := exec.Query_EstimateGas(&types.EstimateEVMGasReq{
+		Tx:   hex.EncodeToString(ctypes.Encode(tx)),
+		From: from,
+	})
+	require.NoError(t, err)
+	resp, ok := msg.(*types.EstimateEVMGasResp)
+	require.True(t, ok)
+	// balanceOf RequiredGas is 3000; quick estimate applies the default 1.3x multiplier.
+	require.Equal(t, quickEstimateGasValue(3000, nil), resp.Gas)
+	require.Equal(t, uint64(3900), resp.Gas)
 }

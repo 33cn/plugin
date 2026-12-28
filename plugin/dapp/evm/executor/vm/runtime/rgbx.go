@@ -36,13 +36,36 @@ func NewRgbxPrecompile(cfg *RgbxPrecompileConfig) StatefulPrecompiledContract {
 	return p
 }
 
+// Fixed gas schedule for the rgbx mapping precompile. Gas depends only on the
+// 4-byte method selector; it is never computed from balances or transfer amounts.
+const (
+	rgbxGasRead     uint64 = 3000
+	rgbxGasRegister uint64 = 50000
+	rgbxGasTransfer uint64 = 30000
+	rgbxGasFallback uint64 = 3000
+)
+
 type rgbxPrecompile struct {
 	abi    evmAbi.ABI
 	manage []string
 }
 
 func (r *rgbxPrecompile) RequiredGas(input []byte) uint64 {
-	return 0
+	if len(input) < 4 {
+		return rgbxGasFallback
+	}
+	action := input[:4]
+	switch {
+	case bytes.Equal(action, r.methodID("balanceOf")),
+		bytes.Equal(action, r.methodID("decimals")),
+		bytes.Equal(action, r.methodID("totalSupply")):
+		return rgbxGasRead
+	case bytes.Equal(action, r.methodID("register")):
+		return rgbxGasRegister
+	case bytes.Equal(action, r.methodID("transfer")):
+		return rgbxGasTransfer
+	}
+	return rgbxGasFallback
 }
 
 func (r *rgbxPrecompile) methodID(name string) []byte {
