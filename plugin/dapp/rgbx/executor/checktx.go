@@ -133,6 +133,7 @@ var (
 	ErrDkgCommitMismatch        = errors.New("dkg commit fields mismatch")
 	ErrDkgGenerationMismatch    = errors.New("dkg commit generation mismatch")
 	ErrDkgAnchorKeyMismatch     = errors.New("dkg key material does not match btc anchor generation")
+	ErrDkgAnchorUnavailable     = errors.New("no active btc generation to anchor new symbol")
 	ErrInvalidDkgAddress        = errors.New("invalid dkg address")
 	// ErrInvalidConsignmentHash the Confirm carries a consignment hash that is neither empty nor
 	// a 32-byte sha256. Any other length cannot be the digest of a consignment.
@@ -482,7 +483,7 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 		elog.Error("checkCommitDKG duplicate cross chain info", "txHash", txHash, "symbol", symbol)
 		return ErrDuplicateDKGCommit
 	}
-	anchorGen, _, aerr := r.commitDKGAnchor(symbol, commitDKG)
+	anchorGen, aerr := r.commitDKGAnchor(symbol, commitDKG)
 	if aerr != nil {
 		elog.Error("checkCommitDKG anchor validation failed", "txHash", txHash,
 			"symbol", symbol, "dkgAddr", commitDKG.GetDkgAddress(), "err", aerr)

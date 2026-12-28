@@ -57,48 +57,41 @@ func dkgGuardiansComplete(rec *dkgConfirmations, liveGuardianAddrs string) bool 
 
 // commitDKGAnchor derives the base generation a new symbol's initial CommitDKG records.
 // BTC/bootstrap (no BTC CrossChainInfo yet) starts at generation 0. A new non-BTC symbol
-// anchors to the highest generation recorded for BTC and must submit that generation's exact
-// key material, so a symbol onboarded after rotations comes online at the latest generation
-// directly instead of replaying historical rotations. The returned activation height is the
-// raw anchor activation (zero when there is no anchor); the completion height is applied when
-// the CrossChainInfo is written.
-func (r *rgbx) commitDKGAnchor(symbol string, commit *rtypes.CommitDKG) (uint64, int64, error) {
+// anchors to BTC's highest generation ACTIVE at the current height: pending/future BTC
+// generations are not selected (the new symbol must be active immediately, so copying a
+// future activation height would leave it unusable) and a BTC record with no active
+// generation rejects onboarding until BTC activates one. The commit key material must equal
+// that active generation's record exactly, so a symbol onboarded after rotations comes online
+// at the current active generation directly instead of replaying historical rotations.
+func (r *rgbx) commitDKGAnchor(symbol string, commit *rtypes.CommitDKG) (uint64, error) {
 	if symbol == rtypes.BTCSymbol {
-		return 0, 0, nil
+		return 0, nil
 	}
 	btcInfo, err := r.readCrossChainInfoRaw(rtypes.BTCSymbol)
 	if err != nil {
 		if errors.Is(err, types.ErrNotFound) {
-			return 0, 0, nil
+			return 0, nil
 		}
 		elog.Error("commitDKGAnchor read btc cross chain info", "symbol", symbol, "err", err)
-		return 0, 0, ErrGetCrossChainInfo
+		return 0, ErrGetCrossChainInfo
 	}
-	anchorGen := maxCrossChainGeneration(btcInfo)
-	anchor, ok := generationByNumber(btcInfo, anchorGen)
-	if !ok || anchor == nil {
-		elog.Error("commitDKGAnchor missing btc generation", "symbol", symbol,
-			"anchorGeneration", anchorGen)
-		return 0, 0, ErrGetCrossChainInfo
+	active := activeGenerationsAt(btcInfo, r.GetHeight())
+	if len(active) == 0 {
+		elog.Error("commitDKGAnchor btc has no active generation", "symbol", symbol,
+			"height", r.GetHeight())
+		return 0, ErrDkgAnchorUnavailable
 	}
+	anchor := active[len(active)-1]
+	anchorGen := anchor.GetGeneration()
 	if commit.GetDkgAddress() != anchor.GetTssAddress() ||
 		!bytes.Equal(commit.GetPkScript(), anchor.GetPkScript()) ||
 		!bytes.Equal(commit.GetPubkey(), anchor.GetPubkey()) {
 		elog.Error("commitDKGAnchor key material mismatch", "symbol", symbol,
 			"anchorGeneration", anchorGen, "dkgAddr", commit.GetDkgAddress(),
 			"anchorTssAddress", anchor.GetTssAddress())
-		return 0, 0, ErrDkgAnchorKeyMismatch
+		return 0, ErrDkgAnchorKeyMismatch
 	}
-	return anchorGen, anchor.GetActivationHeight(), nil
-}
-
-// completionActivationHeight activates a new symbol's base generation at the anchor
-// generation's activation height when still pending, otherwise at the completion height.
-func completionActivationHeight(anchorActivation, height int64) int64 {
-	if anchorActivation > height {
-		return anchorActivation
-	}
-	return height
+	return anchorGen, nil
 }
 
 func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, index int) (*types.Receipt, error) {
@@ -128,7 +121,7 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 		elog.Error("Exec_CommitDKG", "txHash", txHash, "symbol", symbol, "dkgAddr", commit.DkgAddress, "readDB err", err)
 		return nil, ErrGetDkgConfirmations
 	}
-	anchorGen, anchorActivation, anchorErr := r.commitDKGAnchor(symbol, commit)
+	anchorGen, anchorErr := r.commitDKGAnchor(symbol, commit)
 	if anchorErr != nil {
 		elog.Error("Exec_CommitDKG anchor validation failed", "txHash", txHash, "symbol", symbol,
 			"dkgAddr", commit.DkgAddress, "err", anchorErr)
@@ -150,13 +143,12 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 			return nil, ErrGetGuardianNodeAddress
 		}
 		rec = &dkgConfirmations{
-			Guardians:              guardians,
-			Pubkey:                 append([]byte(nil), commit.GetPubkey()...),
-			PkScript:               append([]byte(nil), commit.GetPkScript()...),
-			AssetKind:              commit.GetAssetKind(),
-			Precision:              commit.GetPrecision(),
-			Generation:             anchorGen,
-			AnchorActivationHeight: anchorActivation,
+			Guardians:  guardians,
+			Pubkey:     append([]byte(nil), commit.GetPubkey()...),
+			PkScript:   append([]byte(nil), commit.GetPkScript()...),
+			AssetKind:  commit.GetAssetKind(),
+			Precision:  commit.GetPrecision(),
+			Generation: anchorGen,
 		}
 	} else if rec.Generation != anchorGen {
 		elog.Error("Exec_CommitDKG anchor generation changed", "txHash", txHash, "symbol", symbol,
@@ -216,10 +208,10 @@ func (r *rgbx) Exec_CommitDKG(commit *rtypes.CommitDKG, tx *types.Transaction, i
 			// RGB 资产身份（contractId / schemaId / seal 派生版本）是发行期事实：CommitDKG 时
 			// 合约可能还没发行，所以这里留零值（0 / empty），由桥核对出合约后经
 			// crossChainAssetMeta 一次性回填。回填前 RGB20 充值 fail-closed；BTC 分支不读它们。
-			// 初始 DKG 建立基准代：BTC/无锚点为 0，新 non-BTC 符号锚定 BTC 最新已记录代。
-			// 激活高度取锚点激活高度与当前高度的较大者；后续换代经治理动作追加。
+			// 初始 DKG 建立基准代：BTC/无锚点为 0，新 non-BTC 符号锚定 BTC 当前已激活的最高代。
+			// 新记录随本区块立即生效（不复制 pending 锚点的未来激活高度）；后续换代经治理动作追加。
 			Generation:       rec.Generation,
-			ActivationHeight: completionActivationHeight(rec.AnchorActivationHeight, r.GetHeight()),
+			ActivationHeight: r.GetHeight(),
 		}
 		// BTC 充值脚本派生方案在建记录时就已确定（不依赖任何发行后事实），因此随 CommitDKG
 		// 一起落链；登记与充值路径据此拒绝本版不认识的方案。RGB20 记录不使用 BTC 脚本，留 0。

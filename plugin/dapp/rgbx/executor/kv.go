@@ -92,12 +92,10 @@ type dkgConfirmations struct {
 	PkScript  []byte   `json:"pkScript,omitempty"`
 	AssetKind uint32   `json:"assetKind"`
 	Precision uint32   `json:"precision"`
-	// Generation is the anchor generation derived from the BTC record at the first commit.
-	// New symbols start at the latest recorded BTC generation instead of replaying rotations.
+	// Generation is the anchor generation derived from the active BTC record at the first
+	// commit. New symbols start at BTC's highest active generation instead of replaying
+	// historical rotations and are active immediately.
 	Generation uint64 `json:"generation,omitempty"`
-	// AnchorActivationHeight is the anchor generation's activation height at the first commit
-	// (zero for BTC/no anchor). The symbol's activation height is max(anchor, completion height).
-	AnchorActivationHeight int64 `json:"anchorActivationHeight,omitempty"`
 }
 
 func formatCrossChainInfoKey(symbol string) []byte {
