@@ -1542,7 +1542,7 @@ wait_bridge_http_ready() {
 wait_header_sync() {
     log "wait for the signet header relay to catch up (chain33 lightcli btc last)"
     local deadline; deadline=$(( $(date +%s) + SIGNET_HEADER_SYNC_TIMEOUT_SEC ))
-    local last_print=0 btc chain last_ok down
+    local last_print=0 last_report=0 btc chain last_ok down
     last_ok=$(date +%s)
     while :; do
         container_running signet-main || fail "signet-main disappeared during header sync"

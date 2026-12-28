@@ -431,6 +431,105 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     Ok(())
 }
 
+/// Crash window: the build archive is written (and fsynced) before the ledger save. If the
+/// process dies between the two, the restart sees the archive but neither a pending withdrawal nor
+/// a seal reservation. A retry with empty `input_seals` deterministically re-selects the same seal
+/// set and must replay the archived build; rebuilding would draw fresh random blindings, produce a
+/// different txid, and hit `BuildStore::put`'s overwrite refusal forever.
+#[test]
+fn archive_written_before_ledger_save_is_replayed_on_empty_seal_retry() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+
+    let (seal_funding, seal_outpoint) = funding_tx(&tss_script, SEAL_BTC, 31);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, FEE_UTXO_BTC, 32);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(seal_funding);
+        c.add_tx(fee_funding);
+    }
+
+    let dir = data_dir("crash-before-save");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, seal_outpoint)?;
+    let user_invoice = build_address_invoice(
+        Network::Regtest,
+        &p2wpkh(&USER_SECRET).1,
+        asset.asset_id.parse()?,
+        InflatableFungibleAsset::schema().schema_id(),
+        WITHDRAW as u64,
+        None,
+    )?;
+    let tss_addr = engine.tss_address().to_string();
+    let fee = fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script);
+
+    // The ledger state before the build: no reservation, no pending withdrawal.
+    let ledger_path = dir.join("ledger.json");
+    let ledger_before = std::fs::read(&ledger_path)?;
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert!(engine.ledger.is_seal_reserved(&seal_outpoint.to_string()));
+    assert_eq!(
+        std::fs::read_dir(dir.join("builds"))?.count(),
+        1,
+        "the build archive must be on disk"
+    );
+
+    // Simulate the crash after `builds.put` fsync but before `save()` became durable: the archive
+    // survives, the ledger is still the pre-build snapshot.
+    std::fs::write(&ledger_path, &ledger_before)?;
+    drop(engine);
+
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(
+        !engine.ledger.is_seal_reserved(&seal_outpoint.to_string()),
+        "no reservation survives the simulated crash"
+    );
+
+    // Retry with empty input_seals: the same seal is selected, the archive is found and replayed.
+    let retried = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert_eq!(
+        retried.txid, first.txid,
+        "the retry must replay the archived txid, not build a conflicting one"
+    );
+    assert_eq!(
+        retried.psbt.serialize(),
+        first.psbt.serialize(),
+        "the retried PSBT must be byte-identical to the archived build"
+    );
+    assert!(
+        engine.ledger.is_seal_reserved(&seal_outpoint.to_string()),
+        "replaying re-arms the seal reservation"
+    );
+
+    // The re-armed reservation is persisted, so a second restart keeps it.
+    drop(engine);
+    let engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(
+        engine.ledger.is_seal_reserved(&seal_outpoint.to_string()),
+        "the re-armed reservation must survive a restart"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// O3：提现构建的重放存档（`<data>/builds/`）的生命周期。
 ///
 /// 归档窗口是"**已 finalize 且锚定交易确认满 N 块**"，缺一不可：

@@ -71,9 +71,9 @@ func (t *tssService) buildCommitDKGPayload(symbol string) *rtypes.CommitDKG {
 }
 
 // buildCommitDKGPayloadForMaterial builds a CommitDKG from an explicit generation material.
-// Generation 0 is the only generation the chain's initial CommitDKG can establish, so the
-// initial commit for a symbol created after a rotation must use the local generation 0
-// material (not whichever material happens to be active).
+// The payload carries no generation field: the executor derives the new symbol's base
+// generation deterministically from BTC's latest recorded generation and requires the key
+// material to match that anchor.
 func (t *tssService) buildCommitDKGPayloadForMaterial(symbol string, mat *generationKeyMaterial) *rtypes.CommitDKG {
 	if mat == nil || mat.PublicKey == nil || mat.Address == nil {
 		hasPubkey := mat != nil && mat.PublicKey != nil

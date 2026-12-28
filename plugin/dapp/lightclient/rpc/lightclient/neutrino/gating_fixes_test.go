@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/33cn/chain33/common/log/log15"
+	"github.com/33cn/chain33/system/crypto/tss/cggmp"
 	"github.com/33cn/chain33/types"
 	typesmocks "github.com/33cn/chain33/types/mocks"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -177,6 +178,8 @@ func newGatingTestMaterial(t *testing.T) *generationKeyMaterial {
 	require.NoError(t, err)
 	return &generationKeyMaterial{
 		Generation: 1,
+		DKG:        &cggmp.DKGResult{PubX: priv.PubKey().X().Bytes(), PubY: priv.PubKey().Y().Bytes()},
+		Refresh:    &cggmp.RefreshResult{Share: []byte{0x01}},
 		PublicKey:  priv.PubKey(),
 		Address:    addr,
 		PkScript:   []byte{0x00, 0x14},

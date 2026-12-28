@@ -105,9 +105,11 @@ type WithdrawNotification struct {
 // withdrawRequest 提现请求
 type withdrawRequest struct {
 	chain33WithdrawHash []byte
-	amount              btcutil.Amount
-	feeRate             btcutil.Amount // sat/byte，0表示使用默认
-	toAddress           string
+	// assetSymbol is the chain33 pending record's asset symbol (used by audit events).
+	assetSymbol string
+	amount      btcutil.Amount
+	feeRate     btcutil.Amount // sat/byte，0表示使用默认
+	toAddress   string
 	// generation is the threshold-key generation recorded on the chain33 withdrawal; the
 	// transaction spends that generation's main pool UTXOs and pays change back to it.
 	generation uint64

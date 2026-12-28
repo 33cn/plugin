@@ -19,7 +19,7 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 		elog.Error("Exec_BtcHeaders", "loadBtcChainState err", err)
 		return nil, ErrBtcGetLastHeader
 	}
-	plan, err := planBtcHeaders(state, headers.GetHeaders())
+	plan, err := planBtcHeaders(state, headers.GetHeaders(), l.GetStateDB())
 	if err != nil {
 		elog.Error("Exec_BtcHeaders", "planBtcHeaders err", err)
 		return nil, err

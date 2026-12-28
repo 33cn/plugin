@@ -237,6 +237,10 @@ type tssService struct {
 	// （chain33 哈希 hex → 拒签回执）。拒签是终态（重试不会变好），因此记录保留到进程结束：
 	// 后续重试据此立刻短路并归类为不可恢复，不再等组签名超时、也不再每秒重试刷屏。
 	signRejections map[string]rgb20.WithdrawSignReject
+	// targetRetryMu guards targetRetryKeys, the set of symbol:generation target applies
+	// whose accepted-but-unrecorded background resubmission loop is already running.
+	targetRetryMu   sync.Mutex
+	targetRetryKeys map[string]struct{}
 }
 
 func newTssService(n *neutrinoClient) *tssService {
@@ -348,13 +352,14 @@ func (t *tssService) init() {
 		log.Info("init tssService target generation material missing in local keyring; running DKG",
 			"generation", t.cfg.Generation)
 	}
-	// A node configured for a newer generation runs a generation-specific DKG even when the
-	// chain already holds earlier generations. The target generation must be exactly the next
-	// sequential generation and must not already exist on chain: the chain's generation list is
-	// append-only, so a DKG for an existing/older generation would produce a key the chain
-	// rejects and the node would sign with an unrecognised key. Fail closed like the gen0 gate
-	// below. Initial generation (0) keeps the strict "chain already has a record and no local
-	// share ⇒ refuse to re-DKG" gate.
+	// A node configured for a newer generation runs a generation-specific DKG. For an existing
+	// symbol the target generation must be the next sequential generation and must not already
+	// exist on chain: the chain's generation list is append-only, so a DKG for an existing/older
+	// generation would produce a key the chain rejects and the node would sign with an
+	// unrecognised key. A symbol with no record is onboarded directly at the target generation
+	// (anchored to BTC's latest recorded generation). Fail closed like the gen0 gate below.
+	// Initial generation (0) keeps the strict "chain already has a record and no local share ⇒
+	// refuse to re-DKG" gate.
 	if t.cfg.Generation > 0 {
 		if err := t.ensureGenerationDKGAllowed(t.cfg.Generation); err != nil {
 			log.Error("init tssService refuse to start generation DKG", "generation", t.cfg.Generation, "err", err)

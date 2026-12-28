@@ -956,6 +956,22 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 			return fmt.Errorf("closed seal %s is pending-mint", cs)
 		}
 	}
+	// F2：PSBT 里任何已被登记为 RGB seal 的输入都必须在 consignment 中关闭。否则协调者
+	// 可以把别的已知 seal（TSS 找零 seal、主池 seal、用户 P2WSH seal）作为额外输入夹带
+	// 进交易而不关闭它，导致该 seal 的 RGB 状态被静默丢弃/烧掉。侧车已返回的 closed_seals
+	// 是唯一允许被这笔交易动用的 seal 集合。
+	closedSet := make(map[string]struct{}, len(v.GetClosedSeals()))
+	for _, cs := range v.GetClosedSeals() {
+		closedSet[cs] = struct{}{}
+	}
+	for _, key := range psbtInputs {
+		if !a.seals.IsSealOutpoint(key) {
+			continue
+		}
+		if _, ok := closedSet[key]; !ok {
+			return fmt.Errorf("input %s is a registered rgb seal but is not closed by the consignment", key)
+		}
+	}
 
 	// ---- 输出侧防超付（extfiltrate）----
 	// RGB 提现的链上布局有两个离开桥控制的输出（非 TSS 脚本），且都只承载 dust：

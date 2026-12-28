@@ -1,2 +1,2 @@
 [toolchain]
-channel = "stable-aarch64-apple-darwin"
+channel = "1.98.0"

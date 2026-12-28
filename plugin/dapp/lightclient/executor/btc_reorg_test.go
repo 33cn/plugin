@@ -11,6 +11,8 @@ import (
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -197,7 +199,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 		plan, err := planBtcHeaders(&ltypes.BtcChainState{}, []*ltypes.BtcHeader{
 			header(5, "anchor", regtestBits),
 			header(6, "hash-anchor-5", regtestBits),
-		})
+		}, nil)
 		require.NoError(t, err)
 		require.True(t, plan.switched)
 		require.EqualValues(t, 4, plan.forkHeight)
@@ -205,7 +207,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 	})
 
 	t.Run("extension switches", func(t *testing.T) {
-		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{header(102, "hash-101", regtestBits)})
+		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{header(102, "hash-101", regtestBits)}, nil)
 		require.NoError(t, err)
 		require.True(t, plan.switched)
 		require.EqualValues(t, 101, plan.forkHeight)
@@ -214,7 +216,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 
 	t.Run("shorter but heavier branch wins", func(t *testing.T) {
 		// 从高度 100 分叉，只有一个头，但它的工作量远大于 canonical 在 101 上的工作量。
-		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{header(101, "hash-100", int64(chaincfg.MainNetParams.PowLimitBits))})
+		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{header(101, "hash-100", int64(chaincfg.MainNetParams.PowLimitBits))}, nil)
 		require.NoError(t, err)
 		require.True(t, plan.switched, "更短但更重的分支必须胜出")
 		require.EqualValues(t, 100, plan.forkHeight)
@@ -225,7 +227,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 	t.Run("longer but lighter branch loses", func(t *testing.T) {
 		// 从高度 100 分叉，2 个普通块：更长，但累积工作量（1000 + 2）远小于 tip 的 1e9。
 		first := header(101, "hash-100", regtestBits)
-		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{first, header(102, first.GetHash(), regtestBits)})
+		plan, err := planBtcHeaders(state(), []*ltypes.BtcHeader{first, header(102, first.GetHash(), regtestBits)}, nil)
 		require.NoError(t, err)
 		require.False(t, plan.switched, "更长但更轻的分支不得切换")
 		require.Equal(t, state().GetNodes(), plan.state.GetNodes())
@@ -238,7 +240,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 			{Height: 100, Hash: "hash-100", Work: big.NewInt(1000).Bytes()},
 			{Height: 101, Hash: "hash-101", Work: tipWork.Bytes()},
 		}}
-		plan, err := planBtcHeaders(tie, []*ltypes.BtcHeader{header(101, "hash-100", regtestBits)})
+		plan, err := planBtcHeaders(tie, []*ltypes.BtcHeader{header(101, "hash-100", regtestBits)}, nil)
 		require.NoError(t, err)
 		require.False(t, plan.switched, "工作量相等时必须保持原 canonical 链（严格更大才切换）")
 	})
@@ -251,7 +253,7 @@ func TestBtcPlanHeadersWorkSelectsHeaviest(t *testing.T) {
 			headers = append(headers, h)
 			prev = h.GetHash()
 		}
-		plan, err := planBtcHeaders(state(), headers)
+		plan, err := planBtcHeaders(state(), headers, nil)
 		require.NoError(t, err)
 		require.Len(t, plan.state.GetNodes(), btcWorkWindowSize, "窗口不能无限增长")
 		require.EqualValues(t, 101+btcWorkWindowSize+10, plan.state.GetNodes()[btcWorkWindowSize-1].GetHeight())
@@ -278,24 +280,24 @@ func TestBtcPlanHeadersReorgDepthLimit(t *testing.T) {
 	}
 
 	// 最深的合法分叉点：tip - maxBtcReorgDepth（工作量更轻 ⇒ 只验不切）
-	plan, err := planBtcHeaders(state, []*ltypes.BtcHeader{forkAt(tipHeight - maxBtcReorgDepth)})
+	plan, err := planBtcHeaders(state, []*ltypes.BtcHeader{forkAt(tipHeight - maxBtcReorgDepth)}, nil)
 	require.NoError(t, err)
 	require.False(t, plan.switched)
 
 	// 再深一块：fail-closed
-	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{forkAt(tipHeight - maxBtcReorgDepth - 1)})
+	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{forkAt(tipHeight - maxBtcReorgDepth - 1)}, nil)
 	require.Equal(t, ErrBtcReorgTooDeep, err)
 
 	// 父块在 tip 之上（跳高，链不连续）
 	gap := forkAt(tipHeight)
 	gap.Height = tipHeight + 3
-	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{gap})
+	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{gap}, nil)
 	require.Equal(t, ErrBtcHeaderDisorder, err)
 
 	// 高度在窗口内但 hash 对不上：分叉点不是 canonical 链上的区块
 	unknown := forkAt(tipHeight - 1)
 	unknown.PreviousHash = "not-on-our-chain"
-	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{unknown})
+	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{unknown}, nil)
 	require.Equal(t, ErrBtcHeaderUnknownAncestor, err)
 }
 
@@ -506,13 +508,13 @@ func TestBtcChainStateRebuildStopsAtGap(t *testing.T) {
 
 	// 只有 tip 一个节点：扩展可用
 	next := mineBtcHeader(t, h3, 4, btcTestBits, e.nextTimestamp())
-	plan, err := planBtcHeaders(state, []*ltypes.BtcHeader{next})
+	plan, err := planBtcHeaders(state, []*ltypes.BtcHeader{next}, nil)
 	require.NoError(t, err)
 	require.True(t, plan.switched)
 
 	// 回退到高度 3 的另一个头（父块是高度 2）：挂载点不在窗口里 ⇒ 拒，不会按错误的祖先校验
 	altH3 := mineBtcHeader(t, h2, 3, btcTestBits, e.nextTimestamp())
-	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{altH3})
+	_, err = planBtcHeaders(state, []*ltypes.BtcHeader{altH3}, nil)
 	require.Equal(t, ErrBtcHeaderUnknownAncestor, err)
 }
 
@@ -550,4 +552,88 @@ func TestBtcExecLocalLegacyLog(t *testing.T) {
 	dbSet, err = e.cli.ExecLocal_BtcHeaders(&ltypes.BtcHeaders{Headers: headers}, tx, receiptData, 0)
 	require.NoError(t, err)
 	require.Empty(t, dbSet.GetKV())
+}
+
+// TestBtcPlanHeadersBackfillsSwitchedWindow covers F6: switching to a short heavier branch
+// keeps the new window full by walking prevHash back through the per-height consensus header
+// table, so a later legitimate reorg forking 2 blocks below the new tip is accepted instead
+// of failing with ErrBtcHeaderUnknownAncestor.
+func TestBtcPlanHeadersBackfillsSwitchedWindow(t *testing.T) {
+	dir, stateDB, _ := util.CreateTestDB()
+	t.Cleanup(func() { util.CloseTestDB(dir, stateDB) })
+
+	// Build self-consistent wire headers without mining (planBtcHeaders only reads the
+	// fields; consensus-state encoding checks the hash matches the header payload).
+	makeHeader := func(height uint64, prev, seed string, bits uint32, ts time.Time) *ltypes.BtcHeader {
+		pre, err := chainhash.NewHashFromStr(prev)
+		require.NoError(t, err)
+		merkle := chainhash.DoubleHashH([]byte(seed))
+		head := &wire.BlockHeader{
+			Version:    4,
+			PrevBlock:  *pre,
+			MerkleRoot: merkle,
+			Timestamp:  ts,
+			Bits:       bits,
+			Nonce:      uint32(height),
+		}
+		hash := head.BlockHash()
+		return &ltypes.BtcHeader{
+			Hash:         hash.String(),
+			Height:       height,
+			Version:      uint32(head.Version),
+			MerkleRoot:   merkle.String(),
+			Time:         ts.Unix(),
+			Nonce:        uint64(head.Nonce),
+			Bits:         int64(head.Bits),
+			PreviousHash: head.PrevBlock.String(),
+		}
+	}
+
+	baseTime := time.Unix(1_700_000_000, 0)
+	oldHeaders := make(map[uint64]*ltypes.BtcHeader)
+	prevHash := chaincfg.RegressionNetParams.GenesisHash.String()
+	for h := uint64(77); h <= 124; h++ {
+		hdr := makeHeader(h, prevHash, "old-"+big.NewInt(int64(h)).String(), btcTestBits,
+			baseTime.Add(time.Duration(h)*time.Minute))
+		oldHeaders[h] = hdr
+		prevHash = hdr.GetHash()
+		setBtcStateHeader(t, stateDB, hdr)
+	}
+	require.NoError(t, stateDB.Set(btcLastHeaderKey(), types.Encode(oldHeaders[124])))
+	// Full window 100..124; cumulative work origin at height 100.
+	var window []*ltypes.BtcChainNode
+	for h := uint64(100); h <= 124; h++ {
+		window = append(window, &ltypes.BtcChainNode{
+			Height: h,
+			Hash:   oldHeaders[h].GetHash(),
+			Work:   big.NewInt(int64(h - 99)).Bytes(),
+		})
+	}
+	state := &ltypes.BtcChainState{Nodes: window}
+
+	// Switch to a short heavier branch forking at height 100 with a single heavy header 101.
+	heavyBits := chaincfg.MainNetParams.PowLimitBits
+	heavy := makeHeader(101, oldHeaders[100].GetHash(), "heavy-101", heavyBits,
+		baseTime.Add(200*time.Minute))
+	plan, err := planBtcHeaders(state, []*ltypes.BtcHeader{heavy}, stateDB)
+	require.NoError(t, err)
+	require.True(t, plan.switched)
+	require.Len(t, plan.state.GetNodes(), btcWorkWindowSize, "window must be backfilled to full size")
+	require.Equal(t, uint64(77), plan.state.GetNodes()[0].GetHeight())
+	require.Equal(t, heavy.GetHash(), plan.state.GetNodes()[btcWorkWindowSize-1].GetHash())
+
+	// A later legitimate reorg forking 2 blocks below the new tip (fork point height 99)
+	// must attach to the backfilled ancestor instead of being rejected.
+	alt100 := makeHeader(100, oldHeaders[99].GetHash(), "alt-100", btcTestBits,
+		baseTime.Add(201*time.Minute))
+	alt101 := makeHeader(101, alt100.GetHash(), "alt-101", btcTestBits,
+		baseTime.Add(202*time.Minute))
+	reorgPlan, err := planBtcHeaders(plan.state, []*ltypes.BtcHeader{alt100, alt101}, stateDB)
+	require.NoError(t, err, "forking 2 blocks below the new tip must be accepted")
+	require.EqualValues(t, 99, reorgPlan.forkHeight)
+
+	// Without the backfilled ancestors the same reorg would have failed.
+	_, err = planBtcHeaders(&ltypes.BtcChainState{Nodes: plan.state.GetNodes()[btcWorkWindowSize-2:]},
+		[]*ltypes.BtcHeader{alt100, alt101}, nil)
+	require.Equal(t, ErrBtcHeaderUnknownAncestor, err)
 }

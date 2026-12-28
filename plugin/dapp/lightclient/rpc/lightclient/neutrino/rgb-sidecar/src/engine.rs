@@ -3343,16 +3343,21 @@ impl RgbEngine {
         // ——`BuildStore::get` 对"归档损坏/已裁剪"返回 Err，对"从没建过"才返回 Ok(None)，后者落到
         // 下面 fail-closed 的重建路径（C4：重放要花的 seal 早被花掉，钱包里查不到它的脚本与面额，
         // 重建必然报错而不是造出第二笔支付）。
-        if !input_seals.is_empty() {
-            if let Some(rec) = self.builds.get(&seal_set_key(&input_outpoints))? {
-                return self.replay_recorded_withdrawal(
-                    rec,
-                    symbol,
-                    recipient_invoice,
-                    change_address,
-                    chain33_tx_hash,
-                );
-            }
+        //
+        // The lookup is unconditional, including when `input_seals` is empty: the archive is
+        // written before the ledger save, so a crash in between leaves the archive with no
+        // persisted reservation/pending record. A retry with empty `input_seals` deterministically
+        // re-selects the same seal set; replaying the archived build makes that retry idempotent
+        // instead of rebuilding a different txid that `BuildStore::put` refuses to overwrite.
+        let seal_key = seal_set_key(&input_outpoints);
+        if let Some(rec) = self.builds.get(&seal_key)? {
+            return self.replay_recorded_withdrawal(
+                rec,
+                symbol,
+                recipient_invoice,
+                change_address,
+                chain33_tx_hash,
+            );
         }
         let outcome = self.build_transfer_inner(
             symbol,
@@ -3373,7 +3378,6 @@ impl RgbEngine {
         //
         // O3：写进**冷层归档**（一次写、永不重写），**先于** `save()` 并且对 IO 错误硬失败 ——
         // 归档的契约是"返回给调用方之前已在盘上"，否则桥拿着这份 PSBT 重试时会取不回来。
-        let seal_key = seal_set_key(&input_outpoints);
         // Check the seal reservation BEFORE writing the one-shot archive: a conflict must not
         // leave an orphan archive behind (the archive is never overwritten and would block a
         // later legitimate build over the same seals).
@@ -3400,7 +3404,13 @@ impl RgbEngine {
         // Reserve the spent seals for this pending build before persisting the ledger: a second
         // withdrawal/consolidation must not select the same seals while this build is in flight.
         self.ledger.reserve_seals(&txid_str, &input_seal_strings)?;
-        self.save()?;
+        if let Err(e) = self.save() {
+            // The archive stays on disk so a retry replays it, but the in-memory reservation must
+            // not outlive the failed save: otherwise an in-process retry with empty `input_seals`
+            // would skip these seals at selection time and never reach the archive lookup.
+            self.ledger.release_seal_reservations(&txid_str);
+            return Err(e);
+        }
         let all_input_outpoints = outcome
             .psbt
             .unsigned_tx

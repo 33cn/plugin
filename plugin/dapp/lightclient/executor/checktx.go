@@ -107,7 +107,7 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 
 	// B3/B4：本批必须挂到 canonical 链最近窗口里的某个节点上（分叉点可回退但深度受限），
 	// 且挂载/选链决策与 Exec 同源（见 planBtcHeaders）。超深度的分叉在这里就被拒（fail-closed）。
-	if _, err = planBtcHeaders(state, list); err != nil {
+	if _, err = planBtcHeaders(state, list, l.GetStateDB()); err != nil {
 		elog.Error("checkBtcHeaders planBtcHeaders reject", "firstHeight", list[0].GetHeight(),
 			"firstHash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
 		return err

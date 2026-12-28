@@ -190,8 +190,9 @@ type btcHeadersPlan struct {
 
 // planBtcHeaders 计算本批头的挂载点、累积工作量与 canonical tip 是否切换。
 // 只依赖 statedb 状态（不读 localDB、不做 PoW/难度校验——那些由 checkBtcHeaders 负责），
-// 因此 CheckTx 与 Exec 可以复用同一套确定性逻辑。
-func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader) (*btcHeadersPlan, error) {
+// 因此 CheckTx 与 Exec 可以复用同一套确定性逻辑。sdb 是共识 statedb 的逐高度头表，
+// 用于在切换到更短分支后把新窗口补回满（见 backfillBtcWorkWindow）。
+func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sdb dbm.KV) (*btcHeadersPlan, error) {
 	if len(headers) == 0 {
 		return nil, types.ErrInvalidParam
 	}
@@ -247,6 +248,96 @@ func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader) (*
 	if len(newNodes) > btcWorkWindowSize {
 		newNodes = newNodes[len(newNodes)-btcWorkWindowSize:]
 	}
+	if len(newNodes) < btcWorkWindowSize && sdb != nil {
+		newNodes = backfillBtcWorkWindow(newNodes, headers, sdb)
+	}
 	plan.state = &ltypes.BtcChainState{Nodes: newNodes}
 	return plan, nil
+}
+
+// backfillBtcWorkWindow extends a switched window that ended up shorter than
+// btcWorkWindowSize (e.g. a short heavier branch forked near the bottom of the old window)
+// by walking prevHash back from the new window's oldest node through the per-height header
+// table in consensus state. Without this, a later legitimate reorg forking a few blocks
+// below the new tip would fail with ErrBtcHeaderUnknownAncestor because the window is too
+// short. Work values are kept additive-consistent with the existing window by deriving each
+// ancestor's work from its child (and shifting all nodes by a constant if needed to stay
+// positive). Deterministic: depends only on state, the batch headers, and the statedb lookup.
+func backfillBtcWorkWindow(nodes []*ltypes.BtcChainNode, batch []*ltypes.BtcHeader,
+	sdb dbm.KV) []*ltypes.BtcChainNode {
+	if len(nodes) == 0 || len(nodes) >= btcWorkWindowSize {
+		return nodes
+	}
+	batchByHash := make(map[string]*ltypes.BtcHeader, len(batch))
+	for _, h := range batch {
+		if h != nil {
+			batchByHash[h.GetHash()] = h
+		}
+	}
+	oldest := nodes[0]
+	oldestHeader, ok := batchByHash[oldest.GetHash()]
+	if !ok || oldestHeader.GetHeight() != oldest.GetHeight() {
+		stateHeader, err := getBtcHeaderFromState(sdb, oldest.GetHeight())
+		if err != nil || stateHeader.GetHash() != oldest.GetHash() {
+			return nodes
+		}
+		oldestHeader = stateHeader
+	}
+
+	// Walk backward collecting ancestor headers (closest to oldest first).
+	var ancestors []*ltypes.BtcHeader
+	cur := oldestHeader
+	for len(nodes)+len(ancestors) < btcWorkWindowSize && cur.GetHeight() > 0 {
+		prev, err := getBtcHeaderFromState(sdb, cur.GetHeight()-1)
+		if err != nil || prev.GetHash() == "" || prev.GetHash() != cur.GetPreviousHash() {
+			break
+		}
+		ancestors = append(ancestors, prev)
+		cur = prev
+	}
+	if len(ancestors) == 0 {
+		return nodes
+	}
+
+	// Ancestor[0] is the parent of the old window's oldest node; ancestor[i] is the parent
+	// of ancestor[i-1]. Work(child) = Work(parent) + work(bits(child)).
+	ancestorWorks := make([]*big.Int, len(ancestors))
+	childWork := new(big.Int).Set(decodeBtcWork(oldest.GetWork()))
+	childBits := btcWorkOfBits(oldestHeader.GetBits())
+	ancestorWorks[0] = new(big.Int).Sub(childWork, childBits)
+	for i := 1; i < len(ancestors); i++ {
+		ancestorWorks[i] = new(big.Int).Sub(ancestorWorks[i-1],
+			btcWorkOfBits(ancestors[i-1].GetBits()))
+	}
+
+	// Work must stay positive for encoding. Shift the whole window by a constant so the
+	// oldest ancestor's work equals its own block work (additive relations are preserved).
+	oldestAncestorWork := ancestorWorks[len(ancestorWorks)-1]
+	shift := new(big.Int)
+	if oldestAncestorWork.Sign() <= 0 {
+		shift.Neg(oldestAncestorWork)
+		shift.Add(shift, btcWorkOfBits(ancestors[len(ancestors)-1].GetBits()))
+		if shift.Sign() < 0 {
+			shift.SetInt64(0)
+		}
+	}
+
+	out := make([]*ltypes.BtcChainNode, 0, btcWorkWindowSize)
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		work := new(big.Int).Add(ancestorWorks[i], shift)
+		out = append(out, &ltypes.BtcChainNode{
+			Height: ancestors[i].GetHeight(),
+			Hash:   ancestors[i].GetHash(),
+			Work:   encodeBtcWork(work),
+		})
+	}
+	for _, node := range nodes {
+		work := new(big.Int).Add(decodeBtcWork(node.GetWork()), shift)
+		out = append(out, &ltypes.BtcChainNode{
+			Height: node.GetHeight(),
+			Hash:   node.GetHash(),
+			Work:   encodeBtcWork(work),
+		})
+	}
+	return out
 }

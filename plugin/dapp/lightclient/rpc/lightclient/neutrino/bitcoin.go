@@ -447,6 +447,7 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 func pending2WithdrawRequest(chain33Pending *rtypes.PendingTx) *withdrawRequest {
 	return &withdrawRequest{
 		chain33WithdrawHash: chain33Pending.GetTxHash(),
+		assetSymbol:         chain33Pending.GetAssetSymbol(),
 		amount:              btcutil.Amount(chain33Pending.GetAmount()),
 		feeRate:             btcutil.Amount(chain33Pending.GetFeeRate()),
 		toAddress:           chain33Pending.GetTargetAddress(),
@@ -555,6 +556,16 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		log.Error("processSignBtcTx validateWithdrawTx", "txHash", txHash, "err", err)
 		return err
 	}
+	eventFeeRate := int64(req.feeRate)
+	if req.bump != nil && req.bump.effectiveFeeRate > 0 {
+		eventFeeRate = int64(req.bump.effectiveFeeRate)
+	}
+	// Audit: record the locked native-BTC withdrawal once (same payload keys as RGB20) so
+	// reconcile can track it as pending and pair it with its broadcast/settled events.
+	if n.markWithdrawEventOnce(req.chain33WithdrawHash, "locked") {
+		n.rgb20.RecordEvent("withdraw.locked", txHash,
+			nativeWithdrawEventPayload(req, tx, inputAmounts, eventFeeRate))
+	}
 	signOpts := &tssSignOptions{generation: req.generation}
 	if req.bump != nil {
 		if req.bump.prevSignedTx == nil || len(req.bump.requestTxHash) == 0 {
@@ -609,6 +620,8 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		if berr := n.bw.broadcastTransaction(tx, btcTxHash); berr != nil {
 			log.Warn("processWithdrawRequest replacement broadcast failed; the signed replacement "+
 				"is persisted and will be replayed", "txHash", txHash, "btcTxid", btcTxHash, "err", berr)
+		} else {
+			n.recordNativeWithdrawBroadcast(req, tx, inputAmounts, eventFeeRate, txHash, btcTxHash)
 		}
 		n.bw.replacePendingTx(pending)
 	} else {
@@ -616,6 +629,7 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 			log.Error("processWithdrawRequest broadcastTransaction", "txHash", txHash, "btcTxid", btcTxHash, "err", err)
 			return err
 		}
+		n.recordNativeWithdrawBroadcast(req, tx, inputAmounts, eventFeeRate, txHash, btcTxHash)
 		n.bw.addPendingTx(pending)
 	}
 
@@ -634,6 +648,87 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 	log.Debug("processWithdrawRequest success", "withdrawTxHash", txHash, "btcTxid", btcTxHash,
 		"replacement", req.bump != nil)
 	return nil
+}
+
+// nativeWithdrawEventPayload builds the audit payload shared by the native-BTC
+// withdraw.locked / withdraw.broadcast events, with the same keys the RGB20 path records.
+// Native BTC withdrawals have no asset-level fee; the user pays the BTC miner fee out of the
+// payout (receiverPaysFee), so fee is the transaction fee and expected_payout is the amount
+// actually sent to the recipient.
+func nativeWithdrawEventPayload(req *withdrawRequest, tx *wire.MsgTx, inputAmounts []int64,
+	feeRate int64) map[string]any {
+
+	var totalIn int64
+	for _, v := range inputAmounts {
+		totalIn += v
+	}
+	var totalOut int64
+	for _, out := range tx.TxOut {
+		totalOut += out.Value
+	}
+	fee := totalIn - totalOut
+	if fee < 0 {
+		fee = 0
+	}
+	amount := int64(req.amount)
+	expectedPayout := amount - fee
+	if expectedPayout < 0 {
+		expectedPayout = 0
+	}
+	symbol := req.assetSymbol
+	if symbol == "" {
+		symbol = rtypes.BTCSymbol
+	}
+	return map[string]any{
+		"chain33_tx_hash": hex.EncodeToString(req.chain33WithdrawHash),
+		"asset_symbol":    symbol,
+		"amount":          amount,
+		"fee":             fee,
+		"expected_payout": expectedPayout,
+		"fee_rate":        feeRate,
+	}
+}
+
+func (n *neutrinoClient) recordNativeWithdrawBroadcast(req *withdrawRequest, tx *wire.MsgTx,
+	inputAmounts []int64, feeRate int64, txHash, btcTxHash string) {
+
+	if !n.markWithdrawEventOnce(req.chain33WithdrawHash, "broadcast:"+btcTxHash) {
+		return
+	}
+	payload := nativeWithdrawEventPayload(req, tx, inputAmounts, feeRate)
+	payload["btc_txid"] = btcTxHash
+	n.rgb20.RecordEvent("withdraw.broadcast", txHash, payload)
+}
+
+// withdrawEventMarkerBucket stores best-effort per-withdrawal audit-event markers so retries
+// do not duplicate withdraw.locked / withdraw.broadcast events.
+var withdrawEventMarkerBucket = []byte("rgbx-withdraw-event-marker")
+
+// markWithdrawEventOnce returns true when tag was not recorded yet for this withdrawal and
+// records it now. Without a local DB it returns true (audit event is emitted, not dropped).
+func (n *neutrinoClient) markWithdrawEventOnce(chain33TxHash []byte, tag string) bool {
+	if n == nil || n.neutrinoCfg.Database == nil {
+		return true
+	}
+	key := []byte(hex.EncodeToString(chain33TxHash) + ":" + tag)
+	seen := false
+	err := walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(withdrawEventMarkerBucket)
+		if err != nil {
+			return err
+		}
+		if bucket.Get(key) != nil {
+			seen = true
+			return nil
+		}
+		return bucket.Put(key, []byte("1"))
+	})
+	if err != nil {
+		log.Error("markWithdrawEventOnce failed; emitting event anyway",
+			"txHash", hex.EncodeToString(chain33TxHash), "tag", tag, "err", err)
+		return true
+	}
+	return !seen
 }
 
 type confirmWithdraw struct {
