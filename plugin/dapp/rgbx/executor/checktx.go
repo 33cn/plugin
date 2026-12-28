@@ -131,9 +131,9 @@ var (
 	ErrGetGuardianNodeAddress   = errors.New("get guardian node address error")
 	ErrGetDkgConfirmations      = errors.New("get dkg confirmations error")
 	ErrDkgCommitMismatch        = errors.New("dkg commit fields mismatch")
-	ErrDkgGenerationMismatch    = errors.New("dkg commit generation mismatch")
-	ErrDkgAnchorKeyMismatch     = errors.New("dkg key material does not match btc anchor generation")
-	ErrDkgAnchorUnavailable     = errors.New("no active btc generation to anchor new symbol")
+	ErrDkgGenerationMismatch    = rtypes.ErrDkgGenerationMismatch
+	ErrDkgAnchorKeyMismatch     = rtypes.ErrDkgAnchorKeyMismatch
+	ErrDkgAnchorUnavailable     = rtypes.ErrDkgAnchorUnavailable
 	ErrInvalidDkgAddress        = errors.New("invalid dkg address")
 	// ErrInvalidConsignmentHash the Confirm carries a consignment hash that is neither empty nor
 	// a 32-byte sha256. Any other length cannot be the digest of a consignment.

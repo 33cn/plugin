@@ -113,6 +113,19 @@ func buildFinanceLifecycles(events []LedgerEvent) []financeLifecycle {
 		case "withdraw.broadcast":
 			if i, ok := index[tx]; ok {
 				out[i].BTCTxID = financePayloadString(ev, "btc_txid")
+				// Broadcast payload is authoritative for fee/payout/amount when present: native
+				// BTC locked events are emitted before tx build (fee/payout unknown there), and
+				// RGB20 broadcast carries the same values as locked. Older broadcast events
+				// without these keys leave the locked facts untouched.
+				if _, ok := ev.Payload["fee"]; ok {
+					out[i].Fee, _ = eventPayloadInt(ev, "fee")
+				}
+				if _, ok := ev.Payload["expected_payout"]; ok {
+					out[i].Payout, _ = eventPayloadInt(ev, "expected_payout")
+				}
+				if _, ok := ev.Payload["amount"]; ok {
+					out[i].Amount, _ = eventPayloadInt(ev, "amount")
+				}
 			}
 		case "withdraw.settled", "withdraw.unlocked":
 			if i, ok := index[tx]; ok {
