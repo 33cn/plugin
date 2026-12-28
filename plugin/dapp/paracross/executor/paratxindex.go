@@ -151,7 +151,8 @@ func bucketParaTxsByTitle(cfg *types.Chain33Config, detail *types.BlockDetail) [
 	return buckets
 }
 
-// filterParaTxGroupDetails 获取平行链交易所在交易组的全部交易, 与chain33的filterParaTxGroup一致
+// filterParaTxGroupDetails 获取平行链交易所在交易组的全部交易
+// 正常区块的结果与chain33的filterParaTxGroup一致; 畸形区块的GroupCount超出剩余交易时做截断, 避免越界
 func filterParaTxGroupDetails(detail *types.BlockDetail, tx *types.Transaction, index int) ([]*types.TxDetail, int) {
 	var headIdx int
 	txs := detail.Block.Txs

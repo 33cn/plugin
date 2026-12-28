@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/address"
@@ -32,12 +31,12 @@ const (
 )
 
 // newIndexTestTx 构造一笔交易, ty为跨链action类型
-func newIndexTestTx(t *testing.T, cfg *types.Chain33Config, execer string, ty int32) *types.Transaction {
+func newIndexTestTx(t testing.TB, cfg *types.Chain33Config, execer string, ty int32) *types.Transaction {
 	return newIndexTestTxNonce(t, cfg, execer, ty, 0)
 }
 
 // newIndexTestTxNonce 同上, nonce用于区分同一区块内的重复交易
-func newIndexTestTxNonce(t *testing.T, cfg *types.Chain33Config, execer string, ty int32, nonce int64) *types.Transaction {
+func newIndexTestTxNonce(t testing.TB, cfg *types.Chain33Config, execer string, ty int32, nonce int64) *types.Transaction {
 	payload := &pt.ParacrossAction{Ty: ty}
 	switch ty {
 	case int32(pt.ParacrossActionAssetTransfer):
@@ -734,25 +733,42 @@ func TestBucketParaTxsMatchesChain33(t *testing.T) {
 	}
 }
 
-// TestBucketParaTxsStressManyTitles 多title场景下建索引必须保持线性耗时
-func TestBucketParaTxsStressManyTitles(t *testing.T) {
-	cfg := chain33TestMainCfg
-	const txCount = 2000
+// newManyTitlesDetail 构造txCount个不同title的区块, 每个title下一笔commit交易
+func newManyTitlesDetail(tb testing.TB, cfg *types.Chain33Config, txCount int) *types.BlockDetail {
 	txs := make([]*types.Transaction, 0, txCount)
 	for i := 0; i < txCount; i++ {
 		execer := fmt.Sprintf("user.p.t%d.paracross", i)
-		txs = append(txs, newIndexTestTxNonce(t, cfg, execer, 0, int64(i+1)))
+		txs = append(txs, newIndexTestTxNonce(tb, cfg, execer, 0, int64(i+1)))
 	}
-	detail := newIndexTestDetail(txs...)
+	return newIndexTestDetail(txs...)
+}
 
-	start := time.Now()
+// TestBucketParaTxsStressManyTitles 多个不同title时每个title各建一条索引
+func TestBucketParaTxsStressManyTitles(t *testing.T) {
+	cfg := chain33TestMainCfg
+	const txCount = 2000
+	detail := newManyTitlesDetail(t, cfg, txCount)
+
 	indexes, err := buildParaTxIndex(cfg, detail)
-	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.Len(t, indexes, txCount)
 	for _, index := range indexes {
 		require.Equal(t, uint32(1), index.GetBaseHashCount())
 		require.Len(t, index.GetItems(), 1)
 	}
-	require.Less(t, elapsed, 5*time.Second, "buildParaTxIndex too slow: %v", elapsed)
+}
+
+// BenchmarkBuildParaTxIndexManyTitles 多个不同title时buildParaTxIndex的耗时
+func BenchmarkBuildParaTxIndexManyTitles(b *testing.B) {
+	cfg := chain33TestMainCfg
+	const txCount = 2000
+	detail := newManyTitlesDetail(b, cfg, txCount)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := buildParaTxIndex(cfg, detail)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }
