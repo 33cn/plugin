@@ -930,10 +930,9 @@ func getOwnerInfoByAddr(multiSigAcc *mty.MultiSig, oldowner string) (uint64, int
 	return oldweight, findindex, totalweight, totalowner, true
 }
 
-// 确认某笔交易是否已经达到确认需要的权重
-// useCurWeight为true时忽略确认时记录的权重快照，按owner当前权重重新累计，
-// 防止owner权重被modify/del/replace后仍按过期权重凑足阈值执行交易
-func isConfirmed(requiredWeight uint64, multiSigTx *mty.MultiSigTx, multiSigAcc *mty.MultiSig, useCurWeight bool) bool {
+// confirmedWeight 计算确认权重；useCurWeight为true时忽略确认时记录的权重快照，
+// 按owner当前权重重新累计，防止owner权重被modify/del/replace后仍按过期权重凑足阈值执行交易。
+func confirmedWeight(multiSigAcc *mty.MultiSig, multiSigTx *mty.MultiSigTx, useCurWeight bool) uint64 {
 	var totalweight uint64
 	for _, owner := range multiSigTx.ConfirmedOwner {
 		weight := owner.Weight
@@ -946,7 +945,12 @@ func isConfirmed(requiredWeight uint64, multiSigTx *mty.MultiSigTx, multiSigAcc 
 		}
 		totalweight += weight
 	}
-	return totalweight >= requiredWeight
+	return totalweight
+}
+
+// 确认某笔交易是否已经达到确认需要的权重
+func isConfirmed(requiredWeight uint64, multiSigTx *mty.MultiSigTx, multiSigAcc *mty.MultiSig, useCurWeight bool) bool {
+	return confirmedWeight(multiSigAcc, multiSigTx, useCurWeight) >= requiredWeight
 }
 
 // 确认某笔交易的额度是否满足每日限额,返回是否满足，以及新的newLastDay时间

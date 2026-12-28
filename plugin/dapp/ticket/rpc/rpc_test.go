@@ -435,6 +435,7 @@ ForkStorageLocalDB=0
 
 [fork.sub.multisig]
 Enable=0
+ForkMultiSigFixStaleWeight=0
 
 [fork.sub.mix]
 Enable=0
