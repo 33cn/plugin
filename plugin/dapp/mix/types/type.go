@@ -22,7 +22,7 @@ var (
 const (
 	// ForkMixAmountOverflow 修复存款金额以uint64累加无溢出检查的漏洞
 	ForkMixAmountOverflow = "ForkMixAmountOverflow"
-	// ForkMixDupNullifier 修复同一笔Withdraw交易内重复proof双花的漏洞
+	// ForkMixDupNullifier 修复同一笔交易内重复proof/nullifier双花的漏洞
 	ForkMixDupNullifier = "ForkMixDupNullifier"
 )
 

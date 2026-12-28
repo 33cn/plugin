@@ -80,6 +80,17 @@ func (a *action) withdrawVerify(exec, symbol string, proof *mixTy.ZkProofInfo) (
 
 }
 
+func recordNullifier(seen map[string]struct{}, nullifier string, checkDup bool) error {
+	if !checkDup {
+		return nil
+	}
+	if _, ok := seen[nullifier]; ok {
+		return errors.Wrapf(mixTy.ErrNulliferHashExist, "duplicate nullifier in tx,nullifier=%s", nullifier)
+	}
+	seen[nullifier] = struct{}{}
+	return nil
+}
+
 /*
 1. verify(zk-proof, sum commit value)
 2. withdraw from mix contract
@@ -108,11 +119,8 @@ func (a *action) Withdraw(withdraw *mixTy.MixWithdrawAction) (*types.Receipt, er
 			return nil, err
 		}
 		//分叉后校验交易内nullifier唯一：nullifier在交易结束才落库，同一交易内重复proof会双花
-		if checkDupNullifier {
-			if _, ok := nullifierDup[nullHash.String()]; ok {
-				return nil, errors.Wrapf(mixTy.ErrNulliferHashExist, "duplicate nullifier in tx,nullifier=%s", nullHash.String())
-			}
-			nullifierDup[nullHash.String()] = struct{}{}
+		if err := recordNullifier(nullifierDup, nullHash.String(), checkDupNullifier); err != nil {
+			return nil, err
 		}
 		nulliferSet = append(nulliferSet, nullHash.String())
 	}

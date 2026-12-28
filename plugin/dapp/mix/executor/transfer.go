@@ -156,9 +156,13 @@ func VerifyCommitValues(inputs []*mixTy.TransferInputCircuit, outputs []*mixTy.T
 	return false
 }
 
-func MixTransferInfoVerify(cfg *types.Chain33Config, db dbm.KV, transfer *mixTy.MixTransferAction) ([]*mixTy.TransferInputCircuit, []*mixTy.TransferOutputCircuit, error) {
+func MixTransferInfoVerify(cfg *types.Chain33Config, db dbm.KV, transfer *mixTy.MixTransferAction, checkDupNullifier bool) ([]*mixTy.TransferInputCircuit, []*mixTy.TransferOutputCircuit, error) {
 	var inputs []*mixTy.TransferInputCircuit
 	var outputs []*mixTy.TransferOutputCircuit
+	var seenNullifier map[string]struct{}
+	if checkDupNullifier {
+		seenNullifier = make(map[string]struct{})
+	}
 
 	execer, symbol := mixTy.GetAssetExecSymbol(cfg, transfer.AssetExec, transfer.AssetSymbol)
 	txFee := mixTy.GetTransferTxFee(cfg, execer)
@@ -166,6 +170,13 @@ func MixTransferInfoVerify(cfg *types.Chain33Config, db dbm.KV, transfer *mixTy.
 	for _, i := range transfer.Inputs {
 		in, err := transferInput(cfg, db, execer, symbol, i)
 		if err != nil {
+			return nil, nil, err
+		}
+		nullifier, err := mixTy.VariableToElement(in.NullifierHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := recordNullifier(seenNullifier, nullifier.String(), checkDupNullifier); err != nil {
 			return nil, nil, err
 		}
 		inputs = append(inputs, in)
@@ -228,14 +239,16 @@ func (a *action) processTransferFee(exec, symbol string) (*types.Receipt, error)
 3. add nullifier to pool
 */
 func (a *action) Transfer(transfer *mixTy.MixTransferAction) (*types.Receipt, error) {
-	inputs, outputs, err := MixTransferInfoVerify(a.api.GetConfig(), a.db, transfer)
+	cfg := a.api.GetConfig()
+	checkDupNullifier := cfg.IsDappFork(a.height, mixTy.MixX, mixTy.ForkMixDupNullifier)
+	inputs, outputs, err := MixTransferInfoVerify(cfg, a.db, transfer, checkDupNullifier)
 	if err != nil {
 		return nil, errors.Wrap(err, "Transfer.MixTransferInfoVerify")
 	}
 
 	receipt := &types.Receipt{Ty: types.ExecOk}
 
-	execer, symbol := mixTy.GetAssetExecSymbol(a.api.GetConfig(), transfer.AssetExec, transfer.AssetSymbol)
+	execer, symbol := mixTy.GetAssetExecSymbol(cfg, transfer.AssetExec, transfer.AssetSymbol)
 	//扣除交易费
 	rTxFee, err := a.processTransferFee(execer, symbol)
 	if err != nil {

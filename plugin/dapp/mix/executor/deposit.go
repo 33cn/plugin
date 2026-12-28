@@ -37,6 +37,15 @@ func (a *action) depositVerify(proof *mixTy.ZkProofInfo) (*mixTy.DepositCircuit,
 
 }
 
+func addDepositAmount(sum, amount uint64, checkOverflow bool) (uint64, error) {
+	if checkOverflow {
+		if sum > math.MaxInt64 || amount > math.MaxInt64-sum {
+			return 0, errors.Wrapf(mixTy.ErrAmountOverflow, "deposit amount sum overflow,sum=%d,amount=%d", sum, amount)
+		}
+	}
+	return sum + amount, nil
+}
+
 /*
 1. verify zk-proof
 2. verify commit value vs value
@@ -59,10 +68,10 @@ func (a *action) Deposit(deposit *mixTy.MixDepositAction) (*types.Receipt, error
 			return nil, err
 		}
 		//分叉后校验累加溢出，防止存入金额回绕（同时避免sum超出int64范围）
-		if checkOverflow && v.Uint64() > math.MaxInt64-sum {
-			return nil, errors.Wrapf(mixTy.ErrAmountOverflow, "deposit amount sum overflow,sum=%d,amount=%d", sum, v.Uint64())
+		sum, err = addDepositAmount(sum, v.Uint64(), checkOverflow)
+		if err != nil {
+			return nil, err
 		}
-		sum += v.Uint64()
 		noteHash, err := mixTy.VariableToElement(input.NoteHash)
 		if err != nil {
 			return nil, err
