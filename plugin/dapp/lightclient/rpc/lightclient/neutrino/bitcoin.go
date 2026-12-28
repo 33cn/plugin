@@ -19,7 +19,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/walletdb"
 )
@@ -569,6 +568,17 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		log.Error("processSignBtcTx validateWithdrawTx", "txHash", txHash, "err", err)
 		return err
 	}
+	assetSymbol := req.assetSymbol
+	if assetSymbol == "" {
+		assetSymbol = rtypes.BTCSymbol
+	}
+	replayMeta := &signedWithdrawReplayMeta{
+		Kind:         signedWithdrawKindNative,
+		AssetSymbol:  assetSymbol,
+		Amount:       int64(req.amount),
+		FeeRate:      eventFeeRate,
+		InputAmounts: append([]int64(nil), inputAmounts...),
+	}
 	signOpts := &tssSignOptions{generation: req.generation}
 	if req.bump != nil {
 		if req.bump.prevSignedTx == nil || len(req.bump.requestTxHash) == 0 {
@@ -615,7 +625,7 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		// never push the superseded (lower-fee) transaction. A failed broadcast is not fatal:
 		// the persisted record is replayed on the next tick, so the request is considered applied.
 		if err = n.replaceSignedWithdrawTx(req.chain33WithdrawHash, tx,
-			req.bump.effectiveFeeRate, req.bump.appliedFeeRate); err != nil {
+			req.bump.effectiveFeeRate, req.bump.appliedFeeRate, replayMeta); err != nil {
 			log.Error("processWithdrawRequest replaceSignedWithdrawTx, refuse to broadcast",
 				"txHash", txHash, "btcTxid", btcTxHash, "err", err)
 			return err
@@ -628,7 +638,7 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 		}
 		n.bw.replacePendingTx(pending)
 	} else {
-		if err = n.bw.broadcastSignedWithdrawTx(tx, btcTxHash, req.chain33WithdrawHash); err != nil {
+		if err = n.bw.broadcastSignedWithdrawTx(tx, btcTxHash, req.chain33WithdrawHash, replayMeta); err != nil {
 			log.Error("processWithdrawRequest broadcastTransaction", "txHash", txHash, "btcTxid", btcTxHash, "err", err)
 			return err
 		}
@@ -732,50 +742,40 @@ func (n *neutrinoClient) recordNativeWithdrawEvent(kind, key string, payload map
 }
 
 // recordReplayNativeWithdrawBroadcast records the idempotent withdraw.broadcast event for a
-// persisted signed withdrawal replayed after restart (success or already-known). Amount is the
-// recipient output value (native withdraw pays req.amount to the recipient; change returns to
-// the TSS pool). Input amounts/fee rate are used when persisted; otherwise available fields
-// are still filled deterministically.
+// persisted signed withdrawal replayed after restart (success or already-known). Only native
+// BTC withdrawals emit it: RGB20 signed withdrawals share the replay store and already emit
+// their own withdraw.broadcast event from the adapter. Payload facts come from the persisted
+// replay metadata (original amount, input amounts, fee rate) so the payload matches the
+// first-run/broadcast payload (fee = totalIn-totalOut, expected_payout = actual recipient
+// payout = amount - fee, fee_rate = applied rate). Legacy records without metadata are skipped.
 func (b *btcWallet) recordReplayNativeWithdrawBroadcast(burnTxHash []byte, tx *wire.MsgTx, btcTxid string) {
 	if b == nil || b.client == nil || tx == nil {
 		return
 	}
-	var amount int64
-	for _, out := range tx.TxOut {
-		if len(out.PkScript) > 0 && out.PkScript[0] == txscript.OP_RETURN {
-			continue
-		}
-		if len(b.tssPkScript) > 0 && bytes.Equal(out.PkScript, b.tssPkScript) {
-			continue
-		}
-		amount += out.Value
+	meta, err := b.client.loadSignedWithdrawReplayMeta(burnTxHash)
+	if err != nil {
+		log.Warn("recordReplayNativeWithdrawBroadcast read metadata failed; skip audit event",
+			"burnTxHash", hex.EncodeToString(burnTxHash), "btcTxid", btcTxid, "err", err)
+		return
 	}
-	if amount <= 0 {
-		for _, out := range tx.TxOut {
-			if len(out.PkScript) > 0 && out.PkScript[0] == txscript.OP_RETURN {
-				continue
-			}
-			amount += out.Value
-		}
+	if meta == nil || meta.Kind != signedWithdrawKindNative {
+		return
 	}
-	inputAmounts, ok := b.client.loadSignedWithdrawInputAmounts(burnTxHash)
-	if !ok {
-		inputAmounts = nil
+	assetSymbol := meta.AssetSymbol
+	if assetSymbol == "" {
+		assetSymbol = rtypes.BTCSymbol
 	}
-	var feeRate int64
-	if rate, ok, err := b.client.getAppliedWithdrawFeeRate(burnTxHash); err == nil && ok {
-		feeRate = int64(rate)
-	}
+	inputAmounts := meta.InputAmounts
 	req := &withdrawRequest{
 		chain33WithdrawHash: burnTxHash,
-		assetSymbol:         rtypes.BTCSymbol,
-		amount:              btcutil.Amount(amount),
-		feeRate:             btcutil.Amount(feeRate),
+		assetSymbol:         assetSymbol,
+		amount:              btcutil.Amount(meta.Amount),
+		feeRate:             btcutil.Amount(meta.FeeRate),
 	}
 	if !b.client.markWithdrawEventOnce(burnTxHash, "broadcast:"+btcTxid) {
 		return
 	}
-	payload := nativeWithdrawEventPayload(req, tx, inputAmounts, feeRate)
+	payload := nativeWithdrawEventPayload(req, tx, inputAmounts, meta.FeeRate)
 	payload["btc_txid"] = btcTxid
 	b.client.recordNativeWithdrawEvent("withdraw.broadcast", hex.EncodeToString(burnTxHash), payload)
 }

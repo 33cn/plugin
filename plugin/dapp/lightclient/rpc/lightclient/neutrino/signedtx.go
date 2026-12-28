@@ -3,6 +3,7 @@ package neutrino
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -22,6 +23,23 @@ import (
 // "this node signed a payment for this burn, never refund it" marker and must never be
 // deleted. Dropping a replay record here does not weaken that invariant.
 var signedWithdrawTxBucket = []byte("rgbx-signed-withdraw-tx")
+var signedWithdrawTxMetaBucket = []byte("rgbx-signed-withdraw-tx-meta")
+
+const (
+	signedWithdrawKindNative = "native_btc"
+	signedWithdrawKindRGB20  = "rgb20"
+)
+
+// signedWithdrawReplayMeta records the facts needed to replay a signed withdrawal without
+// misclassifying it or recomputing a contradictory event payload. Stored beside the raw tx
+// bytes keyed by the same chain33 burn hash.
+type signedWithdrawReplayMeta struct {
+	Kind         string  `json:"kind"`
+	AssetSymbol  string  `json:"asset_symbol,omitempty"`
+	Amount       int64   `json:"amount,omitempty"`
+	FeeRate      int64   `json:"fee_rate,omitempty"`
+	InputAmounts []int64 `json:"input_amounts,omitempty"`
+}
 
 var (
 	// withdrawBumpAppliedRateBucket 记录每笔 burn 已生效的提现费率（sat/vB）。替换必须严格高于
@@ -49,6 +67,10 @@ type signedWithdrawTxStore interface {
 	Get(burnTxHash []byte) ([]byte, error)
 	// All returns every record, keyed by burn tx hash.
 	All() (map[string][]byte, error)
+	// PutMeta stores/overwrites replay metadata for the burn.
+	PutMeta(burnTxHash, meta []byte) error
+	// GetMeta returns nil when there is no metadata record.
+	GetMeta(burnTxHash []byte) ([]byte, error)
 	Delete(burnTxHash []byte) error
 }
 
@@ -123,16 +145,54 @@ func (s *walletSignedWithdrawTxStore) All() (map[string][]byte, error) {
 	return records, err
 }
 
+func (s *walletSignedWithdrawTxStore) PutMeta(burnTxHash, meta []byte) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("signed withdraw tx store is not initialized")
+	}
+	return walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(signedWithdrawTxMetaBucket)
+		if err != nil {
+			return err
+		}
+		value := append([]byte(nil), meta...)
+		return bucket.Put(burnTxHash, value)
+	})
+}
+
+func (s *walletSignedWithdrawTxStore) GetMeta(burnTxHash []byte) ([]byte, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("signed withdraw tx store is not initialized")
+	}
+	var raw []byte
+	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(signedWithdrawTxMetaBucket)
+		if bucket == nil {
+			return nil
+		}
+		if value := bucket.Get(burnTxHash); value != nil {
+			raw = append([]byte(nil), value...)
+		}
+		return nil
+	})
+	return raw, err
+}
+
 func (s *walletSignedWithdrawTxStore) Delete(burnTxHash []byte) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("signed withdraw tx store is not initialized")
 	}
 	return walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
-		bucket := tx.ReadWriteBucket(signedWithdrawTxBucket)
-		if bucket == nil {
-			return nil
+		if bucket := tx.ReadWriteBucket(signedWithdrawTxBucket); bucket != nil {
+			if err := bucket.Delete(burnTxHash); err != nil {
+				return err
+			}
 		}
-		return bucket.Delete(burnTxHash)
+		if bucket := tx.ReadWriteBucket(signedWithdrawTxMetaBucket); bucket != nil {
+			if err := bucket.Delete(burnTxHash); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -166,11 +226,61 @@ func (n *neutrinoClient) persistSignedWithdrawTx(burnTxHash []byte, tx *wire.Msg
 	return nil
 }
 
+// persistSignedWithdrawTxWithMeta writes the tx bytes and its replay metadata. The raw tx is
+// written idempotently once; metadata is overwritten so a replacement updates its facts.
+func (n *neutrinoClient) persistSignedWithdrawTxWithMeta(burnTxHash []byte, tx *wire.MsgTx,
+	meta *signedWithdrawReplayMeta) error {
+	if err := n.persistSignedWithdrawTx(burnTxHash, tx); err != nil {
+		return err
+	}
+	return n.persistSignedWithdrawTxMeta(burnTxHash, meta)
+}
+
+func (n *neutrinoClient) persistSignedWithdrawTxMeta(burnTxHash []byte, meta *signedWithdrawReplayMeta) error {
+	if meta == nil {
+		return nil
+	}
+	if len(burnTxHash) == 0 {
+		return fmt.Errorf("signed withdraw tx: empty burn tx hash for metadata")
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Errorf("signed withdraw tx: encode metadata: %w", err)
+	}
+	if err := n.signedWithdrawTxStorage().PutMeta(burnTxHash, data); err != nil {
+		return fmt.Errorf("signed withdraw tx: persist metadata for %s: %w", hex.EncodeToString(burnTxHash), err)
+	}
+	return nil
+}
+
+func (n *neutrinoClient) loadSignedWithdrawReplayMeta(burnTxHash []byte) (*signedWithdrawReplayMeta, error) {
+	if n == nil || len(burnTxHash) == 0 {
+		return nil, nil
+	}
+	raw, err := n.signedWithdrawTxStorage().GetMeta(burnTxHash)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	meta := &signedWithdrawReplayMeta{}
+	if err := json.Unmarshal(raw, meta); err != nil {
+		return nil, fmt.Errorf("decode signed withdraw metadata: %w", err)
+	}
+	return meta, nil
+}
+
 // persistSignedWithdrawTxBestEffort is called only after a successful broadcast. A failed
 // write must not turn that broadcast into an error, but it leaves the node without a replay
 // record, so it is logged at ERROR level.
 func (n *neutrinoClient) persistSignedWithdrawTxBestEffort(burnTxHash []byte, tx *wire.MsgTx) {
-	if err := n.persistSignedWithdrawTx(burnTxHash, tx); err != nil {
+	n.persistSignedWithdrawTxBestEffortWithMeta(burnTxHash, tx, nil)
+}
+
+func (n *neutrinoClient) persistSignedWithdrawTxBestEffortWithMeta(burnTxHash []byte, tx *wire.MsgTx,
+	meta *signedWithdrawReplayMeta) {
+	if err := n.persistSignedWithdrawTxWithMeta(burnTxHash, tx, meta); err != nil {
 		btcTxid := ""
 		if tx != nil {
 			btcTxid = tx.TxHash().String()
@@ -259,7 +369,7 @@ func (n *neutrinoClient) setAppliedWithdrawFeeRate(burnTxHash []byte, rate btcut
 // max(已生效费率, 链上原始费率)）。先写交易、再写费率：若中间失败，重试时旧费率仍会让本次替换
 // 被接受并幂等重写，而不会出现"费率已抬高、交易还是旧版本"的窗口。
 func (n *neutrinoClient) replaceSignedWithdrawTx(burnTxHash []byte, tx *wire.MsgTx,
-	newRate, floorRate btcutil.Amount) error {
+	newRate, floorRate btcutil.Amount, meta ...*signedWithdrawReplayMeta) error {
 
 	if n == nil {
 		return fmt.Errorf("signed withdraw tx: no bridge to persist the transaction")
@@ -278,6 +388,11 @@ func (n *neutrinoClient) replaceSignedWithdrawTx(burnTxHash []byte, tx *wire.Msg
 	}
 	if err := n.signedWithdrawTxStorage().Replace(burnTxHash, buf.Bytes()); err != nil {
 		return fmt.Errorf("signed withdraw tx: replace %s: %w", hex.EncodeToString(burnTxHash), err)
+	}
+	if len(meta) > 0 && meta[0] != nil {
+		if err := n.persistSignedWithdrawTxMeta(burnTxHash, meta[0]); err != nil {
+			return err
+		}
 	}
 	if err := n.setAppliedWithdrawFeeRate(burnTxHash, newRate); err != nil {
 		return fmt.Errorf("signed withdraw tx: persist applied fee rate %d for %s: %w",

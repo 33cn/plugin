@@ -260,6 +260,15 @@ func isTerminalDKGCommitError(err error) bool {
 	if errors.As(err, &refusal) {
 		return true
 	}
+	for _, sentinel := range []error{
+		rtypes.ErrDkgAnchorKeyMismatch,
+		rtypes.ErrDkgGenerationMismatch,
+		rtypes.ErrDkgAnchorUnavailable,
+	} {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
 	msg := strings.ToLower(err.Error())
 	for _, marker := range []string{
 		"dkg key material does not match btc anchor generation",

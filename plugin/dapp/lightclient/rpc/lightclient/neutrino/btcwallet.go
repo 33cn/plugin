@@ -2354,12 +2354,17 @@ func (b *btcWallet) broadcastTransaction(tx *wire.MsgTx, btcTxHash string) error
 // broadcastSignedWithdrawTx broadcasts a signed withdrawal and, once the broadcast has
 // succeeded, records its final bytes for periodic replay. A persistence failure is logged
 // but does not fail the call: the broadcast already happened.
-func (b *btcWallet) broadcastSignedWithdrawTx(tx *wire.MsgTx, btcTxHash string, burnTxHash []byte) error {
+func (b *btcWallet) broadcastSignedWithdrawTx(tx *wire.MsgTx, btcTxHash string, burnTxHash []byte,
+	meta ...*signedWithdrawReplayMeta) error {
 	if err := b.broadcastTransaction(tx, btcTxHash); err != nil {
 		return err
 	}
 	if b.client != nil {
-		b.client.persistSignedWithdrawTxBestEffort(burnTxHash, tx)
+		if len(meta) > 0 && meta[0] != nil {
+			b.client.persistSignedWithdrawTxBestEffortWithMeta(burnTxHash, tx, meta[0])
+		} else {
+			b.client.persistSignedWithdrawTxBestEffort(burnTxHash, tx)
+		}
 	}
 	return nil
 }

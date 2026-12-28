@@ -513,7 +513,8 @@ func (n *neutrinoClient) BroadcastTx(psbtSigned []byte, txid string) error {
 	// transaction can be replayed after a restart. Best-effort: the broadcast already
 	// happened, so a write failure must not fail this call.
 	if len(chain33Hash) > 0 {
-		n.persistSignedWithdrawTxBestEffort(chain33Hash, tx)
+		n.persistSignedWithdrawTxBestEffortWithMeta(chain33Hash, tx,
+			&signedWithdrawReplayMeta{Kind: signedWithdrawKindRGB20})
 	} else {
 		log.Warn("BroadcastTx rgb20 withdraw not persisted for replay: missing chain33 mapping", "btcTxid", txid)
 	}

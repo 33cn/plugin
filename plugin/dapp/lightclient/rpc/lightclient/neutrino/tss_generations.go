@@ -1005,12 +1005,20 @@ type errGenerationDKGRefused struct {
 	Symbol     string
 	Generation uint64
 	Reason     string
+	// Cause carries the underlying deterministic error (for errors.Is / diagnostics).
+	Cause error
 }
 
 func (e *errGenerationDKGRefused) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("refuse generation %d key material for symbol %s: %s: %v",
+			e.Generation, e.Symbol, e.Reason, e.Cause)
+	}
 	return fmt.Sprintf("refuse generation %d key material for symbol %s: %s",
 		e.Generation, e.Symbol, e.Reason)
 }
+
+func (e *errGenerationDKGRefused) Unwrap() error { return e.Cause }
 
 // generationDKGQueryRetryInterval is how long the startup generation gate waits before
 // retrying a transient chain-generation query.
@@ -1390,9 +1398,15 @@ func (t *tssService) establishTargetGenerationOnChain(symbol string, target *gen
 		ctx = t.client.ctx
 	}
 	if err := t.commitDKGToChainWith(ctx, payload, queryInfo, submitDKG); err != nil {
+		if isTerminalDKGCommitError(err) {
+			return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
+				Reason: "initial CommitDKG permanently rejected by chain anchor validation",
+				Cause:  err}
+		}
 		if errors.Is(err, errChainGroupKeyMismatch) {
 			return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
-				Reason: fmt.Sprintf("initial CommitDKG conflicts with the existing on-chain cross chain info: %v", err)}
+				Reason: fmt.Sprintf("initial CommitDKG conflicts with the existing on-chain cross chain info: %v", err),
+				Cause:  err}
 		}
 		return err
 	}

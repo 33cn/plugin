@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
-	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -118,15 +117,20 @@ func TestReplaySignedWithdrawTxs_recordsBroadcastEvent(t *testing.T) {
 			adapter, cap := newEventCaptureAdapter(t)
 			store := &memSignedWithdrawTxStore{}
 			n := &neutrinoClient{signedTxs: store, rgb20: adapter}
-			poolScript := append(append([]byte{txscript.OP_0, 0x14}, bytes.Repeat([]byte{0x77}, 20)...), []byte{}...)
 			b := &btcWallet{
-				client:      n,
-				pendingTxs:  make(map[btcPendingKey]*btcPendingTx),
-				tssPkScript: poolScript,
+				client:     n,
+				pendingTxs: make(map[btcPendingKey]*btcPendingTx),
 			}
 			burn := []byte("burn-replay-event-" + tc.name)
 			tx := testSignedWithdrawTx(9)
-			require.NoError(t, n.persistSignedWithdrawTx(burn, tx))
+			const persistAmount = int64(20000)
+			require.NoError(t, n.persistSignedWithdrawTxWithMeta(burn, tx, &signedWithdrawReplayMeta{
+				Kind:         signedWithdrawKindNative,
+				AssetSymbol:  "BTC",
+				Amount:       persistAmount,
+				FeeRate:      3,
+				InputAmounts: []int64{persistAmount},
+			}))
 			b.sendRawTxFn = func(*wire.MsgTx) error { return tc.sendErr }
 
 			b.replaySignedWithdrawTxs()
@@ -136,8 +140,38 @@ func TestReplaySignedWithdrawTxs_recordsBroadcastEvent(t *testing.T) {
 			require.Equal(t, hex.EncodeToString(burn), payload["chain33_tx_hash"])
 			require.Equal(t, tx.TxHash().String(), payload["btc_txid"])
 			require.Equal(t, "BTC", payload["asset_symbol"])
-			require.EqualValues(t, tx.TxOut[0].Value, payload["amount"])
-			require.EqualValues(t, 0, payload["fee"])
+			require.EqualValues(t, persistAmount, payload["amount"])
+			fee := persistAmount - tx.TxOut[0].Value
+			require.EqualValues(t, fee, payload["fee"])
+			require.EqualValues(t, tx.TxOut[0].Value, payload["expected_payout"],
+				"expected_payout must equal actual recipient payout (amount - fee), not double-subtract")
+			require.EqualValues(t, 3, payload["fee_rate"])
 		})
 	}
+}
+
+// TestReplaySignedWithdrawTxs_skipsNativeBroadcastForRGB20 covers finding 3: RGB20 signed
+// withdrawals share the replay store; replaying them must not emit a native BTC
+// withdraw.broadcast event (wrong payload/metric and same event ID).
+func TestReplaySignedWithdrawTxs_skipsNativeBroadcastForRGB20(t *testing.T) {
+	adapter, cap := newEventCaptureAdapter(t)
+	store := &memSignedWithdrawTxStore{}
+	n := &neutrinoClient{signedTxs: store, rgb20: adapter}
+	b := &btcWallet{client: n, pendingTxs: make(map[btcPendingKey]*btcPendingTx)}
+	burn := []byte("burn-rgb20-replay")
+	tx := testSignedWithdrawTx(12)
+	require.NoError(t, n.persistSignedWithdrawTxWithMeta(burn, tx, &signedWithdrawReplayMeta{
+		Kind: signedWithdrawKindRGB20,
+	}))
+	sent := 0
+	b.sendRawTxFn = func(*wire.MsgTx) error { sent++; return nil }
+
+	b.replaySignedWithdrawTxs()
+	require.Equal(t, 1, sent, "the signed withdrawal must still be rebroadcast")
+
+	time.Sleep(200 * time.Millisecond)
+	cap.mu.Lock()
+	events := append([]capturedBridgeEvent(nil), cap.events...)
+	cap.mu.Unlock()
+	require.Empty(t, events, "RGB20 replay must not emit a native BTC withdraw.broadcast event")
 }

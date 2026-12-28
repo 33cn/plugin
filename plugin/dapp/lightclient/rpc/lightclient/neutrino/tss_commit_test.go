@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -374,4 +376,64 @@ func TestEstablishTargetGeneration_anchorChangeAbortsWait(t *testing.T) {
 	require.Contains(t, err.Error(), "BTC active generation is already at 2")
 	require.True(t, submitted)
 	require.Less(t, time.Since(start), time.Second)
+}
+
+// TestVerifyGenerationOnChain_terminalSubmitRefusal covers finding 2: a terminal anchor
+// mismatch returned by submit (plain chain error or wrapped shared sentinel) must surface as
+// *errGenerationDKGRefused so verifyGenerationOnChainLoop exits immediately instead of
+// retrying forever; the submit is attempted once.
+func TestVerifyGenerationOnChain_terminalSubmitRefusal(t *testing.T) {
+	oldCommit := commitDKGRetryInterval
+	commitDKGRetryInterval = time.Millisecond
+	defer func() { commitDKGRetryInterval = oldCommit }()
+
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "terminal-verify-1"),
+		&chaincfg.RegressionNetParams)
+	anchor := []*rtypes.CrossChainGenerationInfo{{
+		Generation: 1, Pubkey: mat1.pubBytes(), TssAddress: mat1.Address.EncodeAddress(),
+		PkScript: mat1.PkScript, Status: "active",
+	}}
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1},
+		materialsByGen: map[uint64]*generationKeyMaterial{1: mat1},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "wrapped sentinel", err: fmt.Errorf("execution failed: %w", rtypes.ErrDkgAnchorKeyMismatch)},
+		{name: "chain error text", err: errors.New("dkg key material does not match btc anchor generation")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submitCalls := 0
+			deps := generationRotationDeps{
+				symbols: []string{"RGB20_NEW"},
+				queryGenerations: func(sym string) ([]*rtypes.CrossChainGenerationInfo, error) {
+					if sym == rtypes.BTCSymbol {
+						return anchor, nil
+					}
+					return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, sym)
+				},
+				queryInfo: func(string) (*rtypes.CrossChainInfo, error) {
+					return nil, fmt.Errorf("%w", errCrossChainInfoNotOnChain)
+				},
+				submitDKG: func(string, string, *rtypes.CommitDKG) (string, error) {
+					submitCalls++
+					return "", tc.err
+				},
+				submit: func(string, string, types.Message) (string, error) { return "", nil },
+			}
+			err := svc.verifyGenerationOnChainWith(mat1, deps)
+			require.Error(t, err)
+			var refusal *errGenerationDKGRefused
+			require.ErrorAs(t, err, &refusal, "terminal submit error must be a deterministic refusal")
+			require.Equal(t, 1, submitCalls, "refusal must not trigger repeated submits")
+			if tc.name == "wrapped sentinel" {
+				require.ErrorIs(t, err, rtypes.ErrDkgAnchorKeyMismatch,
+					"wrapped shared sentinel must remain inspectable through the refusal cause")
+			}
+		})
+	}
 }

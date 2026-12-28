@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -562,8 +563,21 @@ func (t *tssService) completeLoadedGenerationMaterial(verify func(*generationKey
 				Reason:     "local key material for the target generation is missing",
 			}
 		}
-		if err := t.ensureRefreshResult(); err != nil {
+		// Read-only compatibility pre-check before running a multi-party refresh or
+		// stripping the root share: a deterministic chain/anchor conflict is refused
+		// first, so destructive refresh side effects only happen for compatible material.
+		if refusal := t.precheckLoadedTargetOnChain(target); refusal != nil {
+			return refusal
+		}
+		if err := t.ensureRefreshForTarget(target); err != nil {
 			return err
+		}
+		if !target.readyForSign() {
+			return &errGenerationDKGRefused{
+				Symbol:     rtypes.BTCSymbol,
+				Generation: target.Generation,
+				Reason:     "target generation material is not usable for signing after refresh recovery",
+			}
 		}
 		if verify == nil {
 			return fmt.Errorf("no generation verification callback configured")
@@ -572,6 +586,82 @@ func (t *tssService) completeLoadedGenerationMaterial(verify func(*generationKey
 	}
 	t.ensureDKGOnChain()
 	return t.ensureRefreshResult()
+}
+
+// precheckLoadedTargetOnChain performs a read-only compatibility check of the loaded target
+// material against chain state before refresh recovery (which can run a live refresh round and
+// strip the DKG root share). Deterministic refusals are returned; transient query failures and
+// retryable generation/anchor waits are deferred to the post-refresh verification loop.
+func (t *tssService) precheckLoadedTargetOnChain(target *generationKeyMaterial) error {
+	if t == nil || t.client == nil || target == nil {
+		return nil
+	}
+	for _, symbol := range t.client.shareCheckSymbols() {
+		items, err := t.client.queryChainGenerations(symbol)
+		if err != nil {
+			if !errors.Is(err, errCrossChainInfoNotOnChain) {
+				log.Warn("precheckLoadedTargetOnChain query failed; deferring to post-refresh verification",
+					"symbol", symbol, "err", err)
+				continue
+			}
+			if aerr := checkAbsentSymbolAnchor(symbol, target,
+				t.client.queryChainGenerations, t.client.getMainChainHeightBounded); aerr != nil {
+				var refusal *errGenerationDKGRefused
+				if errors.As(aerr, &refusal) {
+					return aerr
+				}
+			}
+			continue
+		}
+		if _, _, perr := t.nextGenerationApplyMaterial(symbol, items, target); perr != nil {
+			return perr
+		}
+	}
+	return nil
+}
+
+// ensureRefreshForTarget ensures the configured target generation itself has usable refresh
+// material (readyForSign). resolveMaterialGenerations may have made an older chain-active
+// generation active, so ensureRefreshResult must be scoped to the target material explicitly;
+// afterwards the previous active material is restored and the chain-active generation is
+// re-resolved (so a gen1 target is refreshed even while the chain still records gen0 active).
+func (t *tssService) ensureRefreshForTarget(target *generationKeyMaterial) error {
+	if target == nil {
+		return fmt.Errorf("target generation material is missing")
+	}
+	if target.readyForSign() {
+		return nil
+	}
+	var prevGen uint64
+	var prev *generationKeyMaterial
+	hasPrevGen := false
+	if p := t.activeMaterial(); p != nil {
+		prev = p
+		prevGen = p.Generation
+		hasPrevGen = t.materialForGeneration(prevGen) != nil
+	}
+	t.setActiveMaterial(target)
+	err := t.ensureRefreshResult()
+	// Restore the previously active material and re-resolve the chain-active generation.
+	if hasPrevGen {
+		if pm := t.materialForGeneration(prevGen); pm != nil {
+			t.setActiveMaterial(pm)
+		}
+	} else if prev != nil {
+		t.setActiveMaterial(prev)
+	}
+	t.resolveMaterialGenerations()
+	if err != nil {
+		return err
+	}
+	if !target.readyForSign() {
+		return &errGenerationDKGRefused{
+			Symbol:     rtypes.BTCSymbol,
+			Generation: target.Generation,
+			Reason:     "target generation refresh recovery did not produce usable signing material",
+		}
+	}
+	return nil
 }
 
 // loadDKGFromDB 载入 CGGMP DKG 结果（bucket rgbx-tss / key cggmp-dkg-result，JSON）。

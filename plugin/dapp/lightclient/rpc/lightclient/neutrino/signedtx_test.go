@@ -18,6 +18,7 @@ import (
 // memSignedWithdrawTxStore is an in-memory signedWithdrawTxStore with fault injection.
 type memSignedWithdrawTxStore struct {
 	txs    map[string][]byte
+	metas  map[string][]byte
 	putErr error
 	getErr error
 	allErr error
@@ -72,11 +73,34 @@ func (m *memSignedWithdrawTxStore) All() (map[string][]byte, error) {
 	return out, nil
 }
 
+func (m *memSignedWithdrawTxStore) PutMeta(burnTxHash, meta []byte) error {
+	if m.putErr != nil {
+		return m.putErr
+	}
+	if m.metas == nil {
+		m.metas = make(map[string][]byte)
+	}
+	m.metas[string(burnTxHash)] = append([]byte(nil), meta...)
+	return nil
+}
+
+func (m *memSignedWithdrawTxStore) GetMeta(burnTxHash []byte) ([]byte, error) {
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	raw := m.metas[string(burnTxHash)]
+	if raw == nil {
+		return nil, nil
+	}
+	return append([]byte(nil), raw...), nil
+}
+
 func (m *memSignedWithdrawTxStore) Delete(burnTxHash []byte) error {
 	if m.delErr != nil {
 		return m.delErr
 	}
 	delete(m.txs, string(burnTxHash))
+	delete(m.metas, string(burnTxHash))
 	return nil
 }
 
