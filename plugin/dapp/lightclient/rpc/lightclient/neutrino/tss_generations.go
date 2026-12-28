@@ -870,21 +870,27 @@ func (t *tssService) rotationApplyActivationFor(symbol string, nextMat *generati
 	return t.rotationApplyActivation(items, deps.queryHeight)
 }
 
+// rotationSubmitDeps injects the chain dependencies used by submitRotationApplyWith.
+type rotationSubmitDeps struct {
+	symbols          []string
+	queryGenerations func(string) ([]*rtypes.CrossChainGenerationInfo, error)
+	queryHeight      func() (int64, error)
+	submit           func(exec, action string, payload types.Message) (string, error)
+}
+
 // submitRotationApply submits thresholdRotationApply for every configured symbol using the
 // given generation's key material. Governance approval (autonomy) is performed separately.
 func (t *tssService) submitRotationApply(mat *generationKeyMaterial) {
-	var chainHeight int64
-	hasChainHeight := false
-	if t.client != nil {
-		if h, err := t.client.getMainChainHeightBounded(); err == nil {
-			chainHeight = h
-			hasChainHeight = true
-		} else {
-			log.Warn("submitRotationApply query main chain height failed; using generation anchor only", "err", err)
-		}
+	if t == nil || t.client == nil {
+		log.Error("submitRotationApply client unavailable", "generation", generationOfMaterial(mat))
+		return
 	}
-	activation := computeRotationActivationHeight(t.rotationActivationHeight(), 0, chainHeight, hasChainHeight)
-	err := t.submitRotationApplyForSymbols(mat, t.client.shareCheckSymbols(), activation, t.client.submitMainChainTx)
+	err := t.submitRotationApplyWith(mat, rotationSubmitDeps{
+		symbols:          t.client.shareCheckSymbols(),
+		queryGenerations: t.client.queryChainGenerations,
+		queryHeight:      t.client.getMainChainHeightBounded,
+		submit:           t.client.submitMainChainTx,
+	})
 	if errors.Is(err, errRotationActivationNotConfigured) {
 		log.Warn("rotation activation height not configured (tss.rotationActivationHeight); "+
 			"skipping thresholdRotationApply submission", "generation", generationOfMaterial(mat))
@@ -893,6 +899,66 @@ func (t *tssService) submitRotationApply(mat *generationKeyMaterial) {
 	if err != nil {
 		log.Error("submitRotationApply failed", "generation", generationOfMaterial(mat), "err", err)
 	}
+}
+
+// submitRotationApplyWith computes each symbol's activation height from that symbol's
+// on-chain generation history and submits its thresholdRotationApply payload. Computing per
+// symbol keeps the activation a deterministic function of chain state: guardians observing
+// adjacent chain heights derive the same activation/applyId while the previous generation is
+// still pending.
+func (t *tssService) submitRotationApplyWith(mat *generationKeyMaterial,
+	deps rotationSubmitDeps) error {
+	if mat == nil || mat.PublicKey == nil || mat.Address == nil {
+		return fmt.Errorf("generation key material incomplete")
+	}
+	if t.rotationActivationHeight() <= 0 {
+		return errRotationActivationNotConfigured
+	}
+	if deps.queryGenerations == nil || deps.submit == nil {
+		return fmt.Errorf("rotation apply dependencies unavailable")
+	}
+	var queryHeight func() (int64, error)
+	if deps.queryHeight != nil {
+		if h, err := deps.queryHeight(); err == nil {
+			height := h
+			queryHeight = func() (int64, error) { return height, nil }
+		} else {
+			log.Warn("submitRotationApply query main chain height failed; using generation anchor only", "err", err)
+		}
+	}
+	var firstErr error
+	for _, symbol := range deps.symbols {
+		items, err := deps.queryGenerations(symbol)
+		if err != nil {
+			if errors.Is(err, errCrossChainInfoNotOnChain) {
+				log.Warn("submitRotationApply symbol has no on-chain cross chain info; skipping",
+					"symbol", symbol, "generation", mat.Generation)
+				continue
+			}
+			log.Error("submitRotationApply query chain generations failed",
+				"symbol", symbol, "generation", mat.Generation, "err", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("symbol %s: query chain generations: %w", symbol, err)
+			}
+			continue
+		}
+		activation, aerr := t.rotationApplyActivation(items, queryHeight)
+		if aerr != nil {
+			if errors.Is(aerr, errRotationActivationNotConfigured) {
+				return aerr
+			}
+			log.Error("submitRotationApply compute activation height failed",
+				"symbol", symbol, "generation", mat.Generation, "err", aerr)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("symbol %s: rotation activation: %w", symbol, aerr)
+			}
+			continue
+		}
+		if serr := t.submitRotationApplyForSymbols(mat, []string{symbol}, activation, deps.submit); serr != nil && firstErr == nil {
+			firstErr = serr
+		}
+	}
+	return firstErr
 }
 
 // submitRotationApplyForSymbols builds and submits thresholdRotationApply payloads for the
@@ -1513,16 +1579,20 @@ func rotationApplyThrottled(submitted map[string]time.Time, key string, now time
 	return now.Sub(last) < interval
 }
 
-// isDuplicateRotationSubmitError reports a chain33 ErrDupTx / duplicate transaction response.
+// isDuplicateRotationSubmitError reports a chain33 ErrDupTx transaction rejection.
 // Resubmitting the same rotation apply payload is idempotent on chain (each guardian's
 // confirmation is appended once), so a duplicate transaction means the apply is already
-// in flight and is treated as accepted.
+// in flight and is treated as accepted. Only the canonical ErrDupTx sentinel/text is
+// accepted: gRPC surfaces executor errors as text (e.g. "desc = ErrDupTx"), while a generic
+// "duplicate" substring could be a deterministic executor error that must not be swallowed.
 func isDuplicateRotationSubmitError(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "ErrDupTx") || strings.Contains(msg, "duplicate")
+	if errors.Is(err, types.ErrDupTx) {
+		return true
+	}
+	return strings.Contains(err.Error(), types.ErrDupTx.Error())
 }
 
 // isPermanentRotationSubmitError reports whether a thresholdRotationApply submission was

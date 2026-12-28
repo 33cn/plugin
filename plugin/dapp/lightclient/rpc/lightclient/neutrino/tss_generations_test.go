@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newGenerationFixture(t *testing.T, userID, seed string) *p2wshSignFixture {
@@ -1725,4 +1727,187 @@ func Test_targetGenerationApplyRetry_AcceptedButUnrecorded(t *testing.T) {
 		require.Equal(t, stoppedAt, count, "cancelled retry loop must not submit again")
 		mu.Unlock()
 	})
+}
+
+// Test_isDuplicateRotationSubmitError_OnlyCanonicalErrDupTx ensures only chain33 ErrDupTx
+// (sentinel or gRPC-wrapped text) is treated as an idempotent duplicate; a deterministic
+// executor error whose text merely contains "duplicate" must not be swallowed.
+func Test_isDuplicateRotationSubmitError_OnlyCanonicalErrDupTx(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "bare duplicate text", err: errors.New("duplicate transaction"), want: false},
+		{name: "business error containing duplicate", err: errors.New("duplicate asset symbol"), want: false},
+		{name: "sentinel ErrDupTx", err: types.ErrDupTx, want: true},
+		{name: "wrapped ErrDupTx", err: fmt.Errorf("submit: %w", types.ErrDupTx), want: true},
+		{name: "text ErrDupTx with suffix", err: errors.New("ErrDupTx: duplicate transaction"), want: true},
+		{name: "grpc desc ErrDupTx", err: status.Error(codes.Unknown, types.ErrDupTx.Error()), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isDuplicateRotationSubmitError(tc.err))
+		})
+	}
+}
+
+// Test_submitRotationApply_perSymbolDeterministicActivation verifies each symbol's activation
+// is derived from its own on-chain previous generation activation and stays identical across
+// adjacent chain heights while the previous generation is still pending.
+func Test_submitRotationApply_perSymbolDeterministicActivation(t *testing.T) {
+	mat0 := generationMaterialFromFixture(t, 0,
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", "s2-old"), &chaincfg.RegressionNetParams)
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "s2-new"), &chaincfg.RegressionNetParams)
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1, RotationActivationHeight: 12000},
+		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+	const rgbSymbol = "RGB20_TEST"
+	height := int64(1000)
+	var mu sync.Mutex
+	applies := make(map[string][]*rtypes.ThresholdRotationApply)
+	deps := rotationSubmitDeps{
+		symbols: []string{rtypes.BTCSymbol, rgbSymbol},
+		queryGenerations: func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			switch symbol {
+			case rtypes.BTCSymbol:
+				return []*rtypes.CrossChainGenerationInfo{{
+					Generation: 0, Pubkey: mat0.pubBytes(), ActivationHeight: 10000, Status: "active",
+				}}, nil
+			case rgbSymbol:
+				return []*rtypes.CrossChainGenerationInfo{{
+					Generation: 0, Pubkey: mat0.pubBytes(), ActivationHeight: 20000, Status: "pending",
+				}}, nil
+			default:
+				return nil, fmt.Errorf("unexpected symbol %s", symbol)
+			}
+		},
+		queryHeight: func() (int64, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return height, nil
+		},
+		submit: func(_ string, _ string, payload types.Message) (string, error) {
+			apply, ok := payload.(*rtypes.ThresholdRotationApply)
+			require.True(t, ok)
+			mu.Lock()
+			applies[apply.GetAssetSymbol()] = append(applies[apply.GetAssetSymbol()], apply)
+			mu.Unlock()
+			return "apply-tx", nil
+		},
+	}
+
+	require.NoError(t, svc.submitRotationApplyWith(mat1, deps))
+	require.Len(t, applies[rtypes.BTCSymbol], 1)
+	require.Len(t, applies[rgbSymbol], 1)
+	// prev=10000 >= height ⇒ prev+timelock (deterministic anchor dominates config floor 12000).
+	require.Equal(t, int64(10000+rotationActivationTimelockBlocks),
+		applies[rtypes.BTCSymbol][0].GetActivationHeight())
+	// prev=20000 still pending ⇒ prev+timelock; different symbol yields its own activation.
+	require.Equal(t, int64(20000+rotationActivationTimelockBlocks),
+		applies[rgbSymbol][0].GetActivationHeight())
+	require.Equal(t, uint64(1), applies[rtypes.BTCSymbol][0].GetGeneration())
+	btcID := rtypes.ThresholdRotationApplyID(applies[rtypes.BTCSymbol][0])
+	rgbID := rtypes.ThresholdRotationApplyID(applies[rgbSymbol][0])
+
+	// Nodes observing an adjacent chain height (still below the pending activation) compute
+	// the same activation and applyId for each symbol.
+	mu.Lock()
+	height = 1001
+	mu.Unlock()
+	require.NoError(t, svc.submitRotationApplyWith(mat1, deps))
+	require.Len(t, applies[rtypes.BTCSymbol], 2)
+	require.Len(t, applies[rgbSymbol], 2)
+	require.Equal(t, applies[rtypes.BTCSymbol][1].GetActivationHeight(),
+		applies[rtypes.BTCSymbol][0].GetActivationHeight())
+	require.Equal(t, applies[rgbSymbol][1].GetActivationHeight(),
+		applies[rgbSymbol][0].GetActivationHeight())
+	require.Equal(t, btcID, rtypes.ThresholdRotationApplyID(applies[rtypes.BTCSymbol][1]))
+	require.Equal(t, rgbID, rtypes.ThresholdRotationApplyID(applies[rgbSymbol][1]))
+
+	mu.Lock()
+	height = 15000
+	mu.Unlock()
+	require.NoError(t, svc.submitRotationApplyWith(mat1, deps))
+	require.Equal(t, applies[rgbSymbol][0].GetActivationHeight(),
+		applies[rgbSymbol][2].GetActivationHeight())
+	require.Equal(t, rgbID, rtypes.ThresholdRotationApplyID(applies[rgbSymbol][2]))
+}
+
+// Test_submitRotationApplyWith_symbolErrors proves an absent or failing symbol does not block
+// the remaining symbols: absent symbols are skipped safely, query failures are reported, and
+// successfully queried symbols still get submitted.
+func Test_submitRotationApplyWith_symbolErrors(t *testing.T) {
+	mat0 := generationMaterialFromFixture(t, 0,
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", "s2-err-old"), &chaincfg.RegressionNetParams)
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "s2-err-new"), &chaincfg.RegressionNetParams)
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1, RotationActivationHeight: 12000},
+		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+	const absentSymbol = "RGB20_ABSENT"
+	const badSymbol = "RGB20_BAD"
+	const okSymbol = "RGB20_OK"
+	var submitted []*rtypes.ThresholdRotationApply
+	err := svc.submitRotationApplyWith(mat1, rotationSubmitDeps{
+		symbols: []string{absentSymbol, badSymbol, okSymbol},
+		queryGenerations: func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			switch symbol {
+			case absentSymbol:
+				return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, symbol)
+			case badSymbol:
+				return nil, errors.New("rpc timeout")
+			case okSymbol:
+				return []*rtypes.CrossChainGenerationInfo{{
+					Generation: 0, Pubkey: mat0.pubBytes(), ActivationHeight: 20000, Status: "active",
+				}}, nil
+			default:
+				return nil, fmt.Errorf("unexpected symbol %s", symbol)
+			}
+		},
+		queryHeight: func() (int64, error) { return 1000, nil },
+		submit: func(_ string, _ string, payload types.Message) (string, error) {
+			apply, ok := payload.(*rtypes.ThresholdRotationApply)
+			require.True(t, ok)
+			submitted = append(submitted, apply)
+			return "apply-tx", nil
+		},
+	})
+	require.Error(t, err, "query failure must be surfaced")
+	require.Contains(t, err.Error(), badSymbol)
+	require.Len(t, submitted, 1, "only the successfully queried symbol is submitted")
+	require.Equal(t, okSymbol, submitted[0].GetAssetSymbol())
+	require.Equal(t, int64(20000+rotationActivationTimelockBlocks), submitted[0].GetActivationHeight())
+}
+
+// Test_submitRotationApplyWith_activationNotConfigured verifies the disabled configuration
+// short-circuits before any chain query or submission.
+func Test_submitRotationApplyWith_activationNotConfigured(t *testing.T) {
+	mat := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "s2-cfg"), &chaincfg.RegressionNetParams)
+	svc := &tssService{cfg: tssConfig{Generation: 1}}
+	called := false
+	err := svc.submitRotationApplyWith(mat, rotationSubmitDeps{
+		symbols: []string{rtypes.BTCSymbol},
+		queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			called = true
+			return nil, nil
+		},
+		queryHeight: func() (int64, error) {
+			called = true
+			return 0, nil
+		},
+		submit: func(string, string, types.Message) (string, error) {
+			called = true
+			return "", nil
+		},
+	})
+	require.ErrorIs(t, err, errRotationActivationNotConfigured)
+	require.False(t, called, "disabled rotation must not query or submit")
 }
