@@ -514,10 +514,19 @@ func (c *config) validateDepositConfig() error {
 	return nil
 }
 
+// rgb20Enabled reports whether the RGB20 sidecar adapter is configured. A BTC-only deployment
+// leaves SidecarAddr empty and its RGB20 settings are ignored.
+func (c *config) rgb20Enabled() bool {
+	return strings.TrimSpace(c.Rgb20.SidecarAddr) != ""
+}
+
 // validateRgb20Config enforces the outbound/inbound transport security configuration at
 // startup (fail-closed): plaintext gateway HTTP and plaintext non-loopback sidecar TCP must be
 // explicitly allowed.
 func (c *config) validateRgb20Config() error {
+	if !c.rgb20Enabled() {
+		return nil
+	}
 	if err := rgb20.ValidateGatewayEndpoint(c.Rgb20.TransportGateway, c.Rgb20.AllowInsecureGatewayHTTP); err != nil {
 		return fmt.Errorf("neutrino.rgb20.%w", err)
 	}

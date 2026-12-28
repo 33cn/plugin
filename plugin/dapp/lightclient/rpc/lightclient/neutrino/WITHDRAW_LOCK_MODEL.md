@@ -61,6 +61,17 @@
   不校验内容）；若未来要求提交并核对 consignment 摘要，可把「这份 consignment 与该笔 burn 的绑定」
   变成可判定事实，但链上仍无法验证 consignment 内部交付内容。
 
+### 1.1.2 BTC 提现 Confirm 的金额结算规则
+
+BTC 提现的 `Confirm` 结算金额校验（`validate_proof.go` `validateWithdrawTxContent`）是**上限规则**，不是净额精确相等规则：
+
+- 收款输出金额必须满足 `destAmount > 0` 且 `destAmount <= pending.Amount`；
+- 实际手续费 `fee = pending.Amount - destAmount` 必须满足 `fee <= max(btcTx.SerializeSizeStripped() + 108*len(TxIn), btcTx.SerializeSize()) * effectiveFeeRate + 546`；
+- `effectiveFeeRate = max(pending.FeeRate, latestAcceptedBumpFeeRate)`，`pending.FeeRate <= 0` 时按 1 取。
+- 不要求手续费严格等于某个构造值：最终签名交易大小随签名 DER 长度波动，被接受的加价（fee bump）也会抬高费率；546 sat 的容差（`withdrawFeeToleranceSats`）吸收这部分差异。
+
+现有单测已覆盖「精确手续费通过、恰在上限通过、超过上限拒绝」三种情形；实现与判定以此上限口径为准。
+
 ### 1.2 桥侧（neutrino）
 
 - 主循环 `withdrawalProcessor`（`bitcoin.go:636-714`），三类队列（BTC 提现 / RGB20 提现 / confirm）在同一个 `retryTicker` 上重试（`bitcoin.go:650-671`）。

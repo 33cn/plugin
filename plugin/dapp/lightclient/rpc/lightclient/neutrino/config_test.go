@@ -369,8 +369,35 @@ func TestValidateRgb20Config(t *testing.T) {
 	c.Rgb20.AllowInsecureGatewayHTTP = true
 	require.NoError(t, c.validateRgb20Config())
 
-	c = config{Rgb20: rgb20Config{WithdrawDeliveryMaxAttempts: -1}}
+	c = config{Rgb20: rgb20Config{
+		SidecarAddr:                 "/run/rgb-sidecar.sock",
+		WithdrawDeliveryMaxAttempts: -1,
+	}}
 	require.Error(t, c.validateRgb20Config())
+}
+
+// TestRgb20ConfigSkippedWhenDisabled BTC-only configs must not validate stale RGB20 gateway
+// settings; the same settings must still be rejected once RGB20 is enabled.
+func TestRgb20ConfigSkippedWhenDisabled(t *testing.T) {
+	disabled := config{Rgb20: rgb20Config{
+		TransportGateway:            "http://gateway.example",
+		SidecarAddr:                 "",
+		WithdrawDeliveryMaxAttempts: -1,
+	}}
+	require.NoError(t, disabled.validateRgb20Config())
+	n := &neutrinoClient{cfg: disabled}
+	require.NoError(t, n.initRgb20Adapter())
+
+	enabled := config{Rgb20: rgb20Config{
+		TransportGateway: "http://gateway.example",
+		SidecarAddr:      "/run/rgb-sidecar.sock",
+	}}
+	err := enabled.validateRgb20Config()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "allowInsecureGatewayHTTP")
+
+	enabled.Rgb20.AllowInsecureGatewayHTTP = true
+	require.NoError(t, enabled.validateRgb20Config())
 }
 
 func TestValidateBridgeGuardianTitle(t *testing.T) {

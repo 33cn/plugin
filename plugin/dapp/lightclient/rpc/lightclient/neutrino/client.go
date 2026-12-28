@@ -393,7 +393,7 @@ func (n *neutrinoClient) recheckBridgeGuardianTitle(interval time.Duration) {
 
 // initRgb20Adapter 按配置构造 RGB20 侧车适配器（所有节点都需要：签名节点用只读校验）。
 func (n *neutrinoClient) initRgb20Adapter() error {
-	if n.cfg.Rgb20.SidecarAddr == "" {
+	if !n.cfg.rgb20Enabled() {
 		// 未配置侧车，跳过（BTC-only 部署）。
 		log.Debug("initRgb20Adapter rgb20 not configured")
 		return nil

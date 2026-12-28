@@ -352,3 +352,25 @@ func Test_mintAssetCMD_RequiresExplicitPrecision(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "precision")
 }
+
+// Test_mintAssetCMD_InvalidPrecisionReturnsError validation errors must propagate through Cobra
+// (RunE) instead of printing to stderr while Execute returns nil.
+func Test_mintAssetCMD_InvalidPrecisionReturnsError(t *testing.T) {
+	for _, precision := range []string{"9", "-1"} {
+		cmd := mintAssetCMD()
+		cmd.SetArgs([]string{"-s", "TEST", "-a", "1", "-m", "01", "-o", "00:0:00", "-p", precision})
+		err := cmd.Execute()
+		require.Error(t, err, "precision %s", precision)
+		require.Contains(t, err.Error(), "precision")
+	}
+}
+
+func Test_parseMintAsset_PrecisionBounds(t *testing.T) {
+	for _, precision := range []string{"0", "8"} {
+		cmd := mintAssetCMD()
+		require.NoError(t, cmd.Flags().Parse([]string{"-s", "TEST", "-a", "1", "-m", "01", "-o", "00:0:00", "-p", precision}))
+		mint, err := parseMintAsset(cmd)
+		require.NoError(t, err, "precision %s", precision)
+		require.NotNil(t, mint)
+	}
+}

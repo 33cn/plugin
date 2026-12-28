@@ -15,7 +15,7 @@ func mintAssetCMD() *cobra.Command {
 		Use: "mint",
 		//Aliases: []string{"cg"},
 		Short:   "mint asset",
-		Run:     mintAsset,
+		RunE:    mintAsset,
 		Example: "mint -t type -s symbol -a totalAmount -p precision -m metaHashHex -o genesisUtxo(hash:index:pkScript)",
 	}
 	mintAssetFlags(cmd)
@@ -44,8 +44,16 @@ func mintAssetFlags(cmd *cobra.Command) {
 	markRequired(cmd, "totalAmount", "symbol", "precision", "genesisOut")
 }
 
-func mintAsset(cmd *cobra.Command, args []string) {
+func mintAsset(cmd *cobra.Command, args []string) error {
+	mint, err := parseMintAsset(cmd)
+	if err != nil {
+		return err
+	}
+	sendCreateTxRPC(cmd, rtypes.NameMintAction, mint)
+	return nil
+}
 
+func parseMintAsset(cmd *cobra.Command) (*rtypes.MintAsset, error) {
 	symbol, _ := cmd.Flags().GetString("symbol")
 	metaHashStr, _ := cmd.Flags().GetString("metaHash")
 	genesisOutStr, _ := cmd.Flags().GetString("genesisOut")
@@ -54,34 +62,29 @@ func mintAsset(cmd *cobra.Command, args []string) {
 	precision, _ := cmd.Flags().GetInt32("precision")
 
 	if symbol == "" || len(symbol) > rtypes.MaxAssetSymbolLength {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid asset symbol: %s, "+
-			"length must less than %d\n", symbol, rtypes.MaxAssetSymbolLength)
-		return
+		return nil, fmt.Errorf("invalid asset symbol: %s, "+
+			"length must less than %d", symbol, rtypes.MaxAssetSymbolLength)
 	}
 
 	metaHash, err := decodeHexAuto(metaHashStr)
 	if err != nil || len(metaHash) > rtypes.MetaHashLen {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid meta hash: %s, decode err:%s", metaHashStr, err)
-		return
+		return nil, fmt.Errorf("invalid meta hash: %s, decode err:%s", metaHashStr, err)
 	}
 
 	if precision < 0 || precision > 8 {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid precision: %d, must be between 0 and 8\n", precision)
-		return
+		return nil, fmt.Errorf("invalid precision: %d, must be between 0 and 8", precision)
 	}
 
 	totalAmount = totalAmount * pow10(int(precision))
 
 	if totalAmount < 1 ||
 		totalAmount > rtypes.MaxAssetAmount {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid total amount: %d, overflow", totalAmount)
-		return
+		return nil, fmt.Errorf("invalid total amount: %d, overflow", totalAmount)
 	}
 
 	strs := strings.Split(genesisOutStr, ":")
 	if len(strs) != 3 {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid genesis out: %s, must  hash:index:pkScript format", genesisOutStr)
-		return
+		return nil, fmt.Errorf("invalid genesis out: %s, must  hash:index:pkScript format", genesisOutStr)
 	}
 
 	hash := strs[0]
@@ -89,11 +92,10 @@ func mintAsset(cmd *cobra.Command, args []string) {
 	index, err2 := strconv.ParseUint(strs[1], 10, 32)
 
 	if err1 != nil || err2 != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid genesis out: %s", genesisOutStr)
-		return
+		return nil, fmt.Errorf("invalid genesis out: %s", genesisOutStr)
 	}
 
-	mint := &rtypes.MintAsset{
+	return &rtypes.MintAsset{
 		Symbol:      symbol,
 		TotalAmount: totalAmount,
 		Precision:   uint32(precision),
@@ -104,9 +106,7 @@ func mintAsset(cmd *cobra.Command, args []string) {
 			Index:    uint32(index),
 			PkScript: pkScript,
 		},
-	}
-
-	sendCreateTxRPC(cmd, rtypes.NameMintAction, mint)
+	}, nil
 }
 
 func transferAssetFlags(cmd *cobra.Command) {
