@@ -14,6 +14,7 @@ import (
 	rgbxgen "github.com/33cn/plugin/plugin/dapp/evm/contracts/rgbx/generated"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/abi"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
+	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/model"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/state"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -219,6 +220,50 @@ func TestRgbxPrecompileForkGateInactive(t *testing.T) {
 	require.Empty(t, ret)
 	_, err = env.mdb.RgbxTokenSymbol(env.wrapper.String())
 	require.True(t, errors.Is(err, ctypes.ErrNotFound))
+
+	// STATICCALL to the precompile address before the fork must behave like a call to a
+	// non-existent address with input: ErrAddrNotExists (not the precompile's empty success).
+	_, _, err = env.evm.StaticCall(AccountRef(env.wrapper),
+		common.BytesToAddress(common.FromHex(RgbxPrecompileAddr)), env.pack("register", "XBTC"), 100_000)
+	require.ErrorIs(t, err, model.ErrAddrNotExists)
+}
+
+// TestRgbxPrecompileReadOnlyRejectsWrites covers E2: register/transfer write the rgbx StateDB,
+// which the interpreter does not guard for precompiles. A STATICCALL context must reject the
+// write and leave state untouched, while normal calls still work.
+func TestRgbxPrecompileReadOnlyRejectsWrites(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+	env.seedCrossChainInfo("RGB20_USDT", "XRGB20_USDT", rtypes.CrossChainAssetRgb20, 6)
+	require.NoError(t, env.register(env.wrapper, "XBTC"))
+
+	from := ethAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	to := ethAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	env.seedBalance("XBTC", from, 1000)
+	precompileAddr := common.BytesToAddress(common.FromHex(RgbxPrecompileAddr))
+
+	// STATICCALL transfer must fail with write protection and not move balances.
+	_, _, err := env.evm.StaticCall(AccountRef(env.wrapper), precompileAddr,
+		env.pack("transfer", from, to, big.NewInt(100)), 1_000_000)
+	require.ErrorIs(t, err, model.ErrWriteProtection)
+	require.Equal(t, int64(1000), env.balance("XBTC", from))
+	require.Zero(t, env.balance("XBTC", to))
+
+	// STATICCALL register must fail with write protection and leave the registry untouched.
+	second := ethAddress("0x5555555555555555555555555555555555555555")
+	env.addWrapper(second, env.manager)
+	_, _, err = env.evm.StaticCall(AccountRef(second), precompileAddr,
+		env.pack("register", "XRGB20_USDT"), 1_000_000)
+	require.ErrorIs(t, err, model.ErrWriteProtection)
+	_, err = env.mdb.RgbxTokenSymbol(second.String())
+	require.Error(t, err)
+
+	// Normal (non-read-only) calls are unaffected.
+	require.NoError(t, env.register(second, "XRGB20_USDT"))
+	_, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(100))
+	require.NoError(t, err)
+	require.Equal(t, int64(900), env.balance("XBTC", from))
+	require.Equal(t, int64(100), env.balance("XBTC", to))
 }
 
 func TestRgbxPrecompileRegisterAuthAndValidation(t *testing.T) {

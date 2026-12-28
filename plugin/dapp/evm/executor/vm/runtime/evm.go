@@ -661,10 +661,24 @@ func (evm *EVM) Create(caller ContractRef, contractAddr common.Address, code []b
 	return ret, snapshot, contract.Gas, err
 }
 
+// rgbxPrecompileAddress is the fixed address of the rgbx mapping precompile.
+var rgbxPrecompileAddress = common.BytesToAddress(common.FromHex(RgbxPrecompileAddr))
+
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, StatefulPrecompiledContract, bool) {
 	p, ok := PrecompiledContractsBerlin[addr.ToHash160()]
 	if ok {
 		return p, nil, ok
+	}
+	// The rgbx mapping precompile only exists after ForkEVMRgbxMapping. Treating the
+	// address as an ordinary account before the fork preserves historical behaviour
+	// (e.g. STATICCALL with input returns ErrAddrNotExists) and keeps block replay
+	// deterministic.
+	if addr == rgbxPrecompileAddress {
+		cfg := evm.cfg
+		if cfg == nil || evm.StateDB == nil ||
+			!cfg.IsDappFork(evm.StateDB.GetBlockHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) {
+			return nil, nil, false
+		}
 	}
 	//增加了自定义的预编译合约判断
 	cp, ok := CustomizePrecompiledContracts[addr.ToHash160()]

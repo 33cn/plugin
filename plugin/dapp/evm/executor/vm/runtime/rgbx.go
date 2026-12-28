@@ -11,6 +11,7 @@ import (
 	rgbx "github.com/33cn/plugin/plugin/dapp/evm/contracts/rgbx/generated"
 	evmAbi "github.com/33cn/plugin/plugin/dapp/evm/executor/abi"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
+	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/model"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 )
 
@@ -95,6 +96,16 @@ func (r *rgbxPrecompile) registeredSymbol(evm *EVM, caller ContractRef) (string,
 // Fork gate: before ForkEVMRgbxMapping the contract behaves like a call to an
 // empty address (empty success, all gas returned), matching the historical
 // state so replaying old blocks cannot diverge.
+// rejectReadOnly refuses state writes while the surrounding EVM execution is in a
+// read-only / STATICCALL context (opcodes are guarded by the interpreter, but a precompile
+// bypasses the opcode write check and must enforce it itself).
+func (r *rgbxPrecompile) rejectReadOnly(evm *EVM, method string) error {
+	if evm != nil && evm.Interpreter != nil && evm.Interpreter.readOnly {
+		return fmt.Errorf("rgbx precompile: %s is not allowed in a read-only call: %w", method, model.ErrWriteProtection)
+	}
+	return nil
+}
+
 func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, suppliedGas uint64) (ret []byte, remainingGas uint64, err error) {
 	if evm == nil || evm.StateDB == nil {
 		return nil, suppliedGas, errors.New("rgbx precompile: missing state")
@@ -109,6 +120,9 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 	action := input[:4]
 
 	if bytes.Equal(action, r.methodID("register")) {
+		if err = r.rejectReadOnly(evm, "register"); err != nil {
+			return []byte(err.Error()), suppliedGas, err
+		}
 		if !r.checkCreator(evm, caller) {
 			err = fmt.Errorf("rgbx precompile: contract creator %s not authorized", r.creatorOf(evm, caller))
 			log.Error("rgbx precompile register", "caller", caller.Address().String(), "err", err)
@@ -201,6 +215,9 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 		amount := amountBig.Int64()
 		if amount <= 0 {
 			err = fmt.Errorf("rgbx precompile: transfer amount must be positive: %d", amount)
+			return []byte(err.Error()), suppliedGas, err
+		}
+		if err = r.rejectReadOnly(evm, "transfer"); err != nil {
 			return []byte(err.Error()), suppliedGas, err
 		}
 		ok, transferErr := evm.StateDB.RgbxTransfer(from, to, symbol, amount)
