@@ -49,7 +49,7 @@ func Test_transferAsset_UsesCrossChainPrecision(t *testing.T) {
 		"to":     "bcrt1qdest",
 	})
 
-	transferAsset(cmd, nil)
+	require.NoError(t, transferAsset(cmd, nil))
 
 	action, payload := capture()
 	require.Equal(t, rtypes.NameTransferAction, action)
@@ -94,7 +94,7 @@ func Test_transferAsset_RawCrossChainSymbolWithoutLocalAssetRequiresMapped(t *te
 		"amount": "1",
 		"to":     "bcrt1qdest",
 	})
-	transferAsset(cmd, nil)
+	require.Error(t, transferAsset(cmd, nil))
 	action, payload := capture()
 	require.Empty(t, action, "must not construct a transaction for a raw cross-chain spelling")
 	require.Nil(t, payload)
@@ -141,7 +141,7 @@ func Test_transferAsset_LocalAssetWinsOverSameNamedCrossChainRecord(t *testing.T
 		"amount": "1",
 		"to":     "bcrt1qdest",
 	})
-	transferAsset(cmd, nil)
+	require.NoError(t, transferAsset(cmd, nil))
 
 	action, payload := capture()
 	require.Equal(t, rtypes.NameTransferAction, action)
@@ -220,7 +220,7 @@ func Test_transferAsset_RejectsUnknownPrecision(t *testing.T) {
 				"to":     "bcrt1qdest",
 			})
 
-			transferAsset(cmd, nil)
+			require.Error(t, transferAsset(cmd, nil))
 
 			action, payload := capture()
 			require.Empty(t, action, "must not construct a transaction when precision is unknown")
@@ -301,4 +301,24 @@ func Test_resolveAssetDecimals_MappedUnknownDoesNotDoublePrefix(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "XUSDT")
 	require.Contains(t, err.Error(), "getCrossChainInfo")
+}
+
+// Test_transferAssetCMD_RunEReturnsErrors verifies the transfer command uses RunE and returns
+// parameter errors like mint (instead of printing to stderr and returning nil).
+func Test_transferAssetCMD_RunEReturnsErrors(t *testing.T) {
+	capture := captureCreateTx(t)
+	cmd := transferAssetCMD()
+	require.NotNil(t, cmd.RunE, "transfer command must surface errors via RunE")
+	require.Nil(t, cmd.Run, "transfer command must not use Run")
+	setFlags(t, cmd, map[string]string{
+		"symbol": "",
+		"amount": "1",
+		"to":     "bcrt1qdest",
+	})
+	err := cmd.RunE(cmd, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid asset symbol")
+	action, payload := capture()
+	require.Empty(t, action)
+	require.Nil(t, payload)
 }

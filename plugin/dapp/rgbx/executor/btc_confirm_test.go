@@ -58,6 +58,13 @@ type b8Fixture struct {
 
 func newB8Fixture(t *testing.T) *b8Fixture {
 	t.Helper()
+	return newB8FixtureWithWithdrawCommitment(t, false)
+}
+
+// newB8FixtureWithWithdrawCommitment builds the fixture with an optional `rgbx:withdraw:`
+// OP_RETURN (needed by withdrawal-confirm tests, rejected by the BTC deposit path).
+func newB8FixtureWithWithdrawCommitment(t *testing.T, withCommitment bool) *b8Fixture {
+	t.Helper()
 	f := &b8Fixture{amount: 1000, pkScript: []byte{0x51}}
 	dir, state, _ := util.CreateTestDB()
 	t.Cleanup(func() { util.CloseTestDB(dir, state) })
@@ -80,7 +87,9 @@ func newB8Fixture(t *testing.T) *b8Fixture {
 	btcTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: prevHash, Index: 0}, nil, nil))
 	// 充值交易：付给该用户的 P2WSH program（链上看不到任何 OP_RETURN 承诺）
 	btcTx.AddTxOut(wire.NewTxOut(f.amount, f.user.pkScript))
-	addWithdrawCommitmentOutput(t, btcTx, []byte{1, 2, 3})
+	if withCommitment {
+		addWithdrawCommitmentOutput(t, btcTx, []byte{1, 2, 3})
+	}
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	f.raw = buf.Bytes()
@@ -321,7 +330,7 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	require.Greater(t, rgbxCfg.MinBtcConfirmations, int64(1))
 	required := uint64(rgbxCfg.MinBtcConfirmations)
 
-	f := newB8Fixture(t)
+	f := newB8FixtureWithWithdrawCommitment(t, true)
 	f.expectTip(testB8ProofHeight + required - 1)
 
 	// BTC(XBTC) 提现确认：pending + 一份指向同样高度的证明。fixture 的 btc 交易带的是

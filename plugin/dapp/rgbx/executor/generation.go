@@ -13,9 +13,11 @@ import (
  * Threshold-key generations.
  *
  * Each cross-chain asset keeps an append-only list of threshold-key generations. The base
- * generation (0) lives in the top-level CrossChainInfo fields written by the initial
- * CommitDKG; additional generations live in CrossChainInfo.generations and are appended by
- * an approved thresholdRotationApprove. A generation is immutable once recorded.
+ * generation lives in the top-level CrossChainInfo fields written by the initial CommitDKG;
+ * its number is CrossChainInfo.generation (0 for BTC/bootstrap, or the latest recorded BTC
+ * generation when a new non-BTC symbol is onboarded). Additional generations live in
+ * CrossChainInfo.generations and are appended by an approved thresholdRotationApprove. A
+ * generation is immutable once recorded.
  *
  * The effective generation at a confirmed block height H is the highest generation whose
  * activationHeight <= H. Every node computes it from consensus state alone, so queries and
@@ -39,10 +41,11 @@ const (
 	thresholdRotationTimelockBlocks = bridgeConfigTimelockBlocks
 )
 
-// baseCrossChainGeneration returns generation 0 from the top-level CrossChainInfo fields.
+// baseCrossChainGeneration returns the base generation from the top-level CrossChainInfo
+// fields. Its number is stored in CrossChainInfo.generation.
 func baseCrossChainGeneration(info *rtypes.CrossChainInfo) *rtypes.CrossChainGeneration {
 	return &rtypes.CrossChainGeneration{
-		Generation:              0,
+		Generation:              info.GetGeneration(),
 		TssAddress:              info.GetTssAddress(),
 		PkScript:                info.GetPkScript(),
 		Pubkey:                  info.GetPubkey(),
@@ -52,8 +55,8 @@ func baseCrossChainGeneration(info *rtypes.CrossChainInfo) *rtypes.CrossChainGen
 	}
 }
 
-// allCrossChainGenerations returns generation 0 plus every recorded additional generation,
-// sorted by generation number. The returned records are copies.
+// allCrossChainGenerations returns the base generation plus every recorded additional
+// generation, sorted by generation number. The returned records are copies.
 func allCrossChainGenerations(info *rtypes.CrossChainInfo) []*rtypes.CrossChainGeneration {
 	out := make([]*rtypes.CrossChainGeneration, 0, 1+len(info.GetGenerations()))
 	out = append(out, baseCrossChainGeneration(info))

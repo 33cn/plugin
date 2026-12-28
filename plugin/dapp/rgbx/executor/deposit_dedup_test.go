@@ -14,6 +14,7 @@ import (
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -41,6 +42,14 @@ type e1DepositFixture struct {
 
 func newE1DepositFixture(t *testing.T) *e1DepositFixture {
 	t.Helper()
+	return newE1DepositFixtureWithWithdrawCommitment(t, false)
+}
+
+// newE1DepositFixtureWithWithdrawCommitment builds the same fixture; with withDrawCommitment
+// true the BTC funding transaction also carries a `rgbx:withdraw:` OP_RETURN (a withdrawal
+// payout shape).
+func newE1DepositFixtureWithWithdrawCommitment(t *testing.T, withDrawCommitment bool) *e1DepositFixture {
+	t.Helper()
 	f := &e1DepositFixture{amount: 1000, pkScript: []byte{0x51}}
 	dir, state, _ := util.CreateTestDB()
 	t.Cleanup(func() { util.CloseTestDB(dir, state) })
@@ -62,6 +71,12 @@ func newE1DepositFixture(t *testing.T) *e1DepositFixture {
 	btcTx.Version = 2
 	btcTx.TxIn = append(btcTx.TxIn, wire.NewTxIn(&wire.OutPoint{Hash: prevHash, Index: 0}, nil, nil))
 	btcTx.TxOut = append(btcTx.TxOut, wire.NewTxOut(f.amount, user.pkScript))
+	if withDrawCommitment {
+		commitScript, err := txscript.NullDataScript(append([]byte(withdrawCommitmentPrefix),
+			bytes.Repeat([]byte{0xaa}, 32)...))
+		require.NoError(t, err)
+		btcTx.TxOut = append(btcTx.TxOut, wire.NewTxOut(0, commitScript))
+	}
 	buf := new(bytes.Buffer)
 	require.NoError(t, btcTx.SerializeNoWitness(buf))
 	f.raw = buf.Bytes()

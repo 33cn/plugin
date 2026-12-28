@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
@@ -78,6 +79,32 @@ func (r *rgbx) heightIndexKVs(requestPrefix, countPrefix string, height, sequenc
 	}
 }
 
+// clampHeightScanRange resolves the inclusive height range to walk for a listing query:
+// EndHeight <= 0 means "up to currentHeight" (or the full scan window when that is below
+// start), and the span is capped at scan heights. Arithmetic is overflow-safe so
+// EndHeight = math.MaxInt64 and StartHeight near math.MaxInt64 cannot wrap negative and
+// turn the loop into an infinite walk. Callers validate start >= 0 and, when end > 0,
+// end >= start before calling.
+func clampHeightScanRange(start, end, scan, currentHeight int64) (int64, int64) {
+	if scan <= 0 {
+		scan = 1
+	}
+	maxEnd := int64(math.MaxInt64)
+	if start <= math.MaxInt64-(scan-1) {
+		maxEnd = start + scan - 1
+	}
+	if end <= 0 {
+		end = currentHeight
+		if end < start {
+			end = maxEnd
+		}
+	}
+	if end > maxEnd {
+		end = maxEnd
+	}
+	return start, end
+}
+
 // listHeightIndexed walks a height range and returns at most req.Count items. StartIndex skips
 // items whose block transaction index is lower at StartHeight. EndHeight = 0 means "up to the
 // current height"; at most maxHeightScan heights are walked per call.
@@ -95,17 +122,11 @@ func listHeightIndexed[T heightIndexedItem](r *rgbx, req *rtypes.ReqListPendingT
 	if end > 0 && end < start {
 		return nil, types.ErrInvalidParam
 	}
-	if end <= 0 {
-		end = r.GetHeight()
-		if end < start {
-			end = start + maxHeightScan - 1
-		}
-	}
-	if end-start+1 > maxHeightScan {
-		end = start + maxHeightScan - 1
-	}
+	start, end = clampHeightScanRange(start, end, maxHeightScan, r.GetHeight())
 	var items []T
-	for height := start; height <= end; height++ {
+	// Guard the increment explicitly: when end == math.MaxInt64, height++ would wrap and
+	// keep the loop alive forever.
+	for height := start; ; height++ {
 		count, err := r.heightIndexCount(countPrefix, height)
 		if err != nil {
 			return nil, err
@@ -124,6 +145,9 @@ func listHeightIndexed[T heightIndexedItem](r *rgbx, req *rtypes.ReqListPendingT
 			if int32(len(items)) >= req.GetCount() {
 				return items, nil
 			}
+		}
+		if height == end {
+			break
 		}
 	}
 	return items, nil

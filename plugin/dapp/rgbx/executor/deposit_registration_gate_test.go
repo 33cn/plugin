@@ -1,12 +1,14 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/hex"
 	"testing"
 
 	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,6 +20,25 @@ func setDepositScriptRegisteredForTest(t *testing.T, r *rgbx, state db.DB, userI
 	require.NoError(t, err)
 	require.NoError(t, state.Set(formatDepositScriptKey(userID), types.Encode(item)))
 	return item
+}
+
+// TestCheckDepositRejectsWithdrawPayoutTx covers F1: a BTC transaction carrying the
+// `rgbx:withdraw:` commitment is a withdrawal payout and must be rejected as a deposit even
+// when it pays a registered derived deposit script (ordering/registration does not matter).
+func TestCheckDepositRejectsWithdrawPayoutTx(t *testing.T) {
+	// First prove the fixture itself would be accepted as a deposit without the marker, then
+	// with the marker reject.
+	baseline := newE1DepositFixture(t)
+	require.NoError(t, baseline.r.checkDeposit("tx-baseline", baseline.deposit(baseline.raw)))
+
+	f := newE1DepositFixtureWithWithdrawCommitment(t, true)
+	err := f.r.checkDeposit("tx-withdraw-payout", f.deposit(f.raw))
+	require.ErrorIs(t, err, ErrDepositTxIsWithdrawPayout)
+
+	// Same transaction remains rejected at the validation helper level too.
+	btcTx := &wire.MsgTx{}
+	require.NoError(t, btcTx.DeserializeNoWitness(bytes.NewReader(f.raw)))
+	require.True(t, hasWithdrawCommitmentMarker(btcTx))
 }
 
 // TestCheckDepositRequiresRegisteredScript covers A4: a deposit for an unregistered address

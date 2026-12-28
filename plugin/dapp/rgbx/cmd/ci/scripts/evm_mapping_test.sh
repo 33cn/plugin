@@ -242,6 +242,8 @@ function run_evm_mapping_scenario() {
     supply_resp=$(rgbx_query "GetOperationSupply" "{\"data\":\"${symbol}\"}")
     minted=$(echo "${supply_resp}" | jq -r '.result.minted // "0"')
     burned=$(echo "${supply_resp}" | jq -r '.result.burned // "0"')
+    assert_true "$(awk "BEGIN{print (${minted} > 0)?\"true\":\"false\"}")" \
+        "operation supply minted must be positive before blaming wrapper totalSupply (minted=${minted}, burned=${burned})"
     evm_supply=$(evm_wrapper_total_supply_units "${wrapper}")
     assert_eq "${evm_supply}" "$((minted - burned))" "wrapper totalSupply must equal minted-burned"
     log_step "  reads: decimals=${evm_decimals} balance=${evm_balance} totalSupply=${evm_supply}"

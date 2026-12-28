@@ -39,9 +39,6 @@ const (
 	depositScriptIndexKeyPrefix = KeyPrefixStateDB + "deposit-script-idx-"
 	// depositScriptHeightCountKeyPrefix stores how many registrations exist at a height.
 	depositScriptHeightCountKeyPrefix = KeyPrefixStateDB + "deposit-script-count-"
-	// maxDepositScriptHeightScan bounds how many heights one listing call walks; callers page
-	// by advancing StartHeight (same bound as the abandon listing).
-	maxDepositScriptHeightScan = int64(maxListCount)
 )
 
 // formatDepositScriptKey is the registry key of one user's deposit address.
@@ -350,51 +347,14 @@ func (r *rgbx) Query_GetDepositAddressByGeneration(req *rtypes.ReqDepositAddress
 
 // Query_ListDepositRegistrations lists registrations in a height range. StartIndex skips
 // registrations whose block transaction index is lower at StartHeight. EndHeight = 0
-// means "up to the current height". StateDB has no List, so at most
-// maxDepositScriptHeightScan heights are walked per call; callers page by advancing
-// StartHeight. The storage layout and paging rules mirror Query_ListAbandonRequests.
+// means "up to the current height". StateDB has no List, so at most maxHeightScan heights
+// are walked per call; callers page by advancing StartHeight. The storage layout and paging
+// rules mirror Query_ListAbandonRequests.
 func (r *rgbx) Query_ListDepositRegistrations(req *rtypes.ReqListPendingTx) (*rtypes.DepositScriptList, error) {
-	if req.GetCount() <= 0 || req.GetCount() > maxListCount {
-		return nil, types.ErrInvalidParam
+	items, err := listHeightIndexed(r, req, depositScriptIndexKeyPrefix, depositScriptHeightCountKeyPrefix,
+		func() *rtypes.DepositScriptItem { return &rtypes.DepositScriptItem{} })
+	if err != nil {
+		return nil, err
 	}
-	start := req.GetStartHeight()
-	if start < 0 {
-		return nil, types.ErrInvalidParam
-	}
-	end := req.GetEndHeight()
-	if end > 0 && end < start {
-		return nil, types.ErrInvalidParam
-	}
-	if end <= 0 {
-		end = r.GetHeight()
-		if end < start {
-			end = start + maxDepositScriptHeightScan - 1
-		}
-	}
-	if end-start+1 > maxDepositScriptHeightScan {
-		end = start + maxDepositScriptHeightScan - 1
-	}
-	reply := &rtypes.DepositScriptList{}
-	for height := start; height <= end; height++ {
-		count, err := r.depositScriptHeightCount(height)
-		if err != nil {
-			return nil, err
-		}
-		for sequence := int64(0); sequence < count; sequence++ {
-			item := &rtypes.DepositScriptItem{}
-			if err = readDB(r.GetStateDB(), formatDepositScriptIndexKey(height, sequence), item); err != nil {
-				elog.Error("Query_ListDepositRegistrations read item", "height", height,
-					"sequence", sequence, "err", err)
-				return nil, err
-			}
-			if height == start && int64(item.GetIndex()) < req.GetStartIndex() {
-				continue
-			}
-			reply.Items = append(reply.Items, item)
-			if int32(len(reply.Items)) >= req.GetCount() {
-				return reply, nil
-			}
-		}
-	}
-	return reply, nil
+	return &rtypes.DepositScriptList{Items: items}, nil
 }

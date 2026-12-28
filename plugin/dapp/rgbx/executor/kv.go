@@ -78,9 +78,10 @@ func formatDkgConfirmationsKey(symbol, dkgAddress string) []byte {
 }
 
 // dkgConfirmations is the persisted confirmation record for one (symbol, dkgAddress).
-// The first guardian's commit snaps (pubkey, pkScript, assetKind, precision); every later
-// commit must match that snapshot and the CrossChainInfo is built from it, so the last
-// submitter cannot decide the asset class (which gates deposit/withdraw validation).
+// The first guardian's commit snaps (pubkey, pkScript, assetKind, precision, anchor
+// generation); every later commit must match that snapshot and the CrossChainInfo is built
+// from it, so the last submitter cannot decide the asset class or base generation (which gate
+// deposit/withdraw validation and generation selection).
 type dkgConfirmations struct {
 	Addrs []string `json:"addrs"`
 	// Guardians snapshots the guardian node group at the first CommitDKG. Completion requires
@@ -91,6 +92,12 @@ type dkgConfirmations struct {
 	PkScript  []byte   `json:"pkScript,omitempty"`
 	AssetKind uint32   `json:"assetKind"`
 	Precision uint32   `json:"precision"`
+	// Generation is the anchor generation derived from the BTC record at the first commit.
+	// New symbols start at the latest recorded BTC generation instead of replaying rotations.
+	Generation uint64 `json:"generation,omitempty"`
+	// AnchorActivationHeight is the anchor generation's activation height at the first commit
+	// (zero for BTC/no anchor). The symbol's activation height is max(anchor, completion height).
+	AnchorActivationHeight int64 `json:"anchorActivationHeight,omitempty"`
 }
 
 func formatCrossChainInfoKey(symbol string) []byte {

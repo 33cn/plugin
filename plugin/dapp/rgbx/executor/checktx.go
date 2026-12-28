@@ -74,6 +74,11 @@ var (
 	// 便于桥侧把"地址不对"与"金额不对"区分开。旧 OP_RETURN 承诺口径（ErrInvalidDepositCommitment）
 	// 已随硬切删除：v1 的绑定完全由派生承担（见 validate_proof.go 的"充值绑定"注释）。
 	ErrInvalidDepositScript = errors.New("invalid deposit p2wsh script")
+	// ErrDepositTxIsWithdrawPayout a BTC-class deposit proof points at a BTC transaction that
+	// contains a `rgbx:withdraw:` commitment, i.e. a bridge withdrawal payout. Accepting it as
+	// a deposit would let the payee register the derived deposit script and claim the same
+	// withdrawal transaction again (double mint). Rejected regardless of registration order.
+	ErrDepositTxIsWithdrawPayout = errors.New("deposit btc tx is a withdrawal payout")
 	// ErrDepositScriptNotRegistered BTC 充值地址没有经链上 RegisterDepositScript 登记。
 	// 未登记的地址不在桥的 watch 集里；允许它认领 BTC 充值会让"提现到自己另一个未登记充值地址
 	// → 再用同一笔 BTC 付款认领充值"形成绕开 E15-a 的自循环（主池流动性被抽干）。
@@ -126,6 +131,8 @@ var (
 	ErrGetGuardianNodeAddress   = errors.New("get guardian node address error")
 	ErrGetDkgConfirmations      = errors.New("get dkg confirmations error")
 	ErrDkgCommitMismatch        = errors.New("dkg commit fields mismatch")
+	ErrDkgGenerationMismatch    = errors.New("dkg commit generation mismatch")
+	ErrDkgAnchorKeyMismatch     = errors.New("dkg key material does not match btc anchor generation")
 	ErrInvalidDkgAddress        = errors.New("invalid dkg address")
 	// ErrInvalidConsignmentHash the Confirm carries a consignment hash that is neither empty nor
 	// a 32-byte sha256. Any other length cannot be the digest of a consignment.
@@ -470,14 +477,19 @@ func (r *rgbx) checkCommitDKG(txHash, fromAddr string, commitDKG *rtypes.CommitD
 		elog.Error("checkCommitDKG invalid committer", "txHash", txHash, "symbol", symbol, "fromAddr", fromAddr)
 		return ErrInvalidGuardianCommitter
 	}
-	if err = r.checkDkgCommitMatchesExisting(symbol, commitDKG); err != nil {
-		return err
-	}
-
 	_, err = r.GetStateDB().Get(formatCrossChainInfoKey(symbol))
 	if err == nil {
 		elog.Error("checkCommitDKG duplicate cross chain info", "txHash", txHash, "symbol", symbol)
 		return ErrDuplicateDKGCommit
+	}
+	anchorGen, _, aerr := r.commitDKGAnchor(symbol, commitDKG)
+	if aerr != nil {
+		elog.Error("checkCommitDKG anchor validation failed", "txHash", txHash,
+			"symbol", symbol, "dkgAddr", commitDKG.GetDkgAddress(), "err", aerr)
+		return aerr
+	}
+	if err = r.checkDkgCommitMatchesExisting(symbol, commitDKG, anchorGen); err != nil {
+		return err
 	}
 	return nil
 }
@@ -538,8 +550,10 @@ func (r *rgbx) validateDkgKeyMaterial(txHash, symbol, dkgAddress string, pkScrip
 }
 
 // checkDkgCommitMatchesExisting rejects a CommitDKG whose (pubkey, pkScript, assetKind,
-// precision) differs from the first guardian's snapshotted commit for this (symbol, dkgAddress).
-func (r *rgbx) checkDkgCommitMatchesExisting(symbol string, commitDKG *rtypes.CommitDKG) error {
+// precision) differs from the first guardian's snapshotted commit for this (symbol, dkgAddress),
+// or whose snapshotted anchor generation no longer matches the current BTC anchor.
+func (r *rgbx) checkDkgCommitMatchesExisting(symbol string, commitDKG *rtypes.CommitDKG,
+	anchorGen uint64) error {
 	rec := &dkgConfirmations{}
 	err := readDkgConfirmations(r.GetStateDB(), formatDkgConfirmationsKey(symbol, commitDKG.GetDkgAddress()), rec)
 	if errors.Is(err, types.ErrNotFound) {
@@ -547,6 +561,12 @@ func (r *rgbx) checkDkgCommitMatchesExisting(symbol string, commitDKG *rtypes.Co
 	}
 	if err != nil {
 		return ErrGetDkgConfirmations
+	}
+	if rec.Generation != anchorGen {
+		elog.Error("checkCommitDKG anchor generation changed", "symbol", symbol,
+			"dkgAddr", commitDKG.GetDkgAddress(), "snapGeneration", rec.Generation,
+			"anchorGeneration", anchorGen)
+		return ErrDkgGenerationMismatch
 	}
 	if !dkgCommitMatchesSnapshot(rec, commitDKG) {
 		elog.Error("checkCommitDKG snapshot mismatch", "symbol", symbol,
@@ -1078,6 +1098,14 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 			return err
 		}
 	} else {
+		// F1：桥的提现放款交易带 `rgbx:withdraw:` 承诺，绝不能反过来当充值证明认领 —— 收款方
+		// 在拿款之前或之后登记该派生充值脚本都能认领同一笔 BTC 交易，造成重复铸造。判据只看
+		// 交易本身（与登记先后无关），且只作用于 BTC 类充值；RGB20 充值由其自己的绑定路径判定。
+		if hasWithdrawCommitmentMarker(btcTx) {
+			elog.Error("checkDeposit btc tx is a withdrawal payout", "txHash", txHash,
+				"symbol", canonical, "depositAddr", deposit.GetDepositAddress())
+			return ErrDepositTxIsWithdrawPayout
+		}
 		// A4：BTC 充值地址必须先经链上 RegisterDepositScript 登记，且登记项与当前派生一致。
 		// 否则攻击者可把提现目标填成自己另一个未登记 BTC 充值地址（不在桥 watch 集 → 绕开
 		// E15-a 的 watched 输出检查），再用同一笔 BTC 付款认领充值，循环抽取主池流动性。

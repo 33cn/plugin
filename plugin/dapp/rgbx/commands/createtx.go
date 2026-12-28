@@ -2,7 +2,6 @@ package commands
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
@@ -27,7 +26,7 @@ func transferAssetCMD() *cobra.Command {
 		Use: "transfer",
 		//Aliases: []string{"cg"},
 		Short:   "transfer asset",
-		Run:     transferAsset,
+		RunE:    transferAsset,
 		Example: "transfer",
 	}
 	transferAssetFlags(cmd)
@@ -122,7 +121,7 @@ func transferAssetFlags(cmd *cobra.Command) {
 	markRequired(cmd, "amount", "symbol", "to")
 }
 
-func transferAsset(cmd *cobra.Command, args []string) {
+func transferAsset(cmd *cobra.Command, args []string) error {
 
 	symbol, _ := cmd.Flags().GetString("symbol")
 	from, _ := cmd.Flags().GetString("from")
@@ -132,31 +131,26 @@ func transferAsset(cmd *cobra.Command, args []string) {
 	pkScriptStr, _ := cmd.Flags().GetString("pkScript")
 
 	if symbol == "" || len(symbol) > rtypes.MaxAssetSymbolLength {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid asset symbol: %s, "+
-			"length must less than %d\n", symbol, rtypes.MaxAssetSymbolLength)
-		return
+		return fmt.Errorf("invalid asset symbol: %s, "+
+			"length must less than %d", symbol, rtypes.MaxAssetSymbolLength)
 	}
 
 	decimals, err := resolveTransferAssetDecimals(cmd, symbol)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
-		return
+		return err
 	}
 
 	amount, amountErr := parseDecimalAmount(amountStr, decimals)
 	if amountErr != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "%v\n", amountErr)
-		return
+		return amountErr
 	}
 	if amount < 1 ||
 		amount > rtypes.MaxAssetAmount {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid amount: %q, overflow", amountStr)
-		return
+		return fmt.Errorf("invalid amount: %q, overflow", amountStr)
 	}
 	pkScript, err := decodeHexAuto(pkScriptStr)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "invalid pkScript: %s, decode err: %s", pkScriptStr, err)
-		return
+		return fmt.Errorf("invalid pkScript: %s, decode err: %s", pkScriptStr, err)
 	}
 
 	transfer := &rtypes.TransferAsset{
@@ -168,4 +162,5 @@ func transferAsset(cmd *cobra.Command, args []string) {
 		FromUtxoPkScript: pkScript,
 	}
 	createTxRPC(cmd, rtypes.NameTransferAction, transfer)
+	return nil
 }

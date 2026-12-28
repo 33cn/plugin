@@ -651,6 +651,71 @@ func (r *rgbx) getBtcHeader(height uint64) (*ltypes.BtcHeader, error) {
 	return header, nil
 }
 
+// hasWithdrawCommitmentMarker reports whether any OP_RETURN output carries the
+// `rgbx:withdraw:` marker. The bridge's withdrawal payouts always carry it; a BTC funding
+// transaction that does is a withdrawal (possibly paying a derived deposit script), and must
+// never be claimable as a deposit (F1).
+func hasWithdrawCommitmentMarker(tx *wire.MsgTx) bool {
+	prefix := []byte(withdrawCommitmentPrefix)
+	for _, out := range tx.TxOut {
+		if opReturnContainsPrefix(out.PkScript, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// opReturnContainsPrefix decodes the push-data items of an OP_RETURN script and reports
+// whether any item starts with prefix. Non-data opcodes terminate the scan (fail-closed:
+// standard bridge outputs are single-push null data).
+func opReturnContainsPrefix(script, prefix []byte) bool {
+	if len(script) < 2 || script[0] != txscript.OP_RETURN {
+		return false
+	}
+	for i := 1; i < len(script); {
+		op := script[i]
+		i++
+		var n int
+		switch {
+		case op < txscript.OP_PUSHDATA1:
+			n = int(op)
+		case op == txscript.OP_PUSHDATA1:
+			if len(script)-i < 1 {
+				return false
+			}
+			n = int(script[i])
+			i++
+		case op == txscript.OP_PUSHDATA2:
+			if len(script)-i < 2 {
+				return false
+			}
+			n = int(uint16(script[i]) | uint16(script[i+1])<<8)
+			i += 2
+		case op == txscript.OP_PUSHDATA4:
+			if len(script)-i < 4 {
+				return false
+			}
+			n64 := uint64(script[i]) | uint64(script[i+1])<<8 |
+				uint64(script[i+2])<<16 | uint64(script[i+3])<<24
+			if n64 > uint64(len(script)-i-4) {
+				return false
+			}
+			n = int(n64)
+			i += 4
+		default:
+			return false
+		}
+		if len(script)-i < n {
+			return false
+		}
+		if bytes.HasPrefix(script[i:i+n], prefix) {
+			return true
+		}
+		i += n
+	}
+	return false
+}
+
 // 提现确认一律要求 OP_RETURN 承诺 rgbx:withdraw:<chain33 burn txHash>，所有资产（含 RGB20）都把放款
 // 交易绑定到该笔 burn；RGB20 的金额/收款方由 consignment 承载，不走链上的 validateWithdrawTxContent。
 // 充值侧自 v1 起**没有**这一层：绑定改由 P2WSH 派生承担（见文件头的"充值绑定"注释）。
