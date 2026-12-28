@@ -1,5 +1,19 @@
 changelog
 
+## [1.77.7](https://github.com/33cn/plugin/compare/v1.77.6...v1.77.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **exchange:** reject int64 overflow in order cost and average price ([fcf6d1a](https://github.com/33cn/plugin/commit/fcf6d1a67124b30f1871ac16839155a9f253af2f))
+
+## [1.77.6](https://github.com/33cn/plugin/compare/v1.77.5...v1.77.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **ci:** build chain33 image once and shrink compose context ([f98f8e5](https://github.com/33cn/plugin/commit/f98f8e5959d6148c3f8f2c272733c290c03b67a5))
+
 ## [1.77.5](https://github.com/33cn/plugin/compare/v1.77.4...v1.77.5) (2026-12-23)
 
 
