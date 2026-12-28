@@ -176,38 +176,48 @@ func (n *neutrinoClient) buildSpvFromPending(pending *btcPendingTx) (*rgb20.SpvP
 // 另加 TxData 的规范性校验（A3）：与 rgbx 侧 parseBtcTxIDStrict/parseSpendingTxStrict 同一口径，
 // 解析后 reader 必须被完整消费 —— 尾部带多余字节的"另一份编码"不得被签名节点放行。
 func (n *neutrinoClient) VerifyDepositSpv(proof *rtypes.BtcTxProof) error {
+	_, _, err := n.VerifyDepositSpvWithConfirmations(proof)
+	return err
+}
+
+// VerifyDepositSpvWithConfirmations 同 VerifyDepositSpv，并返回付款交易的规范 txid（标准显示
+// 顺序 hex，与侧车 outpoint 字符串里的 txid 一致）与该头在链上 canonical lightclient 视图下的
+// 确认数（tipHeight - height + 1，由 GetBtcHeader 查询返回）。签名节点用它把 consignment 的
+// 收款 seal 绑定到被证明的 BTC 交易并核对确认深度；validator 节点没有本地 neutrino 视图，
+// 因此深度只能来自链上 canonical 头，不能用本地 best。
+func (n *neutrinoClient) VerifyDepositSpvWithConfirmations(proof *rtypes.BtcTxProof) (string, uint64, error) {
 	if proof == nil || len(proof.GetTxData()) == 0 {
-		return fmt.Errorf("empty spv proof")
+		return "", 0, fmt.Errorf("empty spv proof")
 	}
 	reader := bytes.NewReader(proof.GetTxData())
 	var btcTx wire.MsgTx
 	if err := btcTx.DeserializeNoWitness(reader); err != nil {
-		return fmt.Errorf("decode spv tx: %w", err)
+		return "", 0, fmt.Errorf("decode spv tx: %w", err)
 	}
 	// A3（纵深）：btcwire 的 DeserializeNoWitness 只按需读取、不校验 reader 耗尽。给一笔已上链的
 	// 支付交易追加尾部字节后，txid、merkle 证明、金额全部不变，只有原始字节变了 —— 只做 txid 口径
 	// 的 SPV 会放行这类"同一笔交易的另一份编码"，签名节点便为其签出 C（链上由 txid 口径的重复检查兜底，
 	// 但签名节点不应参与放行）。规范编码要求见 rgbx 执行器 checkDeposit/checkConfirm。
 	if reader.Len() != 0 {
-		return fmt.Errorf("non-canonical spv tx data: %d trailing bytes", reader.Len())
+		return "", 0, fmt.Errorf("non-canonical spv tx data: %d trailing bytes", reader.Len())
 	}
 	header, err := n.getLightBtcHeader(proof.GetBlockHeight())
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	if header.GetHash() != proof.GetBlockHash() || header.GetHeight() != proof.GetBlockHeight() {
-		return fmt.Errorf("spv header mismatch: expect hash=%s height=%d", proof.GetBlockHash(), proof.GetBlockHeight())
+		return "", 0, fmt.Errorf("spv header mismatch: expect hash=%s height=%d", proof.GetBlockHash(), proof.GetBlockHeight())
 	}
 	txID := btcTx.TxHash()
 	merkleRoot := merkle.GetMerkleRootFromBranch(proof.GetMerkleProof(), txID.CloneBytes(), proof.GetTxIndex())
 	headerMerkleRoot, err := chainhash.NewHashFromStr(header.GetMerkleRoot())
 	if err != nil {
-		return fmt.Errorf("invalid header merkle root: %w", err)
+		return "", 0, fmt.Errorf("invalid header merkle root: %w", err)
 	}
 	if !bytes.Equal(merkleRoot, headerMerkleRoot.CloneBytes()) {
-		return fmt.Errorf("spv merkle root mismatch")
+		return "", 0, fmt.Errorf("spv merkle root mismatch")
 	}
-	return nil
+	return txID.String(), header.GetConfirmations(), nil
 }
 
 // getLightBtcHeader 从 lightclient 合约查询指定高度 BTC 头。

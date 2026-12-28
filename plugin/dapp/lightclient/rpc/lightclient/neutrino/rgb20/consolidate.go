@@ -156,6 +156,33 @@ func finalizedConsolidationFromMarker(psbtBytes []byte) (txid string, rawTx []by
 	return tx.TxHash().String(), buf.Bytes(), true
 }
 
+// recoverFinalizedConsolidationFromMarker persists the finalized transaction extracted from the
+// persisted signed marker into the broadcast outbox. The marker is deleted only after the outbox
+// write succeeds; on failure the marker stays for the next recovery attempt. The caller owns the
+// fee-input leases and must keep them held (the finalized tx spends them).
+func (a *Adapter) recoverFinalizedConsolidationFromMarker(builtKey, marker []byte, cause error) error {
+	txid, rawTx, ok := finalizedConsolidationFromMarker(marker)
+	if !ok {
+		if cause != nil {
+			return fmt.Errorf("%w (signed consolidation marker holds no broadcastable transaction)", cause)
+		}
+		return fmt.Errorf("consolidation finalized but the signed marker holds no broadcastable transaction")
+	}
+	if err := a.store.Put(consolidationPendingBucket, []byte(txid), rawTx); err != nil {
+		log.Error("consolidation finalized but persisting the recovered tx into the outbox failed; "+
+			"keeping the signed marker for retry", "btcTxid", txid, "err", err)
+		return fmt.Errorf("persist consolidation broadcast outbox %s: %w (finalize error: %v)", txid, err, cause)
+	}
+	if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
+		log.Error("recovered finalized consolidation but deleting built marker failed",
+			"btcTxid", txid, "err", derr)
+	}
+	if cause != nil {
+		return fmt.Errorf("%w (finalized tx %s recovered into the broadcast outbox)", cause, txid)
+	}
+	return fmt.Errorf("finalized tx %s recovered into the broadcast outbox after an ambiguous finalize", txid)
+}
+
 // releaseOrphanedConsolidationFeeInputs releases the main-pool (TSS) fee-input leases held for an
 // abandoned consolidation. The built PSBT is parsed for its non-seal inputs matching the TSS
 // script; missing or malformed PSBT data is logged and skipped (the lease expires on its own).
@@ -390,20 +417,36 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 
 	// Any failure after BuildConsolidation leaves a persisted sidecar reservation + pending
 	// consolidation; release it explicitly unless finalize succeeded. A successful abandon also
-	// clears the built marker so a later restart does not abandon it again.
+	// clears the built marker so a later restart does not abandon it again. released=false means
+	// the sidecar no longer holds a pending entry (already finalized): never delete the signed
+	// marker in that case — recover the broadcastable tx from it instead.
+	markerPSBT := builtPsbt
 	finalized := false
+	finalizeResolved := false
 	defer func() {
-		if err == nil || finalized || len(builtPsbt) == 0 {
+		if err == nil || finalized || finalizeResolved || len(builtPsbt) == 0 {
 			return
 		}
-		if _, aerr := sc.AbandonConsolidation(context.Background(), builtPsbt); aerr != nil {
-			log.Error("consolidation failed and AbandonConsolidation also failed; sidecar seal reservation may persist",
+		released, aerr := sc.AbandonConsolidation(context.Background(), markerPSBT)
+		if aerr != nil {
+			log.Error("consolidation failed and AbandonConsolidation also failed; keeping marker and fee leases for recovery",
 				"txid", built.GetTxid(), "err", aerr)
+			// The finalize state is unknown; never release fee inputs that a finalized tx may spend.
+			keptCandidates = nil
 			return
 		}
-		if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
-			log.Error("consolidation abandoned but deleting built marker failed",
-				"txid", built.GetTxid(), "err", derr)
+		if released {
+			if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
+				log.Error("consolidation abandoned but deleting built marker failed",
+					"txid", built.GetTxid(), "err", derr)
+			}
+			return
+		}
+		// The sidecar already finalized this consolidation: recover the tx and keep fee leases.
+		keptCandidates = nil
+		if rerr := a.recoverFinalizedConsolidationFromMarker(builtKey, markerPSBT, err); rerr != nil {
+			log.Error("recover finalized consolidation from signed marker failed",
+				"txid", built.GetTxid(), "err", rerr)
 		}
 	}()
 
@@ -453,12 +496,48 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	if perr := a.store.Put(consolidationBuiltBucket, builtKey, signed); perr != nil {
 		return nil, fmt.Errorf("persist signed consolidation psbt: %w", perr)
 	}
-	fin, err := sc.FinalizeConsolidation(ctx, &pb.FinalizeConsolidationRequest{PsbtSigned: signed})
-	if err != nil {
-		return nil, fmt.Errorf("sidecar FinalizeConsolidation: %w", err)
-	}
-	if len(fin.GetRawTx()) == 0 {
-		return nil, fmt.Errorf("sidecar returned an empty consolidation tx")
+	markerPSBT = signed
+	fin, ferr := sc.FinalizeConsolidation(ctx, &pb.FinalizeConsolidationRequest{PsbtSigned: signed})
+	if ferr != nil || fin == nil || len(fin.GetRawTx()) == 0 {
+		finalizeResolved = true
+		// The RPC failed or returned no transaction: the sidecar may still have finalized the
+		// consolidation (response lost / timed out). Resolve the ambiguity by asking the sidecar
+		// to abandon the pending entry: released=true proves it was not finalized and frees the
+		// reservation; released=false with nil error proves it was already finalized, in which
+		// case the signed marker is the only copy of the broadcastable transaction.
+		released, aerr := sc.AbandonConsolidation(context.Background(), signed)
+		if aerr != nil {
+			keptCandidates = nil
+			log.Error("consolidation finalize outcome unknown and AbandonConsolidation failed; "+
+				"keeping the signed marker for recovery", "txid", built.GetTxid(), "err", aerr)
+			if ferr != nil {
+				return nil, fmt.Errorf("sidecar FinalizeConsolidation: %w", ferr)
+			}
+			return nil, fmt.Errorf("sidecar returned an empty consolidation tx")
+		}
+		if released {
+			if derr := a.store.Delete(consolidationBuiltBucket, builtKey); derr != nil {
+				log.Error("consolidation finalized failed but abandon released; deleting built marker failed",
+					"txid", built.GetTxid(), "err", derr)
+			}
+			if ferr != nil {
+				return nil, fmt.Errorf("sidecar FinalizeConsolidation: %w", ferr)
+			}
+			return nil, fmt.Errorf("sidecar returned an empty consolidation tx")
+		}
+		// released == false: the sidecar had already finalized the consolidation. Its input seals
+		// are consumed, so recover the transaction from the signed marker into the outbox and keep
+		// the fee-input leases.
+		keptCandidates = nil
+		var cause error
+		if ferr != nil {
+			cause = fmt.Errorf("sidecar FinalizeConsolidation: %w", ferr)
+			log.Warn("consolidation FinalizeConsolidation returned an error but the sidecar already finalized it; recovering the signed marker",
+				"txid", built.GetTxid(), "err", ferr)
+		} else {
+			cause = fmt.Errorf("sidecar returned an empty consolidation tx")
+		}
+		return nil, a.recoverFinalizedConsolidationFromMarker(builtKey, signed, cause)
 	}
 	finalized = true
 	// Persist before broadcasting: after FinalizeConsolidation the sidecar has consumed the input
@@ -663,6 +742,9 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 	}
 	if len(p.Inputs) == 0 || len(p.Inputs) != len(p.UnsignedTx.TxIn) {
 		return fmt.Errorf("psbt input count mismatch")
+	}
+	if err := validatePsbtSighashTypes(p); err != nil {
+		return fmt.Errorf("consolidate psbt: %w", err)
 	}
 	tssScript, poolScript, err := a.consolidationScripts()
 	if err != nil {

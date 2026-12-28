@@ -33,6 +33,33 @@ func testDepositTxData(t *testing.T, nonce uint32) []byte {
 	return buf.Bytes()
 }
 
+const testDepositBlockHash = "00000000000000000000000000000000000000000000000000000000000000aa"
+
+// testDepositProof 构造与 testDepositTxData 一致的完整 SPV 证明字段（高度/区块哈希/索引）。
+func testDepositProof(t *testing.T, nonce uint32) *rtypes.BtcTxProof {
+	t.Helper()
+	return &rtypes.BtcTxProof{
+		TxData:      testDepositTxData(t, nonce),
+		BlockHash:   testDepositBlockHash,
+		BlockHeight: 100,
+		TxIndex:     0,
+	}
+}
+
+// depositTxidForTest 返回 testDepositTxData 的规范 txid（标准显示顺序 hex）。
+func depositTxidForTest(t *testing.T, nonce uint32) string {
+	t.Helper()
+	var tx wire.MsgTx
+	require.NoError(t, tx.DeserializeNoWitness(bytes.NewReader(testDepositTxData(t, nonce))))
+	return tx.TxHash().String()
+}
+
+// testRecipientSeal 返回锚定在该付款交易上的 sidecar 收款 seal outpoint（"txid:vout"）。
+func testRecipientSeal(t *testing.T, nonce uint32) string {
+	t.Helper()
+	return depositTxidForTest(t, nonce) + ":1"
+}
+
 func validValidation(synced uint64) *pb.ConsignmentValidation {
 	return &pb.ConsignmentValidation{
 		Valid:        true,
@@ -84,8 +111,11 @@ type fakeBridge struct {
 	bestErr     error
 	minConfs    uint64
 	minConfsErr error
-	signCalls   int // 签名轮次被驱动的次数（断言"重试只重发、不重签"）
-	submitCalls int // 提交尝试次数（含失败）
+	// spvConfirmations/set 签名节点 SPV 校验返回的链上 canonical header 确认数。
+	spvConfirmations    uint64
+	spvConfirmationsSet bool
+	signCalls           int // 签名轮次被驱动的次数（断言"重试只重发、不重签"）
+	submitCalls         int // 提交尝试次数（含失败）
 	// submitAttempts 全部提交尝试（含失败）；submitted 仅成功的那些。
 	submitAttempts []*rtypes.DepositAsset
 	submitErr      error
@@ -334,8 +364,37 @@ func (f *fakeBridge) submitAttemptList() []*rtypes.DepositAsset {
 	return out
 }
 
-func (f *fakeBridge) VerifyDepositSpv(*rtypes.BtcTxProof) error {
-	return nil // 测试：SPV 视为有效
+func (f *fakeBridge) VerifyDepositSpv(proof *rtypes.BtcTxProof) error {
+	_, _, err := f.VerifyDepositSpvWithConfirmations(proof)
+	return err
+}
+
+// VerifyDepositSpvWithConfirmations 解析规范编码的 TxData 并返回其 txid 与 header 确认数
+// （测试里视为 SPV 有效；确认数可显式配置，默认取链上 N 的最小值以满足深度门控）。
+func (f *fakeBridge) VerifyDepositSpvWithConfirmations(proof *rtypes.BtcTxProof) (string, uint64, error) {
+	if proof == nil || len(proof.GetTxData()) == 0 {
+		return "", 0, fmt.Errorf("empty spv proof")
+	}
+	var tx wire.MsgTx
+	if err := tx.DeserializeNoWitness(bytes.NewReader(proof.GetTxData())); err != nil {
+		return "", 0, fmt.Errorf("decode spv tx: %w", err)
+	}
+	f.mu.Lock()
+	conf := f.spvConfirmations
+	set := f.spvConfirmationsSet
+	f.mu.Unlock()
+	if !set {
+		conf = defaultTestRgbxMinConfs
+	}
+	return tx.TxHash().String(), conf, nil
+}
+
+// setSpvConfirmations 设置 VerifyDepositSpvWithConfirmations 返回的链上 header 确认数。
+func (f *fakeBridge) setSpvConfirmations(conf uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.spvConfirmations = conf
+	f.spvConfirmationsSet = true
 }
 
 func (f *fakeBridge) SubmitConfirm(*rtypes.ConfirmTx) error { return nil }
@@ -912,8 +971,10 @@ func Test_ValidateDepositConsignment(t *testing.T) {
 	bridge := &fakeBridge{}
 	expectedSeal, err := bridge.RgbSealPkScript("addr")
 	require.NoError(t, err)
+	proof := testDepositProof(t, 1)
 	mock.ValidateResp = []*pb.ConsignmentValidation{{
 		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSeal:       testRecipientSeal(t, 1),
 		RecipientSealScript: expectedSeal,
 	}}
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
@@ -936,12 +997,14 @@ func Test_ValidateDepositConsignment(t *testing.T) {
 			AssetSymbol:    "RGB20_USDT",
 			SealScript:     expectedSeal,
 			// SPV 校验要求一笔规范编码的付款交易（A3：reader 必须恰好消费完）。
-			TxProof: &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+			TxProof: proof,
 		},
 		Consignment:    []byte("consignment"),
 		ReceiveID:      "recv-1",
 		Chain33Addr:    "addr",
-		BtcBlockHeight: 100,
+		BtcBlockHeight: proof.BlockHeight,
+		BtcBlockHash:   proof.BlockHash,
+		BtcTxIndex:     proof.TxIndex,
 	}
 	require.NoError(t, adapter.ValidateDepositConsignment(payload))
 
@@ -978,23 +1041,27 @@ func Test_ValidateDepositConsignment_RejectsWrongOrEmptySeal(t *testing.T) {
 	wrongSeal := append([]byte(nil), expectedSeal...)
 	wrongSeal[2] ^= 0x01
 	basePayload := func() *DepositSignPayload {
+		proof := testDepositProof(t, 1)
 		return &DepositSignPayload{
 			Deposit: &rtypes.DepositAsset{
 				Amount:         1000,
 				DepositAddress: "addr",
 				AssetSymbol:    "RGB20_USDT",
 				SealScript:     expectedSeal,
-				TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+				TxProof:        proof,
 			},
 			Consignment:    []byte("consignment"),
 			ReceiveID:      "recv-1",
 			Chain33Addr:    "addr",
-			BtcBlockHeight: 100,
+			BtcBlockHeight: proof.BlockHeight,
+			BtcBlockHash:   proof.BlockHash,
+			BtcTxIndex:     proof.TxIndex,
 		}
 	}
 	validResp := func(recipient []byte) []*pb.ConsignmentValidation {
 		return []*pb.ConsignmentValidation{{
 			Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+			RecipientSeal:       testRecipientSeal(t, 1),
 			RecipientSealScript: recipient,
 		}}
 	}
@@ -1029,23 +1096,27 @@ func Test_ValidateDepositConsignment_AcceptsUnregisteredRgbSealScript(t *testing
 	require.False(t, registered)
 	mock.ValidateResp = []*pb.ConsignmentValidation{{
 		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSeal:       testRecipientSeal(t, 1),
 		RecipientSealScript: expectedSeal,
 	}}
 	adapter, cleanup := newTestAdapter(t, mock, bridge)
 	defer cleanup()
 
+	proof := testDepositProof(t, 1)
 	payload := &DepositSignPayload{
 		Deposit: &rtypes.DepositAsset{
 			Amount:         1000,
 			DepositAddress: "addr",
 			AssetSymbol:    "RGB20_USDT",
 			SealScript:     expectedSeal,
-			TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+			TxProof:        proof,
 		},
 		Consignment:    []byte("consignment"),
 		ReceiveID:      "recv-1",
 		Chain33Addr:    "addr",
-		BtcBlockHeight: 100,
+		BtcBlockHeight: proof.BlockHeight,
+		BtcBlockHash:   proof.BlockHash,
+		BtcTxIndex:     proof.TxIndex,
 	}
 	require.NoError(t, adapter.ValidateDepositConsignment(payload))
 

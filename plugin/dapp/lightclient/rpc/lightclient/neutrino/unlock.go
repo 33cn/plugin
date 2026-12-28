@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcwallet/walletdb"
 )
 
 // transactionTypeRgbxUnlock 放弃提现（Unlock）的 TSS 签名通知类型。
@@ -209,7 +211,7 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 	}
 	msg.UnlockSig = res.sig
 
-	if _, err := n.submitMainChainTx(rtypes.RgbxX, rtypes.NameUnlockAssetAction, msg); err != nil {
+	if _, err := n.submitSignedUnlockTx(p, msg); err != nil {
 		if !isWithdrawAlreadyFinalError(err) {
 			return fmt.Errorf("unlock: submit: %w", err)
 		}
@@ -237,6 +239,353 @@ func (n *neutrinoClient) tryUnlockWithdraw(p *rtypes.PendingTx) error {
 		}
 	}
 	return nil
+}
+
+// signedUnlockTxBucket persists the signed chain33 Unlock transaction, keyed by the chain33
+// burn tx hash, so an unlock dropped from the mempool (or a node restart before the block
+// lands) can be re-broadcast verbatim instead of requiring a fresh CGGMP round. Unlock is a
+// refund (never a payment): re-broadcasting the exact signed bytes is idempotent, and the
+// chain's terminal-state key rejects a duplicate once settled/released.
+var signedUnlockTxBucket = []byte("rgbx-signed-unlock-tx")
+
+// unlockRetryPollInterval is how often unlock-pending / unlock-submitted burns are checked
+// against chain final state and retried/resubmitted.
+var unlockRetryPollInterval = 30 * time.Second
+
+// submitSignedUnlockTx mirrors submitMainChainTx for Unlock, persisting the signed
+// transaction before broadcast so retries can replay the exact same bytes.
+func (n *neutrinoClient) submitSignedUnlockTx(p *rtypes.PendingTx, msg *rtypes.UnlockAsset) (string, error) {
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return "", err
+	}
+	tx, err := n.createTx(rtypes.RgbxX, rtypes.NameUnlockAssetAction, types.Encode(msg))
+	if err != nil {
+		log.Error("submitSignedUnlockTx createTx", "err", err)
+		return "", err
+	}
+	txHash := hex.EncodeToString(tx.Hash())
+	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
+	if err != nil {
+		log.Error("submitSignedUnlockTx EstimateFee", "txHash", txHash, "err", err)
+		return "", err
+	}
+	if err = n.commitSigner.Sign(tx); err != nil {
+		log.Error("submitSignedUnlockTx sign", "txHash", txHash, "err", err)
+		return "", err
+	}
+	burnTxHash := p.GetTxHash()
+	if err := n.persistSignedUnlockTx(burnTxHash, tx); err != nil {
+		return "", fmt.Errorf("persist signed unlock tx: %w", err)
+	}
+	if err = n.sendTx2MainChain(tx); err != nil {
+		log.Error("submitSignedUnlockTx sendTx2MainChain", "txHash", txHash, "err", err)
+		return "", err
+	}
+	return txHash, nil
+}
+
+// persistSignedUnlockTx stores the signed Unlock transaction (overwrites on a fresh signing
+// round; the signed payload is deterministic per burn, so any stored version is replayable).
+func (n *neutrinoClient) persistSignedUnlockTx(burnTxHash []byte, tx *types.Transaction) error {
+	if n == nil || n.neutrinoCfg.Database == nil {
+		return fmt.Errorf("signed unlock tx store is not initialized")
+	}
+	if len(burnTxHash) == 0 {
+		return fmt.Errorf("signed unlock tx: empty burn tx hash")
+	}
+	if tx == nil {
+		return fmt.Errorf("signed unlock tx: nil transaction")
+	}
+	raw := types.Encode(tx)
+	return walletdb.Update(n.neutrinoCfg.Database, func(txdb walletdb.ReadWriteTx) error {
+		bucket, err := txdb.CreateTopLevelBucket(signedUnlockTxBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(burnTxHash, raw)
+	})
+}
+
+// loadSignedUnlockTx returns the persisted signed Unlock transaction, or nil when absent.
+func (n *neutrinoClient) loadSignedUnlockTx(burnTxHash []byte) (*types.Transaction, error) {
+	if n == nil || n.neutrinoCfg.Database == nil || len(burnTxHash) == 0 {
+		return nil, nil
+	}
+	var raw []byte
+	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(signedUnlockTxBucket)
+		if bucket == nil {
+			return nil
+		}
+		if value := bucket.Get(burnTxHash); value != nil {
+			raw = append([]byte(nil), value...)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := &types.Transaction{}
+	if err := types.Decode(raw, out); err != nil {
+		return nil, fmt.Errorf("decode persisted unlock tx: %w", err)
+	}
+	return out, nil
+}
+
+// broadcastSignedUnlockTx re-broadcasts a persisted signed Unlock transaction.
+func (n *neutrinoClient) broadcastSignedUnlockTx(tx *types.Transaction) error {
+	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return err
+	}
+	return n.sendTx2MainChain(tx)
+}
+
+// isMainChainDuplicateTxError reports whether the chain/mempool rejected a resubmission
+// because the same transaction is already known (idempotent, not a failure).
+func isMainChainDuplicateTxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "ErrDupTx") || strings.Contains(lower, "duplicate") ||
+		strings.Contains(lower, "transaction already exists") ||
+		strings.Contains(lower, "already in mempool") ||
+		strings.Contains(lower, "already in block")
+}
+
+// unlockRetryBurn is one local withdraw record that still wants its unlock retried.
+type unlockRetryBurn struct {
+	hash  []byte
+	state []byte
+}
+
+// unlockRetryProcessor drives unlock-pending / unlock-submitted burns: every pass checks the
+// authoritative chain final state and, while the burn is not terminal, re-broadcasts the
+// persisted signed Unlock tx (or re-runs tryUnlockWithdraw when no signed tx was persisted).
+// The chain's terminal-state check and the no-payment-signature gate still run before any
+// resubmission; a terminal burn stops being retried.
+type unlockRetryProcessor struct {
+	loadBurns               func() ([]unlockRetryBurn, error)
+	finalState              func(burnTxHash []byte) (string, error)
+	checkNoPaymentSignature func(burnTxHash []byte) error
+	loadSigned              func(burnTxHash []byte) (*types.Transaction, error)
+	broadcastSigned         func(tx *types.Transaction) error
+	loadPending             func(burnTxHash []byte) (*rtypes.PendingTx, error)
+	unlock                  func(p *rtypes.PendingTx) error
+	markSubmitted           func(burnTxHash []byte)
+	onSettled               func(burnTxHash []byte)
+	done                    map[string]bool
+}
+
+func (p *unlockRetryProcessor) runOnce() {
+	if p == nil || p.loadBurns == nil {
+		return
+	}
+	if p.done == nil {
+		p.done = make(map[string]bool)
+	}
+	burns, err := p.loadBurns()
+	if err != nil {
+		log.Error("unlockRetryProcessor load local unlock states failed", "err", err)
+		return
+	}
+	current := make(map[string]bool, len(burns))
+	for _, b := range burns {
+		current[hex.EncodeToString(b.hash)] = true
+	}
+	for key := range p.done {
+		if !current[key] {
+			delete(p.done, key)
+		}
+	}
+	for _, b := range burns {
+		key := hex.EncodeToString(b.hash)
+		if p.done[key] {
+			continue
+		}
+		p.processBurn(b.hash, b.state, key)
+	}
+}
+
+func (p *unlockRetryProcessor) processBurn(burnTxHash, state []byte, key string) {
+	if len(burnTxHash) == 0 {
+		return
+	}
+	terminal, err := p.finalState(burnTxHash)
+	if err != nil {
+		// Cannot prove the burn is still open: fail closed, do not resubmit until the query works.
+		log.Warn("unlockRetryProcessor read final state failed, retry later",
+			"txHash", hex.EncodeToString(burnTxHash), "err", err)
+		return
+	}
+	switch terminal {
+	case withdrawFinalSettled:
+		p.done[key] = true
+		if p.onSettled != nil {
+			p.onSettled(burnTxHash)
+		}
+		log.Info("unlockRetryProcessor withdraw settled on chain, stop unlocking",
+			"txHash", hex.EncodeToString(burnTxHash))
+		return
+	case withdrawFinalReleased:
+		p.done[key] = true
+		log.Info("unlockRetryProcessor withdraw released on chain, stop retrying",
+			"txHash", hex.EncodeToString(burnTxHash))
+		return
+	}
+
+	// A burn that already produced a payment signature must never be refunded, even by
+	// replaying an old signed Unlock tx.
+	if p.checkNoPaymentSignature != nil {
+		if err := p.checkNoPaymentSignature(burnTxHash); err != nil {
+			log.Error("unlockRetryProcessor payment signature exists, refuse to resubmit unlock",
+				"txHash", hex.EncodeToString(burnTxHash), "err", err)
+			return
+		}
+	}
+
+	if p.loadSigned != nil && p.broadcastSigned != nil {
+		tx, lerr := p.loadSigned(burnTxHash)
+		if lerr != nil {
+			log.Error("unlockRetryProcessor load persisted signed unlock tx failed, retry later",
+				"txHash", hex.EncodeToString(burnTxHash), "err", lerr)
+			return
+		}
+		if tx != nil {
+			berr := p.broadcastSigned(tx)
+			switch {
+			case berr == nil:
+				log.Debug("unlockRetryProcessor resubmitted persisted unlock tx",
+					"txHash", hex.EncodeToString(burnTxHash), "state", string(state))
+				if p.markSubmitted != nil {
+					p.markSubmitted(burnTxHash)
+				}
+			case isWithdrawAlreadyFinalError(berr):
+				p.done[key] = true
+				log.Info("unlockRetryProcessor chain already holds a terminal state, stop resubmitting",
+					"txHash", hex.EncodeToString(burnTxHash))
+			case isMainChainDuplicateTxError(berr):
+				log.Debug("unlockRetryProcessor unlock tx already known to main chain",
+					"txHash", hex.EncodeToString(burnTxHash), "err", berr)
+				// The signed tx is already in flight; record unlock-submitted so the normal
+				// rescan path does not re-enter tryUnlockWithdraw and start a new signing round.
+				if p.markSubmitted != nil {
+					p.markSubmitted(burnTxHash)
+				}
+			default:
+				log.Warn("unlockRetryProcessor resubmit persisted unlock tx failed, retry later",
+					"txHash", hex.EncodeToString(burnTxHash), "err", berr)
+			}
+			return
+		}
+	}
+
+	// No persisted signed tx (e.g. legacy state or the submit failed before signing was
+	// persisted): safely re-run the full unlock path, which re-checks the final-state and
+	// payment-signature gates and signs with the current generation material.
+	if p.loadPending == nil || p.unlock == nil {
+		return
+	}
+	pending, perr := p.loadPending(burnTxHash)
+	if perr != nil {
+		log.Warn("unlockRetryProcessor load pending failed, retry later",
+			"txHash", hex.EncodeToString(burnTxHash), "err", perr)
+		return
+	}
+	if pending == nil {
+		return
+	}
+	if uerr := p.unlock(pending); uerr != nil {
+		switch {
+		case IsWaitingForMainChainForkActivation(uerr):
+			log.Debug("unlockRetryProcessor waiting for main-chain fork activation",
+				"txHash", hex.EncodeToString(burnTxHash))
+		case isWithdrawAlreadyFinalError(uerr):
+			p.done[key] = true
+			log.Info("unlockRetryProcessor chain already holds a terminal state, stop retrying",
+				"txHash", hex.EncodeToString(burnTxHash))
+		default:
+			log.Error("unlockRetryProcessor retry unlock failed, retry later",
+				"txHash", hex.EncodeToString(burnTxHash), "err", uerr)
+		}
+	}
+}
+
+// loadUnlockRetryBurns returns every local burn in unlock-pending or unlock-submitted state.
+func (n *neutrinoClient) loadUnlockRetryBurns() ([]unlockRetryBurn, error) {
+	if n == nil || n.neutrinoCfg.Database == nil {
+		return nil, nil
+	}
+	var out []unlockRetryBurn
+	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(withdrawStateBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(k, v []byte) error {
+			if !bytes.Equal(v, withdrawStatusUnlockPending) && !bytes.Equal(v, withdrawStatusUnlockSubmitted) {
+				return nil
+			}
+			key := append([]byte(nil), k...)
+			state := append([]byte(nil), v...)
+			out = append(out, unlockRetryBurn{hash: key, state: state})
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// unlockRetryWorker periodically rechecks unlock states against the chain and retries /
+// resubmits until the burn reaches a terminal on-chain state.
+func (n *neutrinoClient) unlockRetryWorker() {
+	p := &unlockRetryProcessor{
+		loadBurns:  n.loadUnlockRetryBurns,
+		finalState: n.getWithdrawFinalState,
+		checkNoPaymentSignature: func(burnTxHash []byte) error {
+			if n.tss == nil {
+				return fmt.Errorf("tss service not available")
+			}
+			return n.tss.ensureNoPaymentSignature(burnTxHash)
+		},
+		loadSigned:      n.loadSignedUnlockTx,
+		broadcastSigned: n.broadcastSignedUnlockTx,
+		loadPending:     n.getRgbxPendingTxByHash,
+		unlock:          n.tryUnlockWithdraw,
+		markSubmitted: func(burnTxHash []byte) {
+			// Never downgrade a manual abandonment marker; its retry path owns the burn.
+			if isAbandoningState(n.getWithdrawState(burnTxHash)) {
+				return
+			}
+			if err := n.setWithdrawState(burnTxHash, withdrawStatusUnlockSubmitted); err != nil {
+				log.Error("unlockRetryProcessor setWithdrawState unlock-submitted",
+					"txHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
+		},
+		onSettled: func(burnTxHash []byte) {
+			if n.rgb20 != nil {
+				_ = n.rgb20.ClearWithdrawPsbt(burnTxHash)
+			}
+		},
+		done: make(map[string]bool),
+	}
+	ticker := time.NewTicker(unlockRetryPollInterval)
+	defer ticker.Stop()
+	p.runOnce()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+			p.runOnce()
+		}
+	}
 }
 
 // unlockSessionName CGGMP 会话名：由**被签内容**与**轮次标识**共同派生，协调者与签名节点

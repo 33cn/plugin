@@ -6,7 +6,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/btcsuite/btcd/btcutil/psbt"
+	"github.com/btcsuite/btcd/txscript"
 )
+
+// validatePsbtSighashTypes restricts every input to SIGHASH_ALL (or the unset default the signer
+// treats as SIGHASH_ALL). SIGHASH_NONE/SINGLE/ANYONECANPAY do not commit the signature to the
+// validated inputs and outputs, so a coordinator could mutate the transaction after collecting
+// threshold signatures. Fail closed on anything else.
+func validatePsbtSighashTypes(p *psbt.Packet) error {
+	if p == nil {
+		return fmt.Errorf("nil psbt")
+	}
+	for i := range p.Inputs {
+		ht := p.Inputs[i].SighashType
+		if ht != 0 && ht != txscript.SigHashAll {
+			return fmt.Errorf("psbt input %d has unsupported sighash type %#x (only SIGHASH_ALL is allowed)", i, ht)
+		}
+	}
+	return nil
+}
 
 // decodeBase64 解码 base64；失败返回 nil。
 func decodeBase64(s string) []byte {

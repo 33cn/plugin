@@ -806,6 +806,9 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if p.UnsignedTx == nil {
 		return fmt.Errorf("psbt missing unsigned tx")
 	}
+	if err := validatePsbtSighashTypes(p); err != nil {
+		return fmt.Errorf("withdraw psbt: %w", err)
+	}
 	if len(req.ExpectedWithdrawCommitment) > 0 {
 		expectData := append([]byte(withdrawCommitmentPrefix), req.ExpectedWithdrawCommitment...)
 		expectScript, err := txscript.NullDataScript(expectData)

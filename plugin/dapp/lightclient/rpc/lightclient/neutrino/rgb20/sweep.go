@@ -142,6 +142,9 @@ func (a *Adapter) ValidateSweepPsbt(req *ValidateSweepRequest) error {
 	if len(p.Inputs) != len(p.UnsignedTx.TxIn) {
 		return fmt.Errorf("psbt input count mismatch")
 	}
+	if err := validatePsbtSighashTypes(p); err != nil {
+		return fmt.Errorf("sweep psbt: %w", err)
+	}
 	tssScript := a.resolveTssScript()
 	if len(tssScript) == 0 {
 		return fmt.Errorf("tss script unavailable for sweep cross-check")

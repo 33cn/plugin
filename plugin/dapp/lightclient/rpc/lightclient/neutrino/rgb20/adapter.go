@@ -210,6 +210,11 @@ type Chain33Bridge interface {
 	// 实现方必须同时拒绝非规范编码的 TxData（尾部多余字节，A3）：txid 口径的 SPV 本身
 	// 无法区分"同一笔交易的另一份编码"，见 neutrino/rgb20deposit.go。
 	VerifyDepositSpv(proof *rtypes.BtcTxProof) error
+	// VerifyDepositSpvWithConfirmations 同 VerifyDepositSpv，并返回：
+	//   - 规范编码付款交易的 txid（标准显示顺序 hex，与侧车/链上 outpoint 的 txid 口径一致）；
+	//   - 该 BTC 头在**链上 lightclient canonical 视图**下的确认数（tipHeight - height + 1），
+	//     供签名节点核对确认深度（validator 节点没有本地 neutrino best，不能依赖本地区块视图）。
+	VerifyDepositSpvWithConfirmations(proof *rtypes.BtcTxProof) (txid string, confirmations uint64, err error)
 	// SubmitDeposit 提交 rgbx Deposit 交易（RGB20 分支：验 thresholdSig 后铸造）。
 	SubmitDeposit(dep *rtypes.DepositAsset) error
 	// SubmitConfirm 提交 rgbx Confirm 交易（RGB20 提现确认销毁）。

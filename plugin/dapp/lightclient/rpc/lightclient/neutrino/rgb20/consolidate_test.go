@@ -744,3 +744,116 @@ func TestConsolidate_outboxWriteFailureRecoversFinalizedTx(t *testing.T) {
 	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
 		"recoverOrphanedConsolidations must not release a finalized consolidation's fee input")
 }
+
+// TestConsolidate_finalizeErrorWithAbandonNotReleasedRecoversSignedMarker: FinalizeConsolidation
+// failed at the RPC boundary, but AbandonConsolidation reports released=false (the sidecar pending
+// entry is gone, i.e. it finalized before the response was lost). The signed marker must be
+// recovered into the broadcast outbox, the marker deleted only after the outbox write, and the
+// fee-input lease kept because the finalized tx spends it.
+func TestConsolidate_finalizeErrorWithAbandonNotReleasedRecoversSignedMarker(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	signedPSBT, txid, rawTx := finalizedPSBTForTest(t, f.psbt)
+	bridge.signedPSBT = signedPSBT
+	mock.FinalizeConsolidationErr = errors.New("rpc timeout after finalize")
+	mock.AbandonReleases = []bool{false}
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "FinalizeConsolidation")
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err, "the signed marker is cleared only after the outbox write succeeds")
+	raw, err := adapter.store.Get(consolidationPendingBucket, []byte(txid))
+	require.NoError(t, err, "the finalized tx must be recovered into the outbox")
+	require.Equal(t, rawTx, raw)
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "04"), Index: 0}.String()
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
+		"the finalized tx spends its fee input; the lease must be kept")
+	abandonReqs := mock.consolidationAbandonRequests()
+	require.Len(t, abandonReqs, 1)
+	require.Equal(t, signedPSBT, abandonReqs[0], "abandon probes the sidecar with the signed marker")
+}
+
+// TestConsolidate_emptyRawTxAfterFinalizeRecoversSignedMarker: a successful Finalize RPC that
+// returns no RawTx has still consumed the sidecar's seals (released=false). Treat it as finalized
+// and recover the transaction from the signed marker instead of abandoning/deleting it.
+func TestConsolidate_emptyRawTxAfterFinalizeRecoversSignedMarker(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	signedPSBT, txid, rawTx := finalizedPSBTForTest(t, f.psbt)
+	bridge.signedPSBT = signedPSBT
+	mock.FinalizeConsolidationResp = &pb.FinalizeConsolidationResponse{
+		Txid: txid, SealOutpoint: txid + ":1", RawTx: nil,
+	}
+	mock.AbandonReleases = []bool{false}
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "empty consolidation tx")
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err)
+	raw, err := adapter.store.Get(consolidationPendingBucket, []byte(txid))
+	require.NoError(t, err)
+	require.Equal(t, rawTx, raw)
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "04"), Index: 0}.String()
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut,
+		"the finalized tx spends its fee input; the lease must be kept")
+}
+
+// TestConsolidate_finalizeErrorAbandonReleasedDeletesMarker: when Finalize fails before the
+// sidecar finalized anything, AbandonConsolidation returns released=true and the built marker is
+// cleared and the fee-input candidates are released as before.
+func TestConsolidate_finalizeErrorAbandonReleasedDeletesMarker(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	signedPSBT, _, _ := finalizedPSBTForTest(t, f.psbt)
+	bridge.signedPSBT = signedPSBT
+	mock.FinalizeConsolidationErr = errors.New("rejected before finalize")
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "FinalizeConsolidation")
+	_, err = adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.Error(t, err, "a released abandon clears the built marker")
+	_, err = adapter.store.Get(consolidationPendingBucket, []byte(signedPSBTTxid(t, signedPSBT)))
+	require.Error(t, err, "nothing must be outboxed after a released abandon")
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "04"), Index: 0}.String()
+	require.Contains(t, bridge.releasedOutpoints(), feeOut)
+}
+
+// TestConsolidate_finalizeRecoveryKeepsMarkerWhenOutboxWriteFails: if the recovery outbox write
+// fails, the signed marker stays for a later attempt and the fee-input lease stays held.
+func TestConsolidate_finalizeRecoveryKeepsMarkerWhenOutboxWriteFails(t *testing.T) {
+	adapter, mock, bridge, cleanup := consolidationAdapter(t)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	signedPSBT, _, _ := finalizedPSBTForTest(t, f.psbt)
+	bridge.signedPSBT = signedPSBT
+	mock.FinalizeConsolidationErr = errors.New("rpc timeout after finalize")
+	mock.AbandonReleases = []bool{false}
+	adapter.store = &failingBucketStore{KVStore: adapter.store, failBucket: consolidationPendingBucket}
+
+	_, err := adapter.Consolidate(context.Background(), &ConsolidateRequest{
+		AssetSymbol: "RGB20_USDT", MinSeals: 2, MaxInputs: 4,
+	})
+	require.ErrorContains(t, err, "persist consolidation broadcast outbox")
+	marker, err := adapter.store.Get(consolidationBuiltBucket, []byte("aa"))
+	require.NoError(t, err, "the signed marker must stay when the recovery outbox write fails")
+	require.Equal(t, signedPSBT, marker)
+	feeOut := wire.OutPoint{Hash: chainhashFromHex(t, "04"), Index: 0}.String()
+	require.NotContains(t, bridge.releasedOutpoints(), feeOut)
+}
+
+// signedPSBTTxid extracts the txid of a signed PSBT for test assertions.
+func signedPSBTTxid(t *testing.T, psbtBytes []byte) string {
+	t.Helper()
+	txid, _, ok := finalizedConsolidationFromMarker(psbtBytes)
+	require.True(t, ok)
+	return txid
+}

@@ -28,18 +28,21 @@ func derivedRgbSeal(t *testing.T, userID string, pub []byte) []byte {
 }
 
 func depPayload(t *testing.T, addr string, seal []byte) *DepositSignPayload {
+	proof := testDepositProof(t, 1)
 	return &DepositSignPayload{
 		Deposit: &rtypes.DepositAsset{
 			Amount:         1000,
 			DepositAddress: addr,
 			AssetSymbol:    "RGB20_USDT",
 			SealScript:     seal,
-			TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+			TxProof:        proof,
 		},
 		Consignment:    []byte("consignment"),
 		ReceiveID:      "recv-1",
 		Chain33Addr:    addr,
-		BtcBlockHeight: 100,
+		BtcBlockHeight: proof.BlockHeight,
+		BtcBlockHash:   proof.BlockHash,
+		BtcTxIndex:     proof.TxIndex,
 	}
 }
 
@@ -150,6 +153,7 @@ func Test_ValidateDepositConsignment_MultiGenerationSeal(t *testing.T) {
 
 	mock.ValidateResp = []*pb.ConsignmentValidation{{
 		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSeal:       testRecipientSeal(t, 1),
 		RecipientSealScript: oldSeal,
 	}}
 	require.NoError(t, adapter.ValidateDepositConsignment(depPayload(t, "addr", oldSeal)))
@@ -160,6 +164,7 @@ func Test_ValidateDepositConsignment_MultiGenerationSeal(t *testing.T) {
 	// New generation still validates.
 	mock.ValidateResp = []*pb.ConsignmentValidation{{
 		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSeal:       testRecipientSeal(t, 1),
 		RecipientSealScript: newSeal,
 	}}
 	require.NoError(t, adapter.ValidateDepositConsignment(depPayload(t, "addr", newSeal)))
@@ -174,6 +179,7 @@ func Test_ValidateDepositConsignment_MultiGenerationSeal(t *testing.T) {
 	// Sidecar answering with a script outside the active window is rejected.
 	mock.ValidateResp = []*pb.ConsignmentValidation{{
 		Valid: true, Amount: 1000, AssetId: mockSidecarAssetID, SyncedHeight: 200,
+		RecipientSeal:       testRecipientSeal(t, 1),
 		RecipientSealScript: bad,
 	}}
 	require.Error(t, adapter.ValidateDepositConsignment(depPayload(t, "addr", oldSeal)))

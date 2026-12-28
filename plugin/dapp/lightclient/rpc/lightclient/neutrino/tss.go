@@ -310,7 +310,26 @@ func (t *tssService) init() {
 		targetMissing := t.cfg.Generation > 0 && t.materialForGeneration(t.cfg.Generation) == nil
 		if !targetMissing {
 			if t.cfg.Generation > 0 {
-				t.ensureLoadedGenerationsOnChain()
+				// Persisted multi-generation material must pass the same on-chain
+				// consistency/acceptance verification as a fresh DKG before this node is
+				// allowed to sign: a previous run that panicked after persisting the material
+				// (rotationActivationHeight unset, chain key mismatch, non-sequential target,
+				// rejected apply) must fail closed again on restart, not silently proceed.
+				target := t.materialForGeneration(t.cfg.Generation)
+				if target == nil || target.PublicKey == nil {
+					refusal := &errGenerationDKGRefused{
+						Symbol:     rtypes.BTCSymbol,
+						Generation: t.cfg.Generation,
+						Reason:     "local key material for the target generation is missing",
+					}
+					log.Error("init tssService loaded generation material missing, refuse to start", "err", refusal)
+					panic(refusal)
+				}
+				if err := t.verifyGenerationOnChainLoop(target); err != nil {
+					log.Error("init tssService loaded generation key material rejected by chain, refuse to start",
+						"generation", t.cfg.Generation, "err", err)
+					panic(err)
+				}
 			} else {
 				t.ensureDKGOnChain()
 			}
@@ -330,9 +349,17 @@ func (t *tssService) init() {
 			"generation", t.cfg.Generation)
 	}
 	// A node configured for a newer generation runs a generation-specific DKG even when the
-	// chain already holds earlier generations. Initial generation (0) keeps the strict
-	// "chain already has a record and no local share ⇒ refuse to re-DKG" gate below.
+	// chain already holds earlier generations. The target generation must be exactly the next
+	// sequential generation and must not already exist on chain: the chain's generation list is
+	// append-only, so a DKG for an existing/older generation would produce a key the chain
+	// rejects and the node would sign with an unrecognised key. Fail closed like the gen0 gate
+	// below. Initial generation (0) keeps the strict "chain already has a record and no local
+	// share ⇒ refuse to re-DKG" gate.
 	if t.cfg.Generation > 0 {
+		if err := t.ensureGenerationDKGAllowed(t.cfg.Generation); err != nil {
+			log.Error("init tssService refuse to start generation DKG", "generation", t.cfg.Generation, "err", err)
+			panic(err)
+		}
 		t.runDKGForGeneration(t.cfg.Generation)
 		return
 	}
@@ -1740,9 +1767,9 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 			return nil, err
 		}
 		p2wshScripts[i] = witnessScript
-		sigHashType := p.Inputs[i].SighashType
-		if sigHashType == 0 {
-			sigHashType = txscript.SigHashAll // 缺省 SIGHASH_ALL（PSBT_IN_SIGHASH_TYPE）
+		sigHashType, err := psbtInputSighashType(&p.Inputs[i], i)
+		if err != nil {
+			return nil, err
 		}
 		sigHash, err := txscript.CalcWitnessSigHash(scriptCode, txSigHashes, sigHashType, p.UnsignedTx, i, prevOut.Value)
 		if err != nil {
@@ -1786,9 +1813,9 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 			return nil, fmt.Errorf("parse sig input %d: %w", i, err)
 		}
 		sig = normalizeLowS(sig)
-		sigHashType := p.Inputs[i].SighashType
-		if sigHashType == 0 {
-			sigHashType = txscript.SigHashAll
+		sigHashType, err := psbtInputSighashType(&p.Inputs[i], i)
+		if err != nil {
+			return nil, err
 		}
 		sigWithHash := append(sig.Serialize(), byte(sigHashType))
 		p.Inputs[i].PartialSigs = append(p.Inputs[i].PartialSigs, &psbt.PartialSig{
@@ -1824,6 +1851,21 @@ func (t *tssService) signPsbtWithSigners(p *psbt.Packet, signers []string, sessi
 		return nil, fmt.Errorf("serialize psbt: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// psbtInputSighashType 只接受 SIGHASH_ALL（或未设置时的默认值，按 BIP174 缺省即 SIGHASH_ALL）。
+// NONE/SINGLE/ANYONECANPAY 不承诺已校验的输入输出集合，持阈值签名的一方可在收齐签名后改写交易，
+// 因此在这里（签名前）同样 fail closed，不依赖调用方先跑 Validate*Psbt。
+func psbtInputSighashType(in *psbt.PInput, idx int) (txscript.SigHashType, error) {
+	if in == nil {
+		return 0, fmt.Errorf("input %d missing psbt input", idx)
+	}
+	switch in.SighashType {
+	case 0, txscript.SigHashAll:
+		return txscript.SigHashAll, nil
+	default:
+		return 0, fmt.Errorf("input %d has unsupported sighash type %#x (only SIGHASH_ALL is allowed)", idx, in.SighashType)
+	}
 }
 
 // resolvePsbtInputScriptCode 求某个 PSBT 输入在 BIP143 下计算 sighash 所需的 **scriptCode**，

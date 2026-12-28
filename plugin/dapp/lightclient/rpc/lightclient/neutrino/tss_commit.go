@@ -60,24 +60,41 @@ var commitDKGRetryInterval = commitDKGVerifyInterval
 //     侧车还没核对出它的精度（"连侧车"与"等 DKG"是两条独立路径），真实值由
 //     ensureCrossChainAssetPrecisions 在侧车连上后单独回填。
 func (t *tssService) buildCommitDKGPayload(symbol string) *rtypes.CommitDKG {
-	if t.tssPublicKey == nil || t.tssAddress == nil {
+	if t == nil {
+		return nil
+	}
+	return t.buildCommitDKGPayloadForMaterial(symbol, &generationKeyMaterial{
+		PublicKey: t.tssPublicKey,
+		Address:   t.tssAddress,
+		PkScript:  t.pkScript,
+	})
+}
+
+// buildCommitDKGPayloadForMaterial builds a CommitDKG from an explicit generation material.
+// Generation 0 is the only generation the chain's initial CommitDKG can establish, so the
+// initial commit for a symbol created after a rotation must use the local generation 0
+// material (not whichever material happens to be active).
+func (t *tssService) buildCommitDKGPayloadForMaterial(symbol string, mat *generationKeyMaterial) *rtypes.CommitDKG {
+	if mat == nil || mat.PublicKey == nil || mat.Address == nil {
+		hasPubkey := mat != nil && mat.PublicKey != nil
+		hasAddress := mat != nil && mat.Address != nil
 		log.Error("buildCommitDKGPayload local dkg result incomplete, skip commitDKG",
-			"symbol", symbol, "hasPubkey", t.tssPublicKey != nil, "hasAddress", t.tssAddress != nil)
+			"symbol", symbol, "hasPubkey", hasPubkey, "hasAddress", hasAddress)
 		return nil
 	}
 	assetKind := rtypes.CrossChainAssetBtc
 	precision := rtypes.BTCChainPrecision
-	if t.client.isRgb20Asset(symbol) {
+	if t != nil && t.client != nil && t.client.isRgb20Asset(symbol) {
 		assetKind = rtypes.CrossChainAssetRgb20
 		precision = rtypes.PrecisionUnknown
 	}
 	payload := &rtypes.CommitDKG{
 		AssetSymbol: symbol,
-		DkgAddress:  t.tssAddress.EncodeAddress(),
-		PkScript:    t.pkScript,
+		DkgAddress:  mat.Address.EncodeAddress(),
+		PkScript:    mat.PkScript,
 		// 33 字节压缩格式（btcec.ParsePubKey 后 SerializeCompressed）：非压缩编码会让同一把钥
 		// 派生出另一个地址，checkCommitDKG 直接以 ErrInvalidDkgAddress 拒绝。
-		Pubkey:    t.tssPublicKey.SerializeCompressed(),
+		Pubkey:    mat.PublicKey.SerializeCompressed(),
 		AssetKind: uint32(assetKind),
 		Precision: precision,
 	}

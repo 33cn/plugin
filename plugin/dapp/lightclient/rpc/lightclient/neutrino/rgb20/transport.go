@@ -96,8 +96,9 @@ func (a *Adapter) pollTransportGatewayOnce(ctx context.Context, gw transportGate
 		return fmt.Errorf("list receives: %w", err)
 	}
 	for _, rec := range recs {
-		if rec.RecipientID == "" || rec.GatewayAck != "" {
-			// Legacy receive (no sidecar recipient_id) or already ACKed: nothing to poll.
+		if rec.RecipientID == "" || rec.GatewayAck == "true" {
+			// Legacy receive (no sidecar recipient_id) or already positively ACKed: nothing to poll.
+			// Legacy "false" records (from before NACKs became non-terminal) stay pollable.
 			continue
 		}
 		switch rec.Status {
@@ -123,16 +124,16 @@ func (a *Adapter) pollTransportGatewayOnce(ctx context.Context, gw transportGate
 
 // pollTransportReceive fetches, validates and ACKs one receive.
 //
-// Funds correctness: ACK true only after the sidecar accepted the consignment. ACK false only for
-// an explicit sidecar rejection or a consignment that does not settle this receive.
+// Funds correctness: ACK true only after the sidecar accepted the consignment. A NACK (ack false)
+// is used for an explicit sidecar rejection or a consignment that does not settle this receive,
+// but it is never persisted as a terminal state on the receive record: the gateway's NACK
+// semantics keep the entry queued but defer it behind never-rejected entries, so an anonymous
+// garbage consignment at the head of the queue cannot poison the receive forever; it keeps
+// polling and eventually fetches its own valid consignment.
 //
 // B7: a consignment belonging to another receive (address-based invoices share one recipient_id)
-// is NACKed (ack false) at the gateway without persisting a final ack on this receive record. The
-// gateway's NACK semantics keep the entry queued but defer it behind never-rejected entries, so
-// a mismatched/fake consignment at the head of the queue can no longer block the real one for the
-// same recipient_id; the stale receive keeps polling and eventually gets its own consignment.
-// Transport/sidecar-unavailable errors are still not ACKed: the bridge cannot conclude the bytes
-// are invalid, so it retries later instead of telling the payer "rejected".
+// is likewise NACKed without writing GatewayAck. Transport/sidecar-unavailable errors are not
+// ACKed either: the bridge cannot conclude the bytes are invalid, so it retries later.
 func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway, rec *ReceiveRecord) error {
 	res, err := gw.ConsignmentGet(ctx, rec.RecipientID)
 	if errors.Is(err, ErrConsignmentNotFound) {
@@ -150,11 +151,14 @@ func (a *Adapter) pollTransportReceive(ctx context.Context, gw transportGateway,
 			// GatewayAck on this receive: this receive must keep polling for its own consignment.
 			log.Debug("rgb20 transport: consignment does not settle this receive; deferring it at the gateway",
 				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
-			return a.nackForeignConsignment(ctx, gw, rec, res.TxID)
+			return a.nackConsignment(ctx, gw, rec, res.TxID)
 		case consignmentRejected:
-			log.Error("rgb20 transport: sidecar rejected the consignment, recording ACK false",
+			// A rejection is not a terminal verdict for the receive: anyone can post anonymous
+			// garbage to the shared recipient_id. Defer the rejected entry at the gateway (NACK)
+			// without freezing this receive so a later valid consignment can still be fetched.
+			log.Warn("rgb20 transport: sidecar rejected the consignment; deferring it at the gateway",
 				"receiveId", rec.ReceiveID, "txid", res.TxID, "err", err)
-			return a.recordTransportAck(ctx, gw, rec, res.TxID, false)
+			return a.nackConsignment(ctx, gw, rec, res.TxID)
 		default:
 			return fmt.Errorf("provide consignment (transient, will retry): %w", err)
 		}
@@ -181,7 +185,7 @@ const (
 	consignmentTransient consignmentVerdict = iota
 	// consignmentNotForReceive: the bytes do not settle this receive. NACK at the gateway (defer) without finalizing this receive record.
 	consignmentNotForReceive
-	// consignmentRejected: the sidecar affirmatively refused the bytes. ACK false.
+	// consignmentRejected: the sidecar affirmatively refused the bytes. NACK at the gateway (defer) without finalizing this receive record.
 	consignmentRejected
 )
 
@@ -215,18 +219,18 @@ func ackTxidMismatch(transportTxid string, st *pb.TransferState) error {
 	return fmt.Errorf("sidecar settled txid %s differs from transport txid %s", st.Txid, transportTxid)
 }
 
-// nackForeignConsignment posts a NACK for a consignment that does not settle rec, without marking
+// nackConsignment posts a NACK for a consignment that must not be accepted by rec, without marking
 // rec as finally ACKed. The gateway keeps NACKed entries queued but defers them behind fresh ones,
-// so the head-of-line mismatch cannot block the consignment that actually belongs here. A NACK is
-// keyed by the transport txid (same key as the positive ACK).
-func (a *Adapter) nackForeignConsignment(ctx context.Context, gw transportGateway, rec *ReceiveRecord,
+// so a mismatched or garbage consignment at the head of the queue cannot block the valid one.
+// A NACK is keyed by the transport txid (same key as the positive ACK).
+func (a *Adapter) nackConsignment(ctx context.Context, gw transportGateway, rec *ReceiveRecord,
 	txid string) error {
 
 	if txid == "" {
-		return fmt.Errorf("refusing to nack a non-matching consignment without the transport txid")
+		return fmt.Errorf("refusing to nack a consignment without the transport txid")
 	}
 	if _, err := gw.AckPost(ctx, rec.RecipientID, txid, false); err != nil {
-		return fmt.Errorf("ack.post(false) for non-matching consignment: %w", err)
+		return fmt.Errorf("ack.post(false) for deferred consignment: %w", err)
 	}
 	return nil
 }

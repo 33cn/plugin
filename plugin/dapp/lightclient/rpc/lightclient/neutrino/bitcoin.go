@@ -914,6 +914,10 @@ func (n *neutrinoClient) retryWithdrawRequests(requests []*withdrawRequest) []*w
 
 // withdrawalProcessor 监听chain33主链上比特币提现请求, 构造提现交易到比特币网络，并向chain33主链提交rgbx confirm交易
 func (n *neutrinoClient) withdrawalProcessor() {
+	// unlock-pending / unlock-submitted burns are retried against chain final state by their
+	// own worker: submitting Unlock only reaches the mempool, and pending redelivery cannot be
+	// relied on within a process lifetime.
+	go n.unlockRetryWorker()
 	withdrawalChan := n.bw.GetWithdrawChannel()
 	// 根据配置，同时兼容测试和正式环境
 	retryTicker := time.NewTicker(time.Second * time.Duration(n.cfg.BtcBlockInterval/15+1))

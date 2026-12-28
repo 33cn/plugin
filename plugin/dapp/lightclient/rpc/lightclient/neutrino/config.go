@@ -515,9 +515,11 @@ func (c *config) validateDepositConfig() error {
 }
 
 // rgb20Enabled reports whether the RGB20 sidecar adapter is configured. A BTC-only deployment
-// leaves SidecarAddr empty and its RGB20 settings are ignored.
+// leaves SidecarAddr empty and its RGB20 settings are ignored. The raw emptiness check matches
+// every other SidecarAddr consumer (initRgb20Adapter's caller paths and rgb20 adapter), so the
+// enable predicate cannot diverge on whitespace-only values.
 func (c *config) rgb20Enabled() bool {
-	return strings.TrimSpace(c.Rgb20.SidecarAddr) != ""
+	return c.Rgb20.SidecarAddr != ""
 }
 
 // validateRgb20Config enforces the outbound/inbound transport security configuration at

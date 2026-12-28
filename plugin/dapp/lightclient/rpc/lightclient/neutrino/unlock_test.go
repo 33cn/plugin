@@ -447,3 +447,266 @@ func Test_handleUnrecoverableRgb20Withdraw_requestsUnlockAndRecordsState(t *test
 	require.True(t, unlockEligible(true, n.getWithdrawState(pending.GetTxHash()), n.hasSignedPayment(pending.GetTxHash())),
 		"unlock-pending is a local request state, not a payment signature")
 }
+
+// Test_unlockRetryProcessor_resubmitsPersistedUnlockUntilFinal proves I6: an unlock that was
+// accepted into the mempool (state unlock-submitted) but not yet finalized on chain is
+// periodically rechecked against GetWithdrawFinalState and the exact persisted signed Unlock
+// transaction is re-broadcast; once the chain reports a terminal state the worker stops.
+func Test_unlockRetryProcessor_resubmitsPersistedUnlockUntilFinal(t *testing.T) {
+	burn := bytes.Repeat([]byte{0x44}, 32)
+	loadBurns := func() ([]unlockRetryBurn, error) {
+		return []unlockRetryBurn{{hash: burn, state: withdrawStatusUnlockSubmitted}}, nil
+	}
+	finalCalls, broadcastCalls := 0, 0
+	finalState := ""
+	p := &unlockRetryProcessor{
+		loadBurns: loadBurns,
+		finalState: func([]byte) (string, error) {
+			finalCalls++
+			return finalState, nil
+		},
+		checkNoPaymentSignature: func([]byte) error { return nil },
+		loadSigned: func([]byte) (*types.Transaction, error) {
+			return &types.Transaction{Payload: []byte("signed-unlock")}, nil
+		},
+		broadcastSigned: func(tx *types.Transaction) error {
+			broadcastCalls++
+			require.NotNil(t, tx)
+			return nil
+		},
+		loadPending: func([]byte) (*rtypes.PendingTx, error) {
+			t.Fatal("a persisted signed unlock tx must be re-broadcast, not re-signed")
+			return nil, nil
+		},
+		unlock: func(*rtypes.PendingTx) error {
+			t.Fatal("a persisted signed unlock tx must be re-broadcast, not re-signed")
+			return nil
+		},
+	}
+
+	// First pass: chain still open -> the same signed tx is re-broadcast.
+	p.runOnce()
+	require.Equal(t, 1, finalCalls)
+	require.Equal(t, 1, broadcastCalls)
+
+	// Second pass while still not final -> retried/resubmitted again.
+	p.runOnce()
+	require.Equal(t, 2, finalCalls)
+	require.Equal(t, 2, broadcastCalls)
+
+	// Chain reports settled: stop retrying and never broadcast again.
+	finalState = withdrawFinalSettled
+	p.runOnce()
+	require.Equal(t, 3, finalCalls)
+	require.Equal(t, 2, broadcastCalls)
+
+	// Once marked done the burn is not re-queried or re-broadcast in the same process.
+	p.runOnce()
+	require.Equal(t, 3, finalCalls)
+	require.Equal(t, 2, broadcastCalls)
+}
+
+// Test_unlockRetryProcessor_reRunsUnlockWithoutPersistedTx covers the fallback when no signed
+// Unlock tx was persisted (legacy unlock-submitted state or a submit that failed before the
+// record was written): the full unlock path is re-run safely and retried until final.
+func Test_unlockRetryProcessor_reRunsUnlockWithoutPersistedTx(t *testing.T) {
+	burn := bytes.Repeat([]byte{0x55}, 32)
+	pending := testWithdrawPending()
+	pending.TxHash = burn
+	finalCalls, unlockCalls := 0, 0
+	finalState := ""
+	p := &unlockRetryProcessor{
+		loadBurns: func() ([]unlockRetryBurn, error) {
+			return []unlockRetryBurn{{hash: burn, state: withdrawStatusUnlockSubmitted}}, nil
+		},
+		finalState: func([]byte) (string, error) {
+			finalCalls++
+			return finalState, nil
+		},
+		checkNoPaymentSignature: func([]byte) error { return nil },
+		loadSigned:              func([]byte) (*types.Transaction, error) { return nil, nil },
+		loadPending:             func([]byte) (*rtypes.PendingTx, error) { return pending, nil },
+		unlock: func(p *rtypes.PendingTx) error {
+			unlockCalls++
+			require.Equal(t, burn, p.GetTxHash())
+			return nil
+		},
+	}
+
+	p.runOnce()
+	p.runOnce()
+	require.Equal(t, 2, finalCalls)
+	require.Equal(t, 2, unlockCalls, "not finalized -> retried")
+
+	finalState = withdrawFinalReleased
+	p.runOnce()
+	require.Equal(t, 3, finalCalls)
+	require.Equal(t, 2, unlockCalls, "terminal released state must stop retrying")
+
+	p.runOnce()
+	require.Equal(t, 3, finalCalls, "stopped burn must not be re-queried")
+	require.Equal(t, 2, unlockCalls)
+}
+
+// Test_unlockRetryProcessor_failsClosedOnQueryErrorAndPaymentSignature: a failed final-state
+// query must not cause a resubmission, and a burn with a payment signature must never be
+// refunded even by replaying a persisted unlock tx.
+func Test_unlockRetryProcessor_failsClosedOnQueryErrorAndPaymentSignature(t *testing.T) {
+	burn := bytes.Repeat([]byte{0x66}, 32)
+	t.Run("final state query error fails closed", func(t *testing.T) {
+		broadcastCalls := 0
+		p := &unlockRetryProcessor{
+			loadBurns: func() ([]unlockRetryBurn, error) {
+				return []unlockRetryBurn{{hash: burn, state: withdrawStatusUnlockSubmitted}}, nil
+			},
+			finalState:              func([]byte) (string, error) { return "", errors.New("rpc down") },
+			checkNoPaymentSignature: func([]byte) error { return nil },
+			loadSigned:              func([]byte) (*types.Transaction, error) { return &types.Transaction{}, nil },
+			broadcastSigned: func(*types.Transaction) error {
+				broadcastCalls++
+				return nil
+			},
+		}
+		p.runOnce()
+		require.Zero(t, broadcastCalls)
+	})
+	t.Run("payment signature refuses unlock", func(t *testing.T) {
+		broadcastCalls := 0
+		p := &unlockRetryProcessor{
+			loadBurns: func() ([]unlockRetryBurn, error) {
+				return []unlockRetryBurn{{hash: burn, state: withdrawStatusUnlockSubmitted}}, nil
+			},
+			finalState:              func([]byte) (string, error) { return "", nil },
+			checkNoPaymentSignature: func([]byte) error { return errors.New("signed payment exists") },
+			loadSigned:              func([]byte) (*types.Transaction, error) { return &types.Transaction{}, nil },
+			broadcastSigned: func(*types.Transaction) error {
+				broadcastCalls++
+				return nil
+			},
+		}
+		p.runOnce()
+		require.Zero(t, broadcastCalls)
+	})
+}
+
+// Test_unlockRetryProcessor_broadcastOutcomes covers duplicate tx idempotency and the chain's
+// already-final error causing the retry to stop.
+func Test_unlockRetryProcessor_broadcastOutcomes(t *testing.T) {
+	burn := bytes.Repeat([]byte{0x77}, 32)
+	newProc := func(broadcast func(*types.Transaction) error) *unlockRetryProcessor {
+		return &unlockRetryProcessor{
+			loadBurns: func() ([]unlockRetryBurn, error) {
+				return []unlockRetryBurn{{hash: burn, state: withdrawStatusUnlockSubmitted}}, nil
+			},
+			finalState:              func([]byte) (string, error) { return "", nil },
+			checkNoPaymentSignature: func([]byte) error { return nil },
+			loadSigned:              func([]byte) (*types.Transaction, error) { return &types.Transaction{}, nil },
+			broadcastSigned:         broadcast,
+		}
+	}
+
+	t.Run("duplicate tx keeps retrying", func(t *testing.T) {
+		calls := 0
+		p := newProc(func(*types.Transaction) error {
+			calls++
+			return errors.New("ErrDupTx: duplicate tx")
+		})
+		p.runOnce()
+		p.runOnce()
+		require.Equal(t, 2, calls, "a duplicate tx means the tx is still in flight; keep checking")
+	})
+
+	t.Run("already final stops", func(t *testing.T) {
+		calls := 0
+		p := newProc(func(*types.Transaction) error {
+			calls++
+			return errors.New("withdraw already final")
+		})
+		p.runOnce()
+		p.runOnce()
+		require.Equal(t, 1, calls, "chain reports terminal state; stop resubmitting")
+	})
+}
+
+// Test_signedUnlockTxPersistenceRoundTrip covers the walletdb stored signed Unlock tx and the
+// unlock-state scan used by the worker.
+func Test_signedUnlockTxPersistenceRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	_, db, err := openWalletDB(dir, "unlock_retry.db")
+	if err != nil {
+		t.Skipf("openWalletDB requires bdb driver (environment): %v", err)
+	}
+	defer db.Close()
+	n := &neutrinoClient{neutrinoCfg: neutrino.Config{Database: db}}
+
+	burn := bytes.Repeat([]byte{0x88}, 32)
+	tx := &types.Transaction{Execer: []byte(rtypes.RgbxX), Payload: []byte("unlock")}
+	require.NoError(t, n.persistSignedUnlockTx(burn, tx))
+	got, err := n.loadSignedUnlockTx(burn)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, tx.GetPayload(), got.GetPayload())
+	require.Equal(t, tx.GetExecer(), got.GetExecer())
+
+	other := bytes.Repeat([]byte{0x99}, 32)
+	require.NoError(t, n.setWithdrawState(burn, withdrawStatusUnlockSubmitted))
+	require.NoError(t, n.setWithdrawState(other, withdrawStatusUnlockPending))
+	require.NoError(t, n.setWithdrawState(bytes.Repeat([]byte{0xaa}, 32), withdrawStatusSent))
+
+	burns, err := n.loadUnlockRetryBurns()
+	require.NoError(t, err)
+	require.Len(t, burns, 2)
+}
+
+// Test_unlockRetryProcessor_replayMarksUnlockSubmitted covers the follow-up to I6: replaying a
+// persisted signed Unlock tx for a burn still recorded as unlock-pending must persist
+// unlock-submitted (success or duplicate-in-flight) so the rescan path does not re-enter
+// tryUnlockWithdraw and start a fresh CGGMP round over the signed tx.
+func Test_unlockRetryProcessor_replayMarksUnlockSubmitted(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		broadcast   error
+		wantMarked  bool
+		wantCallMax int
+	}{
+		{name: "successful replay marks submitted", broadcast: nil, wantMarked: true, wantCallMax: 1},
+		{name: "duplicate in flight marks submitted", broadcast: errors.New("ErrDupTx: duplicate tx"), wantMarked: true, wantCallMax: 1},
+		{name: "transient failure does not mark", broadcast: errors.New("mempool unavailable"), wantMarked: false, wantCallMax: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			burn := bytes.Repeat([]byte{0xab}, 32)
+			state := withdrawStatusUnlockPending
+			marked := 0
+			broadcastCalls := 0
+			p := &unlockRetryProcessor{
+				loadBurns: func() ([]unlockRetryBurn, error) {
+					return []unlockRetryBurn{{hash: burn, state: state}}, nil
+				},
+				finalState:              func([]byte) (string, error) { return "", nil },
+				checkNoPaymentSignature: func([]byte) error { return nil },
+				loadSigned:              func([]byte) (*types.Transaction, error) { return &types.Transaction{}, nil },
+				broadcastSigned: func(*types.Transaction) error {
+					broadcastCalls++
+					return tc.broadcast
+				},
+				markSubmitted: func([]byte) {
+					marked++
+					state = withdrawStatusUnlockSubmitted
+				},
+				unlock: func(*rtypes.PendingTx) error {
+					t.Fatal("must not re-run tryUnlockWithdraw when a signed tx is persisted")
+					return nil
+				},
+			}
+			p.runOnce()
+			require.Equal(t, tc.wantCallMax, broadcastCalls)
+			if tc.wantMarked {
+				require.Equal(t, 1, marked)
+				require.Equal(t, withdrawStatusUnlockSubmitted, state)
+			} else {
+				require.Zero(t, marked)
+				require.Equal(t, withdrawStatusUnlockPending, state)
+			}
+		})
+	}
+}

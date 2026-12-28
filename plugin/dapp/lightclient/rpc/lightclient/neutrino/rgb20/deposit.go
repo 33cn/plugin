@@ -3,9 +3,11 @@ package rgb20
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -784,8 +786,43 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	if a.bridge == nil {
 		return fmt.Errorf("chain33 bridge not set (spv verification unavailable)")
 	}
-	if err := a.bridge.VerifyDepositSpv(payload.Deposit.TxProof); err != nil {
+	proof := payload.Deposit.TxProof
+	if proof == nil {
+		return fmt.Errorf("spv verify: empty spv proof")
+	}
+	// 协调者声称的区块定位字段必须与 SPV 证明一致（BtcBlockHeight=0 不允许绕过下面的
+	// 同步高度门槛）。任一不符 fail-closed。
+	if payload.BtcBlockHeight == 0 {
+		return fmt.Errorf("deposit payload carries no btc block height")
+	}
+	if payload.BtcBlockHeight != proof.BlockHeight {
+		return fmt.Errorf("deposit block height mismatch: payload=%d proof=%d",
+			payload.BtcBlockHeight, proof.BlockHeight)
+	}
+	if payload.BtcBlockHash == "" || !strings.EqualFold(payload.BtcBlockHash, proof.BlockHash) {
+		return fmt.Errorf("deposit block hash mismatch: payload=%q proof=%q",
+			payload.BtcBlockHash, proof.BlockHash)
+	}
+	if payload.BtcTxIndex != proof.TxIndex {
+		return fmt.Errorf("deposit tx index mismatch: payload=%d proof=%d",
+			payload.BtcTxIndex, proof.TxIndex)
+	}
+	txid, confirmations, err := a.bridge.VerifyDepositSpvWithConfirmations(proof)
+	if err != nil {
 		return fmt.Errorf("spv verify: %w", err)
+	}
+	// 确认深度必须满足链上 minBtcConfirmations N。签名节点用链上 canonical lightclient
+	// 头给出的确认数（tipHeight - proofHeight + 1），不能用本地 neutrino best：validator
+	// 节点没有本地区块视图，checkSubmitDepth 在其上必然失败。取不到 N 或确认数不可用
+	// 一律 fail-closed。
+	minConfs, err := a.bridge.RgbxMinBtcConfirmations()
+	if err != nil {
+		return fmt.Errorf("deposit confirmation depth: %w",
+			a.gateUnavailable(proof.BlockHeight, "on-chain rgbx min btc confirmations unavailable", err))
+	}
+	if confirmations == 0 || confirmations < minConfs {
+		return fmt.Errorf("deposit confirmation depth insufficient: %w: header confirmations=%d minBtcConfirmations=%d proofHeight=%d",
+			errDepositDepthPending, confirmations, minConfs, proof.BlockHeight)
 	}
 	if a.sidecar.Load() == nil {
 		return fmt.Errorf("sidecar unavailable")
@@ -817,6 +854,20 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	}
 	if !v.Valid {
 		return fmt.Errorf("consignment invalid: %s", v.ErrorMessage)
+	}
+	// 收款 seal 必须锚定在被 SPV 证明的那笔 BTC 交易上：否则一份 consignment 可以来自另一笔
+	// 交易（金额/脚本/资产都相同）而与这笔付款无关。空值/不可解析/不符一律 fail-closed。
+	recipientSeal := v.GetRecipientSeal()
+	if recipientSeal == "" {
+		return fmt.Errorf("consignment reports no recipient seal outpoint")
+	}
+	recipientTxid, _, err := splitOutpoint(recipientSeal)
+	if err != nil {
+		return fmt.Errorf("invalid consignment recipient seal outpoint %q: %w", recipientSeal, err)
+	}
+	if !strings.EqualFold(recipientTxid, txid) {
+		return fmt.Errorf("consignment recipient seal %s is not anchored in the proven btc tx %s",
+			recipientSeal, txid)
 	}
 	// 收款 seal 绑定（RGB20）：侧车报的 beneficiary seal pkScript 必须等于签名覆盖的那一版脚本；
 	// 该脚本上面已核对属于当前有效代的派生。任一不符都拒签（fail closed）—— 链上执行器同样会
@@ -850,4 +901,24 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 		return fmt.Errorf("sidecar synced height too low: %d < %d", v.SyncedHeight, payload.BtcBlockHeight)
 	}
 	return nil
+}
+
+// splitOutpoint parses the "txid:vout" outpoint format the sidecar reports.
+func splitOutpoint(s string) (string, uint32, error) {
+	idx := strings.LastIndex(s, ":")
+	if idx <= 0 || idx == len(s)-1 {
+		return "", 0, fmt.Errorf("expected txid:vout")
+	}
+	txid := s[:idx]
+	if len(txid) != 64 {
+		return "", 0, fmt.Errorf("txid must be 64 hex chars, got %d", len(txid))
+	}
+	if _, err := hex.DecodeString(txid); err != nil {
+		return "", 0, fmt.Errorf("invalid txid: %w", err)
+	}
+	vout, err := strconv.ParseUint(s[idx+1:], 10, 32)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid vout: %w", err)
+	}
+	return txid, uint32(vout), nil
 }

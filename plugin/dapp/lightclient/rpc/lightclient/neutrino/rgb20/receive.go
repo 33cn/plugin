@@ -37,8 +37,9 @@ type ReceiveRecord struct {
 	// RecipientID 标准 RGB HTTP JSON-RPC 的收件标识（invoice 的 beneficiary 标识，由侧车返回）。
 	// 网关轮询 consignment.get(recipient_id) 用它取回付款方投递的 consignment。
 	RecipientID string `json:"recipientId,omitempty"`
-	// GatewayAck 网关 ACK 结果："" = 尚未 ACK，"true"/"false" = 已按该值 ACK。
-	// 持久化它让重复轮询幂等：ACK 过的 receive 不再重复取件/校验/ACK。
+	// GatewayAck 网关正向 ACK 结果："" = 尚未接受，"true" = 已接受并消费。
+	// 持久化它让重复轮询幂等：已接受的 receive 不再重复取件/校验/ACK。负向 NACK 不落盘
+	// （只是把条目在网关队列里延后），receive 必须继续轮询后续的有效 consignment。
 	GatewayAck string `json:"gatewayAck,omitempty"`
 	// 用户签名充值请求。铸造交易会带上它们，链上再次验签并把收款地址/金额钉死在这份请求上。
 	RequestPubKeyHex    string `json:"requestPubKey,omitempty"`

@@ -272,23 +272,27 @@ func TestDepositAssetIdentity_SigningNodeRejectsForeignContract(t *testing.T) {
 	}
 	require.NoError(t, adapter.receives.Put(rec))
 
+	proof := testDepositProof(t, 1)
 	payload := &DepositSignPayload{
 		Deposit: &rtypes.DepositAsset{
 			Amount:         1000,
 			DepositAddress: "addr",
 			AssetSymbol:    "RGB20_USDT",
 			SealScript:     expectedSeal,
-			TxProof:        &rtypes.BtcTxProof{TxData: testDepositTxData(t, 1), BlockHeight: 100},
+			TxProof:        proof,
 		},
 		Consignment:    []byte("consignment"),
 		ReceiveID:      "recv-1",
 		Chain33Addr:    "addr",
-		BtcBlockHeight: 100,
+		BtcBlockHeight: proof.BlockHeight,
+		BtcBlockHash:   proof.BlockHash,
+		BtcTxIndex:     proof.TxIndex,
 	}
 
 	// 侧车校验通过、但 consignment 属于另一个合约 ⇒ 拒签，且错误可识别。
 	mock.ValidateResp = []*pb.ConsignmentValidation{
-		{Valid: true, Amount: 1000, AssetId: testForeignAssetID, SyncedHeight: 200, RecipientSealScript: expectedSeal},
+		{Valid: true, Amount: 1000, AssetId: testForeignAssetID, SyncedHeight: 200,
+			RecipientSeal: testRecipientSeal(t, 1), RecipientSealScript: expectedSeal},
 	}
 	err = adapter.ValidateDepositConsignment(payload)
 	require.Error(t, err)
@@ -296,7 +300,8 @@ func TestDepositAssetIdentity_SigningNodeRejectsForeignContract(t *testing.T) {
 
 	// 同一份消息换成配置里声明的合约 ⇒ 放行（不回归）。
 	mock.ValidateResp = []*pb.ConsignmentValidation{
-		{Valid: true, Amount: 1000, AssetId: testRegisteredAssetID, SyncedHeight: 200, RecipientSealScript: expectedSeal},
+		{Valid: true, Amount: 1000, AssetId: testRegisteredAssetID, SyncedHeight: 200,
+			RecipientSeal: testRecipientSeal(t, 1), RecipientSealScript: expectedSeal},
 	}
 	require.NoError(t, adapter.ValidateDepositConsignment(payload))
 }

@@ -168,14 +168,16 @@ func TestPollTransport_SuccessAcksTrueAndIsIdempotent(t *testing.T) {
 	require.Equal(t, []bool{true}, acks)
 }
 
-func TestPollTransport_ValidationFailureAcksFalse(t *testing.T) {
+func TestPollTransport_ValidationFailureNacksWithoutFreezingReceive(t *testing.T) {
 	mock := NewMockSidecar()
 	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
 	defer cleanup()
 	rec := newPendingReceive(t, adapter)
 
 	// The sidecar marks an affirmative refusal with INVALID_ARGUMENT (see the proto's
-	// ProvideConsignment contract); that is the only verdict that becomes a NACK.
+	// ProvideConsignment contract). A rejection is NACKed at the gateway to defer the bad entry,
+	// but it must not become a terminal state on the receive: anonymous garbage posted to the
+	// shared recipient_id must not stop this receive from polling for a later valid consignment.
 	mock.OnProvide = func(context.Context, *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
 		return nil, status.Error(codes.InvalidArgument, "consignment invalid: no seal at the TSS script")
 	}
@@ -186,11 +188,56 @@ func TestPollTransport_ValidationFailureAcksFalse(t *testing.T) {
 	require.Equal(t, []bool{false}, acks, "a rejected consignment must be NACKed")
 	stored, err := adapter.receives.Get(rec.ReceiveID)
 	require.NoError(t, err)
-	require.Equal(t, "false", stored.GatewayAck)
+	require.Empty(t, stored.GatewayAck, "a rejection must not freeze the receive record")
 
+	// The receive remains pollable and keeps NACKing the still-head entry.
 	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
 	_, acks = gw.counts()
-	require.Equal(t, []bool{false}, acks, "repeated polling must not re-ACK")
+	require.Equal(t, []bool{false, false}, acks)
+}
+
+// Garbage first, then a valid consignment for the same receive: the rejected entry is deferred
+// by the gateway NACK and the receive keeps polling until it fetches and accepts the valid one.
+func TestPollTransport_RejectedEntryDoesNotBlockLaterValidConsignment(t *testing.T) {
+	mock := NewMockSidecar()
+	adapter, cleanup := newTransportTestAdapter(t, mock, nil)
+	defer cleanup()
+	rec := newPendingReceive(t, adapter)
+
+	const validTxid = "3333333333333333333333333333333333333333333333333333333333333333"
+	mock.OnProvide = func(_ context.Context, req *pb.ProvideConsignmentRequest) (*pb.TransferState, error) {
+		if string(req.Consignment) == "garbage" {
+			return nil, status.Error(codes.InvalidArgument, "consignment invalid: garbage")
+		}
+		return &pb.TransferState{
+			ReceiveId: req.ReceiveIdHint, Status: "settled", Amount: rec.Amount,
+			AssetId: mockSidecarAssetID, Txid: validTxid, Vout: 0,
+		}, nil
+	}
+	gw := &queueTransportGateway{entries: []queueEntry{
+		{txid: "4444444444444444444444444444444444444444444444444444444444444444", consignment: []byte("garbage")},
+		{txid: validTxid, consignment: []byte("valid")},
+	}}
+
+	// Round 1: garbage at the head is rejected and NACKed (deferred); receive stays pollable.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	stored, err := adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Empty(t, stored.GatewayAck, "the rejected garbage must not freeze the receive")
+
+	// Round 2: the deferred garbage no longer hides the valid consignment, which is accepted.
+	require.NoError(t, adapter.pollTransportGatewayOnce(context.Background(), gw))
+	stored, err = adapter.receives.Get(rec.ReceiveID)
+	require.NoError(t, err)
+	require.Equal(t, "true", stored.GatewayAck)
+	require.Equal(t, []byte("valid"), stored.Consignment)
+
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	require.NotNil(t, gw.entries[0].ack)
+	require.False(t, *gw.entries[0].ack)
+	require.False(t, gw.entries[0].consumed)
+	require.True(t, gw.entries[1].consumed)
 }
 
 // A consignment that belongs to another receive is a normal result for a stale consumer: every
