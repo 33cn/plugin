@@ -1,0 +1,8 @@
+# build/ci 同时放着所有 dapp 的集成测试产物（cross2eth、bridgevmxgo 等
+# 二进制合计约 300MB），而主 Dockerfile 只需要 chain33 运行时文件。
+# 不在这里过滤时，docker compose 会把整份目录作为 build context 上传。
+*
+!Dockerfile
+!chain33
+!chain33-cli
+!chain33*.toml

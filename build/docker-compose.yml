@@ -1,26 +1,32 @@
 version: '3'
 
+# 六个节点运行的是同一个 chain33 镜像。只让 chain33 负责构建并共享这个
+# 本地镜像，避免 `docker compose up --build` 通过 bake 并发构建六份相同
+# 镜像（target chain28..chain32）；那会把同一份 build context 重复传给
+# BuildKit，在 GitHub runner 上曾导致构建守护进程 EOF 退出。
+# pull_policy: never 用于避免 up --build 在 chain33 尚未构建时先去远端拉取
+# 这个仅存在于本地、且带项目前缀的标签。
+x-chain33: &chain33
+  image: ${COMPOSE_PROJECT_NAME:-build}-chain33:ci
+  pull_policy: never
+
 services:
   chain33:
+    <<: *chain33
     build:
       context: .
 
   chain32:
-    build:
-      context: .
+    <<: *chain33
 
   chain31:
-    build:
-      context: .
+    <<: *chain33
 
   chain30:
-    build:
-      context: .
+    <<: *chain33
 
   chain29:
-    build:
-      context: .
+    <<: *chain33
 
   chain28:
-    build:
-      context: .
+    <<: *chain33
