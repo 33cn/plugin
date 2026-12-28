@@ -504,10 +504,14 @@ func Test_validateGenerationDKGStart(t *testing.T) {
 		items     []*rtypes.CrossChainGenerationInfo
 		absent    bool
 		targetGen uint64
+		localGens []uint64
 		wantErr   bool
 	}{
-		{name: "absent symbol gen 1 allowed", absent: true, targetGen: 1, wantErr: false},
-		{name: "absent symbol gen 2 refused", absent: true, targetGen: 2, wantErr: true},
+		{name: "absent symbol gen 1 allowed with gen0 material", absent: true, targetGen: 1, localGens: []uint64{0}, wantErr: false},
+		{name: "absent symbol gen 1 refused without gen0 material", absent: true, targetGen: 1, wantErr: true},
+		{name: "absent symbol gen 2 allowed with gen0 and gen1 material", absent: true, targetGen: 2, localGens: []uint64{0, 1}, wantErr: false},
+		{name: "absent symbol gen 2 refused without intermediate gen1 material", absent: true, targetGen: 2, localGens: []uint64{0}, wantErr: true},
+		{name: "absent symbol gen 2 refused without gen0 material", absent: true, targetGen: 2, localGens: []uint64{1}, wantErr: true},
 		{name: "next generation after gen0 allowed", items: []*rtypes.CrossChainGenerationInfo{gen0Item}, targetGen: 1, wantErr: false},
 		{name: "non-sequential generation refused", items: []*rtypes.CrossChainGenerationInfo{gen0Item}, targetGen: 2, wantErr: true},
 		{name: "existing target generation refused", items: []*rtypes.CrossChainGenerationInfo{gen0Item, gen1WrongItem}, targetGen: 1, wantErr: true},
@@ -520,7 +524,12 @@ func Test_validateGenerationDKGStart(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateGenerationDKGStart("BTC", tc.items, tc.absent, tc.targetGen)
+			local := make(map[uint64]bool)
+			for _, g := range tc.localGens {
+				local[g] = true
+			}
+			hasMaterial := func(gen uint64) bool { return local[gen] }
+			err := validateGenerationDKGStart("BTC", tc.items, tc.absent, tc.targetGen, hasMaterial)
 			if tc.wantErr {
 				require.Error(t, err)
 				var refusal *errGenerationDKGRefused
@@ -541,7 +550,7 @@ func Test_generationDKGStartCheck_separatesRefusalFromQueryError(t *testing.T) {
 		Generation: 0, Pubkey: mat0.pubBytes(), TssAddress: mat0.Address.EncodeAddress(),
 		PkScript: mat0.PkScript, Status: "active",
 	}
-	svc := &tssService{}
+	svc := &tssService{materialsByGen: map[uint64]*generationKeyMaterial{0: mat0}}
 	query := func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
 		switch symbol {
 		case rtypes.BTCSymbol:
@@ -1015,7 +1024,14 @@ func Test_restartPersistedGenerationFailsClosed(t *testing.T) {
 	})
 
 	t.Run("non-sequential target refuses on restart", func(t *testing.T) {
-		err := persisted(12000).verifyGenerationOnChainWith(mat2ForRestart(t),
+		// Target generation 2 without local intermediate generation 1 material: the chain
+		// cannot be advanced sequentially, so verification must refuse.
+		svc := &tssService{
+			cfg:            tssConfig{Generation: 2, RotationActivationHeight: 12000},
+			materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 2: mat2ForRestart(t)},
+			materialsByPub: make(map[string]*generationKeyMaterial),
+		}
+		err := svc.verifyGenerationOnChainWith(svc.materialForGeneration(2),
 			depsFor([]*rtypes.CrossChainGenerationInfo{item0}, func(string, string, types.Message) (string, error) {
 				t.Fatal("must not submit a skipped generation")
 				return "", nil
@@ -1029,4 +1045,142 @@ func mat2ForRestart(t *testing.T) *generationKeyMaterial {
 	t.Helper()
 	return generationMaterialFromFixture(t, 2,
 		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "restart-gen2"), &chaincfg.RegressionNetParams)
+}
+
+// Test_verifyGenerationOnChain_missingSymbolGeneration2 tightens Q1: a missing symbol with
+// target generation 2 is established via generation 0 CommitDKG, then walks sequential
+// rotation applies: an accepted intermediate generation 1 apply must not be reported as
+// success; only after the chain records generation 1 is generation 2 applied; once chain has
+// generation 2 with the target pubkey verification succeeds without resubmitting.
+func Test_verifyGenerationOnChain_missingSymbolGeneration2(t *testing.T) {
+	oldCommit := commitDKGRetryInterval
+	commitDKGRetryInterval = time.Millisecond
+	defer func() { commitDKGRetryInterval = oldCommit }()
+
+	mat0 := generationMaterialFromFixture(t, 0,
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "q1-old"), &chaincfg.RegressionNetParams)
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "q1-mid"), &chaincfg.RegressionNetParams)
+	mat2 := generationMaterialFromFixture(t, 2,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "q1-new"), &chaincfg.RegressionNetParams)
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 2, RotationActivationHeight: 12000},
+		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1, 2: mat2},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+
+	const symbol = "RGB20_NEW"
+	absent := true
+	var items []*rtypes.CrossChainGenerationInfo
+	var committed []*rtypes.CommitDKG
+	var applied []*rtypes.ThresholdRotationApply
+
+	deps := generationRotationDeps{
+		symbols: []string{symbol},
+		queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			if absent {
+				return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, symbol)
+			}
+			return items, nil
+		},
+		queryInfo: func(string) (*rtypes.CrossChainInfo, error) {
+			if absent {
+				return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, symbol)
+			}
+			return &rtypes.CrossChainInfo{
+				TssAddress: mat0.Address.EncodeAddress(),
+				PkScript:   mat0.PkScript,
+				Pubkey:     mat0.pubBytes(),
+				Generation: 0,
+			}, nil
+		},
+		submitDKG: func(_ string, _ string, payload *rtypes.CommitDKG) (string, error) {
+			committed = append(committed, payload)
+			absent = false
+			items = []*rtypes.CrossChainGenerationInfo{{
+				Generation: 0, Pubkey: mat0.pubBytes(),
+				TssAddress: mat0.Address.EncodeAddress(), PkScript: mat0.PkScript,
+			}}
+			return "dkg-tx", nil
+		},
+		submit: func(_ string, _ string, payload types.Message) (string, error) {
+			apply, ok := payload.(*rtypes.ThresholdRotationApply)
+			require.True(t, ok)
+			applied = append(applied, apply)
+			return "apply-tx", nil
+		},
+		submittedApplies: make(map[string]bool),
+	}
+
+	// First pass: CommitDKG creates gen0, then the next sequential apply (gen1) is submitted.
+	// It must not succeed yet because the target (gen2) is not accepted.
+	err := svc.verifyGenerationOnChainWith(mat2, deps)
+	require.Error(t, err, "intermediate apply acceptance must not be treated as success")
+	var refusal *errGenerationDKGRefused
+	require.False(t, errors.As(err, &refusal), "intermediate await must be retryable, not fatal")
+	require.Len(t, committed, 1)
+	require.Equal(t, mat0.pubBytes(), committed[0].GetPubkey())
+	require.Len(t, applied, 1)
+	require.Equal(t, uint64(1), applied[0].GetGeneration())
+	require.Equal(t, mat1.pubBytes(), applied[0].GetPubkey())
+
+	// While gen1 is still awaiting on-chain recording the same intermediate apply is not
+	// resubmitted and the next generation is not applied.
+	err = svc.verifyGenerationOnChainWith(mat2, deps)
+	require.Error(t, err)
+	require.Len(t, applied, 1)
+
+	// Once the chain records generation 1, the target generation 2 apply is submitted.
+	items = append(items, &rtypes.CrossChainGenerationInfo{
+		Generation: 1, Pubkey: mat1.pubBytes(),
+		TssAddress: mat1.Address.EncodeAddress(), PkScript: mat1.PkScript,
+	})
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat2, deps))
+	require.Len(t, applied, 2)
+	require.Equal(t, uint64(2), applied[1].GetGeneration())
+	require.Equal(t, mat2.pubBytes(), applied[1].GetPubkey())
+
+	// Once the chain records generation 2 with the matching pubkey, verification succeeds
+	// without another submission.
+	items = append(items, &rtypes.CrossChainGenerationInfo{
+		Generation: 2, Pubkey: mat2.pubBytes(),
+		TssAddress: mat2.Address.EncodeAddress(), PkScript: mat2.PkScript,
+	})
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat2, deps))
+	require.Len(t, applied, 2)
+}
+
+// Test_generationDKGStartCheck_generation2AbsentSymbol verifies the pre-DKG gate accepts a
+// fresh gen2 DKG when a missing symbol can be onboarded using local gen0/gen1 materials, and
+// refuses when the intermediate material is missing.
+func Test_generationDKGStartCheck_generation2AbsentSymbol(t *testing.T) {
+	mat0 := generationMaterialFromFixture(t, 0,
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "q1-gate-old"), &chaincfg.RegressionNetParams)
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "q1-gate-mid"), &chaincfg.RegressionNetParams)
+	gen0Item := &rtypes.CrossChainGenerationInfo{
+		Generation: 0, Pubkey: mat0.pubBytes(), TssAddress: mat0.Address.EncodeAddress(),
+		PkScript: mat0.PkScript, Status: "active",
+	}
+	gen1Item := &rtypes.CrossChainGenerationInfo{
+		Generation: 1, Pubkey: mat1.pubBytes(), TssAddress: mat1.Address.EncodeAddress(),
+		PkScript: mat1.PkScript, Status: "active",
+	}
+	query := func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
+		if symbol == rtypes.BTCSymbol {
+			// BTC already recorded generation 1, so generation 2 is the next sequential one.
+			return []*rtypes.CrossChainGenerationInfo{gen0Item, gen1Item}, nil
+		}
+		return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, symbol)
+	}
+
+	withIntermediate := &tssService{materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1}}
+	refusal, qerr := withIntermediate.generationDKGStartCheck(2, []string{rtypes.BTCSymbol, "RGB20_NEW"}, query)
+	require.NoError(t, refusal)
+	require.NoError(t, qerr)
+
+	withoutIntermediate := &tssService{materialsByGen: map[uint64]*generationKeyMaterial{0: mat0}}
+	refusal, qerr = withoutIntermediate.generationDKGStartCheck(2, []string{rtypes.BTCSymbol, "RGB20_NEW"}, query)
+	require.Error(t, refusal)
+	require.NoError(t, qerr)
 }

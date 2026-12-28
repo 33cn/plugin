@@ -893,16 +893,23 @@ var generationDKGQueryRetryInterval = 3 * time.Second
 // material, so a new DKG for an existing/older generation produces a key that can never be
 // activated (the local node would then mark DKG complete and sign with an unrecognised key).
 func validateGenerationDKGStart(symbol string, items []*rtypes.CrossChainGenerationInfo,
-	absent bool, targetGen uint64) error {
+	absent bool, targetGen uint64, hasLocalMaterial func(gen uint64) bool) error {
 	if targetGen == 0 {
 		return nil
 	}
 	if absent {
-		// No CrossChainInfo yet: the initial CommitDKG establishes generation 0, so only
-		// generation 1 can follow it.
-		if targetGen != 1 {
+		// No CrossChainInfo yet: the initial CommitDKG establishes generation 0, then the
+		// chain is walked sequentially up to the target using local intermediate materials.
+		if hasLocalMaterial == nil || !hasLocalMaterial(0) {
 			return &errGenerationDKGRefused{Symbol: symbol, Generation: targetGen,
-				Reason: "chain has no cross chain info for the symbol; only generation 1 can follow the initial generation 0"}
+				Reason: "chain has no cross chain info for the symbol and this node has no local generation 0 key material to establish the initial record"}
+		}
+		for gen := uint64(1); gen < targetGen; gen++ {
+			if !hasLocalMaterial(gen) {
+				return &errGenerationDKGRefused{Symbol: symbol, Generation: targetGen,
+					Reason: fmt.Sprintf("chain has no cross chain info for the symbol and this node has no local material for intermediate generation %d required to walk from generation 0 to target generation %d",
+						gen, targetGen)}
+			}
 		}
 		return nil
 	}
@@ -941,7 +948,11 @@ func (t *tssService) generationDKGStartCheck(gen uint64, symbols []string,
 			}
 			absent = true
 		}
-		if verr := validateGenerationDKGStart(symbol, items, absent, gen); verr != nil {
+		hasLocalMaterial := func(gen uint64) bool {
+			mat := t.materialForGeneration(gen)
+			return mat != nil && mat.PublicKey != nil
+		}
+		if verr := validateGenerationDKGStart(symbol, items, absent, gen, hasLocalMaterial); verr != nil {
 			return verr, nil
 		}
 	}
@@ -1189,6 +1200,9 @@ type generationRotationDeps struct {
 	queryInfo        func(string) (*rtypes.CrossChainInfo, error)
 	submitDKG        func(exec, action string, payload *rtypes.CommitDKG) (string, error)
 	submit           func(exec, action string, payload types.Message) (string, error)
+	// submittedApplies tracks symbol:generation applies already accepted in this retry loop so
+	// an awaiting intermediate generation is not resubmitted every tick.
+	submittedApplies map[string]bool
 }
 
 // isPermanentRotationSubmitError reports whether a thresholdRotationApply submission was
@@ -1260,31 +1274,56 @@ func (t *tssService) verifyGenerationOnChainWith(target *generationKeyMaterial,
 				return fmt.Errorf("%s: query chain generations after initial CommitDKG: %w", symbol, err)
 			}
 		}
-		plan, perr := planTargetGenerationOnChain(symbol, items, target)
+		nextMat, targetPresent, perr := t.nextGenerationApplyMaterial(symbol, items, target)
 		if perr != nil {
 			return perr
 		}
-		if plan.targetPresent {
+		if targetPresent {
 			log.Info("verifyGenerationOnChain target generation confirmed on chain",
 				"symbol", symbol, "generation", target.Generation,
 				"pubkey", hex.EncodeToString(target.pubBytes()))
 			continue
 		}
-		if deps.submit == nil {
+		if nextMat == nil {
 			return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
+				Reason: "no local material for the next sequential generation"}
+		}
+		if deps.submit == nil {
+			return &errGenerationDKGRefused{Symbol: symbol, Generation: nextMat.Generation,
 				Reason: "rotation apply submission dependency unavailable"}
 		}
-		serr := t.submitRotationApplyForSymbols(target, []string{symbol}, deps.submit)
+		applyKey := generationSubmitKey(symbol, nextMat.Generation)
+		if deps.submittedApplies != nil && deps.submittedApplies[applyKey] {
+			if nextMat.Generation != target.Generation {
+				return fmt.Errorf("%s: intermediate generation %d rotation apply awaiting on-chain recording before target generation %d",
+					symbol, nextMat.Generation, target.Generation)
+			}
+			log.Info("verifyGenerationOnChain target rotation apply already accepted (awaiting governance approval)",
+				"symbol", symbol, "generation", target.Generation,
+				"pubkey", hex.EncodeToString(target.pubBytes()))
+			continue
+		}
+		serr := t.submitRotationApplyForSymbols(nextMat, []string{symbol}, deps.submit)
 		switch {
 		case serr == nil:
+			if deps.submittedApplies != nil {
+				deps.submittedApplies[applyKey] = true
+			}
+			if nextMat.Generation != target.Generation {
+				// An intermediate generation's apply was accepted, but the target cannot be
+				// applied until the chain records this generation: report a retryable error
+				// so the caller keeps polling and does not treat the target as accepted.
+				return fmt.Errorf("%s: intermediate generation %d rotation apply accepted, awaiting on-chain recording before target generation %d",
+					symbol, nextMat.Generation, target.Generation)
+			}
 			log.Info("verifyGenerationOnChain rotation apply accepted (awaiting governance approval)",
 				"symbol", symbol, "generation", target.Generation,
 				"pubkey", hex.EncodeToString(target.pubBytes()))
 		case errors.Is(serr, errRotationActivationNotConfigured):
-			return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
+			return &errGenerationDKGRefused{Symbol: symbol, Generation: nextMat.Generation,
 				Reason: "rotationActivationHeight is not configured; cannot submit thresholdRotationApply to put the target generation on chain"}
 		case isPermanentRotationSubmitError(serr):
-			return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
+			return &errGenerationDKGRefused{Symbol: symbol, Generation: nextMat.Generation,
 				Reason: fmt.Sprintf("chain rejected thresholdRotationApply: %v", serr)}
 		default:
 			return fmt.Errorf("%s: rotation apply incomplete: %w", symbol, serr)
@@ -1302,6 +1341,7 @@ func (t *tssService) verifyGenerationOnChainLoop(target *generationKeyMaterial) 
 		queryInfo:        t.client.queryCrossChainInfoBounded,
 		submitDKG:        t.submitDKGToMainChain,
 		submit:           t.client.submitMainChainTx,
+		submittedApplies: make(map[string]bool),
 	}
 	ctx := context.Background()
 	if t.client != nil && t.client.ctx != nil {
