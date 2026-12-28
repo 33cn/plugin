@@ -133,6 +133,258 @@ func TestMultiSigConfirmUsesCurrentOwnerWeight(t *testing.T) {
 	}
 }
 
+type staleWeightTestDriver struct {
+	cfg     *types.Chain33Config
+	stateDB *dbm.GoMemDB
+	api     *apimock.QueueProtocolAPI
+	driver  *MultiSig
+}
+
+func newStaleWeightTestDriver(t *testing.T, height int64) *staleWeightTestDriver {
+	t.Helper()
+	cfg := newStaleWeightForkConfig(t, 100)
+	stateDB, err := dbm.NewGoMemDB("state", "state", 100)
+	require.NoError(t, err)
+	api := new(apimock.QueueProtocolAPI)
+	api.On("GetConfig", mock.Anything).Return(cfg, nil)
+	driver, ok := newMultiSig().(*MultiSig)
+	require.True(t, ok)
+	driver.SetEnv(height, 1539918074, 1539918074)
+	driver.SetAPI(api)
+	driver.SetStateDB(stateDB)
+	driver.SetLocalDB(new(dbmock.KVDB))
+	return &staleWeightTestDriver{cfg: cfg, stateDB: stateDB, api: api, driver: driver}
+}
+
+func (d *staleWeightTestDriver) execSigned(t *testing.T, tx *types.Transaction, privKey string) {
+	t.Helper()
+	signedTx, err := signTx(tx, privKey)
+	require.NoError(t, err)
+	_, err = d.driver.Exec(signedTx, 2)
+	require.NoError(t, err)
+}
+
+func (d *staleWeightTestDriver) confirm(t *testing.T, multiSigAddr string, txid uint64, privKey string) {
+	t.Helper()
+	confirmTx, err := multiSigConfirmTx(&mty.MultiSigConfirmTx{
+		MultiSigAccAddr: multiSigAddr, TxId: txid, ConfirmOrRevoke: true,
+	})
+	require.NoError(t, err)
+	d.execSigned(t, confirmTx, privKey)
+}
+
+const staleWeightNewOwner = "1KHwX7ZadNeQDjBGpnweb4k2dqj2CWtAYo"
+
+func TestMultiSigConfirmUsesIncreasedOwnerWeight(t *testing.T) {
+	tests := []struct {
+		name          string
+		buildProposal func(t *testing.T, multiSigAddr string) *types.Transaction
+		checkExecuted func(t *testing.T, h *staleWeightTestDriver, multiSigAddr string)
+	}{
+		{
+			name: "transfer",
+			buildProposal: func(t *testing.T, multiSigAddr string) *types.Transaction {
+				tx, err := multiSigExecTransferFrom(&mty.MultiSigExecTransferFrom{
+					From:     multiSigAddr,
+					To:       AddrD,
+					Amount:   5,
+					Execname: Asset,
+					Symbol:   Symbol,
+				}, true)
+				require.NoError(t, err)
+				return tx
+			},
+		},
+		{
+			name: "account operate",
+			buildProposal: func(t *testing.T, multiSigAddr string) *types.Transaction {
+				tx, err := multiSigAccOperate(&mty.MultiSigAccOperate{
+					MultiSigAccAddr: multiSigAddr, OperateFlag: mty.AccWeightOp, NewRequiredWeight: 12,
+				})
+				require.NoError(t, err)
+				return tx
+			},
+			checkExecuted: func(t *testing.T, h *staleWeightTestDriver, multiSigAddr string) {
+				accountAfterExec, err := getMultiSigAccFromDb(h.stateDB, multiSigAddr)
+				require.NoError(t, err)
+				require.NotNil(t, accountAfterExec)
+				assert.Equal(t, uint64(12), accountAfterExec.RequiredWeight)
+			},
+		},
+		{
+			name: "owner operate",
+			buildProposal: func(t *testing.T, multiSigAddr string) *types.Transaction {
+				tx, err := multiSigOwnerOperate(&mty.MultiSigOwnerOperate{
+					MultiSigAccAddr: multiSigAddr, OperateFlag: mty.OwnerAdd, NewOwner: staleWeightNewOwner, NewWeight: 1,
+				})
+				require.NoError(t, err)
+				return tx
+			},
+			checkExecuted: func(t *testing.T, h *staleWeightTestDriver, multiSigAddr string) {
+				accountAfterExec, err := getMultiSigAccFromDb(h.stateDB, multiSigAddr)
+				require.NoError(t, err)
+				require.NotNil(t, accountAfterExec)
+				newOwnerWeight, isowner := isOwner(accountAfterExec, staleWeightNewOwner)
+				assert.True(t, isowner)
+				assert.Equal(t, uint64(1), newOwnerWeight)
+			},
+		},
+	}
+	for _, tc := range tests {
+		for _, fork := range []struct {
+			name          string
+			height        int64
+			expectExecAtC bool
+		}{
+			{name: "pre-fork keeps stale snapshot", height: 99, expectExecAtC: false},
+			{name: "post-fork uses current owners", height: 100, expectExecAtC: true},
+		} {
+			t.Run(tc.name+"/"+fork.name, func(t *testing.T) {
+				h := newStaleWeightTestDriver(t, fork.height)
+				multiSigAddr := btc.FormatBtcAddr(address.MultiSignVer, []byte("stale-weight-increased-"+tc.name))
+				setMultiSigAccToDb(h.stateDB, &mty.MultiSig{
+					MultiSigAddr:   multiSigAddr,
+					CreateAddr:     AddrA,
+					Owners:         []*mty.Owner{{OwnerAddr: AddrA, Weight: 4}, {OwnerAddr: AddrB, Weight: 1}, {OwnerAddr: AddrC, Weight: 1}, {OwnerAddr: AddrD, Weight: 10}},
+					RequiredWeight: 10,
+					DailyLimits: []*mty.DailyLimit{{
+						Symbol: Symbol, Execer: Asset, DailyLimit: 1, SpentToday: 0, LastDay: 1539918074,
+					}},
+				})
+				coinAcc, err := account.NewAccountDB(h.cfg, Asset, getRealSymbol(Symbol), h.stateDB)
+				require.NoError(t, err)
+				coinAcc.SaveExecAccount(address.ExecAddress(mty.MultiSigX), &types.Account{Addr: multiSigAddr, Frozen: 100})
+
+				proposalTx := tc.buildProposal(t, multiSigAddr)
+				proposalTx, err = signTx(proposalTx, PrivKeyA)
+				require.NoError(t, err)
+				h.api.On("GetTransactionByHash", mock.Anything).Return(&types.TransactionDetails{
+					Txs: []*types.TransactionDetail{{Tx: proposalTx}},
+				}, nil)
+				_, err = h.driver.Exec(proposalTx, 2)
+				require.NoError(t, err)
+				h.confirm(t, multiSigAddr, 0, PrivKeyB)
+				pending, err := getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+				require.NoError(t, err)
+				require.NotNil(t, pending)
+				assert.False(t, pending.Executed)
+
+				modifyTx, err := multiSigOwnerOperate(&mty.MultiSigOwnerOperate{
+					MultiSigAccAddr: multiSigAddr, OldOwner: AddrB, OperateFlag: mty.OwnerModify, NewWeight: 6,
+				})
+				require.NoError(t, err)
+				h.execSigned(t, modifyTx, PrivKeyD)
+				accountAfterModify, err := getMultiSigAccFromDb(h.stateDB, multiSigAddr)
+				require.NoError(t, err)
+				require.NotNil(t, accountAfterModify)
+				ownerWeight, isowner := isOwner(accountAfterModify, AddrB)
+				require.True(t, isowner)
+				require.Equal(t, uint64(6), ownerWeight)
+				pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+				require.NoError(t, err)
+				require.NotNil(t, pending)
+				assert.False(t, pending.Executed)
+
+				h.confirm(t, multiSigAddr, 0, PrivKeyC)
+				pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+				require.NoError(t, err)
+				require.NotNil(t, pending)
+				assert.Equal(t, fork.expectExecAtC, pending.Executed)
+
+				if !fork.expectExecAtC {
+					h.confirm(t, multiSigAddr, 0, PrivKeyD)
+					pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+					require.NoError(t, err)
+					require.NotNil(t, pending)
+					assert.True(t, pending.Executed)
+				}
+				if tc.checkExecuted != nil {
+					tc.checkExecuted(t, h, multiSigAddr)
+				}
+			})
+		}
+	}
+}
+
+func TestMultiSigConfirmUsesDowngradedOwnerWeight(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		height        int64
+		expectExecAtC bool
+	}{
+		{name: "pre-fork keeps stale snapshot", height: 99, expectExecAtC: true},
+		{name: "post-fork uses current owners", height: 100, expectExecAtC: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStaleWeightTestDriver(t, tc.height)
+			multiSigAddr := btc.FormatBtcAddr(address.MultiSignVer, []byte("stale-weight-downgrade-test"))
+			setMultiSigAccToDb(h.stateDB, &mty.MultiSig{
+				MultiSigAddr:   multiSigAddr,
+				CreateAddr:     AddrA,
+				Owners:         []*mty.Owner{{OwnerAddr: AddrA, Weight: 4}, {OwnerAddr: AddrB, Weight: 5}, {OwnerAddr: AddrC, Weight: 4}, {OwnerAddr: AddrD, Weight: 10}},
+				RequiredWeight: 10,
+				DailyLimits: []*mty.DailyLimit{{
+					Symbol: Symbol, Execer: Asset, DailyLimit: 1, SpentToday: 0, LastDay: 1539918074,
+				}},
+			})
+			coinAcc, err := account.NewAccountDB(h.cfg, Asset, getRealSymbol(Symbol), h.stateDB)
+			require.NoError(t, err)
+			coinAcc.SaveExecAccount(address.ExecAddress(mty.MultiSigX), &types.Account{Addr: multiSigAddr, Frozen: 100})
+
+			origTx, err := multiSigExecTransferFrom(&mty.MultiSigExecTransferFrom{
+				From:     multiSigAddr,
+				To:       AddrD,
+				Amount:   5,
+				Execname: Asset,
+				Symbol:   Symbol,
+			}, true)
+			require.NoError(t, err)
+			origTx, err = signTx(origTx, PrivKeyA)
+			require.NoError(t, err)
+			h.api.On("GetTransactionByHash", mock.Anything).Return(&types.TransactionDetails{
+				Txs: []*types.TransactionDetail{{Tx: origTx}},
+			}, nil)
+			_, err = h.driver.Exec(origTx, 2)
+			require.NoError(t, err)
+			h.confirm(t, multiSigAddr, 0, PrivKeyB)
+			pending, err := getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+			require.NoError(t, err)
+			require.NotNil(t, pending)
+			assert.False(t, pending.Executed)
+
+			modifyTx, err := multiSigOwnerOperate(&mty.MultiSigOwnerOperate{
+				MultiSigAccAddr: multiSigAddr, OldOwner: AddrB, OperateFlag: mty.OwnerModify, NewWeight: 1,
+			})
+			require.NoError(t, err)
+			h.execSigned(t, modifyTx, PrivKeyD)
+			accountAfterModify, err := getMultiSigAccFromDb(h.stateDB, multiSigAddr)
+			require.NoError(t, err)
+			require.NotNil(t, accountAfterModify)
+			ownerWeight, isowner := isOwner(accountAfterModify, AddrB)
+			require.True(t, isowner)
+			require.Equal(t, uint64(1), ownerWeight)
+			pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+			require.NoError(t, err)
+			require.NotNil(t, pending)
+			assert.False(t, pending.Executed)
+
+			h.confirm(t, multiSigAddr, 0, PrivKeyC)
+			pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+			require.NoError(t, err)
+			require.NotNil(t, pending)
+			assert.Equal(t, tc.expectExecAtC, pending.Executed)
+			if tc.expectExecAtC {
+				return
+			}
+			h.confirm(t, multiSigAddr, 0, PrivKeyD)
+			pending, err = getMultiSigAccTxFromDb(h.stateDB, multiSigAddr, 0)
+			require.NoError(t, err)
+			require.NotNil(t, pending)
+			assert.True(t, pending.Executed)
+		})
+	}
+}
+
 func TestQueryMultiSigTxConfirmedWeightUsesCurrentOwnerWeight(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
