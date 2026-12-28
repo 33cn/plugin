@@ -63,9 +63,10 @@ func buildParaTxIndex(cfg *types.Chain33Config, detail *types.BlockDetail) ([]*t
 	if len(detail.Receipts) != len(detail.Block.Txs) {
 		return nil, types.ErrInvalidParam
 	}
+	buckets := bucketParaTxsByTitle(cfg, detail)
 	var indexes []*types.HeightParaIndex
-	for _, title := range paraTxTitles(detail.Block.Txs) {
-		index, ok := buildTitleParaTxIndex(cfg, detail, title)
+	for _, bucket := range buckets {
+		index, ok := buildTitleParaTxIndex(cfg, detail, bucket.title, bucket.detail)
 		if ok {
 			indexes = append(indexes, index)
 		}
@@ -88,11 +89,98 @@ func paraTxTitles(txs []*types.Transaction) []string {
 	return titles
 }
 
+// titleParaTxBucket 单个title的平行链交易集合
+type titleParaTxBucket struct {
+	title  string
+	detail *types.ParaTxDetail
+}
+
+// bucketParaTxsByTitle 单次遍历区块, 按title分桶收集平行链交易
+// 结果与逐个title调用FilterParaTxsByTitle完全一致: 交易组内任一交易的execer匹配title时,
+// 整组交易都会被纳入该title, 组内后续匹配的交易不再重复纳入
+func bucketParaTxsByTitle(cfg *types.Chain33Config, detail *types.BlockDetail) []*titleParaTxBucket {
+	titles := paraTxTitles(detail.Block.Txs)
+	if len(titles) == 0 {
+		return nil
+	}
+	header := detail.Block.GetHeader(cfg)
+	titleIndex := make(map[string]int, len(titles))
+	buckets := make([]*titleParaTxBucket, len(titles))
+	for i, title := range titles {
+		titleIndex[title] = i
+		buckets[i] = &titleParaTxBucket{
+			title:  title,
+			detail: &types.ParaTxDetail{Header: header},
+		}
+	}
+	//nextIndex[i]为title buckets[i]下一条待处理交易的下标, 交易组被纳入后跳过组内其余交易
+	nextIndex := make([]int, len(titles))
+	txs := detail.Block.Txs
+	paraKeyLen := len(types.ParaKey)
+	for i, tx := range txs {
+		exec := string(tx.Execer)
+		if !types.IsParaExecName(exec) {
+			continue
+		}
+		for pos := paraKeyLen; pos < len(exec); pos++ {
+			if exec[pos] != '.' {
+				continue
+			}
+			idx, ok := titleIndex[exec[:pos+1]]
+			if !ok {
+				continue
+			}
+			bucket := buckets[idx]
+			if i < nextIndex[idx] {
+				continue
+			}
+			if tx.GroupCount >= 2 {
+				txDetails, endIdx := filterParaTxGroupDetails(detail, tx, i)
+				bucket.detail.TxDetails = append(bucket.detail.TxDetails, txDetails...)
+				nextIndex[idx] = endIdx
+				continue
+			}
+			bucket.detail.TxDetails = append(bucket.detail.TxDetails, &types.TxDetail{
+				Tx:      tx,
+				Receipt: detail.Receipts[i],
+				Index:   uint32(i),
+			})
+			nextIndex[idx] = i + 1
+		}
+	}
+	return buckets
+}
+
+// filterParaTxGroupDetails 获取平行链交易所在交易组的全部交易, 与chain33的filterParaTxGroup一致
+func filterParaTxGroupDetails(detail *types.BlockDetail, tx *types.Transaction, index int) ([]*types.TxDetail, int) {
+	var headIdx int
+	txs := detail.Block.Txs
+	for i := index; i >= 0; i-- {
+		if bytes.Equal(tx.Header, txs[i].Hash()) {
+			headIdx = i
+			break
+		}
+	}
+	endIdx := headIdx + int(tx.GroupCount)
+	if endIdx > len(txs) {
+		endIdx = len(txs)
+	}
+	txDetails := make([]*types.TxDetail, 0, endIdx-headIdx)
+	for i := headIdx; i < endIdx; i++ {
+		txDetails = append(txDetails, &types.TxDetail{
+			Tx:      txs[i],
+			Receipt: detail.Receipts[i],
+			Index:   uint32(i),
+		})
+	}
+	return txDetails, endIdx
+}
+
 // buildTitleParaTxIndex 构建单个title的索引
 // 返回false时该title不写索引, 跨链执行会回退到读取区块体
-func buildTitleParaTxIndex(cfg *types.Chain33Config, detail *types.BlockDetail, title string) (*types.HeightParaIndex, bool) {
+func buildTitleParaTxIndex(cfg *types.Chain33Config, detail *types.BlockDetail, title string, paraTxDetail *types.ParaTxDetail) (*types.HeightParaIndex, bool) {
 	//过滤必须和getCrossTxsByRst完全一致, 否则索引和区块体两条路径的结果会不同
-	paraTxs := FilterTxsForPara(cfg, detail.FilterParaTxsByTitle(cfg, title))
+	paraTxs := FilterTxsForPara(cfg, paraTxDetail)
 	baseIndexes := make(map[string]uint32, len(paraTxs))
 	for i, tx := range paraTxs {
 		hash := string(tx.Hash())
@@ -168,7 +256,11 @@ func getCrossTxsFromIndex(api client.QueueProtocolAPI, status *pt.ParacrossNodeS
 		return nil, nil, true, nil
 	}
 
-	index, err := api.GetParaTxIndex(&types.ReqParaTxIndex{Height: status.MainBlockHeight, Title: status.Title})
+	index, err := api.GetParaTxIndex(&types.ReqParaTxIndex{
+		Height: status.MainBlockHeight,
+		Title:  status.Title,
+		Hash:   status.MainBlockHash,
+	})
 	if err != nil || index == nil {
 		return nil, nil, false, nil
 	}
@@ -183,7 +275,15 @@ func getCrossTxsFromIndex(api client.QueueProtocolAPI, status *pt.ParacrossNodeS
 	bitmap := big.NewInt(0).SetBytes(rst)
 	crossRst := big.NewInt(0)
 	var crossTxs []*paraCrossTx
+	lastBaseIndex := int64(-1)
 	for i, item := range index.GetItems() {
+		//BaseIndex严格递增: 重复或逆序说明索引已损坏, 回退读区块体
+		if int64(item.GetBaseIndex()) <= lastBaseIndex {
+			clog.Error("getCrossTxsFromIndex base index not increasing", "index", i,
+				"baseIndex", item.GetBaseIndex(), "lastBaseIndex", lastBaseIndex)
+			return nil, nil, false, nil
+		}
+		lastBaseIndex = int64(item.GetBaseIndex())
 		if item.GetBaseIndex() >= index.GetBaseHashCount() {
 			clog.Error("getCrossTxsFromIndex base index out of range", "index", i,
 				"baseIndex", item.GetBaseIndex(), "baseHashCount", index.GetBaseHashCount())

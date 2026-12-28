@@ -7,9 +7,11 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/address"
@@ -94,7 +96,8 @@ func newIndexTestAPI(t *testing.T, cfg *types.Chain33Config, detail *types.Block
 	api.On("GetBlockByHashes", mock.Anything).Return(
 		&types.BlockDetails{Items: []*types.BlockDetail{detail}}, nil)
 	req := mock.MatchedBy(func(r *types.ReqParaTxIndex) bool {
-		return r.GetHeight() == status.MainBlockHeight && r.GetTitle() == status.Title
+		return r.GetHeight() == status.MainBlockHeight && r.GetTitle() == status.Title &&
+			bytes.Equal(r.GetHash(), status.MainBlockHash)
 	})
 	if indexErr != nil {
 		api.On("GetParaTxIndex", req).Return(nil, indexErr)
@@ -278,6 +281,20 @@ func TestParaTxIndexFallback(t *testing.T) {
 			BaseHashCount: index.GetBaseHashCount(), Items: index.GetItems()}},
 		{name: "asset tx missing payload", index: brokenMissPayload},
 		{name: "base index out of range", index: brokenIndex},
+		{name: "duplicate base index", index: &types.HeightParaIndex{
+			Height: index.GetHeight(), Title: index.GetTitle(), Hash: index.GetHash(),
+			BaseHashCount: 2,
+			Items: []*types.ParaTxIndexItem{
+				{BaseIndex: 0, Ty: 0},
+				{BaseIndex: 0, Ty: 0},
+			}}},
+		{name: "decreasing base index", index: &types.HeightParaIndex{
+			Height: index.GetHeight(), Title: index.GetTitle(), Hash: index.GetHash(),
+			BaseHashCount: 2,
+			Items: []*types.ParaTxIndexItem{
+				{BaseIndex: 1, Ty: 0},
+				{BaseIndex: 0, Ty: 0},
+			}}},
 	}
 
 	for _, tc := range cases {
@@ -635,4 +652,107 @@ func TestProcCrossTxsFallbackToBlockBody(t *testing.T) {
 			api.AssertCalled(t, "GetBlockByHashes", mock.Anything)
 		})
 	}
+}
+
+// newIndexTestGroup 把txs组成交易组, 组内交易共享组头hash与组大小
+func newIndexTestGroup(txs ...*types.Transaction) []*types.Transaction {
+	if len(txs) < 2 {
+		panic("tx group needs at least two txs")
+	}
+	for _, tx := range txs {
+		tx.GroupCount = int32(len(txs))
+	}
+	header := txs[0].Hash()
+	for _, tx := range txs {
+		tx.Header = header
+	}
+	return txs
+}
+
+// TestBucketParaTxsMatchesChain33 单次遍历分桶的结果必须与chain33的FilterParaTxsByTitle逐个title完全一致
+func TestBucketParaTxsMatchesChain33(t *testing.T) {
+	cfg := chain33TestMainCfg
+	const (
+		titleTest       = "user.p.test."
+		titleSuper      = "user.p.super."
+		execSuperX      = "user.p.super.x.paracross"
+		execSuperXCoins = "user.p.super.x.coins"
+		execSuper       = "user.p.super.paracross"
+		execTest        = "user.p.test.paracross"
+		execTestCoins   = "user.p.test.coins"
+	)
+	txMain := newIndexTestTxNonce(t, cfg, "coins", 0, 1)
+	txTest1 := newIndexTestTxNonce(t, cfg, execTest, 0, 2)
+	txTestCoins := newIndexTestTxNonce(t, cfg, execTestCoins, 0, 3)
+	txSuper := newIndexTestTxNonce(t, cfg, execSuper, 0, 4)
+	txSuperX := newIndexTestTxNonce(t, cfg, execSuperX, 0, 5)
+	txSuperXCoins := newIndexTestTxNonce(t, cfg, execSuperXCoins, 0, 6)
+	// 组1: 组头是主链交易, 组内含test title交易
+	group1 := newIndexTestGroup(
+		newIndexTestTxNonce(t, cfg, "coins", 0, 7),
+		newIndexTestTxNonce(t, cfg, execTest, 0, 8),
+	)
+	// 组2: 组内跨title(super与super.x), 第一个匹配的成员在组中间
+	group2 := newIndexTestGroup(
+		newIndexTestTxNonce(t, cfg, "coins", 0, 9),
+		newIndexTestTxNonce(t, cfg, execSuperXCoins, 0, 10),
+		newIndexTestTxNonce(t, cfg, execSuper, 0, 11),
+	)
+	// 组3: 组内多笔交易匹配同一title, 只能纳入一次
+	group3 := newIndexTestGroup(
+		newIndexTestTxNonce(t, cfg, execTest, 0, 12),
+		newIndexTestTxNonce(t, cfg, execTestCoins, 0, 13),
+		newIndexTestTxNonce(t, cfg, execTest, 0, 14),
+	)
+	txs := []*types.Transaction{txMain, txTest1, txSuper, txSuperX}
+	txs = append(txs, group1...)
+	txs = append(txs, txTestCoins)
+	txs = append(txs, group2...)
+	txs = append(txs, txSuperXCoins)
+	txs = append(txs, group3...)
+	txs = append(txs, txMain.Clone())
+
+	detail := newIndexTestDetail(txs...)
+	buckets := bucketParaTxsByTitle(cfg, detail)
+	require.Len(t, buckets, 2)
+	bucketByTitle := make(map[string]*types.ParaTxDetail, len(buckets))
+	for _, bucket := range buckets {
+		bucketByTitle[bucket.title] = bucket.detail
+	}
+	for _, title := range []string{titleTest, titleSuper} {
+		expect := detail.FilterParaTxsByTitle(cfg, title)
+		got, ok := bucketByTitle[title]
+		require.True(t, ok, "missing title %s", title)
+		require.Equal(t, expect.GetHeader().GetHash(), got.GetHeader().GetHash())
+		require.Equal(t, len(expect.TxDetails), len(got.TxDetails), "title %s tx detail count", title)
+		for i := range expect.TxDetails {
+			require.Equal(t, expect.TxDetails[i].GetIndex(), got.TxDetails[i].GetIndex(), "title %s index %d", title, i)
+			require.True(t, bytes.Equal(expect.TxDetails[i].Tx.Hash(), got.TxDetails[i].Tx.Hash()),
+				"title %s tx hash %d", title, i)
+			require.Equal(t, expect.TxDetails[i].GetReceipt().GetTy(), got.TxDetails[i].GetReceipt().GetTy())
+		}
+	}
+}
+
+// TestBucketParaTxsStressManyTitles 多title场景下建索引必须保持线性耗时
+func TestBucketParaTxsStressManyTitles(t *testing.T) {
+	cfg := chain33TestMainCfg
+	const txCount = 2000
+	txs := make([]*types.Transaction, 0, txCount)
+	for i := 0; i < txCount; i++ {
+		execer := fmt.Sprintf("user.p.t%d.paracross", i)
+		txs = append(txs, newIndexTestTxNonce(t, cfg, execer, 0, int64(i+1)))
+	}
+	detail := newIndexTestDetail(txs...)
+
+	start := time.Now()
+	indexes, err := buildParaTxIndex(cfg, detail)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.Len(t, indexes, txCount)
+	for _, index := range indexes {
+		require.Equal(t, uint32(1), index.GetBaseHashCount())
+		require.Len(t, index.GetItems(), 1)
+	}
+	require.Less(t, elapsed, 5*time.Second, "buildParaTxIndex too slow: %v", elapsed)
 }
