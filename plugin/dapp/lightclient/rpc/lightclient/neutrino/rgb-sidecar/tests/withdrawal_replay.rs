@@ -948,7 +948,10 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
         &[],
         std::slice::from_ref(&fee),
     )?;
-    assert_eq!(retried.txid, first.txid, "retry must replay the archived txid");
+    assert_eq!(
+        retried.txid, first.txid,
+        "retry must replay the archived txid"
+    );
     assert_eq!(
         retried.psbt.serialize(),
         first.psbt.serialize(),
