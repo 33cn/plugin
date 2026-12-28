@@ -427,6 +427,11 @@ type Adapter struct {
 	// withdrawReleaseMu 串行「释放一笔已 released 提现的侧车占用」（ReleaseWithdrawBuild），
 	// 避免自动对账与手工 abandon 路径并发对同一 PSBT 重复调用 AbandonWithdrawal。
 	withdrawReleaseMu sync.Mutex
+	// startupRecoveryDone is closed once the Start goroutine has completed its one-time
+	// orphaned-consolidation recovery; tests wait on it to avoid racing fixture writes
+	// against the startup recovery pass.
+	startupRecoveryDone chan struct{}
+	startupRecoveryOnce sync.Once
 }
 
 // NewAdapter 构造适配器。
@@ -445,16 +450,17 @@ func NewAdapter(cfg Config, store KVStore) (*Adapter, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &Adapter{
-		cfg:          cfg,
-		store:        store,
-		receives:     newReceiveStore(store),
-		seals:        newSealIndex(store),
-		reg:          newRegistry(cfg.Contracts),
-		ctx:          ctx,
-		cancel:       cancel,
-		depositNotes: newDepositNoteOnce(),
-		metrics:      newBridgeMetricCounters(),
-		startedAt:    time.Now(),
+		cfg:                 cfg,
+		store:               store,
+		receives:            newReceiveStore(store),
+		seals:               newSealIndex(store),
+		reg:                 newRegistry(cfg.Contracts),
+		ctx:                 ctx,
+		cancel:              cancel,
+		depositNotes:        newDepositNoteOnce(),
+		metrics:             newBridgeMetricCounters(),
+		startedAt:           time.Now(),
+		startupRecoveryDone: make(chan struct{}),
 		// 上传是旁路：客户端只服务 consignment 交付，超时按配置（默认 10s）；复用
 		// 网关共享客户端（不跟随重定向、连接/响应头有界），避免 bearer token 被重定向转发。
 		publishClient: newGatewayHTTPClient(cfg.ConsignmentPublish.timeout()),
@@ -590,6 +596,7 @@ func (a *Adapter) Start(ctx context.Context) error {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
+		defer a.startupRecoveryOnce.Do(func() { close(a.startupRecoveryDone) })
 		// 等待侧车连接（Connect 由所有节点的后台 goroutine 建立，这里兜底重试）。
 		for {
 			if a.sidecar.Load() != nil {

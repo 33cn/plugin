@@ -536,7 +536,7 @@ func TestRgbxPrecompileEVMGasAccounting(t *testing.T) {
 	ret, _, leftGas, err := env.evm.Call(AccountRef(env.wrapper), precompileAddr, balanceInput, gasLimit, 0)
 	require.NoError(t, err)
 	require.Equal(t, gasLimit-balanceGas, leftGas)
-	require.Equal(t, uint64(gasLimit-leftGas), balanceGas)
+	require.Equal(t, gasLimit-leftGas, balanceGas)
 	require.Equal(t, big.NewInt(1000), decodeUint256(t, ret))
 
 	// StaticCall uses the same accounting; exact gas leaves zero, one less is OOG.

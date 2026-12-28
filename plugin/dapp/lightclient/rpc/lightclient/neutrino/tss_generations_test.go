@@ -1805,10 +1805,10 @@ func Test_submitRotationApply_perSymbolDeterministicActivation(t *testing.T) {
 	require.Len(t, applies[rtypes.BTCSymbol], 1)
 	require.Len(t, applies[rgbSymbol], 1)
 	// prev=10000 >= height ⇒ prev+timelock (deterministic anchor dominates config floor 12000).
-	require.Equal(t, int64(10000+rotationActivationTimelockBlocks),
+	require.Equal(t, 10000+rotationActivationTimelockBlocks,
 		applies[rtypes.BTCSymbol][0].GetActivationHeight())
 	// prev=20000 still pending ⇒ prev+timelock; different symbol yields its own activation.
-	require.Equal(t, int64(20000+rotationActivationTimelockBlocks),
+	require.Equal(t, 20000+rotationActivationTimelockBlocks,
 		applies[rgbSymbol][0].GetActivationHeight())
 	require.Equal(t, uint64(1), applies[rtypes.BTCSymbol][0].GetGeneration())
 	btcID := rtypes.ThresholdRotationApplyID(applies[rtypes.BTCSymbol][0])
@@ -1883,7 +1883,7 @@ func Test_submitRotationApplyWith_symbolErrors(t *testing.T) {
 	require.Contains(t, err.Error(), badSymbol)
 	require.Len(t, submitted, 1, "only the successfully queried symbol is submitted")
 	require.Equal(t, okSymbol, submitted[0].GetAssetSymbol())
-	require.Equal(t, int64(20000+rotationActivationTimelockBlocks), submitted[0].GetActivationHeight())
+	require.Equal(t, 20000+rotationActivationTimelockBlocks, submitted[0].GetActivationHeight())
 }
 
 // Test_submitRotationApplyWith_activationNotConfigured verifies the disabled configuration

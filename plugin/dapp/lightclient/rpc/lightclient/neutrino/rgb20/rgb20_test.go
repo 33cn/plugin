@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -743,6 +744,11 @@ func newTestAdapter(t *testing.T, mock *MockSidecar, bridge Chain33Bridge) (*Ada
 	}
 	require.NoError(t, adapter.Connect(context.Background()))
 	require.NoError(t, adapter.Start(context.Background()))
+	select {
+	case <-adapter.startupRecoveryDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for adapter startup recovery")
+	}
 	return adapter, func() {
 		adapter.Stop()
 		cleanup()
