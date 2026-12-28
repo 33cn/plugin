@@ -89,7 +89,7 @@ func Fingerprint(slice []byte) []byte {
 
 // Exit ...
 func Exit(s string) {
-	fmt.Printf(s + "\n")
+	fmt.Println(s)
 	os.Exit(1)
 }
 

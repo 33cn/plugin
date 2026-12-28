@@ -181,7 +181,7 @@ func createVote(cmd *cobra.Command, args []string) {
 
 	dt, err := time.ParseDuration(duration)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "InvalidDurationTime:"+err.Error())
+		fmt.Fprintf(os.Stderr, "InvalidDurationTime:%s", err.Error())
 		return
 	}
 	endTime := beginTime + int64(dt/time.Second)

@@ -50,7 +50,7 @@ func getVerifyKeysKey(ty int32) []byte {
 }
 
 func getAuthPubKeysKey() []byte {
-	return []byte(fmt.Sprintf(authPubKeys))
+	return []byte(authPubKeys)
 }
 
 func calcReceivingKey(addr string) []byte {
