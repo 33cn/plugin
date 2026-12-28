@@ -69,7 +69,7 @@ func TestBtcBootstrapOnlyHighestAnchorChild(t *testing.T) {
 // because the expected difficulty inherits the trusted anchor's Bits.
 func TestBtcAnchorFirstChildDifficulty(t *testing.T) {
 	const anchorHeight = 2016
-	anchorBits := uint32(chaincfg.SimNetParams.PowLimitBits - 1)
+	anchorBits := chaincfg.SimNetParams.PowLimitBits - 1
 	anchorTS := time.Unix(types.Now().Add(-15*24*time.Hour).Unix(), 0)
 	anchor := makeCheckpointHeader(t, 7, anchorHeight, anchorBits, anchorTS)
 	configureTestBtcCheckpoint(t, "simnet", anchorHeight, anchor)
@@ -93,7 +93,7 @@ func TestBtcAnchorFirstChildDifficulty(t *testing.T) {
 // through the first retarget is accepted, and a wrong-Bits header at the retarget is rejected.
 func TestBtcAnchorChainThroughRetarget(t *testing.T) {
 	const anchorHeight = 2016
-	anchorBits := uint32(chaincfg.SimNetParams.PowLimitBits - 1)
+	anchorBits := chaincfg.SimNetParams.PowLimitBits - 1
 	anchorTS := time.Unix(types.Now().Add(-15*24*time.Hour).Unix(), 0)
 	anchor := makeCheckpointHeader(t, 9, anchorHeight, anchorBits, anchorTS)
 	configureTestBtcCheckpoint(t, "simnet", anchorHeight, anchor)

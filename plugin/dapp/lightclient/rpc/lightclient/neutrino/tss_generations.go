@@ -902,7 +902,7 @@ func validateGenerationDKGStart(symbol string, items []*rtypes.CrossChainGenerat
 		// generation 1 can follow it.
 		if targetGen != 1 {
 			return &errGenerationDKGRefused{Symbol: symbol, Generation: targetGen,
-				Reason: fmt.Sprintf("chain has no cross chain info for the symbol; only generation 1 can follow the initial generation 0")}
+				Reason: "chain has no cross chain info for the symbol; only generation 1 can follow the initial generation 0"}
 		}
 		return nil
 	}
