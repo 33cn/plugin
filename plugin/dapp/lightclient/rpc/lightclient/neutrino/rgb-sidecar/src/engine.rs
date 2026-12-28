@@ -3535,7 +3535,13 @@ impl RgbEngine {
         // allowed to keep it). Finalized builds already consumed their seals.
         if !self.ledger.finalized_withdrawals.contains_key(&rec.txid) {
             self.ledger.reserve_seals(&rec.txid, &rec.input_outpoints)?;
-            self.save()?;
+            if let Err(e) = self.save() {
+                // Match the fresh-build path: a failed ledger save must not leave the
+                // in-memory reservation behind, otherwise an in-process retry with empty
+                // input_seals would skip the seal before reaching the archive replay.
+                self.ledger.release_seal_reservations(&rec.txid);
+                return Err(e);
+            }
         }
         // Re-cache the recorded anchor as a local (tentative) witness: `finalize_withdrawal`
         // dropped it from `local_anchors` after the first attempt, and the retry's consignment

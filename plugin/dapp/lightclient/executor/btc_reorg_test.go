@@ -621,6 +621,8 @@ func TestBtcPlanHeadersBackfillsSwitchedWindow(t *testing.T) {
 	require.Len(t, plan.state.GetNodes(), btcWorkWindowSize, "window must be backfilled to full size")
 	require.Equal(t, uint64(77), plan.state.GetNodes()[0].GetHeight())
 	require.Equal(t, heavy.GetHash(), plan.state.GetNodes()[btcWorkWindowSize-1].GetHash())
+	require.Equal(t, 0, plan.tipWork.Cmp(decodeBtcWork(plan.state.GetNodes()[btcWorkWindowSize-1].GetWork())),
+		"plan.tipWork must match the committed state's tip Work after backfill scaling")
 
 	// A later legitimate reorg forking 2 blocks below the new tip (fork point height 99)
 	// must attach to the backfilled ancestor instead of being rejected.

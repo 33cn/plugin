@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -216,6 +217,13 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 					// do not count it as a stall/failure.
 					break
 				}
+				if isTerminalDKGCommitError(submitErr) {
+					// Anchor/generation mismatch is deterministic: retrying the same payload can
+					// never succeed, and stalling would hide a broken deployment forever.
+					log.Error("commitDKG submission rejected permanently by chain anchor validation",
+						"symbol", symbol, "dkgAddress", payload.GetDkgAddress(), "err", submitErr)
+					return fmt.Errorf("commitDKG rejected permanently for %s: %w", symbol, submitErr)
+				}
 				reportCommitDKGStall(&reported, &lastReportAt, attempt, start,
 					"submit commitDKG failed", "symbol", symbol, "err", submitErr)
 				break
@@ -226,12 +234,43 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 				"dkgAddress", payload.GetDkgAddress())
 
 		default:
+			if isTerminalDKGCommitError(err) {
+				log.Error("commitDKG aborted permanently: anchor validation no longer matches the target",
+					"symbol", symbol, "dkgAddress", payload.GetDkgAddress(), "err", err)
+				return err
+			}
 			// 查询本身不可用（主链 grpc hang / rgbx 插件未起）：没有判据，不算失败也不算成功。
 			reportCommitDKGStall(&reported, &lastReportAt, attempt, start,
 				"cannot read the on-chain cross chain info", "symbol", symbol, "err", err)
 		}
 		time.Sleep(commitDKGRetryInterval)
 	}
+}
+
+// isTerminalDKGCommitError reports deterministic executor refusals that retrying the same
+// CommitDKG payload can never overcome: a new symbol anchored to BTC's active generation
+// whose key material no longer matches, or whose snapshotted generation changed mid-DKG.
+// These match the executor's ErrDkgAnchorKeyMismatch / ErrDkgGenerationMismatch /
+// ErrDkgAnchorUnavailable error texts.
+func isTerminalDKGCommitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refusal *errGenerationDKGRefused
+	if errors.As(err, &refusal) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"dkg key material does not match btc anchor generation",
+		"dkg commit generation mismatch",
+		"no active btc generation to anchor new symbol",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // reportCommitDKGStall 报告"commitDKG 状态未达成"。

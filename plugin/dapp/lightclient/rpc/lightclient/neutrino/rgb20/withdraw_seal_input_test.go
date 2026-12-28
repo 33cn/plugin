@@ -2,6 +2,7 @@ package rgb20
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil/psbt"
@@ -150,4 +151,84 @@ func Test_WithdrawValidate_RegisteredSealInputMustBeClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_WithdrawValidate_SidecarOnlySealInputMustBeClosed covers the F2 fail-open gap: a seal
+// known to the sidecar but missing from the local SealIndex must still be treated as a
+// registered RGB seal and rejected when it is an extra PSBT input not closed by the consignment.
+func Test_WithdrawValidate_SidecarOnlySealInputMustBeClosed(t *testing.T) {
+	const (
+		baseOutpoint  = coverageSealOutpoint
+		extraOutpoint = "3333333333333333333333333333333333333333333333333333333333333333:1"
+		withdraw      = int64(5000)
+	)
+	tss := (&fakeBridge{}).TSSPkScript()
+	psbtBytes := buildAnchoredWithdrawPSBTWithExtraInput(t, baseOutpoint, extraPsbtInput{
+		outpoint: extraOutpoint, script: tss, value: 500,
+	})
+	mock := NewMockSidecar()
+	mock.ValidateResp = []*pb.ConsignmentValidation{
+		anchoredConsignment(t, psbtBytes, 2000, []string{baseOutpoint},
+			anchoredSeal{vout: 1, amount: withdraw}, anchoredSeal{vout: 2, amount: 2000}),
+	}
+	// The sidecar knows the extra seal; the local SealIndex does not.
+	mock.AddSeal(&pb.SealInfo{
+		Outpoint: extraOutpoint, AssetId: mockSidecarAssetID,
+		AssetSymbol: "RGB20_USDT", Amount: 1000, Status: SealStatusMinted,
+	})
+	adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+	defer cleanup()
+	require.False(t, adapter.seals.IsSealOutpoint(extraOutpoint), "premise: seal is sidecar-only")
+
+	err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
+		ExpectedRecipientSeal: []byte{0x51},
+		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
+		Psbt:                  psbtBytes,
+		Consignment:           []byte("consignment"),
+		ExpectedAmount:        withdraw,
+		MinSyncedHeight:       100,
+		FeeRate:               1,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "registered rgb seal but is not closed")
+	require.True(t, adapter.seals.IsSealOutpoint(extraOutpoint),
+		"strict refresh must register sidecar-known seals")
+}
+
+// Test_WithdrawValidate_ListSealsFailureFailsClosed covers the other F2 fail-open gap:
+// when the sidecar seal view cannot be read, ValidateWithdrawPsbt must reject instead of
+// falling back to the partial local index.
+func Test_WithdrawValidate_ListSealsFailureFailsClosed(t *testing.T) {
+	const (
+		baseOutpoint  = coverageSealOutpoint
+		extraOutpoint = "4444444444444444444444444444444444444444444444444444444444444444:1"
+		withdraw      = int64(5000)
+	)
+	tss := (&fakeBridge{}).TSSPkScript()
+	psbtBytes := buildAnchoredWithdrawPSBTWithExtraInput(t, baseOutpoint, extraPsbtInput{
+		outpoint: extraOutpoint, script: tss, value: 500,
+	})
+	mock := NewMockSidecar()
+	mock.ListSealsErr = errors.New("seal view unavailable")
+	mock.ValidateResp = []*pb.ConsignmentValidation{
+		anchoredConsignment(t, psbtBytes, 2000, []string{baseOutpoint},
+			anchoredSeal{vout: 1, amount: withdraw}, anchoredSeal{vout: 2, amount: 2000}),
+	}
+	adapter, cleanup := newTestAdapter(t, mock, &fakeBridge{})
+	defer cleanup()
+
+	err := adapter.ValidateWithdrawPsbt(&ValidateWithdrawRequest{
+		ExpectedRecipientSeal: []byte{0x51},
+		ExpectedAssetID:       mockSidecarAssetID,
+		ExpectedInvoiceAmount: withdraw,
+		Psbt:                  psbtBytes,
+		Consignment:           []byte("consignment"),
+		ExpectedAmount:        withdraw,
+		MinSyncedHeight:       100,
+		FeeRate:               1,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refresh seal statuses")
+	require.Contains(t, err.Error(), "ListSeals")
 }

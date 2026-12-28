@@ -1201,8 +1201,8 @@ func crossCheckWithdrawValidation(t *testing.T, psbtBytes []byte, closedSeal str
 // 因此校验前必须用侧车 ListSeals 视图对齐本地状态，否则第二笔提现会被 HR-5
 // （closed seal ... is pending-mint）永久拒绝，"连续两笔提现"必失败。
 //
-// 反向同样要锁住：侧车仍报 pending-mint、或侧车读不到（fail-closed 降级）时，必须按本地
-// 视图拒绝，而不能放行未确认的 seal。
+// 反向同样要锁住：侧车仍报 pending-mint 时拒绝；侧车读不到（ListSeals 失败）时也必须
+// fail-closed 拒绝，不能放行未确认或未登记的 seal。
 //
 // 对账是双向的（退休方向）：侧车显式报 consumed 时必须把本地条目退休为 consumed（终态），
 // 否则本地与侧车分叉后留下永久垃圾条目、无自愈路径；而侧车**不认识**该 outpoint
@@ -1230,9 +1230,9 @@ func Test_WithdrawValidate_RefreshSealStatusFromSidecar(t *testing.T) {
 			wantLocal:     SealStatusPendingMint,
 		},
 		{
-			name:         "sidecar unavailable degrades fail-closed",
+			name:         "sidecar unavailable fails closed",
 			listSealsErr: errors.New("sidecar down"),
-			wantErr:      "pending-mint",
+			wantErr:      "ListSeals",
 			wantLocal:    SealStatusPendingMint,
 		},
 		{

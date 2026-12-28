@@ -853,3 +853,111 @@ fn proto_carries_fee_input_candidates() -> Result<()> {
     );
     Ok(())
 }
+
+/// F5: when replaying an archived withdrawal fails to persist the re-armed seal reservation,
+/// the in-memory reservation must be released; the next retry with empty input_seals must
+/// still find and replay the archive instead of skipping the seal or building a conflicting tx.
+#[test]
+fn replay_releases_reservation_when_save_fails() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (_tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (_user_addr, user_script) = p2wpkh(&USER_SECRET);
+
+    let (seal_funding, seal_outpoint) = funding_tx(&tss_script, SEAL_BTC, 21);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, FEE_UTXO_BTC, 22);
+    {
+        let mut chain = chain.lock().unwrap();
+        chain.add_tx(seal_funding);
+        chain.add_tx(fee_funding);
+    }
+
+    let dir = data_dir("replay-save-fail");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, seal_outpoint)?;
+    let ledger_path = dir.join("ledger.json");
+    let ledger_before = std::fs::read(&ledger_path)?;
+    let user_invoice = build_address_invoice(
+        Network::Regtest,
+        &user_script,
+        asset.asset_id.parse()?,
+        InflatableFungibleAsset::schema().schema_id(),
+        WITHDRAW as u64,
+        None,
+    )?;
+    let tss_addr = engine.tss_address().to_string();
+    let fee = fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script);
+
+    // First build writes the archive and reserves the seal.
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert!(engine.ledger.is_seal_reserved(&seal_outpoint.to_string()));
+
+    // Simulate the crash window after builds.put but before ledger save became durable: the
+    // archive survives while the reopened ledger has no reservation yet. Spend the fee UTXO so
+    // sync() during the replay attempt is a no-op.
+    std::fs::write(&ledger_path, &ledger_before)?;
+    {
+        let mut chain = chain.lock().unwrap();
+        chain.spend(fee_outpoint);
+    }
+    drop(engine);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(!engine.ledger.is_seal_reserved(&seal_outpoint.to_string()));
+    engine.sync()?;
+
+    // Block the atomic ledger save during the archive replay path.
+    let blocker = dir.join("ledger.json.tmp");
+    std::fs::create_dir(&blocker)?;
+    let err = engine
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+        )
+        .expect_err("a failed ledger save during replay must surface");
+    assert!(
+        format!("{err:#}").contains("ledger.json.tmp"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !engine.ledger.is_seal_reserved(&seal_outpoint.to_string()),
+        "failed replay save must release the in-memory reservation"
+    );
+    std::fs::remove_dir(&blocker)?;
+
+    // Retry with empty input_seals: the released seal is selectable again and the retry must
+    // replay the archived build byte-for-byte rather than build a conflicting tx.
+    let retried = engine.build_withdrawal(
+        SYMBOL,
+        WITHDRAW,
+        &user_invoice,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert_eq!(retried.txid, first.txid, "retry must replay the archived txid");
+    assert_eq!(
+        retried.psbt.serialize(),
+        first.psbt.serialize(),
+        "retry must replay the archived PSBT"
+    );
+    assert!(
+        engine.ledger.is_seal_reserved(&seal_outpoint.to_string()),
+        "successful replay re-arms the seal reservation"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -449,9 +449,11 @@ func (b *btcWallet) replaySignedWithdrawTxs() {
 		switch {
 		case err == nil:
 			log.Debug("replaySignedWithdrawTxs rebroadcast", "burnTxHash", burnKey, "btcTxid", btcTxid.String())
+			b.recordReplayNativeWithdrawBroadcast(burnTxHash, tx, btcTxid.String())
 		case broadcastErrorIsAlreadyKnown(err):
 			log.Debug("replaySignedWithdrawTxs already known to the node",
 				"burnTxHash", burnKey, "btcTxid", btcTxid.String(), "err", err)
+			b.recordReplayNativeWithdrawBroadcast(burnTxHash, tx, btcTxid.String())
 		default:
 			log.Warn("replaySignedWithdrawTxs rebroadcast failed",
 				"burnTxHash", burnKey, "btcTxid", btcTxid.String(), "err", err)

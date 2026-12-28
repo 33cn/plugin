@@ -878,7 +878,7 @@ func Test_Withdraw_StickySealBlocksSealSwitch(t *testing.T) {
 //
 // E13 的形态（真实事故路径）：第一笔提现的找零 seal 在本地被登记为 pending-mint，而它在侧车
 // 侧由 sync() 依据 TSS UTXO 集合推导——tx1 一进 mempool 该 UTXO 就算 unspent ⇒ 侧车已把它
-// 升为 minted 且 select_seals 会选中它。校验前的 refreshSealStatuses 用侧车视图对齐本地，
+// 升为 minted 且 select_seals 会选中它。校验前的严格 seal 刷新用侧车视图对齐本地，
 // 于是本地也被提升为 minted，HR-5 护栏**不触发**（E13 说"方向反了"，指的就是这里）。
 //
 // 真正拦住它的是 E9/E11 的 sticky seal 绑定：本笔 burn 第一次构建时就记录了 seal 集合

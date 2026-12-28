@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -291,4 +292,86 @@ func TestQueryCrossChainInfoBounded_emptyRecordMeansNotOnChain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "bcrt1qlocal", info.GetTssAddress())
 	require.Equal(t, localPub.SerializeCompressed(), info.GetPubkey())
+}
+
+// TestCommitDKGToChain_terminalAnchorErrors tests finding 5: executor anchor/generation
+// mismatch errors returned by submit must fail closed immediately instead of stalling for the
+// whole context.
+func TestCommitDKGToChain_terminalAnchorErrors(t *testing.T) {
+	oldCommit := commitDKGRetryInterval
+	commitDKGRetryInterval = time.Millisecond
+	defer func() { commitDKGRetryInterval = oldCommit }()
+
+	for _, wantErr := range []string{
+		"dkg key material does not match btc anchor generation",
+		"dkg commit generation mismatch",
+		"no active btc generation to anchor new symbol",
+	} {
+		t.Run(wantErr, func(t *testing.T) {
+			svc := newTestTssService(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			query := func(string) (*rtypes.CrossChainInfo, error) {
+				return &rtypes.CrossChainInfo{}, nil
+			}
+			submitCalls := 0
+			submit := func(string, string, *rtypes.CommitDKG) (string, error) {
+				submitCalls++
+				return "", errors.New(wantErr)
+			}
+			start := time.Now()
+			err := svc.commitDKGToChainWith(ctx, svc.buildCommitDKGPayload(rtypes.BTCSymbol), query, submit)
+			require.Error(t, err)
+			require.ErrorContains(t, err, wantErr)
+			require.Equal(t, 1, submitCalls, "deterministic rejection must not be retried")
+			require.Less(t, time.Since(start), time.Second, "must return immediately, not stall until ctx")
+		})
+	}
+}
+
+// TestEstablishTargetGeneration_anchorChangeAbortsWait tests the wait-side guard: after the
+// CommitDKG was submitted, BTC's active generation advances past the target; the next query
+// iteration returns the deterministic refusal instead of stalling forever.
+func TestEstablishTargetGeneration_anchorChangeAbortsWait(t *testing.T) {
+	oldCommit := commitDKGRetryInterval
+	commitDKGRetryInterval = time.Millisecond
+	defer func() { commitDKGRetryInterval = oldCommit }()
+
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "anchor-change-1"),
+		&chaincfg.RegressionNetParams)
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1},
+		materialsByGen: map[uint64]*generationKeyMaterial{1: mat1},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+	genItem := func(gen uint64) *rtypes.CrossChainGenerationInfo {
+		return &rtypes.CrossChainGenerationInfo{
+			Generation: gen, Pubkey: mat1.pubBytes(),
+			TssAddress: mat1.Address.EncodeAddress(), PkScript: mat1.PkScript, Status: "active",
+		}
+	}
+	submitted := false
+	queryGenerations := func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
+		if !submitted {
+			return []*rtypes.CrossChainGenerationInfo{genItem(1)}, nil
+		}
+		return []*rtypes.CrossChainGenerationInfo{genItem(1), genItem(2)}, nil
+	}
+	queryInfo := func(string) (*rtypes.CrossChainInfo, error) {
+		return nil, errCrossChainInfoNotOnChain
+	}
+	submitDKG := func(string, string, *rtypes.CommitDKG) (string, error) {
+		submitted = true
+		return "dkg-tx", nil
+	}
+	start := time.Now()
+	err := svc.establishTargetGenerationOnChain("RGB20_NEW", mat1,
+		queryGenerations, nil, queryInfoWithAnchorGuard("RGB20_NEW", mat1, queryGenerations, nil, queryInfo), submitDKG)
+	require.Error(t, err)
+	var refusal *errGenerationDKGRefused
+	require.ErrorAs(t, err, &refusal)
+	require.Contains(t, err.Error(), "BTC active generation is already at 2")
+	require.True(t, submitted)
+	require.Less(t, time.Since(start), time.Second)
 }

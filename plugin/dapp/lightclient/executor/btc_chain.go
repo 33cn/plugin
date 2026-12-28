@@ -252,6 +252,11 @@ func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sd
 		newNodes = backfillBtcWorkWindow(newNodes, headers, sdb)
 	}
 	plan.state = &ltypes.BtcChainState{Nodes: newNodes}
+	// Backfill may shift the additive work scale to keep the oldest ancestor's work positive;
+	// keep the reported tipWork consistent with the tip node Work in the state we commit.
+	if len(newNodes) > 0 {
+		plan.tipWork = decodeBtcWork(newNodes[len(newNodes)-1].GetWork())
+	}
 	return plan, nil
 }
 

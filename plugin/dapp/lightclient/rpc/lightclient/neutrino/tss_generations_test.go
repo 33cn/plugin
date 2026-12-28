@@ -12,6 +12,7 @@ import (
 	"github.com/33cn/chain33/system/crypto/tss"
 	"github.com/33cn/chain33/system/crypto/tss/cggmp"
 	"github.com/33cn/chain33/types"
+	typesmocks "github.com/33cn/chain33/types/mocks"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
@@ -21,7 +22,9 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 func newGenerationFixture(t *testing.T, userID, seed string) *p2wshSignFixture {
@@ -210,11 +213,11 @@ func Test_pkScriptForGeneration(t *testing.T) {
 	require.NotEqual(t, oldMat.PkScript, newMat.PkScript)
 }
 
-// TestEnsureLoadedGenerationsOnChain_TargetGenerationMissingResubmits: restarting with local
-// {gen0, gen1} and cfg.Generation=1 while the chain only records gen0 must re-submit the
-// rotation apply for gen1; once gen1 is on chain it must not submit again.
-func TestEnsureLoadedGenerationsOnChain_TargetGenerationMissingResubmits(t *testing.T) {
-	oldGen := newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u", "ensure-old")
+// Test_verifyGenerationOnChain_TargetGenerationMissingSubmits: restarting with local
+// {gen0, gen1} and cfg.Generation=1 while the chain only records gen0 must submit the rotation
+// apply for gen1; once gen1 is on chain it must not submit again.
+func Test_verifyGenerationOnChain_TargetGenerationMissingSubmits(t *testing.T) {
+	oldGen := newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "ensure-old")
 	newGen := newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "ensure-new")
 	mat0 := generationMaterialFromFixture(t, 0, oldGen, &chaincfg.RegressionNetParams)
 	mat1 := generationMaterialFromFixture(t, 1, newGen, &chaincfg.RegressionNetParams)
@@ -241,25 +244,32 @@ func TestEnsureLoadedGenerationsOnChain_TargetGenerationMissingResubmits(t *test
 			PkScript: mat0.PkScript, Status: "active",
 		}}, nil
 	}
-	tracked := make(map[string]time.Time)
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainWith(
-		[]string{rtypes.BTCSymbol}, chainOnlyGen0, submit, tracked))
+	deps := generationRotationDeps{
+		symbols:             []string{rtypes.BTCSymbol},
+		queryGenerations:    chainOnlyGen0,
+		submit:              submit,
+		submittedApplies:    make(map[string]time.Time),
+		selectedActivations: make(map[string]int64),
+	}
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
 	require.Len(t, submitted, 1, "missing target generation must trigger a rotation apply")
 	require.Equal(t, uint64(1), submitted[0].GetGeneration())
 	require.Equal(t, mat1.pubBytes(), submitted[0].GetPubkey())
 	require.Equal(t, int64(15000), submitted[0].GetActivationHeight())
 
-	// The same retry pass while the apply awaits approval must not resubmit.
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainWith(
-		[]string{rtypes.BTCSymbol}, chainOnlyGen0, submit, tracked))
+	// Immediate retry while the apply awaits approval must not resubmit.
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
 	require.Len(t, submitted, 1, "an accepted apply must not be resubmitted before approval")
 
 	// A failed submission is reported so the caller retries.
-	failing := func(string, string, types.Message) (string, error) {
-		return "", fmt.Errorf("mempool unavailable")
+	failingDeps := generationRotationDeps{
+		symbols:             []string{rtypes.BTCSymbol},
+		queryGenerations:    chainOnlyGen0,
+		submit:              func(string, string, types.Message) (string, error) { return "", fmt.Errorf("mempool unavailable") },
+		submittedApplies:    make(map[string]time.Time),
+		selectedActivations: make(map[string]int64),
 	}
-	err := svc.ensureLoadedGenerationsOnChainWith(
-		[]string{rtypes.BTCSymbol}, chainOnlyGen0, failing, make(map[string]time.Time))
+	err := svc.verifyGenerationOnChainWith(mat1, failingDeps)
 	require.ErrorContains(t, err, "mempool unavailable")
 
 	submitted = nil
@@ -271,8 +281,8 @@ func TestEnsureLoadedGenerationsOnChain_TargetGenerationMissingResubmits(t *test
 				PkScript: mat1.PkScript, Status: "pending"},
 		}, nil
 	}
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainWith(
-		[]string{rtypes.BTCSymbol}, chainBoth, submit, nil))
+	deps.queryGenerations = chainBoth
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
 	require.Empty(t, submitted, "a target generation already on chain must not be resubmitted")
 }
 
@@ -506,13 +516,12 @@ func Test_validateGenerationDKGStart(t *testing.T) {
 		items     []*rtypes.CrossChainGenerationInfo
 		absent    bool
 		targetGen uint64
-		localGens []uint64
 		wantErr   bool
 	}{
-		{name: "absent symbol gen 1 allowed with gen1 target material", absent: true, targetGen: 1, localGens: []uint64{1}, wantErr: false},
-		{name: "absent symbol gen 1 refused without gen1 target material", absent: true, targetGen: 1, localGens: []uint64{0}, wantErr: true},
-		{name: "absent symbol gen 2 allowed with gen2 target material", absent: true, targetGen: 2, localGens: []uint64{2}, wantErr: false},
-		{name: "absent symbol gen 2 refused with only intermediate material", absent: true, targetGen: 2, localGens: []uint64{0, 1}, wantErr: true},
+		// Absent symbols must not require pre-existing target material before DKG: a node
+		// configured for gen N runs the DKG because that material does not exist yet.
+		{name: "absent symbol gen 1 allowed without local material", absent: true, targetGen: 1, wantErr: false},
+		{name: "absent symbol gen 2 allowed without local material", absent: true, targetGen: 2, wantErr: false},
 		{name: "next generation after gen0 allowed", items: []*rtypes.CrossChainGenerationInfo{gen0Item}, targetGen: 1, wantErr: false},
 		{name: "non-sequential generation refused", items: []*rtypes.CrossChainGenerationInfo{gen0Item}, targetGen: 2, wantErr: true},
 		{name: "existing target generation refused", items: []*rtypes.CrossChainGenerationInfo{gen0Item, gen1WrongItem}, targetGen: 1, wantErr: true},
@@ -525,12 +534,7 @@ func Test_validateGenerationDKGStart(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			local := make(map[uint64]bool)
-			for _, g := range tc.localGens {
-				local[g] = true
-			}
-			hasMaterial := func(gen uint64) bool { return local[gen] }
-			err := validateGenerationDKGStart("BTC", tc.items, tc.absent, tc.targetGen, hasMaterial)
+			err := validateGenerationDKGStart("BTC", tc.items, tc.absent, tc.targetGen)
 			if tc.wantErr {
 				require.Error(t, err)
 				var refusal *errGenerationDKGRefused
@@ -648,12 +652,12 @@ func Test_nextGenerationApplyMaterial(t *testing.T) {
 	require.ErrorAs(t, err, &refusal)
 }
 
-// Test_ensureLoadedGenerationsOnChain_newSymbolGenGtZero covers I7 with direct latest-generation
-// onboarding: with tss.generation=1 and BTC already recording generation 1, a newly configured
-// symbol with no CrossChainInfo is established by a single CommitDKG carrying the target
-// generation 1 material (matching the BTC anchor); no generation 0 commit or rotation apply is
-// replayed.
-func Test_ensureLoadedGenerationsOnChain_newSymbolGenGtZero(t *testing.T) {
+// Test_verifyGenerationOnChain_newSymbolDirectLatestGeneration covers I7 with direct
+// latest-generation onboarding on the production verification path: with tss.generation=1 and
+// BTC already recording generation 1, a newly configured symbol with no CrossChainInfo is
+// established by a single CommitDKG carrying the target generation 1 material (matching the BTC
+// anchor); no generation 0 commit or rotation apply is replayed.
+func Test_verifyGenerationOnChain_newSymbolDirectLatestGeneration(t *testing.T) {
 	oldCommit := commitDKGRetryInterval
 	commitDKGRetryInterval = time.Millisecond
 	defer func() { commitDKGRetryInterval = oldCommit }()
@@ -717,15 +721,16 @@ func Test_ensureLoadedGenerationsOnChain_newSymbolGenGtZero(t *testing.T) {
 		applied = append(applied, apply)
 		return "apply-tx", nil
 	}
-	deps := generationEnsureDeps{
-		queryGenerations: queryGenerations,
-		queryInfo:        queryInfo,
-		submitDKG:        submitDKG,
-		submit:           submit,
+	deps := generationRotationDeps{
+		symbols:             []string{rtypes.BTCSymbol, "RGB20_NEW"},
+		queryGenerations:    queryGenerations,
+		queryInfo:           queryInfo,
+		submitDKG:           submitDKG,
+		submit:              submit,
+		submittedApplies:    make(map[string]time.Time),
+		selectedActivations: make(map[string]int64),
 	}
-	symbols := []string{rtypes.BTCSymbol, "RGB20_NEW"}
-	tracked := make(map[string]time.Time)
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps(symbols, deps, tracked))
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
 
 	require.Len(t, committed, 1, "the missing symbol must get one initial CommitDKG")
 	require.Equal(t, "RGB20_NEW", committed[0].GetAssetSymbol())
@@ -735,7 +740,7 @@ func Test_ensureLoadedGenerationsOnChain_newSymbolGenGtZero(t *testing.T) {
 	require.Len(t, applied, 0, "onboarding at the target generation must not replay rotation applies")
 
 	// A retry pass must not resubmit the CommitDKG (the symbol now exists on chain).
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps(symbols, deps, tracked))
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
 	require.Len(t, committed, 1)
 	require.Len(t, applied, 0)
 }
@@ -991,22 +996,6 @@ func Test_restartPersistedGenerationFailsClosed(t *testing.T) {
 		require.Contains(t, err.Error(), "rotationActivationHeight")
 	})
 
-	t.Run("ensureLoaded treats unset activation height as failure", func(t *testing.T) {
-		svc := persisted(0)
-		deps := generationEnsureDeps{
-			queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
-				return []*rtypes.CrossChainGenerationInfo{item0}, nil
-			},
-			submit: func(string, string, types.Message) (string, error) {
-				t.Fatal("must not submit without an activation height")
-				return "", nil
-			},
-		}
-		err := svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, nil)
-		require.Error(t, err)
-		require.ErrorIs(t, err, errRotationActivationNotConfigured)
-	})
-
 	t.Run("chain generation with different pubkey refuses on restart", func(t *testing.T) {
 		items := []*rtypes.CrossChainGenerationInfo{
 			item0,
@@ -1164,7 +1153,33 @@ func Test_verifyGenerationOnChain_missingSymbolGeneration2(t *testing.T) {
 		require.Error(t, err)
 		var refusal *errGenerationDKGRefused
 		require.False(t, errors.As(err, &refusal), "waiting for BTC anchor must be retryable, not fatal")
-		require.Contains(t, err.Error(), "BTC anchor generation 2 not yet recorded")
+		require.Contains(t, err.Error(), "BTC anchor generation 2 not yet active")
+	})
+
+	t.Run("waits retryably while target BTC generation is pending", func(t *testing.T) {
+		pendingGen2 := genItem(2, mat2)
+		pendingGen2.Status = "pending"
+		pendingGen2.ActivationHeight = 1200
+		deps := generationRotationDeps{
+			symbols: []string{symbol},
+			queryGenerations: func(sym string) ([]*rtypes.CrossChainGenerationInfo, error) {
+				if sym == rtypes.BTCSymbol {
+					return []*rtypes.CrossChainGenerationInfo{genItem(0, mat0), genItem(1, mat1), pendingGen2}, nil
+				}
+				return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, sym)
+			},
+			queryHeight: func() (int64, error) { return 1000, nil },
+			submitDKG: func(string, string, *rtypes.CommitDKG) (string, error) {
+				t.Fatal("must not commit while the target BTC generation is still pending")
+				return "", nil
+			},
+			submit: func(string, string, types.Message) (string, error) { return "", nil },
+		}
+		err := svc.verifyGenerationOnChainWith(mat2, deps)
+		require.Error(t, err)
+		var refusal *errGenerationDKGRefused
+		require.False(t, errors.As(err, &refusal), "pending BTC anchor must be retryable wait, not fatal")
+		require.Contains(t, err.Error(), "not yet active")
 	})
 
 	t.Run("refuses when BTC anchor is ahead", func(t *testing.T) {
@@ -1211,8 +1226,8 @@ func Test_verifyGenerationOnChain_missingSymbolGeneration2(t *testing.T) {
 }
 
 // Test_generationDKGStartCheck_generation2AbsentSymbol verifies the pre-DKG gate accepts a
-// fresh gen2 DKG when a missing symbol has usable local generation 2 material (it is onboarded
-// directly at the target generation), and refuses when that target material is missing.
+// fresh gen2 DKG even when a missing symbol has no local generation 2 material yet: the DKG
+// creates that material, and the usable-material check runs after DKG before CommitDKG.
 func Test_generationDKGStartCheck_generation2AbsentSymbol(t *testing.T) {
 	mat0 := generationMaterialFromFixture(t, 0,
 		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "q1-gate-old"), &chaincfg.RegressionNetParams)
@@ -1243,67 +1258,8 @@ func Test_generationDKGStartCheck_generation2AbsentSymbol(t *testing.T) {
 
 	withoutTarget := &tssService{materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1}}
 	refusal, qerr = withoutTarget.generationDKGStartCheck(2, []string{rtypes.BTCSymbol, "RGB20_NEW"}, query)
-	require.Error(t, refusal)
+	require.NoError(t, refusal)
 	require.NoError(t, qerr)
-}
-
-// TestEnsureLoadedGenerationsOnChain_AcceptedApplyResubmitsUntilRecorded covers F3: an
-// accepted rotation apply whose transaction never lands on chain must not be suppressed
-// forever by submittedApplies; the next round after the retry interval resubmits it.
-func TestEnsureLoadedGenerationsOnChain_AcceptedApplyResubmitsUntilRecorded(t *testing.T) {
-	mat0 := generationMaterialFromFixture(t, 0,
-		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "f3-old"), &chaincfg.RegressionNetParams)
-	mat1 := generationMaterialFromFixture(t, 1,
-		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "f3-new"), &chaincfg.RegressionNetParams)
-	svc := &tssService{
-		cfg:            tssConfig{Generation: 1, RotationActivationHeight: 15000},
-		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1},
-		materialsByPub: make(map[string]*generationKeyMaterial),
-	}
-	now := time.Unix(1_700_000_000, 0)
-	var applied []*rtypes.ThresholdRotationApply
-	deps := generationEnsureDeps{
-		queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
-			// Chain never records generation 1.
-			return []*rtypes.CrossChainGenerationInfo{{
-				Generation: 0, Pubkey: mat0.pubBytes(),
-				TssAddress: mat0.Address.EncodeAddress(), PkScript: mat0.PkScript, Status: "active",
-			}}, nil
-		},
-		submit: func(_ string, _ string, payload types.Message) (string, error) {
-			apply, ok := payload.(*rtypes.ThresholdRotationApply)
-			require.True(t, ok)
-			applied = append(applied, apply)
-			return "txhash", nil
-		},
-		now:           func() time.Time { return now },
-		retryInterval: time.Minute,
-	}
-	tracked := make(map[string]time.Time)
-
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked))
-	require.Len(t, applied, 1, "missing target generation must submit a rotation apply")
-
-	// Same round within the retry interval: still throttled.
-	now = now.Add(30 * time.Second)
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked))
-	require.Len(t, applied, 1, "accepted apply must not be resubmitted before the retry interval")
-
-	// After the interval the chain still has no generation 1: resubmit.
-	now = now.Add(time.Minute)
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked))
-	require.Len(t, applied, 2, "accepted-but-unmined apply must be retried")
-
-	// A duplicate transaction response is an idempotent accepted submission, not a failure.
-	deps.submit = func(_ string, _ string, payload types.Message) (string, error) {
-		apply, ok := payload.(*rtypes.ThresholdRotationApply)
-		require.True(t, ok)
-		applied = append(applied, apply)
-		return "", fmt.Errorf("ErrDupTx: duplicate tx")
-	}
-	now = now.Add(time.Minute)
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked))
-	require.Len(t, applied, 3, "duplicate tx resubmission must count as accepted")
 }
 
 // Test_verifyGenerationOnChain_intermediateAcceptedResubmits covers F3 on the DKG retry loop:
@@ -1397,13 +1353,93 @@ func Test_rotationActivationHeightDeterministicAndTimelocked(t *testing.T) {
 	// Previous activation remains the deterministic anchor once it dominates.
 	anchored := computeRotationActivationHeight(12000, z1, height, true)
 	require.Greater(t, anchored, z1)
+
+	// Normal sequential catch-up: previous activation >= current height ⇒ prev+t, independent
+	// of node tip (no height-grid rounding).
+	prevFuture := int64(20000)
+	for _, h := range []int64{1000, 1001, 19999, 20000} {
+		got := computeRotationActivationHeight(12000, prevFuture, h, true)
+		require.Equal(t, prevFuture+rotationActivationTimelockBlocks, got, "height=%d", h)
+	}
+
+	// Exact grid boundary: when the window was missed, a need equal to a multiple of the
+	// timelock stays on that multiple (ceil must not advance an extra grid slot).
+	h := rotationActivationTimelockBlocks // need = h + 2*t = 3*t
+	got := computeRotationActivationHeight(0, 0, h, true)
+	require.Equal(t, h+rotationActivationLeadBlocks, got)
+	require.Zero(t, got%rotationActivationTimelockBlocks)
 }
 
-// Test_ensureLoadedGenerationsOnChain_SequentialCatchupTimelock covers N1 end to end with a
+// Test_verifyGenerationOnChain_reusesAcceptedActivation covers N1 payload stability: an
+// accepted-but-unrecorded apply must be resubmitted with the SAME activation height/applyId
+// across retry ticks while the chosen height still satisfies the timelock; a new activation
+// is computed only after the old one would violate currentHeight+timelock.
+func Test_verifyGenerationOnChain_reusesAcceptedActivation(t *testing.T) {
+	mat0 := generationMaterialFromFixture(t, 0,
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "n1-reuse-old"), &chaincfg.RegressionNetParams)
+	mat1 := generationMaterialFromFixture(t, 1,
+		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "n1-reuse-new"), &chaincfg.RegressionNetParams)
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1, RotationActivationHeight: 12000},
+		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1},
+		materialsByPub: make(map[string]*generationKeyMaterial),
+	}
+	height := int64(1000)
+	now := time.Unix(1_700_000_000, 0)
+	var applied []*rtypes.ThresholdRotationApply
+	deps := generationRotationDeps{
+		symbols: []string{rtypes.BTCSymbol},
+		queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
+			return []*rtypes.CrossChainGenerationInfo{{
+				Generation: 0, Pubkey: mat0.pubBytes(),
+				TssAddress: mat0.Address.EncodeAddress(), PkScript: mat0.PkScript, Status: "active",
+			}}, nil
+		},
+		queryHeight: func() (int64, error) { return height, nil },
+		submit: func(_ string, _ string, payload types.Message) (string, error) {
+			apply, ok := payload.(*rtypes.ThresholdRotationApply)
+			require.True(t, ok)
+			applied = append(applied, apply)
+			return "apply-tx", nil
+		},
+		submittedApplies:    make(map[string]time.Time),
+		selectedActivations: make(map[string]int64),
+		now:                 func() time.Time { return now },
+		retryInterval:       time.Minute,
+	}
+
+	// Height 1000 misses the old window ⇒ first chosen activation is the grid slot 43200.
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
+	require.Len(t, applied, 1)
+	firstActivation := applied[0].GetActivationHeight()
+	require.Equal(t, 3*rotationActivationTimelockBlocks, firstActivation)
+
+	// After the retry interval the node observes height 15000: recomputing from height would
+	// produce a new grid slot (57600), but the chosen 43200 is still >= height+timelock, so
+	// the retry must reuse the same activation and apply payload.
+	height = 15000
+	now = now.Add(time.Minute)
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
+	require.Len(t, applied, 2)
+	require.Equal(t, firstActivation, applied[1].GetActivationHeight(),
+		"retry must reuse chosen activation instead of recomputing at a grid boundary")
+	require.Equal(t, applied[0].GetPubkey(), applied[1].GetPubkey())
+
+	// At height 40000 the old 43200 would violate 40000+timelock ⇒ recompute a new activation.
+	height = 40000
+	now = now.Add(time.Minute)
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat1, deps))
+	require.Len(t, applied, 3)
+	require.Greater(t, applied[2].GetActivationHeight(), firstActivation)
+	require.GreaterOrEqual(t, applied[2].GetActivationHeight(),
+		height+rotationActivationTimelockBlocks)
+}
+
+// Test_verifyGenerationOnChain_SequentialCatchupTimelock covers N1 end to end with a
 // submit stub that enforces the executor's validateRotationApplyState rules: activation must
 // be strictly increasing and >= current height + timelock at both apply and a simulated later
 // approval height. Successive generations gen1 -> gen2 -> gen3 must be submitted and recorded.
-func Test_ensureLoadedGenerationsOnChain_SequentialCatchupTimelock(t *testing.T) {
+func Test_verifyGenerationOnChain_SequentialCatchupTimelock(t *testing.T) {
 	mat0 := generationMaterialFromFixture(t, 0,
 		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "n1-old"), &chaincfg.RegressionNetParams)
 	mat1 := generationMaterialFromFixture(t, 1,
@@ -1440,11 +1476,15 @@ func Test_ensureLoadedGenerationsOnChain_SequentialCatchupTimelock(t *testing.T)
 		return out
 	}
 
-	deps := generationEnsureDeps{
+	deps := generationRotationDeps{
+		symbols: []string{rtypes.BTCSymbol},
 		queryGenerations: func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
 			return items, nil
 		},
-		queryHeight: func() (int64, error) { return height, nil },
+		queryHeight:         func() (int64, error) { return height, nil },
+		submittedApplies:    make(map[string]time.Time),
+		selectedActivations: make(map[string]int64),
+		retryInterval:       time.Millisecond,
 		submit: func(_ string, _ string, payload types.Message) (string, error) {
 			apply, ok := payload.(*rtypes.ThresholdRotationApply)
 			require.True(t, ok)
@@ -1487,10 +1527,9 @@ func Test_ensureLoadedGenerationsOnChain_SequentialCatchupTimelock(t *testing.T)
 		})
 	}
 
-	tracked := make(map[string]time.Time)
 	for gen := uint64(1); gen <= 3; gen++ {
 		deps.now = func() time.Time { return time.Unix(1_700_000_000+height, 0) }
-		err := svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked)
+		err := svc.verifyGenerationOnChainWith(mat3, deps)
 		if gen < 3 {
 			require.Error(t, err, "intermediate generation %d apply must report retryable incomplete", gen)
 		} else {
@@ -1503,46 +1542,57 @@ func Test_ensureLoadedGenerationsOnChain_SequentialCatchupTimelock(t *testing.T)
 
 	// Once generation 3 is recorded on chain, no further apply is submitted.
 	deps.now = func() time.Time { return time.Unix(1_700_000_000+height, 0) }
-	require.NoError(t, svc.ensureLoadedGenerationsOnChainDeps([]string{rtypes.BTCSymbol}, deps, tracked))
+	require.NoError(t, svc.verifyGenerationOnChainWith(mat3, deps))
 	require.Len(t, submitted, 3, "recorded target generation must not be resubmitted")
 }
 
-// Test_generationDKGStartCheck_refusesPublicOnlyMaterial covers the usable-share gate:
-// generation material that carries only public DKG parameters (no refresh share, or an empty
-// refresh share) must not count as available for onboarded target generations.
-func Test_generationDKGStartCheck_refusesPublicOnlyMaterial(t *testing.T) {
+// Test_generationDKGStartCheck_absentSymbolDoesNotRequireLocalMaterial reproduces the pre-DKG
+// deadlock: local gen0 material exists, cfg.Generation=1 (target material absent by definition,
+// because the DKG is about to create it), and a new symbol has no CrossChainInfo yet. The gate
+// must allow the DKG to start; the usable-material check runs only after DKG, in the absent
+// CommitDKG path (see the post-DKG public-only refusal test in Test_verifyGenerationOnChain).
+func Test_generationDKGStartCheck_absentSymbolDoesNotRequireLocalMaterial(t *testing.T) {
 	mat0 := generationMaterialFromFixture(t, 0,
-		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "pubonly-old"), &chaincfg.RegressionNetParams)
-	mat1 := generationMaterialFromFixture(t, 1,
-		newGenerationFixture(t, "1MCurL8dSuJUWQKabUCGYXuM9Ypm5ftN9s", "pubonly-mid"), &chaincfg.RegressionNetParams)
-	// Public-only: DKG public parameters remain, refresh/share material is missing.
-	mat0.Refresh = nil
-	mat1.Refresh = &cggmp.RefreshResult{Share: nil}
-
+		newGenerationFixture(t, "1AmRYcURfDGxBhiaJAvEGRkvkoM7ztn1u", "gate-deadlock-0"), &chaincfg.RegressionNetParams)
+	gen0Item := &rtypes.CrossChainGenerationInfo{
+		Generation: 0, Pubkey: mat0.pubBytes(), TssAddress: mat0.Address.EncodeAddress(),
+		PkScript: mat0.PkScript, Status: "active",
+	}
 	query := func(symbol string) ([]*rtypes.CrossChainGenerationInfo, error) {
+		if symbol == rtypes.BTCSymbol {
+			return []*rtypes.CrossChainGenerationInfo{gen0Item}, nil
+		}
 		return nil, fmt.Errorf("%w: %s", errCrossChainInfoNotOnChain, symbol)
 	}
-	svc := &tssService{materialsByGen: map[uint64]*generationKeyMaterial{0: mat0, 1: mat1}}
+	svc := &tssService{
+		cfg:            tssConfig{Generation: 1},
+		materialsByGen: map[uint64]*generationKeyMaterial{0: mat0},
+	}
 
-	refusal, qerr := svc.generationDKGStartCheck(1, []string{"RGB20_NEW"}, query)
-	require.NoError(t, qerr)
-	require.Error(t, refusal)
-	var genRefusal *errGenerationDKGRefused
-	require.ErrorAs(t, refusal, &genRefusal)
-	require.Contains(t, refusal.Error(), "no usable local key material for target generation 1")
-
-	// A usable share on gen0 does not substitute for the target generation's material.
-	mat0.Refresh = &cggmp.RefreshResult{Share: []byte{0x02}}
-	refusal, qerr = svc.generationDKGStartCheck(1, []string{"RGB20_NEW"}, query)
-	require.NoError(t, qerr)
-	require.Error(t, refusal)
-	require.ErrorAs(t, refusal, &genRefusal)
-
-	// Once the target generation carries a usable share it is accepted.
-	mat1.Refresh = &cggmp.RefreshResult{Share: []byte{0x03}}
-	refusal, qerr = svc.generationDKGStartCheck(1, []string{"RGB20_NEW"}, query)
-	require.NoError(t, qerr)
+	// Direct gate check plus the full production ensureGenerationDKGAllowed path with an
+	// active fork gate and a chain query answering BTC=gen0 / new symbol=absent.
+	refusal, qerr := svc.generationDKGStartCheck(1, []string{rtypes.BTCSymbol, "RGB20_NEW"}, query)
 	require.NoError(t, refusal)
+	require.NoError(t, qerr)
+
+	chain := &typesmocks.Chain33Client{}
+	chain.On("QueryChain", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, in *types.ChainExecutor, _ ...grpc.CallOption) (*types.Reply, error) {
+			req := &rtypes.ReqCrossChainGenerations{}
+			require.NoError(t, types.Decode(in.GetParam(), req))
+			list := &rtypes.CrossChainGenerations{AssetSymbol: req.GetAssetSymbol()}
+			if req.GetAssetSymbol() == rtypes.BTCSymbol {
+				list.Items = []*rtypes.CrossChainGenerationInfo{gen0Item}
+			}
+			return &types.Reply{IsOk: true, Msg: types.Encode(list)}, nil
+		})
+	svc.client = &neutrinoClient{
+		ctx:               context.Background(),
+		cfg:               config{Rgb20: rgb20Config{Contracts: []rgb20Contract{{Symbol: "RGB20_NEW"}}}},
+		mainChainGrpc:     chain,
+		mainChainForkGate: newTestActiveForkGate(),
+	}
+	require.NoError(t, svc.ensureGenerationDKGAllowed(1))
 }
 
 // Test_targetGenerationApplyRetry_AcceptedButUnrecorded covers the F3 follow-up: an accepted

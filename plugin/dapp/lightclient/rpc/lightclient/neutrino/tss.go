@@ -313,34 +313,9 @@ func (t *tssService) init() {
 		t.resolveMaterialGenerations()
 		targetMissing := t.cfg.Generation > 0 && t.materialForGeneration(t.cfg.Generation) == nil
 		if !targetMissing {
-			if t.cfg.Generation > 0 {
-				// Persisted multi-generation material must pass the same on-chain
-				// consistency/acceptance verification as a fresh DKG before this node is
-				// allowed to sign: a previous run that panicked after persisting the material
-				// (rotationActivationHeight unset, chain key mismatch, non-sequential target,
-				// rejected apply) must fail closed again on restart, not silently proceed.
-				target := t.materialForGeneration(t.cfg.Generation)
-				if target == nil || target.PublicKey == nil {
-					refusal := &errGenerationDKGRefused{
-						Symbol:     rtypes.BTCSymbol,
-						Generation: t.cfg.Generation,
-						Reason:     "local key material for the target generation is missing",
-					}
-					log.Error("init tssService loaded generation material missing, refuse to start", "err", refusal)
-					panic(refusal)
-				}
-				if err := t.verifyGenerationOnChainLoop(target); err != nil {
-					log.Error("init tssService loaded generation key material rejected by chain, refuse to start",
-						"generation", t.cfg.Generation, "err", err)
-					panic(err)
-				}
-			} else {
-				t.ensureDKGOnChain()
-			}
-			if err := t.ensureRefreshResult(); err != nil {
-				// 不可恢复的材料缺失（根 share 已抹掉且 refresh 记录不可用）：拒绝启动，
-				// 不能"看起来起来了"却签不了名，也不能进入注定失败的 refresh 重试循环。
-				log.Error("init tssService unrecoverable tss key material, refuse to start", "err", err)
+			if err := t.completeLoadedGenerationMaterial(t.verifyGenerationOnChainLoop); err != nil {
+				log.Error("init tssService loaded generation key material rejected or unrecoverable, refuse to start",
+					"generation", t.cfg.Generation, "err", err)
 				panic(err)
 			}
 			t.dkgCompleted.Store(true)
@@ -566,6 +541,37 @@ func (t *tssService) writeTssRecord(key string, data []byte) error {
 	}
 	log.Debug("writeTssRecord success", "key", key, "len", len(data))
 	return nil
+}
+
+// completeLoadedGenerationMaterial finishes startup from persisted key material.
+//
+// For generation > 0 the refresh material must be recovered/created BEFORE on-chain
+// verification: an absent-symbol CommitDKG requires usable signing material (readyForSign),
+// and a crash between persisting the DKG (with root share) and persisting the refresh record
+// is recoverable by rerunning refresh. Verifying first would see public-only material and
+// panic with a refusal before the recoverable refresh had a chance to run. Unrecoverable
+// material (root share already stripped and refresh record missing) still fails closed in
+// ensureRefreshResult.
+func (t *tssService) completeLoadedGenerationMaterial(verify func(*generationKeyMaterial) error) error {
+	if t.cfg.Generation > 0 {
+		target := t.materialForGeneration(t.cfg.Generation)
+		if target == nil || target.PublicKey == nil {
+			return &errGenerationDKGRefused{
+				Symbol:     rtypes.BTCSymbol,
+				Generation: t.cfg.Generation,
+				Reason:     "local key material for the target generation is missing",
+			}
+		}
+		if err := t.ensureRefreshResult(); err != nil {
+			return err
+		}
+		if verify == nil {
+			return fmt.Errorf("no generation verification callback configured")
+		}
+		return verify(target)
+	}
+	t.ensureDKGOnChain()
+	return t.ensureRefreshResult()
 }
 
 // loadDKGFromDB 载入 CGGMP DKG 结果（bucket rgbx-tss / key cggmp-dkg-result，JSON）。

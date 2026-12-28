@@ -186,64 +186,6 @@ func newGatingTestMaterial(t *testing.T) *generationKeyMaterial {
 	}
 }
 
-func TestEnsureLoadedGenerationsOnChainWith_waitingSentinelPreservedNoErrorLog(t *testing.T) {
-	buf := captureNeutrinoLog(t)
-	mat := newGatingTestMaterial(t)
-	svc := &tssService{cfg: tssConfig{Generation: 1, RotationActivationHeight: 100}}
-	svc.registerMaterial(mat)
-
-	query := func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
-		return []*rtypes.CrossChainGenerationInfo{{Generation: 0, Pubkey: []byte{1}}}, nil
-	}
-	submit := func(string, string, types.Message) (string, error) {
-		return "", rtypes.ErrWaitingForMainChainForkActivation
-	}
-	err := svc.ensureLoadedGenerationsOnChainWith([]string{rtypes.BTCSymbol}, query, submit, nil)
-	require.Error(t, err)
-	require.True(t, IsWaitingForMainChainForkActivation(err), "err=%v", err)
-	require.NotContains(t, buf.String(), "lvl=eror", "fork waiting must not log ERROR")
-}
-
-func TestEnsureLoadedGenerationsOnChainWith_gatesBeforeQuery(t *testing.T) {
-	mat := newGatingTestMaterial(t)
-	q := newFakeForkQuery(map[string]int64{mainChainForkRgbx: 10}, 5) // not active yet
-	n := &neutrinoClient{
-		ctx:               context.Background(),
-		mainChainGrpc:     &typesmocks.Chain33Client{},
-		mainChainForkGate: newMainChainForkGate(q, time.Minute),
-	}
-	svc := &tssService{client: n, cfg: tssConfig{Generation: 1, RotationActivationHeight: 100}}
-	svc.registerMaterial(mat)
-
-	queryCalls, submitCalls := 0, 0
-	query := func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
-		queryCalls++
-		return nil, nil
-	}
-	submit := func(string, string, types.Message) (string, error) {
-		submitCalls++
-		return "", nil
-	}
-	err := svc.ensureLoadedGenerationsOnChainWith([]string{rtypes.BTCSymbol}, query, submit, nil)
-	require.True(t, IsWaitingForMainChainForkActivation(err), "err=%v", err)
-	require.Zero(t, queryCalls, "inactive fork must not query the chain")
-	require.Zero(t, submitCalls)
-
-	// Active fork proceeds and recognises the target generation already on chain.
-	svc.client.mainChainForkGate = newMainChainForkGate(activeForkQuery(), time.Minute)
-	query = func(string) ([]*rtypes.CrossChainGenerationInfo, error) {
-		queryCalls++
-		return []*rtypes.CrossChainGenerationInfo{{
-			Generation: 1, Pubkey: mat.pubBytes(), TssAddress: mat.Address.EncodeAddress(),
-			PkScript: mat.PkScript, Status: "active",
-		}}, nil
-	}
-	err = svc.ensureLoadedGenerationsOnChainWith([]string{rtypes.BTCSymbol}, query, submit, nil)
-	require.NoError(t, err)
-	require.Equal(t, 1, queryCalls)
-	require.Zero(t, submitCalls)
-}
-
 func TestCrossChainPrecisionSubmitWaitingSentinelSkipsStallReport(t *testing.T) {
 	buf := captureNeutrinoLog(t)
 	baseTime := time.Unix(1_700_000_000, 0)
