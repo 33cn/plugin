@@ -11,6 +11,7 @@ use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd};
+use rgb_sidecar::build_store::key_digest;
 use rgb_sidecar::engine::{
     apply_expected_closed_seals, seal_set_key, FeeInputCandidate, RgbEngine, RollbackFailurePhase,
 };
@@ -741,6 +742,102 @@ fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
         psbt.inputs[i].final_script_sig = Some(ScriptBuf::new());
     }
     Ok(psbt)
+}
+
+/// Finalizing a withdrawal clears its request-index entry (it is no longer a pending build), and
+/// a stale entry left by an older build is removed by an idempotent re-finalize. A stale entry
+/// whose archive is gone must report the finalized terminal state, not "pending build".
+#[test]
+fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_finalized() -> Result<()>
+{
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("withdraw-index-clear");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let built = engine.build_withdrawal(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let request_key = engine
+        .ledger
+        .withdrawal_requests
+        .keys()
+        .next()
+        .expect("build must index the request")
+        .clone();
+    let stale = engine.ledger.withdrawal_requests[&request_key].clone();
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+
+    let (txid, _, _) = engine.finalize_withdrawal(&signed)?;
+    assert_eq!(txid, built.txid);
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "finalize must remove the request index entry"
+    );
+
+    // Older builds left the index entry behind; an idempotent re-finalize cleans it up.
+    engine
+        .ledger
+        .withdrawal_requests
+        .insert(request_key.clone(), stale.clone());
+    let (txid2, _, _) = engine.finalize_withdrawal(&signed)?;
+    assert_eq!(txid2, txid);
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "idempotent re-finalize must clean a stale index entry"
+    );
+
+    // The cleared index survives a restart and does not bring the pending build back.
+    drop(engine);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(engine.ledger.withdrawal_requests.is_empty());
+
+    // Simulate a legacy stale entry whose archive file is missing: the request is already
+    // finalized, so the error must say so instead of calling it a pending build.
+    let archive = engine
+        .builds
+        .path_for_digest(&key_digest(&stale.seal_set_key));
+    std::fs::remove_file(&archive)?;
+    engine.ledger.withdrawal_requests.insert(request_key, stale);
+    engine.save()?;
+    let err = engine
+        .build_withdrawal(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+        )
+        .expect_err("a finalized request with no archive must not replay or rebuild");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("already finalized") && !msg.contains("pending build"),
+        "unexpected error: {msg}"
+    );
+    Ok(())
 }
 
 /// A ledger write failure during finalize must roll back both the Stock merge and the ledger

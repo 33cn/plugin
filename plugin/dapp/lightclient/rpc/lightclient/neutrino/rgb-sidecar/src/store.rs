@@ -103,6 +103,7 @@ pub fn open_stock(dir: &Path) -> Result<SqliteStock, StoreError> {
 
     std::fs::create_dir_all(dir)
         .map_err(|e| StoreError::at(dir, format!("cannot create the RGB stock directory: {e}")))?;
+    recover_interrupted_restore(dir)?;
     let path = stock_path(dir);
     SqliteStock::open(&path).map_err(|e| {
         StoreError::at(
@@ -260,27 +261,28 @@ impl StockSnapshot {
         }
 
         // Keep the original database and its sidecars intact under backup names until the new
-        // database is durably in place. A crash or error in between can then roll back.
+        // database is durably in place. An error in between rolls back immediately; a crash in
+        // between is recovered on the next start by `recover_interrupted_restore`.
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut move_failed: Option<StoreError> = None;
-        let mut sources = Vec::with_capacity(1 + SIDECAR_SUFFIXES.len());
-        sources.push(self.db_path.clone());
+        let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(1 + SIDECAR_SUFFIXES.len());
+        pairs.push((self.db_path.clone(), backup_base.clone()));
         for suffix in SIDECAR_SUFFIXES {
-            sources.push(sidecar_path(&self.db_path, suffix));
+            pairs.push((
+                sidecar_path(&self.db_path, suffix),
+                sidecar_path(&backup_base, suffix),
+            ));
         }
-        for src in sources {
-            let backup = if src == self.db_path {
-                backup_base.clone()
-            } else {
-                let suffix = src
-                    .strip_prefix(&self.db_path)
-                    .ok()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("");
-                sidecar_path(&backup_base, suffix)
-            };
+        for (src, backup) in pairs {
             match std::fs::rename(&src, &backup) {
-                Ok(()) => moved.push((src, backup)),
+                Ok(()) => {
+                    moved.push((src, backup));
+                    if let Err(e) = hook(RestoreHookPoint::FileMoved) {
+                        let _ = rollback_backups(&moved);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     move_failed = Some(StoreError::at(
@@ -394,9 +396,85 @@ impl StockSnapshot {
 
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+const BACKUP_PREFIX: &str = ".stock-backup-";
+
+/// Recover the canonical stock database if a previous restore crashed after moving the live files
+/// aside and before putting the new snapshot in place.
+///
+/// A crash during [`StockSnapshot::restore`] between the backup move and the final rename leaves
+/// no canonical `rgb-stock.sqlite` but a `.stock-backup-<pid>-<seq>.sqlite` set (main file plus
+/// whichever sidecars were moved). On the next start the newest such set is renamed back into place
+/// so the original database and its sidecars are restored instead of starting empty beside a
+/// ledger that still references the old state. If the canonical database exists the backup files
+/// are left alone (they belong to a restore that already committed).
+fn recover_interrupted_restore(dir: &Path) -> Result<(), StoreError> {
+    let db_path = stock_path(dir);
+    if db_path.exists() {
+        return Ok(());
+    }
+    let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| StoreError::at(dir, format!("read the RGB stock directory: {e}")))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| StoreError::at(dir, format!("read the RGB stock directory: {e}")))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(BACKUP_PREFIX) || !name_str.ends_with(".sqlite") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((path, modified));
+    }
+    let Some((backup, _)) = candidates
+        .into_iter()
+        .max_by(|(pa, ma), (pb, mb)| ma.cmp(mb).then_with(|| pa.cmp(pb)))
+    else {
+        return Ok(());
+    };
+
+    // Move the sidecars first and the main database last: if a rename fails midway the canonical
+    // main file is still absent, so the next start retries the recovery from the same backup.
+    for suffix in SIDECAR_SUFFIXES {
+        let src = sidecar_path(&backup, suffix);
+        if !src.exists() {
+            continue;
+        }
+        let dst = sidecar_path(&db_path, suffix);
+        std::fs::rename(&src, &dst).map_err(|e| {
+            StoreError::at(
+                &src,
+                format!("recover interrupted stock restore: move sidecar into place: {e}"),
+            )
+        })?;
+    }
+    std::fs::rename(&backup, &db_path).map_err(|e| {
+        StoreError::at(
+            &backup,
+            format!("recover interrupted stock restore: move backup into place: {e}"),
+        )
+    })?;
+    sync_parent_dir(&db_path)?;
+    eprintln!(
+        "rgb-sidecar: recovered RGB stock from interrupted restore backup {}",
+        backup.display()
+    );
+    Ok(())
+}
+
 /// Test-only injection points inside [`StockSnapshot::restore_with_hook`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreHookPoint {
+    /// Called after each successful rename of a live file to its backup name.
+    FileMoved,
     BackupsMoved,
     Renamed,
     PragmaApplied,
@@ -796,6 +874,316 @@ mod test {
                 .all(|n| !n.starts_with(".stock-restore-") && !n.starts_with(".stock-backup-")),
             "successful restore must clean up temporary and backup files: {names:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SIDECAR_MARKERS: [(&str, &[u8]); 3] = [
+        ("-wal", b"wal-marker"),
+        ("-shm", b"shm-marker"),
+        ("-journal", b"journal-marker"),
+    ];
+
+    fn write_sidecar_markers(dir: &Path) {
+        for (suffix, bytes) in SIDECAR_MARKERS {
+            std::fs::write(sidecar_path(&stock_path(dir), suffix), bytes).unwrap();
+        }
+    }
+
+    fn assert_sidecar_markers(dir: &Path) {
+        for (suffix, bytes) in SIDECAR_MARKERS {
+            let path = sidecar_path(&stock_path(dir), suffix);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "sidecar {suffix} must be restored intact"
+            );
+        }
+    }
+
+    fn assert_no_stock_backup_or_temp(dir: &Path) {
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with(".stock-restore-") && !n.starts_with(".stock-backup-")),
+            "no temporary or backup files may remain: {names:?}"
+        );
+    }
+
+    /// Regression: the sidecar backup path must be a distinct name, not collide with the main
+    /// database backup. With `-wal`/`-shm`/`-journal` present, a failure at any point must restore
+    /// the original database and every sidecar byte for byte.
+    #[test]
+    fn failed_restore_with_sidecars_restores_every_file_without_backup_collision() {
+        #[derive(Clone, Copy)]
+        enum FailAt {
+            FirstMove,
+            SecondMove,
+            BackupsMoved,
+            Renamed,
+            PragmaApplied,
+        }
+        for fail_at in [
+            FailAt::FirstMove,
+            FailAt::SecondMove,
+            FailAt::BackupsMoved,
+            FailAt::Renamed,
+            FailAt::PragmaApplied,
+        ] {
+            let name = match fail_at {
+                FailAt::FirstMove => "sidecar-fail-move1",
+                FailAt::SecondMove => "sidecar-fail-move2",
+                FailAt::BackupsMoved => "sidecar-fail-backups",
+                FailAt::Renamed => "sidecar-fail-renamed",
+                FailAt::PragmaApplied => "sidecar-fail-pragma",
+            };
+            let (dir, snapshot) = snapshot_with_post_snapshot_data(name);
+            write_sidecar_markers(&dir);
+            let original_db = std::fs::read(stock_path(&dir)).unwrap();
+            let mut moves = 0usize;
+            let err = snapshot
+                .restore_with_hook(|point| {
+                    let fail = match fail_at {
+                        FailAt::FirstMove => {
+                            point == RestoreHookPoint::FileMoved && {
+                                moves += 1;
+                                moves == 1
+                            }
+                        }
+                        FailAt::SecondMove => {
+                            point == RestoreHookPoint::FileMoved && {
+                                moves += 1;
+                                moves == 2
+                            }
+                        }
+                        FailAt::BackupsMoved => point == RestoreHookPoint::BackupsMoved,
+                        FailAt::Renamed => point == RestoreHookPoint::Renamed,
+                        FailAt::PragmaApplied => point == RestoreHookPoint::PragmaApplied,
+                    };
+                    if fail {
+                        Err(StoreError::at(
+                            &snapshot.db_path,
+                            "injected failure during restore",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("injected failure must fail the restore");
+            assert!(
+                format!("{err}").contains("injected failure"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                std::fs::read(stock_path(&dir)).unwrap(),
+                original_db,
+                "{name}: the original database must be restored byte for byte"
+            );
+            assert_sidecar_markers(&dir);
+            assert_no_stock_backup_or_temp(&dir);
+            // Drop the marker sidecars (not valid WAL contents) and verify the database opens.
+            for suffix in SIDECAR_SUFFIXES {
+                std::fs::remove_file(sidecar_path(&stock_path(&dir), suffix)).unwrap();
+            }
+            let stock = open_stock(&dir).expect("original database must open after rollback");
+            assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+            assert!(stock.schema(BFA_SCHEMA_ID).is_ok());
+            drop(stock);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// With sidecars present a successful restore must not leave a backup name collision: every
+    /// backup file is cleaned up and the restored database has the snapshot's content.
+    #[test]
+    fn successful_restore_with_sidecars_cleans_up_without_collision() {
+        let (dir, snapshot) = snapshot_with_post_snapshot_data("sidecar-clean");
+        write_sidecar_markers(&dir);
+        snapshot.restore().expect("restore must succeed");
+        assert_no_stock_backup_or_temp(&dir);
+        for suffix in SIDECAR_SUFFIXES {
+            // The restore renamed the marker sidecars away; anything left is SQLite's own.
+            let path = sidecar_path(&stock_path(&dir), suffix);
+            if suffix != "-journal" && path.exists() {
+                let content = std::fs::read(&path).unwrap();
+                assert_ne!(
+                    content,
+                    SIDECAR_MARKERS
+                        .iter()
+                        .find(|(s, _)| *s == suffix)
+                        .unwrap()
+                        .1,
+                    "the old sidecar {suffix} must not survive the restore"
+                );
+            }
+        }
+        let stock = open_stock(&dir).unwrap();
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(
+            stock.schema(BFA_SCHEMA_ID).is_err(),
+            "successful restore must return to the snapshot state"
+        );
+        drop(stock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a valid RGB stock database with a marker row, in WAL mode with live `-wal`/`-shm`
+    /// sidecars, and place copies of all three files at the given backup base path in `target`.
+    fn place_backup_set(target: &Path, backup_name: &str, marker: i64) {
+        let staging = dir(&format!("staging-{backup_name}"));
+        std::fs::create_dir_all(&staging).unwrap();
+        {
+            let mut stock = open_stock(&staging).unwrap();
+            stock
+                .import_schema_definition(InflatableFungibleAsset::schema_definition())
+                .unwrap();
+        }
+        let conn = Connection::open(stock_path(&staging)).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        conn.execute_batch("CREATE TABLE marker (v INTEGER); INSERT INTO marker VALUES (1);")
+            .unwrap();
+        conn.execute("UPDATE marker SET v = ?1", [marker]).unwrap();
+        let base = target.join(backup_name);
+        std::fs::copy(stock_path(&staging), &base).unwrap();
+        for suffix in SIDECAR_SUFFIXES {
+            let src = sidecar_path(&stock_path(&staging), suffix);
+            if src.exists() {
+                std::fs::copy(&src, sidecar_path(&base, suffix)).unwrap();
+            }
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    fn marker_value(stock_path: &Path) -> i64 {
+        Connection::open(stock_path)
+            .unwrap()
+            .query_row("SELECT v FROM marker", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// A crash after moving the live database and sidecars to backup names leaves no canonical
+    /// file. The next start must recover the newest complete backup set (main + sidecars) instead
+    /// of creating an empty stock beside a ledger that still references the old state.
+    #[test]
+    fn open_stock_recovers_an_interrupted_restore_from_backup_files() {
+        let dir = dir("recover-moved");
+        std::fs::create_dir_all(&dir).unwrap();
+        place_backup_set(&dir, ".stock-backup-100-1.sqlite", 7);
+        let backup_main = dir.join(".stock-backup-100-1.sqlite");
+        assert!(backup_main.is_file());
+        assert!(!stock_path(&dir).exists());
+
+        let stock = open_stock(&dir).expect("interrupted restore must be recovered");
+        assert!(
+            stock.schema(IFA_SCHEMA_ID).is_ok(),
+            "recovered database must hold the original stock state"
+        );
+        drop(stock);
+        assert!(stock_path(&dir).is_file(), "canonical database restored");
+        assert!(
+            !backup_main.exists(),
+            "the recovered backup must be renamed into place"
+        );
+        assert_eq!(marker_value(&stock_path(&dir)), 7);
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.starts_with(".stock-backup-")),
+            "recovered backup set must not leave residue: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Multiple leftover backup sets: the newest main backup wins, and its own sidecars are the
+    /// ones restored (no cross-set mixing).
+    #[test]
+    fn open_stock_recovers_the_newest_backup_set() {
+        let dir = dir("recover-newest");
+        std::fs::create_dir_all(&dir).unwrap();
+        place_backup_set(&dir, ".stock-backup-200-1.sqlite", 1);
+        place_backup_set(&dir, ".stock-backup-50-9.sqlite", 2);
+        let older = dir.join(".stock-backup-200-1.sqlite");
+        let newer = dir.join(".stock-backup-50-9.sqlite");
+        let now = std::time::SystemTime::now();
+        std::fs::File::open(&older)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        std::fs::File::open(&newer)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        for suffix in SIDECAR_SUFFIXES {
+            if let Ok(file) = std::fs::File::open(sidecar_path(&older, suffix)) {
+                file.set_modified(now - Duration::from_secs(60)).unwrap();
+            }
+            if let Ok(file) = std::fs::File::open(sidecar_path(&newer, suffix)) {
+                file.set_modified(now).unwrap();
+            }
+        }
+
+        let stock = open_stock(&dir).expect("newest backup set must be recovered");
+        drop(stock);
+        assert_eq!(
+            marker_value(&stock_path(&dir)),
+            2,
+            "the newest backup set (by mtime) must win"
+        );
+        assert!(older.exists(), "the older backup set is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash after the restore renamed the new snapshot into place (backups not yet cleaned)
+    /// leaves a canonical database: the next start uses it and does not resurrect the backup.
+    #[test]
+    fn open_stock_keeps_canonical_database_when_backups_are_left_behind() {
+        let dir = dir("recover-after-rename");
+        std::fs::create_dir_all(&dir).unwrap();
+        place_backup_set(&dir, ".stock-backup-300-1.sqlite", 1);
+        {
+            let mut stock = open_stock(&dir).unwrap();
+            // `open_stock` above recovered the backup; simulate a committed restore's leftover
+            // backup beside a canonical database holding a different state.
+            stock
+                .import_schema_definition(BridgedFungibleAsset::schema_definition())
+                .unwrap();
+        }
+        let leftover = dir.join(".stock-backup-999-9.sqlite");
+        place_backup_set(&dir, ".stock-backup-999-9.sqlite", 3);
+
+        let stock = open_stock(&dir).expect("canonical database must open");
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(
+            stock.schema(BFA_SCHEMA_ID).is_ok(),
+            "the canonical database must not be replaced by a leftover backup"
+        );
+        drop(stock);
+        assert_eq!(marker_value(&stock_path(&dir)), 1);
+        assert!(leftover.exists(), "leftover backup is left untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No backup present: a new directory still starts as an empty stock (and stray sidecar
+    /// backups without a main backup are not mistaken for a recoverable set).
+    #[test]
+    fn open_stock_without_backups_starts_empty() {
+        let dir = dir("recover-none");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".stock-backup-1-1.sqlite-wal"), b"stray").unwrap();
+        let stock = open_stock(&dir).expect("a fresh directory must open");
+        assert!(stock.contracts().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

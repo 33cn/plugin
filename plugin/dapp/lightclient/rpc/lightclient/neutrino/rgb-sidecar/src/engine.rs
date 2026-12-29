@@ -1066,7 +1066,7 @@ impl RgbEngine {
         if tip == 0 {
             return Ok(0); // 没有链视图，不裁
         }
-        let mut candidates: Vec<(String, u32)> = Vec::new();
+        let mut candidates: Vec<(String, String, u32)> = Vec::new();
         for fin in self.ledger.finalized_withdrawals.values() {
             let Some(digest) = fin.seal_set_digest.as_deref() else {
                 continue; // pre-O3 记录：没有指向归档的指针，保守留着
@@ -1083,10 +1083,11 @@ impl RgbEngine {
             if tip.saturating_sub(seal.maturity_height) < self.build_retain_confirmations {
                 continue;
             }
-            candidates.push((digest.to_string(), seal.maturity_height));
+            candidates.push((digest.to_string(), fin.txid.clone(), seal.maturity_height));
         }
         let mut pruned = 0u32;
-        for (digest, confirm_height) in candidates {
+        let mut pruned_txids: Vec<String> = Vec::new();
+        for (digest, txid, confirm_height) in candidates {
             // 单次上限：升级到 O3 后第一次 `sync()` 时，"历史上一整天以前的提现"全都成了候选，
             // 一万笔就是一万次文件重写 —— 那会是一次几十秒级的全局锁停顿。分多次跑完即可，
             // 裁剪本来就不急。
@@ -1106,6 +1107,22 @@ impl RgbEngine {
                 },
             )? {
                 pruned += 1;
+                pruned_txids.push(txid);
+            }
+        }
+        // A finalized request must not keep a stale replay-index entry after its archive is
+        // pruned (or was already pruned by an older build): the entry can only ever hit a
+        // tombstone now. Drop it in the same ledger save.
+        if !pruned_txids.is_empty() {
+            let previous_requests = self.ledger.withdrawal_requests.clone();
+            self.ledger
+                .withdrawal_requests
+                .retain(|_, rec| !pruned_txids.contains(&rec.txid));
+            if self.ledger.withdrawal_requests != previous_requests {
+                if let Err(e) = self.save() {
+                    self.ledger.withdrawal_requests = previous_requests;
+                    return Err(e);
+                }
             }
         }
         Ok(pruned)
@@ -3350,11 +3367,24 @@ impl RgbEngine {
                             &request_key,
                         );
                     }
-                    None => bail!(
-                        "withdrawal request already has pending build {} but its build archive ({}) is missing",
-                        indexed.txid,
-                        indexed.seal_set_key
-                    ),
+                    None => {
+                        if self
+                            .ledger
+                            .finalized_withdrawals
+                            .contains_key(&indexed.txid)
+                        {
+                            bail!(
+                                "withdrawal request was already finalized (txid {}) and its build archive ({}) is no longer available",
+                                indexed.txid,
+                                indexed.seal_set_key
+                            );
+                        }
+                        bail!(
+                            "withdrawal request already has pending build {} but its build archive ({}) is missing",
+                            indexed.txid,
+                            indexed.seal_set_key
+                        );
+                    }
                 }
             }
             let (seals, _total) = self.ledger.select_seals(symbol, amount)?;
@@ -3367,6 +3397,16 @@ impl RgbEngine {
             let key = seal_set_key(&outpoints);
             if let Some(indexed) = self.ledger.withdrawal_requests.get(&request_key) {
                 if indexed.seal_set_key != key {
+                    if self
+                        .ledger
+                        .finalized_withdrawals
+                        .contains_key(&indexed.txid)
+                    {
+                        bail!(
+                            "withdrawal request was already finalized as build {} over different seals",
+                            indexed.txid
+                        );
+                    }
                     bail!(
                         "withdrawal request already has pending build {} over different seals",
                         indexed.txid
@@ -3797,6 +3837,18 @@ impl RgbEngine {
         {
             self.pending_withdrawals.remove(&txid.to_string());
             self.ledger.release_seal_reservations(&txid.to_string());
+            // Clean up a replay-index entry left by an older build that did not remove it on
+            // finalize; the finalized record itself is already persisted.
+            let previous_requests = self.ledger.withdrawal_requests.clone();
+            self.ledger
+                .withdrawal_requests
+                .retain(|_, rec| rec.txid != txid.to_string());
+            if self.ledger.withdrawal_requests != previous_requests {
+                if let Err(e) = self.save() {
+                    self.ledger.withdrawal_requests = previous_requests;
+                    return Err(e);
+                }
+            }
             return Ok((txid, fin.recipient_outpoint, fin.change_outpoint));
         }
 
@@ -3874,6 +3926,12 @@ impl RgbEngine {
         // write as the seal statuses it stands for — a crash in between must not leave the
         // transition applied in the Stock without the record that makes the retry a no-op.
         self.ledger.release_seal_reservations(&txid.to_string());
+        // The request index only exists to route retries to the pending build's replay archive.
+        // Once finalized there is no pending build anymore; keeping the entry would make the
+        // index grow forever and misroute post-prune retries.
+        self.ledger
+            .withdrawal_requests
+            .retain(|_, rec| rec.txid != txid.to_string());
         self.ledger.finalized_withdrawals.insert(
             txid.to_string(),
             FinalizedWithdrawalRec {

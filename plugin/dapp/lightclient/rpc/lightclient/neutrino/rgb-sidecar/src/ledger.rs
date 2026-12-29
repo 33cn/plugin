@@ -95,7 +95,7 @@ pub struct ReceiveRec {
 /// first build reserved its seals, `select_seals` skips them and picks a different set (or
 /// fails), so the archived build can never be reached and a second, conflicting payment can be
 /// built for the same burn. This index points that retry back at the already-built archive.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WithdrawalRequestRec {
     /// txid of the built (and possibly already finalized) transaction.
     pub txid: String,
@@ -235,8 +235,9 @@ pub struct Ledger {
     /// consumed) by `finalize_withdrawal`/`finalize_consolidation`, or by the abandon paths.
     pub pending_seal_reservations: BTreeMap<String, String>,
     /// Stable request identity -> build index for withdrawal retries (see
-    /// [`WithdrawalRequestRec`]). Kept until the build is abandoned; survives restart so an
-    /// empty-`input_seals` retry finds the recorded build instead of re-selecting seals.
+    /// [`WithdrawalRequestRec`]). Kept until the build is finalized or abandoned; survives
+    /// restart so an empty-`input_seals` retry finds the recorded build instead of re-selecting
+    /// seals.
     pub withdrawal_requests: BTreeMap<String, WithdrawalRequestRec>,
     /// Consolidation builds awaiting signature (txid -> record). Persisted together with the
     /// seal reservations above so a restart neither forgets a reserved seal nor loses the pending

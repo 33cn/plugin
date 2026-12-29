@@ -590,6 +590,13 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     )?;
     let first_txid = first.txid.to_string();
     let seal_key = seal_outpoint.to_string();
+    let request_key = engine
+        .ledger
+        .withdrawal_requests
+        .keys()
+        .next()
+        .expect("build must index the request")
+        .clone();
     let files: Vec<_> = std::fs::read_dir(&archive_dir)?
         .map(|e| e.unwrap().path())
         .collect();
@@ -622,6 +629,19 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
 
     // ---- 3. finalize 但**未确认** ⇒ 仍然不裁 ----
     engine.finalize_withdrawal(&broadcast)?;
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "finalize must clear the request index"
+    );
+    // A stale index entry from an older build is cleaned up when its archive is pruned.
+    engine.ledger.withdrawal_requests.insert(
+        request_key.clone(),
+        rgb_sidecar::ledger::WithdrawalRequestRec {
+            txid: first_txid.clone(),
+            seal_set_key: seal_key.clone(),
+        },
+    );
+    engine.save()?;
     {
         let mut c = chain.lock().unwrap();
         c.confirmations = 0; // 交易还在内存池里
@@ -642,6 +662,10 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
         engine.prune_build_archives()?,
         1,
         "a confirmed, finalized build must be pruned"
+    );
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "pruning the archive must also drop the stale request index entry"
     );
     let tomb = std::fs::metadata(&files[0])?.len();
     let tombstone: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0])?)?;
@@ -667,7 +691,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
             &user_invoice,
             &tss_addr,
             FEE_RATE,
-            &[seal_key],
+            std::slice::from_ref(&seal_key),
             &[],
         )
         .expect_err("a pruned build must fail loudly, never silently rebuild");
@@ -681,7 +705,37 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     // ---- 5. 重启后墓碑仍在：裁剪结果活得比进程久 ----
     drop(engine);
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "the pruned-build index cleanup must survive a restart"
+    );
     engine.set_build_retain_confirmations(0);
+    // A legacy stale index entry over the pruned tombstone must fail as pruned, not as a
+    // missing pending-build archive.
+    engine.ledger.withdrawal_requests.insert(
+        request_key,
+        rgb_sidecar::ledger::WithdrawalRequestRec {
+            txid: first_txid.clone(),
+            seal_set_key: seal_key.clone(),
+        },
+    );
+    engine.save()?;
+    let err = engine
+        .build_withdrawal(
+            SYMBOL,
+            WITHDRAW,
+            &user_invoice,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            &[],
+        )
+        .expect_err("a pruned build must not be replayed via the request index");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("was pruned") && !msg.contains("pending build"),
+        "unexpected error: {msg}"
+    );
     let err = engine
         .build_withdrawal(
             SYMBOL,
