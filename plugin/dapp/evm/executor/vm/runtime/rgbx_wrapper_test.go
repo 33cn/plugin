@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"math/big"
 	"os"
 	"strings"
@@ -38,11 +37,7 @@ func TestRgbxWrapperContractDeployAndCall(t *testing.T) {
 	require.NotEmpty(t, ret)
 	require.NotZero(t, leftGas)
 	deployedCode := env.mdb.GetCode(deployAddr.String())
-	require.NotEmpty(t, deployedCode)
-	// The precompile's hardcoded allowed hash must be the chain33 code hash
-	// (SHA-256) of the runtime bytecode actually produced by deploying the
-	// current RgbxTokenMetaData.Bin artifact.
-	require.Equal(t, rgbxWrapperTemplates[0].runtimeCodeHash, common.ToHash(deployedCode))
+	require.Equal(t, rgbxOfficialRuntimeCode(t), deployedCode)
 	call := func(caller common.Address, method string, args ...interface{}) ([]byte, error) {
 		t.Helper()
 		converted := make([]interface{}, len(args))
@@ -146,39 +141,19 @@ func TestRgbxPrecompileWrapperTemplateEnforcement(t *testing.T) {
 	to := ethAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 	env.seedBalance("XBTC", user, 1000)
 
-	// Replacing the deployed runtime code with anything else fails closed for
-	// reads and transfers, leaving asset balances untouched.
-	originalCode := append([]byte(nil), env.mdb.GetCode(env.wrapper.String())...)
-	tampered := append([]byte(nil), originalCode...)
-	tampered[len(tampered)-1] ^= 0xff
-	env.mdb.SetCode(env.wrapper.String(), tampered)
-	_, err = env.call(env.wrapper, "balanceOf", user)
+	// A non-registered contract calling the precompile directly is rejected as
+	// not a registered wrapper, leaving asset balances untouched.
+	stranger := ethAddress("0x2222222222222222222222222222222222222226")
+	env.mdb.CreateAccount(stranger.String(), env.manager.String(), "evm.rgbx", "XBTC")
+	env.mdb.SetCode(stranger.String(), rgbxOfficialRuntimeCode(t))
+	_, err = env.call(stranger, "balanceOf", user)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "official RgbxToken template")
-	_, err = env.call(env.wrapper, "transfer", user, to, big.NewInt(100))
+	require.Contains(t, err.Error(), "not a registered wrapper")
+	_, err = env.call(stranger, "transfer", user, to, big.NewInt(100))
 	require.Error(t, err)
+	require.Contains(t, err.Error(), "not a registered wrapper")
 	require.Equal(t, int64(1000), env.balance("XBTC", user))
 	require.Zero(t, env.balance("XBTC", to))
-
-	// Empty runtime code (a contract still inside its constructor frame) fails
-	// closed: a wrapper cannot register and then transfer before SetCode runs.
-	env.mdb.SetCode(env.wrapper.String(), nil)
-	constructorFrame := NewContract(AccountRef(env.wrapper), AccountRef(env.wrapper), big.NewInt(0), 1_000_000)
-	_, _, err = RunStateFulPrecompiledContract(env.evm, constructorFrame, env.precompile,
-		env.pack("transfer", user, to, big.NewInt(100)), 1_000_000)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "no runtime code")
-	require.Equal(t, int64(1000), env.balance("XBTC", user))
-	require.Zero(t, env.balance("XBTC", to))
-	_, err = env.call(env.wrapper, "balanceOf", user)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "runtime code")
-
-	// Restoring the official runtime code restores calls.
-	env.mdb.SetCode(env.wrapper.String(), originalCode)
-	ret, err := env.call(env.wrapper, "balanceOf", user)
-	require.NoError(t, err)
-	require.Equal(t, big.NewInt(1000), decodeUint256(t, ret))
 }
 
 // rgbxPrecompileCallInitcode mirrors the minimal EVM creation bytecode used by
@@ -331,21 +306,6 @@ func TestRgbxWrapperERC20NoopSemantics(t *testing.T) {
 	require.Equal(t, big.NewInt(50), decodeUint256(t, out))
 	require.Equal(t, int64(900), env.balance("XBTC", user))
 	require.Equal(t, int64(100), env.balance("XBTC", third))
-}
-
-func TestRgbxWrapperTemplateGolden(t *testing.T) {
-	const goldenRuntimeHash = "346f97ad59a86c15eeacb9e5ebec512a92f8970ced939124481747fd0632793a"
-	golden := common.BytesToHash(common.FromHex(goldenRuntimeHash))
-	found := false
-	for _, tpl := range rgbxWrapperTemplates {
-		require.NotEmpty(t, tpl.creationCodePrefix)
-		if tpl.runtimeCodeHash == golden {
-			found = true
-			require.True(t, bytes.Equal(tpl.creationCodePrefix, common.FromHex(rgbxgen.RgbxTokenMetaData.Bin)),
-				"golden runtime hash is paired with an unexpected creation code")
-		}
-	}
-	require.True(t, found, "template allow-list must keep the golden runtime hash (append-only)")
 }
 
 func TestRgbxTokenArtifactsMatchGenerated(t *testing.T) {

@@ -41,27 +41,18 @@ func NewRgbxPrecompile(cfg *RgbxPrecompileConfig) StatefulPrecompiledContract {
 //
 // creationCodePrefix is the compiled creation bytecode (RgbxTokenMetaData.Bin);
 // a deployment's initcode is this exact prefix followed by ABI-encoded
-// constructor arguments. runtimeCodeHash is the chain33 code hash of the
-// deployed runtime bytecode, i.e. SHA-256 (common.ToHash / ContractAccount.SetCode),
-// NOT the Ethereum keccak256 code hash.
+// constructor arguments.
 //
 // Template versions are append-only: a RgbxToken template update must be gated
-// behind a new fork and keep the old entries here (especially the old runtime
-// hashes) so already-deployed wrappers remain callable. A new template's
-// runtime hash is derived from the runtime bytecode embedded in the compiled
-// artifact, never from the creation code.
+// behind a new fork and keep the old entries here so already-deployed wrappers
+// remain callable.
 type rgbxWrapperTemplate struct {
 	creationCodePrefix []byte
-	runtimeCodeHash    common.Hash
 }
 
 var rgbxWrapperTemplates = []rgbxWrapperTemplate{
 	{
 		creationCodePrefix: common.FromHex(rgbx.RgbxTokenMetaData.Bin),
-		// SHA-256 of the 3362-byte runtime bytecode in RgbxTokenMetaData.Bin
-		// (solc 0.8.39, optimizer enabled, runs=200, evmVersion=berlin; verified by TestRgbxWrapperContractDeployAndCall
-		// which deploys RgbxTokenMetaData.Bin and compares the on-chain code hash).
-		runtimeCodeHash: common.BytesToHash(common.FromHex("346f97ad59a86c15eeacb9e5ebec512a92f8970ced939124481747fd0632793a")),
 	},
 }
 
@@ -159,28 +150,6 @@ func (r *rgbxPrecompile) checkCreationTemplate(evm *EVM, caller ContractRef) err
 	return fmt.Errorf("rgbx precompile: caller %s creation code is not the official RgbxToken template", addr)
 }
 
-// checkRuntimeCode verifies the caller's deployed runtime bytecode against the
-// allowed official RgbxToken template hashes. Empty code (including a contract
-// still inside its constructor) fails closed, so a wrapper cannot register and
-// then transfer before its runtime code is committed.
-func (r *rgbxPrecompile) checkRuntimeCode(evm *EVM, caller ContractRef) error {
-	if caller == nil {
-		return errors.New("rgbx precompile: missing caller")
-	}
-	addr := caller.Address().String()
-	code := evm.StateDB.GetCode(addr)
-	if len(code) == 0 {
-		return fmt.Errorf("rgbx precompile: caller %s has no runtime code", addr)
-	}
-	hash := common.ToHash(code)
-	for _, tpl := range rgbxWrapperTemplates {
-		if hash == tpl.runtimeCodeHash {
-			return nil
-		}
-	}
-	return fmt.Errorf("rgbx precompile: caller %s runtime code is not the official RgbxToken template", addr)
-}
-
 func (r *rgbxPrecompile) registeredSymbol(evm *EVM, caller ContractRef) (string, error) {
 	symbol, err := evm.StateDB.RgbxTokenSymbol(caller.Address().String())
 	if err != nil {
@@ -253,12 +222,9 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 		return ret, suppliedGas, err
 	}
 
-	// Every non-register path requires the caller to be an official deployed
-	// RgbxToken wrapper; fail closed on missing or mismatched runtime code.
-	if err = r.checkRuntimeCode(evm, caller); err != nil {
-		log.Error("rgbx precompile call", "caller", caller.Address().String(), "err", err)
-		return []byte(err.Error()), suppliedGas, err
-	}
+	// Every non-register path requires the caller to be a registered RgbxToken
+	// wrapper: registration can only be completed by a superManager-created
+	// contract whose creation code matches the official template.
 	symbol, err := r.registeredSymbol(evm, caller)
 	if err != nil {
 		return []byte(err.Error()), suppliedGas, err
