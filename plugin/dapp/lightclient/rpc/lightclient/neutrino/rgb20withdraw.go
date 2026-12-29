@@ -277,6 +277,14 @@ func (n *neutrinoClient) IsBtcDepositScript(pkScript []byte) (string, bool) {
 // SubmitConfirm 提交 rgbx Confirm 交易（RGB20 提现确认销毁）。所有提现（含 RGB20）的放款
 // 交易都带 `rgbx:withdraw:<burn>` 承诺；RGB20 仅金额/收款方在 consignment 中。
 func (n *neutrinoClient) SubmitConfirm(confirm *rtypes.ConfirmTx) error {
+	if confirm == nil {
+		return types.ErrInvalidParam
+	}
+	if confirm.GetActionType() == rtypes.TyWithdrawAsset {
+		if err := n.ensureWithdrawConfirmSigned(confirm); err != nil {
+			return err
+		}
+	}
 	_, err := n.submitMainChainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
 	return err
 }

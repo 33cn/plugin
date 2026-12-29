@@ -142,6 +142,10 @@ var (
 	// whose on-chain asset is not an RGB20 cross-chain asset (BTC-class payouts have no
 	// consignment; accepting one would record a hash that means nothing).
 	ErrConsignmentHashNotAllowed = errors.New("consignment hash not allowed for this asset")
+	// ErrThresholdSigNotAllowed a non-empty thresholdSig was attached to a withdrawal whose
+	// on-chain asset is not an RGB20 cross-chain asset. Only RGB20 withdrawal confirms carry a
+	// TSS group signature over (burnTxHash, btcTxid, consignmentHash).
+	ErrThresholdSigNotAllowed = errors.New("threshold signature not allowed for this asset")
 	// ErrWithdrawAlreadyConfirmed 同一笔提现 burn 已被结算（放款）过（S3）。
 	// 文案保留 "already confirmed" 子串：桥侧重试路径按该子串把重复提交视为幂等成功
 	// （neutrino commitWithdrawConfirm 对含 "already confirmed" 的错误不再重试）。
@@ -383,6 +387,12 @@ func (r *rgbx) checkTransfer(tx *types.Transaction, txHash string, transfer *rty
 	}
 	fromAddr := tx.From()
 	if isCrossChainSymbol(transfer.GetSymbol()) {
+		if address.CheckAddress(transfer.GetTo(), -1) != nil ||
+			(transfer.GetChangeAddr() != "" && address.CheckAddress(transfer.GetChangeAddr(), -1) != nil) {
+			elog.Error("checkTransfer cross chain address", "txHash", txHash, "symbol", transfer.GetSymbol(),
+				"from", fromAddr, "to", transfer.GetTo(), "changeAddr", transfer.GetChangeAddr())
+			return types.ErrInvalidAddress
+		}
 		return r.checkCrossChainTransfer(txHash, fromAddr, transfer)
 	}
 	fromUtxo := transfer.GetFromUtxo()
@@ -1288,13 +1298,19 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return ErrSpendingInputNotEqual
 	}
 
+	// B8：mint / transfer 确认与充值、提现确认一样，要求证明所在 BTC 区块达到链上最小确认数。
+	// 临时性的深度判定同样放在永久性判定之后（见 checkBtcConfirmations 的注释）。
+	checkConfirmations := func() error {
+		return r.checkBtcConfirmations(action+"Confirm", txHash, confirm.GetBtcTxProof(), 0)
+	}
+
 	opRetOutIdx := int(confirm.GetUtxoProof().GetOpRetOutputIdx())
 	// 表示op_return输出不存在，即utxo已经在btc链花费, 但没有构建rgbx所约束的op_return输出
 	if opRetOutIdx < 0 || opRetOutIdx >= len(btcTx.TxOut) {
 		elog.Debug("checkConfirm opReturn output not exist",
 			"action", action, "txHash", txHash,
 			"confirmTxHash", confirmTxHash)
-		return nil
+		return checkConfirmations()
 	}
 
 	// 验证指定输出是否为OP_RETURN，如果不是则说明该utxo已花费但无有效承诺（资产冻结）
@@ -1302,7 +1318,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		elog.Debug("checkConfirm opReturn output not OP_RETURN",
 			"action", action, "txHash", txHash,
 			"confirmTxHash", confirmTxHash)
-		return nil
+		return checkConfirmations()
 	}
 
 	// Mirror Exec_Confirm's deterministic owner/change output check: a mint (or a transfer
@@ -1326,7 +1342,7 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		}
 	}
 
-	return nil
+	return checkConfirmations()
 }
 
 // checkConfirmNotUsed E14：mint / transfer 的确认去重守卫（共识判据）。

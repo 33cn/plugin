@@ -2513,6 +2513,11 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 			log.Error("handleSignNotify handleUnlockSign", "err", err)
 		}
 		return
+	case transactionTypeRgbxWithdrawConfirm:
+		if err := t.handleWithdrawConfirmSign(notify); err != nil {
+			log.Error("handleSignNotify handleWithdrawConfirmSign", "err", err)
+		}
+		return
 	}
 
 	tx, inputAmounts, err := t.parseTxFromNotify(notify)

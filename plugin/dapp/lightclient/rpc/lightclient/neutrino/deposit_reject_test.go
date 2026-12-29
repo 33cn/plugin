@@ -100,11 +100,16 @@ func newDepositSubmitTestClient(t *testing.T, sendFn func(*rtypes.DepositAsset) 
 }
 
 func setDepositTestBlockVerbose(b *btcWallet, blocks map[chainhash.Hash][]string) {
+	cbRaw := proofTestCoinbaseRawNoFail()
+	cbID := proofTestCoinbaseID()
+	b.coinbaseTxFn = func(*chainhash.Hash) ([]byte, error) { return cbRaw, nil }
 	b.blockVerboseFn = func(hash *chainhash.Hash) (*btcjson.GetBlockVerboseResult, error) {
 		txids, ok := blocks[*hash]
 		if !ok {
 			return nil, errors.New("unknown block")
 		}
+		// Block tx[0] is the coinbase transaction; the recorded target txids follow.
+		txids = append([]string{cbID}, txids...)
 		return &btcjson.GetBlockVerboseResult{Tx: txids, Time: 123, Height: 100}, nil
 	}
 }

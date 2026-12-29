@@ -150,3 +150,21 @@ func TestCanonicalMessageIsUnambiguous(t *testing.T) {
 		t.Fatalf("newline in request id accepted: %v", err)
 	}
 }
+
+// TestValidateRejectsNewlines pins the CanonicalMessage field-separator invariant: no request
+// field may embed \n or \r, so field contents cannot shift into a different field boundary.
+func TestValidateRejectsNewlines(t *testing.T) {
+	base := Request{RequestID: "req-1", Chain33Addr: "addr", AssetSymbol: "RGB20_USDT", Amount: 1, Timestamp: 2}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid baseline rejected: %v", err)
+	}
+	for _, bad := range []Request{
+		{RequestID: "req-1", Chain33Addr: "addr", AssetSymbol: "RGB20\nUSDT", Amount: 1, Timestamp: 2},
+		{RequestID: "req-1", Chain33Addr: "addr", AssetSymbol: "RGB20\rUSDT", Amount: 1, Timestamp: 2},
+		{RequestID: "req-1", Chain33Addr: "addr\nsym", AssetSymbol: "RGB20_USDT", Amount: 1, Timestamp: 2},
+	} {
+		if err := bad.Validate(); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("newline in %+v accepted: %v", bad, err)
+		}
+	}
+}

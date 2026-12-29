@@ -48,14 +48,16 @@ func newCommitDepositTestClient(t *testing.T, blockTxid string) (*neutrinoClient
 			return &types.Reply{IsOk: true}, nil
 		}, nil)
 
+	cbRaw := proofTestCoinbaseRaw(t)
 	bw := &btcWallet{
 		blockVerboseFn: func(*chainhash.Hash) (*btcjson.GetBlockVerboseResult, error) {
 			return &btcjson.GetBlockVerboseResult{
-				Tx:     []string{blockTxid},
+				Tx:     []string{proofTestCoinbaseID(), blockTxid},
 				Time:   123,
 				Height: 100,
 			}, nil
 		},
+		coinbaseTxFn:      func(*chainhash.Hash) ([]byte, error) { return cbRaw, nil },
 		removePendingChan: make(chan btcPendingKey, 16),
 	}
 	n := &neutrinoClient{
@@ -89,6 +91,7 @@ func TestCommitDepositTx_multiUserSameTxTracksPerUserState(t *testing.T) {
 	n.deposits = b.client.deposits
 	factoryBw := n.bw
 	b.blockVerboseFn = factoryBw.blockVerboseFn
+	b.coinbaseTxFn = factoryBw.coinbaseTxFn
 	b.removePendingChan = factoryBw.removePendingChan
 	n.bw = b
 	b.client = n
@@ -114,6 +117,9 @@ func TestCommitDepositTx_multiUserSameTxTracksPerUserState(t *testing.T) {
 	got := make(map[string]int64, len(*submitted))
 	for _, dep := range *submitted {
 		require.Equal(t, rtypes.BTCSymbol, dep.GetAssetSymbol())
+		require.NotEmpty(t, dep.GetTxProof().GetCoinbaseTxData(), "deposit proof must carry coinbase tx data")
+		require.NotEmpty(t, dep.GetTxProof().GetCoinbaseMerkleProof(), "deposit proof must carry coinbase branch")
+		require.Equal(t, uint32(1), dep.GetTxProof().GetTxIndex(), "deposit tx follows the coinbase")
 		got[dep.GetDepositAddress()] = dep.GetAmount()
 	}
 	require.Equal(t, int64(1_200), got[user1])

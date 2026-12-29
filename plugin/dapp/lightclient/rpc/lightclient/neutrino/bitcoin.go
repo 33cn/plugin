@@ -385,11 +385,12 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 		return err
 	}
-	spv, err := n.bw.buildTxExistenceProof(pendingTx)
+	proof, err := n.bw.buildTxExistenceProofWithCoinbase(pendingTx)
 	if err != nil {
 		log.Error("commitDepositTx buildTxExistenceProof", "txHash", pendingTx.txHash.String(), "err", err)
 		return err
 	}
+	spv := proof.spv
 	buf := bytes.NewBuffer(make([]byte, 0, pendingTx.tx.SerializeSizeStripped()))
 	if err = pendingTx.tx.SerializeNoWitness(buf); err != nil {
 		log.Error("commitDepositTx SerializeNoWitness", "txHash", pendingTx.txHash.String(), "err", err)
@@ -400,11 +401,13 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 		DepositAddress: pendingTx.chain33DepositAddress,
 		AssetSymbol:    rtypes.BTCSymbol,
 		TxProof: &rtypes.BtcTxProof{
-			TxData:      buf.Bytes(),
-			BlockHash:   pendingTx.blockHash.String(),
-			BlockHeight: uint64(pendingTx.blockHeight),
-			TxIndex:     spv.GetTxIndex(),
-			MerkleProof: spv.GetBranchProof(),
+			TxData:              buf.Bytes(),
+			BlockHash:           pendingTx.blockHash.String(),
+			BlockHeight:         uint64(pendingTx.blockHeight),
+			TxIndex:             spv.GetTxIndex(),
+			MerkleProof:         spv.GetBranchProof(),
+			CoinbaseTxData:      proof.coinbaseTxData,
+			CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 		},
 	}
 	mainChainTxHash, submitErr := n.submitMainChainTx(rtypes.RgbxX, rtypes.NameDepositAssetAction, deposit)
@@ -1234,12 +1237,13 @@ func (n *neutrinoClient) buildWithdrawConfirm(btcPending *btcPendingTx, pendingT
 	if pendingTxBlockIndex == nil {
 		return nil
 	}
-	spv, err := n.bw.buildTxExistenceProof(btcPending)
+	proof, err := n.bw.buildTxExistenceProofWithCoinbase(btcPending)
 	if err != nil {
 		log.Error("buildWithdrawConfirmPayload buildTxExistenceProof", "btcTxHash", btcPending.txHash.String(),
 			"chain33WithdrawTxHash", hex.EncodeToString(btcPending.chain33WithdrawTxHash), "err", err)
 		return nil
 	}
+	spv := proof.spv
 	buf := bytes.NewBuffer(make([]byte, 0, btcPending.tx.SerializeSizeStripped()))
 	if err = btcPending.tx.SerializeNoWitness(buf); err != nil {
 		log.Error("buildWithdrawConfirmPayload SerializeNoWitness", "btcTxHash", btcPending.txHash.String(),
@@ -1254,11 +1258,13 @@ func (n *neutrinoClient) buildWithdrawConfirm(btcPending *btcPendingTx, pendingT
 		TxIndex:              pendingTxBlockIndex.GetTxIndex(),
 		TxHash:               btcPending.chain33WithdrawTxHash,
 		BtcTxProof: &rtypes.BtcTxProof{
-			TxData:      buf.Bytes(),
-			BlockHash:   btcPending.blockHash.String(),
-			BlockHeight: uint64(btcPending.blockHeight),
-			TxIndex:     spv.GetTxIndex(),
-			MerkleProof: spv.GetBranchProof(),
+			TxData:              buf.Bytes(),
+			BlockHash:           btcPending.blockHash.String(),
+			BlockHeight:         uint64(btcPending.blockHeight),
+			TxIndex:             spv.GetTxIndex(),
+			MerkleProof:         spv.GetBranchProof(),
+			CoinbaseTxData:      proof.coinbaseTxData,
+			CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 		},
 	}
 	n.attachRgb20ConsignmentHash(confirm, btcPending)
@@ -1306,6 +1312,23 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 		return true
 	}
 
+	// M1: RGB20 withdrawal confirms require a TSS threshold group signature over
+	// (burnTxHash, btcTxid, consignmentHash). Never submit an unsigned RGB20 confirm; BTC-class
+	// withdrawals pass through unchanged with an empty thresholdSig.
+	if err := n.ensureWithdrawConfirmSigned(confirm.confirmTx); err != nil {
+		if errors.Is(err, errWithdrawConfirmSignCooldown) {
+			log.Debug("processWithdrawConfirm waiting before next rgb20 confirm signing attempt",
+				"confirmHash", confirmHash)
+		} else if IsWaitingForMainChainForkActivation(err) {
+			log.Debug("processWithdrawConfirm waiting for main-chain fork activation, retry later",
+				"confirmHash", confirmHash)
+		} else {
+			log.Error("processWithdrawConfirm sign rgb20 confirm failed, retry later",
+				"confirmHash", confirmHash, "err", err)
+		}
+		return false
+	}
+
 	txHash, err := n.commitWithdrawConfirm(confirm.confirmTx, confirmHash)
 	if err != nil {
 		if IsWaitingForMainChainForkActivation(err) {
@@ -1341,20 +1364,23 @@ func (n *neutrinoClient) buildNativeConfirmBtcTxProof(spendingTx *wire.MsgTx, bl
 		blockHeight: int32(blockHeight),
 		txHash:      spendingTx.TxHash(),
 	}
-	spv, err := n.bw.buildTxExistenceProof(pending)
+	proof, err := n.bw.buildTxExistenceProofWithCoinbase(pending)
 	if err != nil {
 		return nil, err
 	}
+	spv := proof.spv
 	// 序列化交易 txData
 	buf := bytes.NewBuffer(make([]byte, 0, spendingTx.SerializeSizeStripped()))
 	if err = spendingTx.SerializeNoWitness(buf); err != nil {
 		return nil, err
 	}
 	return &rtypes.BtcTxProof{
-		TxData:      buf.Bytes(),
-		BlockHash:   blockHash.String(),
-		BlockHeight: uint64(blockHeight),
-		TxIndex:     spv.GetTxIndex(),
-		MerkleProof: spv.GetBranchProof(),
+		TxData:              buf.Bytes(),
+		BlockHash:           blockHash.String(),
+		BlockHeight:         uint64(blockHeight),
+		TxIndex:             spv.GetTxIndex(),
+		MerkleProof:         spv.GetBranchProof(),
+		CoinbaseTxData:      proof.coinbaseTxData,
+		CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 	}, nil
 }

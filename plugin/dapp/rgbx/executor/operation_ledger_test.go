@@ -10,6 +10,7 @@ import (
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -436,20 +437,22 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 	addWithdrawCommitmentOutput(t, btcTx, burnTxHash)
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
-	txid := btcTx.TxHash()
 
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 	// 类别上链后，走 RGB20 分支这件事由链上记录决定，所以先登记该资产。
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
-		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+		rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
 	// RGB20 分支：链上不核 invoice/金额（只有 OP_RETURN 承诺，已在 btcTx 里），判据只剩台账这一层。
 	setTxStateForTest(t, state, burnTxHash, withdraw, &rtypes.PendingTx{
 		ActionType:    rtypes.TyWithdrawAsset,
@@ -466,12 +469,16 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 		TxIndex:       0,
 		TxHash:        burnTxHash,
 		BtcTxProof: &rtypes.BtcTxProof{
-			TxData:      buf.Bytes(),
-			BlockHeight: 100,
-			BlockHash:   hdr.GetHash(),
-			TxIndex:     0,
+			TxData:              buf.Bytes(),
+			BlockHeight:         100,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		},
 	}
+	confirm.ThresholdSig = signWithdrawConfirmProof(t, priv, confirm)
 	action.Value.(*rtypes.RgbxAction_Confirm).Confirm = confirm
 	tx.Payload = types.Encode(action)
 

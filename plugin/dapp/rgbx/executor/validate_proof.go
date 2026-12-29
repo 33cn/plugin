@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	"github.com/33cn/plugin/plugin/dapp/rgbx/btcproof"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
@@ -110,6 +110,14 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
 		return ErrConsignmentHashNotAllowed
 	}
+	// thresholdSig 只属于 RGB20 提现：BTC 类提现由 validateWithdrawTxContent 校验金额/脚本，
+	// 带门限签名说明桥侧把两个分支搞混了，拒绝（避免签名被错挂到另一类资产上）。
+	if len(confirm.GetThresholdSig()) > 0 && !rtypes.IsRgb20CrossChainAsset(info) {
+		elog.Error("checkWithdrawConfirm threshold sig on non-rgb20 asset", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", pendingTx.GetAssetSymbol(),
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
+		return ErrThresholdSigNotAllowed
+	}
 	// 所有提现（含 RGB20）都必须把 BTC 放款交易绑定到本笔 burn：交易里要带
 	// `rgbx:withdraw:<burn tx hash>` 的 OP_RETURN 承诺。任意一笔达到确认数的 BTC 交易
 	// 都不能用来结算别的 burn。
@@ -139,6 +147,32 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 	}
 	if err = r.checkWithdrawOperationLedger(confirm.GetTxHash(), withdraw); err != nil {
 		return err
+	}
+	// M1：RGB20 提现确认必须携带门限组签名。签名覆盖 (burnTxHash, BTC 放款交易 txid,
+	// consignmentHash)，用锁定时那代的组公钥（unlockPubkeyForWithdraw）验签，使单个 guardian
+	// 无法凭自造的最小 BTC 交易（只带 OP_RETURN 承诺）永久销毁用户锁定的 RGB20 余额。
+	if rtypes.IsRgb20CrossChainAsset(info) {
+		if len(confirm.GetThresholdSig()) == 0 {
+			elog.Error("checkWithdrawConfirm missing rgb20 threshold sig", "txHash", txHash,
+				"confirmHash", confirmHash, "symbol", pendingTx.GetAssetSymbol(),
+				"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
+			return ErrInvalidThresholdSig
+		}
+		pubkey, perr := r.unlockPubkeyForWithdraw(withdraw)
+		if perr != nil {
+			elog.Error("checkWithdrawConfirm generation pubkey", "txHash", txHash,
+				"symbol", withdraw.GetAssetSymbol(), "generation", withdraw.GetGeneration(), "err", perr)
+			return perr
+		}
+		btcTxHash := btcTx.TxHash()
+		digest := rtypes.WithdrawConfirmSignDigest(confirm.GetTxHash(), btcTxHash.CloneBytes(),
+			confirm.GetConsignmentHash())
+		if err = verifyGroupSignature(pubkey, confirm.GetThresholdSig(), digest); err != nil {
+			elog.Error("checkWithdrawConfirm verify threshold sig", "txHash", txHash,
+				"confirmHash", confirmHash, "symbol", pendingTx.GetAssetSymbol(),
+				"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
+			return err
+		}
 	}
 	// B8：链上最小确认数（放最后，理由见 checkBtcConfirmations 的注释）。
 	return r.checkBtcConfirmations("withdrawConfirm", txHash, confirm.GetBtcTxProof(), 0)
@@ -476,16 +510,11 @@ func (r *rgbx) validateBtcTxProof(txHash string, proof *rtypes.BtcTxProof) (*wir
 		elog.Error("validateBtcTxProof empty btc proof", "txHash", txHash)
 		return nil, ErrInvalidBtcTxProof
 	}
-	var btcTx wire.MsgTx
-	reader := bytes.NewReader(proof.GetTxData())
-	if err := btcTx.DeserializeNoWitness(reader); err != nil {
-		elog.Error("validateBtcTxProof decode btc tx", "txHash", txHash, "err", err)
-		return nil, ErrInvalidBtcTxProof
-	}
-	// 拒绝尾随字节：btcd DeserializeNoWitness 接受 tx 之后的多余字节，若放行，
-	// Exec_Confirm 对原始字节算出的 spendHash 会与 merkle 证明的 txid 脱钩（可塑性）
-	if reader.Len() > 0 {
-		elog.Error("validateBtcTxProof trailing bytes after tx", "txHash", txHash, "trailing", reader.Len())
+	// Strict parse: rejects trailing bytes so the merkle-certified txid cannot diverge
+	// from the raw bytes used elsewhere.
+	btcTx, err := btcproof.ParseTxStrict(proof.GetTxData())
+	if err != nil {
+		elog.Error("validateBtcTxProof parse btc tx", "txHash", txHash, "err", err)
 		return nil, ErrInvalidBtcTxProof
 	}
 
@@ -503,21 +532,49 @@ func (r *rgbx) validateBtcTxProof(txHash string, proof *rtypes.BtcTxProof) (*wir
 		return nil, ErrInvalidBtcProofBlock
 	}
 
-	txID := btcTx.TxHash()
-	merkleRoot := merkle.GetMerkleRootFromBranch(proof.GetMerkleProof(), txID.CloneBytes(), proof.GetTxIndex())
 	headerMerkleRoot, err := chainhash.NewHashFromStr(header.GetMerkleRoot())
 	if err != nil {
 		elog.Error("validateBtcTxProof invalid header merkleRoot", "txHash", txHash,
 			"merkleRoot", header.GetMerkleRoot(), "err", err)
 		return nil, ErrInvalidBtcProofMerkle
 	}
-	if !bytes.Equal(merkleRoot, headerMerkleRoot.CloneBytes()) {
-		elog.Error("validateBtcTxProof merkle root not match", "txHash", txHash,
-			"expectMerkleRoot", header.GetMerkleRoot(), "actualMerkleRoot", hex.EncodeToString(merkleRoot),
-			"merkleProof", merkleProof2String(proof.GetMerkleProof()))
+
+	// Coinbase binding (H1): the block's coinbase transaction must be supplied and its
+	// inclusion branch must have the same depth as the proven transaction's branch.
+	// This blocks the 64-byte fake-tx attack where txid(F)||Y is mined as a real tx T
+	// and Y is prepended to T's branch: the forged main branch is one level deeper than
+	// the real coinbase branch.
+	if len(proof.GetCoinbaseTxData()) == 0 {
+		elog.Error("validateBtcTxProof empty coinbase tx data", "txHash", txHash,
+			"blockHash", blockHashStr)
+		return nil, ErrInvalidBtcTxProof
+	}
+	coinbaseTx, err := btcproof.ParseCoinbaseStrict(proof.GetCoinbaseTxData())
+	if err != nil {
+		elog.Error("validateBtcTxProof parse coinbase tx", "txHash", txHash, "err", err)
+		return nil, ErrInvalidBtcTxProof
+	}
+
+	txID := btcTx.TxHash()
+	coinbaseTxID := coinbaseTx.TxHash()
+	if err := btcproof.VerifyMerkle(txID.CloneBytes(), proof.GetTxIndex(), proof.GetMerkleProof(),
+		coinbaseTxID.CloneBytes(), proof.GetCoinbaseMerkleProof(), headerMerkleRoot.CloneBytes()); err != nil {
+		if errors.Is(err, btcproof.ErrMerkleRootMismatch) {
+			elog.Error("validateBtcTxProof merkle root not match", "txHash", txHash,
+				"expectMerkleRoot", header.GetMerkleRoot(),
+				"merkleProof", merkleProof2String(proof.GetMerkleProof()),
+				"coinbaseMerkleProof", merkleProof2String(proof.GetCoinbaseMerkleProof()),
+				"err", err)
+		} else {
+			elog.Error("validateBtcTxProof invalid merkle proof", "txHash", txHash,
+				"txIndex", proof.GetTxIndex(),
+				"merkleProofLen", len(proof.GetMerkleProof()),
+				"coinbaseMerkleProofLen", len(proof.GetCoinbaseMerkleProof()),
+				"err", err)
+		}
 		return nil, ErrInvalidBtcProofMerkle
 	}
-	return &btcTx, nil
+	return btcTx, nil
 }
 
 // getBtcCanonicalTip 从**当前执行区块的 statedb**读 lightclient 的 canonical BTC tip

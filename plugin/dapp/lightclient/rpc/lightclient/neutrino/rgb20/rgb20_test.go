@@ -328,10 +328,13 @@ func (f *fakeBridge) BuildSpvProof(txid string) (*SpvProof, error) {
 	f.mu.Unlock()
 	if f.spvProof == nil {
 		return &SpvProof{
-			TxData:      []byte("tx"),
-			BlockHash:   "deadbeef",
-			BlockHeight: 100,
-			TxIndex:     0,
+			TxData:              []byte("tx"),
+			BlockHash:           "deadbeef",
+			BlockHeight:         100,
+			TxIndex:             1,
+			MerkleProof:         [][]byte{bytes.Repeat([]byte{0x33}, 32)},
+			CoinbaseTxData:      []byte("coinbase-tx"),
+			CoinbaseMerkleProof: [][]byte{bytes.Repeat([]byte{0x44}, 32)},
 		}, nil
 	}
 	return f.spvProof, nil
@@ -1140,11 +1143,13 @@ func Test_DepositSignPayload_JSONRoundTrip(t *testing.T) {
 			DepositAddress: "addr",
 			AssetSymbol:    rtypes.RGB20USDTSymbol,
 			TxProof: &rtypes.BtcTxProof{
-				TxData:      []byte("txdata"),
-				BlockHash:   "hash",
-				BlockHeight: 100,
-				TxIndex:     0,
-				MerkleProof: [][]byte{[]byte("proof")},
+				TxData:              []byte("txdata"),
+				BlockHash:           "hash",
+				BlockHeight:         100,
+				TxIndex:             0,
+				MerkleProof:         [][]byte{[]byte("proof")},
+				CoinbaseTxData:      []byte("coinbase"),
+				CoinbaseMerkleProof: [][]byte{[]byte("cb-proof")},
 			},
 		},
 		Consignment:    []byte("consignment"),
@@ -1164,6 +1169,8 @@ func Test_DepositSignPayload_JSONRoundTrip(t *testing.T) {
 	require.Equal(t, payload.Deposit.GetTxProof().GetTxData(), got.Deposit.GetTxProof().GetTxData())
 	require.Equal(t, payload.Deposit.GetTxProof().GetBlockHeight(), got.Deposit.GetTxProof().GetBlockHeight())
 	require.Equal(t, payload.Deposit.GetTxProof().GetMerkleProof(), got.Deposit.GetTxProof().GetMerkleProof())
+	require.Equal(t, payload.Deposit.GetTxProof().GetCoinbaseTxData(), got.Deposit.GetTxProof().GetCoinbaseTxData())
+	require.Equal(t, payload.Deposit.GetTxProof().GetCoinbaseMerkleProof(), got.Deposit.GetTxProof().GetCoinbaseMerkleProof())
 	require.Equal(t, payload.ReceiveID, got.ReceiveID)
 	require.Equal(t, payload.SessionID, got.SessionID)
 	require.Equal(t, payload.Consignment, got.Consignment)

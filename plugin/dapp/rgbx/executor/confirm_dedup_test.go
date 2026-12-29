@@ -6,7 +6,6 @@ import (
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -89,17 +88,13 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 	require.NoError(t, spendTx.DeserializeNoWitness(bytes.NewReader(txData)))
 
 	// merkle 证明 + 区块头 mock：checkConfirm 的内容判据走 validateBtcTxProof，
-	// 没有它们连"证明本身有效"都到不了去重判据。单交易区块 ⇒ header.merkleRoot == txid。
-	spendTxID := spendTx.TxHash()
-	leaves := [][]byte{spendTxID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	// 没有它们连"证明本身有效"都到不了去重判据。合成区块 [coinbase, spendTx]。
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &spendTx)
 	e14Hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "e14-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+		Hash: "e14-block", Height: e14ProofHeight, MerkleRoot: root,
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "e14-tip", Height: e14ProofHeight,
+		Hash: "e14-tip", Height: testBtcConfirmedTipHeight(),
 	})
 
 	f.pendingUtxo = rtypes.FormatUtxo(prevHash.String(), 0)
@@ -111,11 +106,13 @@ func newE14ConfirmFixture(t *testing.T, symbol string, actionType int32) *e14Con
 		TxHash:        f.txHash,
 		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
 		BtcTxProof: &rtypes.BtcTxProof{
-			TxData:      txData,
-			BlockHeight: e14ProofHeight,
-			BlockHash:   e14Hdr.GetHash(),
-			TxIndex:     0,
-			MerkleProof: branch,
+			TxData:              txData,
+			BlockHeight:         e14ProofHeight,
+			BlockHash:           e14Hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		},
 	}
 
@@ -316,22 +313,19 @@ func Test_rgbx_confirmUsedKey_multiActionPerSpend(t *testing.T) {
 
 	// 两笔确认共用同一份 merkle 认证交易（这正是"键取被确认交易而非花费交易"要守的场景）：
 	// 证明与区块头 mock 只需一套。
-	spendTxID := spendTx.TxHash()
-	leaves := [][]byte{spendTxID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, spendTx)
 	multiHdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "e14-multi-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+		Hash: "e14-multi-block", Height: e14ProofHeight, MerkleRoot: root,
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "e14-multi-tip", Height: e14ProofHeight,
+		Hash: "e14-multi-tip", Height: testBtcConfirmedTipHeight(),
 	})
 
 	btcProof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
 			TxData: buf.Bytes(), BlockHeight: e14ProofHeight, BlockHash: multiHdr.GetHash(),
-			TxIndex: 0, MerkleProof: branch,
+			TxIndex: 1, MerkleProof: branch,
+			CoinbaseTxData: coinbaseTxData, CoinbaseMerkleProof: coinbaseBranch,
 		}
 	}
 	mintConfirm := func() *rtypes.ConfirmTx {

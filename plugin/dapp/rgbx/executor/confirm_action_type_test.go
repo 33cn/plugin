@@ -9,6 +9,7 @@ import (
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -137,19 +138,21 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		addWithdrawCommitmentOutput(t, btcTx, burnTxHash)
 		var buf bytes.Buffer
 		require.NoError(t, btcTx.SerializeNoWitness(&buf))
-		txid := btcTx.TxHash()
+		branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
 
 		dir, state, local := util.CreateTestDB()
 		defer util.CloseTestDB(dir, state)
 		api := mockGuardianAPI(t, state, testCommitAddr)
-		hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+		hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
 		r.SetAPI(api)
 		r.SetStateDB(state)
 		r.SetLocalDB(local)
 
 		withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
+		priv, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
 		setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
-			rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+			rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
 		pending := &rtypes.PendingTx{
 			ActionType:    rtypes.TyWithdrawAsset,
 			TxBlockHeight: 3,
@@ -162,19 +165,24 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		recordBurnForTest(t, r, state, rtypes.RGB20USDTSymbol, withdraw.GetAmount(), burnTxHash)
 		mintForTest(t, r, state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "legal")
 
-		action := &rtypes.RgbxAction{Ty: rtypes.TyConfirmAction, Value: &rtypes.RgbxAction_Confirm{
-			Confirm: &rtypes.ConfirmTx{
-				ActionType:    rtypes.TyWithdrawAsset,
-				TxBlockHeight: 3,
-				TxIndex:       0,
-				TxHash:        burnTxHash,
-				BtcTxProof: &rtypes.BtcTxProof{
-					TxData:      buf.Bytes(),
-					BlockHeight: 100,
-					BlockHash:   hdr.GetHash(),
-					TxIndex:     0,
-				},
+		confirm := &rtypes.ConfirmTx{
+			ActionType:    rtypes.TyWithdrawAsset,
+			TxBlockHeight: 3,
+			TxIndex:       0,
+			TxHash:        burnTxHash,
+			BtcTxProof: &rtypes.BtcTxProof{
+				TxData:              buf.Bytes(),
+				BlockHeight:         100,
+				BlockHash:           hdr.GetHash(),
+				TxIndex:             1,
+				MerkleProof:         branch,
+				CoinbaseTxData:      coinbaseTxData,
+				CoinbaseMerkleProof: coinbaseBranch,
 			},
+		}
+		confirm.ThresholdSig = signWithdrawConfirmProof(t, priv, confirm)
+		action := &rtypes.RgbxAction{Ty: rtypes.TyConfirmAction, Value: &rtypes.RgbxAction_Confirm{
+			Confirm: confirm,
 		}}
 		tx.Payload = types.Encode(action)
 		require.NoError(t, r.CheckTx(tx, 0))

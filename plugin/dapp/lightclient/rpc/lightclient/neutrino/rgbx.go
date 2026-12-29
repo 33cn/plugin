@@ -3,6 +3,7 @@ package neutrino
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -354,6 +355,11 @@ func (r *rgbx) createConfirmPayload(info *utxoSpendInfo, pendTx *rtypes.PendingT
 func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 
 	confirmHash := request.spendingInfo.pendingTxHash
+	if request.pendTx != nil && request.pendTx.GetActionType() == rtypes.TyWithdrawAsset {
+		// Withdrawals are settled only through the withdrawal confirm path (which attaches the
+		// required RGB20 threshold signature); never submit one through the native utxo path.
+		return fmt.Errorf("withdraw pending must be confirmed through the withdraw confirm path")
+	}
 	if err := r.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 		return err
 	}

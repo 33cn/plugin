@@ -7,11 +7,11 @@ import (
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/mock"
@@ -38,14 +38,16 @@ const testB8ProofHeight = uint64(100)
 // 充值绑定形态是 v1 的 P2WSH 派生：充值地址是冻结向量 A 的 chain33 地址串
 // （p2wsh_test.go 的 frozenVectorA），充值交易的输出付给该用户的 P2WSH program。
 type b8Fixture struct {
-	r           *rgbx
-	state       db.DB
-	api         *mocks.QueueProtocolAPI
-	txID        chainhash.Hash
-	raw         []byte
-	branch      [][]byte
-	depositAddr string
-	amount      int64
+	r                   *rgbx
+	state               db.DB
+	api                 *mocks.QueueProtocolAPI
+	txID                chainhash.Hash
+	raw                 []byte
+	branch              [][]byte
+	coinbaseTxData      []byte
+	coinbaseMerkleProof [][]byte
+	depositAddr         string
+	amount              int64
 	// pkScript 主池脚本（P2WPKH 形态占位），仅用于填 CrossChainInfo
 	pkScript []byte
 	// user 冻结向量 A 的派生结果（充值地址 + tssPub + P2WSH program）
@@ -95,13 +97,11 @@ func newB8FixtureWithWithdrawCommitment(t *testing.T, withCommitment bool) *b8Fi
 	f.raw = buf.Bytes()
 	f.txID = btcTx.TxHash()
 
-	leaves := [][]byte{f.txID.CloneBytes()}
-	_, f.branch = merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
-	// SPV 头：单交易区块，header.merkleRoot == txid（写入共识状态，供 rgbx 执行状态直接读取）。
+	var branchRoot string
+	f.branch, f.coinbaseTxData, f.coinbaseMerkleProof, branchRoot = singleTargetBlockFixture(t, btcTx)
+	// SPV 头：合成区块 [coinbase, btcTx] 的 merkle root（写入共识状态，供 rgbx 执行状态直接读取）。
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "b8-block", Height: testB8ProofHeight, MerkleRoot: rootHash.String(),
+		Hash: "b8-block", Height: testB8ProofHeight, MerkleRoot: branchRoot,
 	})
 	f.blockHash = hdr.GetHash()
 
@@ -137,11 +137,13 @@ func (f *b8Fixture) deposit(txData []byte) *rtypes.DepositAsset {
 		DepositAddress: f.depositAddr,
 		AssetSymbol:    "btc",
 		TxProof: &rtypes.BtcTxProof{
-			TxData:      txData,
-			BlockHeight: testB8ProofHeight,
-			BlockHash:   f.blockHash,
-			TxIndex:     0,
-			MerkleProof: f.branch,
+			TxData:              txData,
+			BlockHeight:         testB8ProofHeight,
+			BlockHash:           f.blockHash,
+			TxIndex:             1,
+			MerkleProof:         f.branch,
+			CoinbaseTxData:      f.coinbaseTxData,
+			CoinbaseMerkleProof: f.coinbaseMerkleProof,
 		},
 	}
 }
@@ -346,10 +348,12 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	f.setTip(t, testB8ProofHeight)
 	require.Equal(t, ErrInvalidBtcProofCommitment, f.r.checkWithdrawConfirm("tx", "confirm", confirm, pending))
 
-	// RGB20 分支（只核 burn OP_RETURN 承诺）：深度不足必须被拒 —— 这是 B8 对提现路径的净效果。
+	// RGB20 分支（核 burn OP_RETURN 承诺 + 门限签名）：深度不足必须被拒 —— 这是 B8 对提现路径的净效果。
 	// 走哪条分支看**链上登记的资产类别**，所以先登记这条 RGB20 资产。
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
 	setCrossChainInfoForTest(t, f.state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
-		rtypes.MaxPrecision, f.user.tssPub)
+		rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
 	rgb20 := &rtypes.ConfirmTx{TxHash: burnTxHash, BtcTxProof: f.deposit(f.raw).TxProof}
 	rgb20Pending := &rtypes.PendingTx{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 1}
 	// S2：RGB20 分支的结算前置台账（payload + burn 记录 + 已铸造供应量；链上由
@@ -358,13 +362,65 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 		&rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 1})
 	recordBurnForTest(t, f.r, f.state, rtypes.RGB20USDTSymbol, 1, burnTxHash)
 	mintForTest(t, f.r, f.state, rtypes.RGB20USDTSymbol, "depositor", 1, "b8-withdraw")
+	rgb20.ThresholdSig = signWithdrawConfirmProof(t, priv, rgb20)
 	require.ErrorIs(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending), ErrInsufficientBtcConfirmations)
 
-	// 深度刚好满足 → 通过（承诺已匹配，RGB20 分支不再有其它链上校验）
+	// 深度刚好满足 → 通过（承诺与门限签名均匹配）
 	f.setTip(t, testB8ProofHeight+required-1)
 	require.NoError(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending))
 
 	// 再少 1 个确认 → 拒
 	f.setTip(t, testB8ProofHeight+required-2)
 	require.ErrorIs(t, f.r.checkWithdrawConfirm("tx", "confirm", rgb20, rgb20Pending), ErrInsufficientBtcConfirmations)
+}
+
+// Test_checkConfirm_mintTransferBtcConfirmations B8 覆盖 mint / transfer 确认路径：
+// 证明深度不足必须拒绝，达到 N 后才放行（含无有效 OP_RETURN 的 no-op 确认）。
+func Test_checkConfirm_mintTransferBtcConfirmations(t *testing.T) {
+	require.Greater(t, rgbxCfg.MinBtcConfirmations, int64(1))
+	required := uint64(rgbxCfg.MinBtcConfirmations)
+
+	for _, tc := range []struct {
+		name    string
+		action  int32
+		payload func(symbol string) types.Message
+	}{
+		{"mint", rtypes.TyMintAction, func(symbol string) types.Message {
+			return &rtypes.MintAsset{Symbol: symbol, TotalAmount: 7}
+		}},
+		{"transfer", rtypes.TyTransferAction, func(symbol string) types.Message {
+			addr, _ := util.Genaddress()
+			return &rtypes.TransferAsset{Symbol: symbol, Amount: 3, To: addr}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const symbol = "b8confirm"
+			f := newE14ConfirmFixture(t, symbol+tc.name, tc.action)
+			f.setPayload(t, tc.payload(symbol+tc.name))
+
+			// 少 1 个确认 → 拒（fixture 的 proof height 为 e14ProofHeight）
+			setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
+				Hash: "b8-short-tip", Height: e14ProofHeight + required - 2,
+			})
+			require.ErrorIs(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
+				ErrInsufficientBtcConfirmations)
+
+			// 恰好满足 N → 放行
+			setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
+				Hash: "b8-exact-tip", Height: e14ProofHeight + required - 1,
+			})
+			require.NoError(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm))
+		})
+	}
+
+	t.Run("no-op confirm still requires confirmations", func(t *testing.T) {
+		f := newE14ConfirmFixture(t, "b8noop", rtypes.TyMintAction)
+		f.setPayload(t, &rtypes.MintAsset{Symbol: "b8noop", TotalAmount: 7})
+		f.confirm.UtxoProof.OpRetOutputIdx = -1
+		setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
+			Hash: "b8-short-tip", Height: e14ProofHeight,
+		})
+		require.ErrorIs(t, f.r.checkConfirm(testCommitAddr, "txH", f.confirm),
+			ErrInsufficientBtcConfirmations)
+	})
 }

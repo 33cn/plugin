@@ -378,6 +378,7 @@ func TestCommitDepositTx_sameUserMultipleGenerationsTracksPerAmount(t *testing.T
 	n.deposits = b.client.deposits
 	factoryBw := n.bw
 	b.blockVerboseFn = factoryBw.blockVerboseFn
+	b.coinbaseTxFn = factoryBw.coinbaseTxFn
 	b.removePendingChan = factoryBw.removePendingChan
 	n.bw = b
 	b.client = n

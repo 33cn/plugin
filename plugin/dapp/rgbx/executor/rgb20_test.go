@@ -205,13 +205,13 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 	userPub := userPriv.PubKey().SerializeCompressed()
 	depAddr := address.PubKeyToAddr(-1, userPub)
 
-	// 构造有效的 SPV：单交易区块，header.merkleRoot == txid。
+	// 构造有效的 SPV：合成区块 [coinbase, btcTx]。
 	btcTx := wire.NewMsgTx(wire.TxVersion)
 	btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
 	txData := buf.Bytes()
-	txid := btcTx.TxHash()
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
 
 	// User-signed deposit request (required for RGB20 mints).
 	userReq := depositrequest.Request{
@@ -238,17 +238,19 @@ func Test_checkDeposit_rgb20_thresholdSig(t *testing.T) {
 		RequestSignature: userSig,
 		SealScript:       sealScript,
 		TxProof: &rtypes.BtcTxProof{
-			TxData:      txData,
-			BlockHeight: 100,
-			BlockHash:   "hash1",
-			TxIndex:     0,
-			MerkleProof: nil,
+			TxData:              txData,
+			BlockHeight:         100,
+			BlockHash:           "hash1",
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		},
 	}
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
 	dep.TxProof.BlockHash = hdr.GetHash()
 	// Sign after the proof block hash is finalized: thresholdSig covers the whole DepositAsset.
 	msg := computeDepositSignMessage(dep)

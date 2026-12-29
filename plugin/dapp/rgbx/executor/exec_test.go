@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
@@ -323,14 +322,8 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	txData := buf.Bytes()
 	txID := spendTx.TxHash()
 
-	// Build a 2-tx block merkle tree so the proof carries a real branch.
-	// Compute the branch before GetMerkleRoot, which mutates its leaf slice.
-	dummyID := chainhash.DoubleHashH(bytes.Repeat([]byte{0xaa}, 32))
-	leaves := [][]byte{txID.CloneBytes(), dummyID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	root := merkle.GetMerkleRoot(leaves)
-	rootHash, err := chainhash.NewHash(root)
-	require.NoError(t, err)
+	// Synthetic block [coinbase, spendTx] so the proof carries a real branch plus coinbase.
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &spendTx)
 
 	confirm := &rtypes.ConfirmTx{
 		ActionType:    rtypes.TyMintAction,
@@ -338,7 +331,10 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 		TxIndex:       0,
 		TxHash:        pendingHash,
 		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
-		BtcTxProof:    &rtypes.BtcTxProof{TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch},
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch,
+			CoinbaseTxData: coinbaseTxData, CoinbaseMerkleProof: coinbaseBranch,
+		},
 	}
 
 	dir, state, local := util.CreateTestDB()
@@ -352,10 +348,10 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
-		MerkleRoot: rootHash.String(),
+		MerkleRoot: root,
 	})
 	confirm.BtcTxProof.BlockHash = hdr.GetHash()
-	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 100})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: testBtcConfirmedTipHeight()})
 
 	// Single consensus tx-state record (pending + payload); localdb intentionally left empty.
 	setTxStateForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000}, &rtypes.PendingTx{
@@ -429,9 +425,7 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	// attacker appends trailing garbage to the raw bytes
 	txData := append(append([]byte{}, cleanData...), 0xde, 0xad, 0xbe, 0xef)
 
-	dummyID := chainhash.DoubleHashH(bytes.Repeat([]byte{0xbb}, 32))
-	leaves := [][]byte{txID.CloneBytes(), dummyID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
+	branch, coinbaseTxData, coinbaseBranch, _ := singleTargetBlockFixture(t, &spendTx)
 
 	confirm := &rtypes.ConfirmTx{
 		ActionType:    rtypes.TyMintAction,
@@ -439,7 +433,10 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 		TxIndex:       0,
 		TxHash:        pendingHash,
 		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
-		BtcTxProof:    &rtypes.BtcTxProof{TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch},
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch,
+			CoinbaseTxData: coinbaseTxData, CoinbaseMerkleProof: coinbaseBranch,
+		},
 	}
 
 	dir, state, local := util.CreateTestDB()

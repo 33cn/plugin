@@ -86,10 +86,34 @@ func (r *rgbx) ExecLocal_Deposit(_ *rtypes.DepositAsset, tx *types.Transaction, 
 	return dbSet, nil
 }
 
+// confirmReceiptSettled reports whether the consensus Exec_Confirm receipt shows a real
+// settlement. Exec_Confirm returns an empty ExecOk receipt for timeout confirms and for the
+// no-op cases where the certified BTC tx has no valid rgbx OP_RETURN commitment (opRet output
+// missing/out of range/not OP_RETURN): those do not change consensus state, so ExecLocal must
+// not drop the local pending record or advance the watermark. Every real settlement emits at
+// least one of these logs (asset record for collectibles, account mint/transfer/burn logs, and
+// the withdraw consignment log).
+func confirmReceiptSettled(receiptData *types.ReceiptData) bool {
+	if receiptData == nil {
+		return false
+	}
+	for _, log := range receiptData.Logs {
+		if log == nil {
+			continue
+		}
+		switch log.Ty {
+		case rtypes.TyAssetLog, types.TyLogMint, types.TyLogTransfer, types.TyLogBurn,
+			rtypes.TyWithdrawConsignmentLog:
+			return true
+		}
+	}
+	return false
+}
+
 func (r *rgbx) ExecLocal_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
 	dbSet := &types.LocalDBSet{}
-	// remove pending tx record
-	if !confirm.Timeout {
+	// remove pending tx record only when consensus actually settled
+	if !confirm.Timeout && confirmReceiptSettled(receiptData) {
 		pending := &rtypes.PendingTx{}
 		err := readDB(r.GetLocalDB(), formatPendingTxKey(confirm.TxBlockHeight, confirm.TxIndex), pending)
 		if err != nil && !errors.Is(err, types.ErrNotFound) {

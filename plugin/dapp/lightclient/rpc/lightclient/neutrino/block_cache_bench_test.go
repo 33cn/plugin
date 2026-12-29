@@ -23,13 +23,15 @@ const (
 func benchProofBatch(tb testing.TB) ([]*wire.MsgTx, *btcjson.GetBlockVerboseResult) {
 	tb.Helper()
 	txs := make([]*wire.MsgTx, benchDepositsPerBlock)
-	txIDs := make([]string, benchDepositsPerBlock)
+	// Block tx[0] is the coinbase transaction; deposits follow at indices 1..N.
+	txIDs := make([]string, 0, benchDepositsPerBlock+1)
+	txIDs = append(txIDs, proofTestCoinbaseID())
 	for i := 0; i < benchDepositsPerBlock; i++ {
 		tx := wire.NewMsgTx(wire.TxVersion)
 		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{byte(i), 0x11}, Index: 0}, nil, nil))
 		tx.AddTxOut(wire.NewTxOut(int64(1_000+i), []byte{txscript.OP_TRUE}))
 		txs[i] = tx
-		txIDs[i] = tx.TxHash().String()
+		txIDs = append(txIDs, tx.TxHash().String())
 	}
 	return txs, &btcjson.GetBlockVerboseResult{Tx: txIDs, Time: 1_700_000_000, Height: 800_000}
 }
@@ -61,6 +63,7 @@ func BenchmarkDepositProofPerBlock(b *testing.B) {
 					time.Sleep(benchFetchLatency)
 					return verbose, nil
 				},
+				coinbaseTxFn: func(*chainhash.Hash) ([]byte, error) { return proofTestCoinbaseRaw(b), nil },
 			}
 
 			b.ReportAllocs()
@@ -97,6 +100,7 @@ func BenchmarkDepositProofCacheHit(b *testing.B) {
 		blockVerboseFn: func(*chainhash.Hash) (*btcjson.GetBlockVerboseResult, error) {
 			return verbose, nil
 		},
+		coinbaseTxFn: func(*chainhash.Hash) ([]byte, error) { return proofTestCoinbaseRaw(b), nil },
 	}
 	if _, err := w.buildTxExistenceProof(&btcPendingTx{
 		tx: txs[0], txHash: txs[0].TxHash(), blockHash: blockHash, blockHeight: 800_000,

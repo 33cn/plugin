@@ -60,11 +60,13 @@ type DepositSignPayload struct {
 
 // SpvProof BTC 交易存在性证明（由 neutrino 主包通过 lightclient 构造）。
 type SpvProof struct {
-	TxData      []byte
-	BlockHash   string
-	BlockHeight uint64
-	TxIndex     uint32
-	MerkleProof [][]byte
+	TxData              []byte
+	BlockHash           string
+	BlockHeight         uint64
+	TxIndex             uint32
+	MerkleProof         [][]byte
+	CoinbaseTxData      []byte
+	CoinbaseMerkleProof [][]byte
 }
 
 // CreateReceive 创建充值 receive：调侧车 CreateReceive 并记录 receive_id↔Chain33 请求。
@@ -350,11 +352,13 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 		RequestPubkey:    decodeHexBestEffort(rec.RequestPubKeyHex),
 		RequestSignature: decodeHexBestEffort(rec.RequestSignatureHex),
 		TxProof: &rtypes.BtcTxProof{
-			TxData:      proof.TxData,
-			BlockHash:   proof.BlockHash,
-			BlockHeight: proof.BlockHeight,
-			TxIndex:     proof.TxIndex,
-			MerkleProof: proof.MerkleProof,
+			TxData:              proof.TxData,
+			BlockHash:           proof.BlockHash,
+			BlockHeight:         proof.BlockHeight,
+			TxIndex:             proof.TxIndex,
+			MerkleProof:         proof.MerkleProof,
+			CoinbaseTxData:      proof.CoinbaseTxData,
+			CoinbaseMerkleProof: proof.CoinbaseMerkleProof,
 		},
 		// thresholdSig 暂空，签名轮次后填充
 	}

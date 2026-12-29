@@ -640,7 +640,10 @@ func depositAssetFlags(cmd *cobra.Command) {
 	cmd.Flags().String("blockHash", "", "btc proof block hash")
 	cmd.Flags().String("txData", "", "btc raw transaction hex")
 	cmd.Flags().String("merkleProof", "", "comma-separated merkle proof hex list")
-	markRequired(cmd, "amount", "depositAddress", "blockHeight", "txIndex", "blockHash", "txData")
+	cmd.Flags().String("coinbaseTxData", "", "btc coinbase transaction raw hex")
+	cmd.Flags().String("coinbaseMerkleProof", "", "comma-separated coinbase merkle proof hex list")
+	markRequired(cmd, "amount", "depositAddress", "blockHeight", "txIndex", "blockHash", "txData",
+		"coinbaseTxData", "coinbaseMerkleProof")
 }
 
 func depositAsset(cmd *cobra.Command, _ []string) {
@@ -652,6 +655,8 @@ func depositAsset(cmd *cobra.Command, _ []string) {
 	blockHash, _ := cmd.Flags().GetString("blockHash")
 	txDataHex, _ := cmd.Flags().GetString("txData")
 	merkleProofStr, _ := cmd.Flags().GetString("merkleProof")
+	coinbaseTxDataHex, _ := cmd.Flags().GetString("coinbaseTxData")
+	coinbaseMerkleProofStr, _ := cmd.Flags().GetString("coinbaseMerkleProof")
 
 	txData, err := decodeHexAuto(txDataHex)
 	if err != nil {
@@ -663,17 +668,29 @@ func depositAsset(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprintf(os.Stderr, "invalid merkleProof: %s, decode err: %v\n", merkleProofStr, err)
 		return
 	}
+	coinbaseTxData, err := decodeHexAuto(coinbaseTxDataHex)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid coinbaseTxData: %s, decode err: %v\n", coinbaseTxDataHex, err)
+		return
+	}
+	coinbaseMerkleProof, err := decodeHexList(coinbaseMerkleProofStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid coinbaseMerkleProof: %s, decode err: %v\n", coinbaseMerkleProofStr, err)
+		return
+	}
 
 	sendCreateTxRPC(cmd, rtypes.NameDepositAssetAction, &rtypes.DepositAsset{
 		Amount:         amount,
 		DepositAddress: depositAddress,
 		AssetSymbol:    symbol,
 		TxProof: &rtypes.BtcTxProof{
-			BlockHeight: blockHeight,
-			TxIndex:     txIndex,
-			BlockHash:   blockHash,
-			TxData:      txData,
-			MerkleProof: merkleProof,
+			BlockHeight:         blockHeight,
+			TxIndex:             txIndex,
+			BlockHash:           blockHash,
+			TxData:              txData,
+			MerkleProof:         merkleProof,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseMerkleProof,
 		},
 	})
 }
@@ -762,6 +779,8 @@ func confirmTxFlags(cmd *cobra.Command) {
 	cmd.Flags().String("btcBlockHash", "", "btc proof block hash")
 	cmd.Flags().String("btcTxData", "", "btc proof tx raw hex")
 	cmd.Flags().String("btcMerkleProof", "", "comma-separated merkle proof hex list")
+	cmd.Flags().String("btcCoinbaseTxData", "", "btc proof coinbase tx raw hex")
+	cmd.Flags().String("btcCoinbaseMerkleProof", "", "comma-separated coinbase merkle proof hex list")
 	markRequired(cmd, "actionType", "txBlockHeight", "txIndex", "txHash")
 }
 
@@ -781,6 +800,8 @@ func confirmTx(cmd *cobra.Command, _ []string) {
 	btcBlockHash, _ := cmd.Flags().GetString("btcBlockHash")
 	btcTxDataHex, _ := cmd.Flags().GetString("btcTxData")
 	btcMerkleProofStr, _ := cmd.Flags().GetString("btcMerkleProof")
+	btcCoinbaseTxDataHex, _ := cmd.Flags().GetString("btcCoinbaseTxData")
+	btcCoinbaseMerkleProofStr, _ := cmd.Flags().GetString("btcCoinbaseMerkleProof")
 
 	txHash, err := decodeHexAuto(txHashHex)
 	if err != nil {
@@ -798,6 +819,16 @@ func confirmTx(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprintf(os.Stderr, "invalid btcMerkleProof: %s, decode err: %v\n", btcMerkleProofStr, err)
 		return
 	}
+	btcCoinbaseTxData, err := decodeHexOptional(btcCoinbaseTxDataHex)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid btcCoinbaseTxData: %s, decode err: %v\n", btcCoinbaseTxDataHex, err)
+		return
+	}
+	btcCoinbaseMerkleProof, err := decodeHexList(btcCoinbaseMerkleProofStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "invalid btcCoinbaseMerkleProof: %s, decode err: %v\n", btcCoinbaseMerkleProofStr, err)
+		return
+	}
 
 	sendCreateTxRPC(cmd, rtypes.NameConfirmAction, &rtypes.ConfirmTx{
 		ActionType:           actionType,
@@ -811,11 +842,13 @@ func confirmTx(cmd *cobra.Command, _ []string) {
 			OpRetOutputIdx:   opRetOutputIdx,
 		},
 		BtcTxProof: &rtypes.BtcTxProof{
-			BlockHeight: btcBlockHeight,
-			TxIndex:     btcTxIndex,
-			BlockHash:   btcBlockHash,
-			TxData:      btcTxData,
-			MerkleProof: btcMerkleProof,
+			BlockHeight:         btcBlockHeight,
+			TxIndex:             btcTxIndex,
+			BlockHash:           btcBlockHash,
+			TxData:              btcTxData,
+			MerkleProof:         btcMerkleProof,
+			CoinbaseTxData:      btcCoinbaseTxData,
+			CoinbaseMerkleProof: btcCoinbaseMerkleProof,
 		},
 	})
 }

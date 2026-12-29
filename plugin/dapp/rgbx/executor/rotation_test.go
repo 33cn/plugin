@@ -9,7 +9,6 @@ import (
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -425,10 +424,7 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 	var raw bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&raw))
 	txID := btcTx.TxHash()
-	leaves := [][]byte{txID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
 
 	// Equal amounts paid to both scripts remain ambiguous and are rejected at selection.
 	txEqual := &wire.MsgTx{Version: wire.TxVersion}
@@ -439,17 +435,13 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 		wire.NewTxOut(600, pkNew))
 	var rawEqual bytes.Buffer
 	require.NoError(t, txEqual.SerializeNoWitness(&rawEqual))
-	equalTxID := txEqual.TxHash()
-	equalLeaves := [][]byte{equalTxID.CloneBytes()}
-	_, equalBranch := merkle.GetMerkleRootAndBranch(equalLeaves, 0)
-	equalRoot, err := chainhash.NewHash(merkle.GetMerkleRoot(equalLeaves))
-	require.NoError(t, err)
+	equalBranch, equalCoinbaseTxData, equalCoinbaseBranch, equalRoot := singleTargetBlockFixture(t, txEqual)
 
 	hdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
-		Hash: "dedup-multigen-block", Height: 100, MerkleRoot: rootHash.String(),
+		Hash: "dedup-multigen-block", Height: 100, MerkleRoot: root,
 	})
 	equalHdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
-		Hash: "dedup-multigen-equal-block", Height: 101, MerkleRoot: equalRoot.String(),
+		Hash: "dedup-multigen-equal-block", Height: 101, MerkleRoot: equalRoot,
 	})
 	setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
 		Hash: "dedup-multigen-tip", Height: 101 + uint64(defaultMinBtcConfirmations) - 1,
@@ -457,11 +449,13 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 
 	proof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
-			TxData:      raw.Bytes(),
-			BlockHeight: 100,
-			BlockHash:   hdr.GetHash(),
-			TxIndex:     0,
-			MerkleProof: branch,
+			TxData:              raw.Bytes(),
+			BlockHeight:         100,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		}
 	}
 	depOld := &rtypes.DepositAsset{Amount: 600, DepositAddress: userAddr,
@@ -492,7 +486,8 @@ func Test_Deposit_DedupKeyIncludesAmountAcrossGenerations(t *testing.T) {
 	depEqual := &rtypes.DepositAsset{Amount: 600, DepositAddress: userAddr, AssetSymbol: "btc",
 		TxProof: &rtypes.BtcTxProof{
 			TxData: rawEqual.Bytes(), BlockHeight: 101, BlockHash: equalHdr.GetHash(),
-			TxIndex: 0, MerkleProof: equalBranch,
+			TxIndex: 1, MerkleProof: equalBranch,
+			CoinbaseTxData: equalCoinbaseTxData, CoinbaseMerkleProof: equalCoinbaseBranch,
 		}}
 	require.Equal(t, ErrDepositGenerationAmbiguous, f.r.checkDeposit("tx-multigen-equal", depEqual))
 }

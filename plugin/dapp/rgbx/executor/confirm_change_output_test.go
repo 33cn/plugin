@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -26,20 +24,18 @@ func stripOwnerOutput(t *testing.T, f *e14ConfirmFixture) {
 	tx.TxOut = append(tx.TxOut, wire.NewTxOut(0, commitment))
 	buf := new(bytes.Buffer)
 	require.NoError(t, tx.SerializeNoWitness(buf))
-	txid := tx.TxHash()
-	leaves := [][]byte{txid.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, tx)
 	hdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
-		Hash: "no-owner-" + string(f.txHash), Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+		Hash: "no-owner-" + string(f.txHash), Height: e14ProofHeight, MerkleRoot: root,
 	})
 	f.confirm.BtcTxProof = &rtypes.BtcTxProof{
-		TxData:      buf.Bytes(),
-		BlockHeight: e14ProofHeight,
-		BlockHash:   hdr.GetHash(),
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              buf.Bytes(),
+		BlockHeight:         e14ProofHeight,
+		BlockHash:           hdr.GetHash(),
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 }
 

@@ -6,12 +6,11 @@ import (
 
 	"github.com/33cn/chain33/client/mocks"
 	dbm "github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/mock"
@@ -382,20 +381,18 @@ func Test_rgbx_checkConfirm_ownerOutputMissing(t *testing.T) {
 		tx.TxOut = append(tx.TxOut, wire.NewTxOut(0, commitment))
 		buf := new(bytes.Buffer)
 		require.NoError(t, tx.SerializeNoWitness(buf))
-		txid := tx.TxHash()
-		leaves := [][]byte{txid.CloneBytes()}
-		_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-		rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-		require.NoError(t, err)
+		branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, tx)
 		hdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
-			Hash: "no-owner-block", Height: e14ProofHeight, MerkleRoot: rootHash.String(),
+			Hash: "no-owner-block", Height: e14ProofHeight, MerkleRoot: root,
 		})
 		f.confirm.BtcTxProof = &rtypes.BtcTxProof{
-			TxData:      buf.Bytes(),
-			BlockHeight: e14ProofHeight,
-			BlockHash:   hdr.GetHash(),
-			TxIndex:     0,
-			MerkleProof: branch,
+			TxData:              buf.Bytes(),
+			BlockHeight:         e14ProofHeight,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		}
 		return f
 	}
@@ -437,29 +434,26 @@ func newBtcTxProofFixture(t *testing.T) (*rgbx, dbm.DB, *rtypes.BtcTxProof, stri
 	btcTx.TxOut = append(btcTx.TxOut, wire.NewTxOut(1000, []byte{0x51}))
 	buf := new(bytes.Buffer)
 	require.NoError(t, btcTx.SerializeNoWitness(buf))
-	txID := btcTx.TxHash()
-	leaves := [][]byte{txID.CloneBytes()}
-	root := merkle.GetMerkleRoot(leaves)
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(root)
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &btcTx)
 	proof := &rtypes.BtcTxProof{
-		TxData:      buf.Bytes(),
-		BlockHeight: 100,
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              buf.Bytes(),
+		BlockHeight:         100,
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
-		MerkleRoot: rootHash.String(),
+		MerkleRoot: root,
 	})
 	proof.BlockHash = hdr.GetHash()
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:   "tip",
 		Height: 100,
 	})
-	return r, state, proof, rootHash.String()
+	return r, state, proof, root
 }
 
 func Test_rgbx_validateBtcTxProof_emptyAndDecode(t *testing.T) {
@@ -518,11 +512,13 @@ func Test_rgbx_validateBtcTxProof_invalidHeaderType(t *testing.T) {
 func Test_rgbx_validateBtcTxProof_merkleBranchMismatch(t *testing.T) {
 	r, state, proof, rootStr := newBtcTxProofFixture(t)
 	badProof := &rtypes.BtcTxProof{
-		TxData:      proof.TxData,
-		BlockHeight: proof.BlockHeight,
-		BlockHash:   proof.BlockHash,
-		TxIndex:     proof.TxIndex,
-		MerkleProof: [][]byte{bytes.Repeat([]byte{1}, 32)},
+		TxData:              proof.TxData,
+		BlockHeight:         proof.BlockHeight,
+		BlockHash:           proof.BlockHash,
+		TxIndex:             proof.TxIndex,
+		MerkleProof:         [][]byte{bytes.Repeat([]byte{1}, 32)},
+		CoinbaseTxData:      proof.CoinbaseTxData,
+		CoinbaseMerkleProof: proof.CoinbaseMerkleProof,
 	}
 	setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
@@ -595,31 +591,17 @@ func Test_rgbx_validateBtcTxProof_twoLeafMerkle(t *testing.T) {
 	tx0 := mkTx(2, 1000, []byte{0x51})
 	tx1 := mkTx(2, 2000, []byte{0x52})
 
-	tx0ID := tx0.TxHash()
-	tx1ID := tx1.TxHash()
-	leaves := [][]byte{tx0ID.CloneBytes(), tx1ID.CloneBytes()}
-
-	// Compute branches BEFORE GetMerkleRoot: GetMerkleRoot mutates the input
-	// leaf slice in place (writes the parent hash back), which would otherwise
-	// corrupt the leaves used for branch derivation.
-	_, branch0 := merkle.GetMerkleRootAndBranch(leaves, 0)
-	_, branch1 := merkle.GetMerkleRootAndBranch(leaves, 1)
-	root := merkle.GetMerkleRoot(leaves)
-	rootHash, err := chainhash.NewHash(root)
-	require.NoError(t, err)
-
-	// Branch for the left leaf (index 0) must be the right sibling (tx1ID).
-	require.Len(t, branch0, 1)
-	require.Equal(t, tx1ID.CloneBytes(), branch0[0])
-
-	// Branch for the right leaf (index 1) must be the left sibling (tx0ID).
-	require.Len(t, branch1, 1)
-	require.Equal(t, tx0ID.CloneBytes(), branch1[0])
+	// Synthetic 3-leaf block [coinbase, tx0, tx1]: tx0 at index 1, tx1 at index 2.
+	block := buildBtcBlockFixture(t, &tx0, &tx1)
+	branch0 := block.branches[0]
+	branch1 := block.branches[1]
+	require.Len(t, branch0, 2)
+	require.Len(t, branch1, 2)
 
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deadbeef",
 		Height:     100,
-		MerkleRoot: rootHash.String(),
+		MerkleRoot: block.root,
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 100})
 
@@ -629,25 +611,29 @@ func Test_rgbx_validateBtcTxProof_twoLeafMerkle(t *testing.T) {
 		return buf.Bytes()
 	}
 
-	// Valid proof for the left leaf.
-	proof0 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 0, MerkleProof: branch0}
+	// Valid proof for tx0 (index 1).
+	proof0 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1,
+		MerkleProof: branch0, CoinbaseTxData: block.coinbaseTxData, CoinbaseMerkleProof: block.coinbaseBranch}
 	gotTx, err := r.validateBtcTxProof("tx0", proof0)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), gotTx.Version)
 
-	// Valid proof for the right leaf.
-	proof1 := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1, MerkleProof: branch1}
+	// Valid proof for tx1 (index 2).
+	proof1 := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 2,
+		MerkleProof: branch1, CoinbaseTxData: block.coinbaseTxData, CoinbaseMerkleProof: block.coinbaseBranch}
 	gotTx, err = r.validateBtcTxProof("tx1", proof1)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), gotTx.Version)
 
-	// Negative: tx1 data proven at index 0 (using tx0's branch) must fail.
-	badProof := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 0, MerkleProof: branch0}
+	// Negative: tx1 data proven at index 1 (using tx0's branch) must fail.
+	badProof := &rtypes.BtcTxProof{TxData: serialize(tx1), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1,
+		MerkleProof: branch0, CoinbaseTxData: block.coinbaseTxData, CoinbaseMerkleProof: block.coinbaseBranch}
 	_, err = r.validateBtcTxProof("bad", badProof)
 	require.Equal(t, ErrInvalidBtcProofMerkle, err)
 
-	// Negative: tx0 data proven at index 1 (using tx1's branch) must fail.
-	badProof2 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 1, MerkleProof: branch1}
+	// Negative: tx0 data proven at index 2 (using tx1's branch) must fail.
+	badProof2 := &rtypes.BtcTxProof{TxData: serialize(tx0), BlockHeight: 100, BlockHash: hdr.GetHash(), TxIndex: 2,
+		MerkleProof: branch1, CoinbaseTxData: block.coinbaseTxData, CoinbaseMerkleProof: block.coinbaseBranch}
 	_, err = r.validateBtcTxProof("bad2", badProof2)
 	require.Equal(t, ErrInvalidBtcProofMerkle, err)
 }
@@ -694,25 +680,22 @@ func Test_rgbx_checkWithdrawConfirm(t *testing.T) {
 	)
 	buf := new(bytes.Buffer)
 	require.NoError(t, btcTx.SerializeNoWitness(buf))
-	txID := btcTx.TxHash()
-	leaves := [][]byte{txID.CloneBytes()}
-	root := merkle.GetMerkleRoot(leaves)
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(root)
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &btcTx)
 	proof := &rtypes.BtcTxProof{
-		TxData:      buf.Bytes(),
-		BlockHeight: 1,
-		BlockHash:   "dead",
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              buf.Bytes(),
+		BlockHeight:         1,
+		BlockHash:           "dead",
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 	confirm.BtcTxProof = proof
 
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "dead",
 		Height:     1,
-		MerkleRoot: rootHash.String(),
+		MerkleRoot: root,
 	})
 	proof.BlockHash = hdr.GetHash()
 	// B8：链上最小确认数（tip >= 1 + N - 1）。给足深度；深度规则本身见 btc_confirm_test.go。
@@ -761,19 +744,21 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	addWithdrawCommitmentOutput(t, btcTx, burnB)
 	var buf bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&buf))
-	txid := btcTx.TxHash()
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
 
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
 
 	// 链上登记该 RGB20 资产（类别决定 checkWithdrawConfirm 走 RGB20 门禁分支）。
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
-		rtypes.MaxPrecision, newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+		rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
 
 	withdraw := &rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100}
 	for i, burn := range [][]byte{burnA, burnB} {
@@ -794,18 +779,23 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	value := &rtypes.RgbxAction_Confirm{}
 	action.Value = value
 	confirmOf := func(burn []byte, idx int) *rtypes.ConfirmTx {
-		return &rtypes.ConfirmTx{
+		c := &rtypes.ConfirmTx{
 			ActionType:    rtypes.TyWithdrawAsset,
 			TxBlockHeight: 3,
 			TxIndex:       int64(idx),
 			TxHash:        burn,
 			BtcTxProof: &rtypes.BtcTxProof{
-				TxData:      buf.Bytes(),
-				BlockHeight: 100,
-				BlockHash:   hdr.GetHash(),
-				TxIndex:     0,
+				TxData:              buf.Bytes(),
+				BlockHeight:         100,
+				BlockHash:           hdr.GetHash(),
+				TxIndex:             1,
+				MerkleProof:         branch,
+				CoinbaseTxData:      coinbaseTxData,
+				CoinbaseMerkleProof: coinbaseBranch,
 			},
 		}
+		c.ThresholdSig = signWithdrawConfirmProof(t, priv, c)
+		return c
 	}
 
 	// 1) 首次确认通过（等价于升级时链上已存在的历史 pending：无 consumed 标记不构成误判）
@@ -869,10 +859,10 @@ func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
 	addWithdrawCommitmentOutput(t, payTx, []byte("another-burn"))
 	var raw bytes.Buffer
 	require.NoError(t, payTx.SerializeNoWitness(&raw))
-	txid := payTx.TxHash()
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, payTx)
 
 	api := mockGuardianAPI(t, state, testCommitAddr)
-	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: txid.String()})
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
@@ -889,10 +879,13 @@ func Test_checkWithdrawConfirm_rgb20RequiresBurnCommitment(t *testing.T) {
 		ActionType: rtypes.TyWithdrawAsset,
 		TxHash:     burn,
 		BtcTxProof: &rtypes.BtcTxProof{
-			TxData:      raw.Bytes(),
-			BlockHeight: 100,
-			BlockHash:   hdr.GetHash(),
-			TxIndex:     0,
+			TxData:              raw.Bytes(),
+			BlockHeight:         100,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		},
 	}
 	err := r.(*rgbx).checkWithdrawConfirm("tx", "confirm", confirm, pending)

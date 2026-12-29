@@ -14,6 +14,7 @@ import (
 	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	"github.com/33cn/plugin/plugin/dapp/rgbx/btcproof"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
@@ -181,6 +182,9 @@ type btcWallet struct {
 	blockCache *btcBlockCache
 	// blockVerboseFn 可选：注入 getblockverbose 实现（默认走 rpcClient），仅测试用。
 	blockVerboseFn btcBlockVerboseFetcher
+	// coinbaseTxFn 可选：注入按 blockHash 获取 coinbase 原始交易（non-witness 序列化）
+	// 的实现（默认走 rpcClient.GetBlock），仅测试用。
+	coinbaseTxFn func(*chainhash.Hash) ([]byte, error)
 	// txVerboseFn 可选：注入 getrawtransaction(verbose) 实现（默认走 rpcClient），仅测试用。
 	txVerboseFn func(*chainhash.Hash) (*btcjson.TxRawResult, error)
 	// selectInputsFn 可选：注入提现输入的选择与锁定（默认走钱包 listUnspent + LeaseOutput），仅测试用。
@@ -2419,14 +2423,69 @@ func buildTxHashesFromBlockTxs(blockTxs []*wire.MsgTx, targetTxHash chainhash.Ha
 	return txs, txIndex, nil
 }
 
+// btcExistenceProof bundles the legacy BtcSpv fields with the coinbase inclusion data
+// required by BtcTxProof (coinbaseTxData + coinbaseMerkleProof).
+type btcExistenceProof struct {
+	spv                 *ltypes.BtcSpv
+	coinbaseTxData      []byte
+	coinbaseMerkleProof [][]byte
+}
+
+// rawCoinbaseTx returns the raw non-witness-serialized coinbase transaction of blockHash.
+func (b *btcWallet) rawCoinbaseTx(blockHash chainhash.Hash) ([]byte, error) {
+	if b.coinbaseTxFn != nil {
+		return b.coinbaseTxFn(&blockHash)
+	}
+	if b.rpcClient == nil {
+		return nil, fmt.Errorf("coinbase tx source unavailable")
+	}
+	block, err := b.rpcClient.GetBlock(&blockHash)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil || len(block.Transactions) == 0 {
+		return nil, fmt.Errorf("block has no transactions")
+	}
+	return btcproof.SerializeNoWitness(block.Transactions[0])
+}
+
+// validateCoinbaseForBlock strictly parses raw coinbase transaction bytes and checks
+// that they are the block's first transaction (txIDs[0]).
+func validateCoinbaseForBlock(txIDs []string, coinbaseTxData []byte) error {
+	if len(txIDs) == 0 {
+		return fmt.Errorf("block has no transactions")
+	}
+	coinbaseTx, err := btcproof.ParseCoinbaseStrict(coinbaseTxData)
+	if err != nil {
+		return err
+	}
+	if got := coinbaseTx.TxHash().String(); got != txIDs[0] {
+		return fmt.Errorf("coinbase txid %s does not match block tx[0] %s", got, txIDs[0])
+	}
+	return nil
+}
+
 // buildTxExistenceProof 计算交易存在性证明（SPV）
 // 输入: pendingTx（需要包含 tx 和 blockHash）
-// 输出: ltypes.BtcSpv
+// 输出: ltypes.BtcSpv（不含 coinbase 数据；需要完整 BtcTxProof 字段时用
+// buildTxExistenceProofWithCoinbase）
 //
 // getblockverbose 路径带块级缓存：同一区块里的 N 笔充值只取一次块。缓存键是 blockHash，
 // 块内容对给定 hash 不可变（重组后是同高度、不同 hash 的另一个块），因此无需失效逻辑。
 // 缓存取块失败时退回原来的 neutrino 路径；缓存本身绝不会让证明失败或返回空证明。
 func (b *btcWallet) buildTxExistenceProof(pending *btcPendingTx) (*ltypes.BtcSpv, error) {
+	proof, err := b.buildTxExistenceProofWithCoinbase(pending)
+	if err != nil {
+		return nil, err
+	}
+	return proof.spv, nil
+}
+
+// buildTxExistenceProofWithCoinbase computes the SPV proof together with the block's
+// coinbase tx bytes and its merkle branch. Any failure to obtain a valid coinbase is
+// fail-closed: the verbose path falls back to the neutrino block path, and if that is
+// unavailable the proof build returns an error instead of emitting an invalid proof.
+func (b *btcWallet) buildTxExistenceProofWithCoinbase(pending *btcPendingTx) (*btcExistenceProof, error) {
 	if pending == nil || pending.tx == nil {
 		return nil, fmt.Errorf("pending tx data missing")
 	}
@@ -2440,13 +2499,21 @@ func (b *btcWallet) buildTxExistenceProof(pending *btcPendingTx) (*ltypes.BtcSpv
 			if err != nil {
 				return nil, err
 			}
-			if block == nil {
+			if block == nil || len(block.Tx) == 0 {
 				return nil, fmt.Errorf("empty block result")
 			}
+			coinbaseTxData, err := b.rawCoinbaseTx(hash)
+			if err != nil {
+				return nil, fmt.Errorf("fetch coinbase tx: %w", err)
+			}
+			if err := validateCoinbaseForBlock(block.Tx, coinbaseTxData); err != nil {
+				return nil, fmt.Errorf("invalid coinbase tx: %w", err)
+			}
 			return &btcBlockMeta{
-				txIDs:  block.Tx,
-				time:   block.Time,
-				height: block.Height,
+				txIDs:          block.Tx,
+				time:           block.Time,
+				height:         block.Height,
+				coinbaseTxData: coinbaseTxData,
 			}, nil
 		})
 		if err != nil {
@@ -2459,17 +2526,27 @@ func (b *btcWallet) buildTxExistenceProof(pending *btcPendingTx) (*ltypes.BtcSpv
 					"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
 				return nil, err
 			}
-			return buildBtcSpv(
-				txHashStr, pending.blockHash.String(), meta.time, uint64(meta.height), txs, txIndex,
-			), nil
+			return &btcExistenceProof{
+				spv: buildBtcSpv(
+					txHashStr, pending.blockHash.String(), meta.time, uint64(meta.height), append([][]byte(nil), txs...), txIndex,
+				),
+				coinbaseTxData:      meta.coinbaseTxData,
+				coinbaseMerkleProof: merkle.GetMerkleBranch(txs, 0),
+			}, nil
 		}
 	}
 
+	if b.chainClient == nil {
+		return nil, fmt.Errorf("btc block source unavailable")
+	}
 	block, err := b.chainClient.GetBlock(&pending.blockHash)
 	if err != nil {
 		log.Error("buildTxExistenceProof GetBlock failed",
 			"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
 		return nil, err
+	}
+	if block == nil || len(block.Transactions) == 0 {
+		return nil, fmt.Errorf("block has no transactions")
 	}
 
 	txs, txIndex, err := buildTxHashesFromBlockTxs(block.Transactions, pending.txHash)
@@ -2478,9 +2555,20 @@ func (b *btcWallet) buildTxExistenceProof(pending *btcPendingTx) (*ltypes.BtcSpv
 			"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
 		return nil, err
 	}
-	return buildBtcSpv(
-		txHashStr, pending.blockHash.String(), block.Header.Timestamp.Unix(), uint64(pending.blockHeight), txs, txIndex,
-	), nil
+	coinbaseTxData, err := btcproof.SerializeNoWitness(block.Transactions[0])
+	if err != nil {
+		return nil, fmt.Errorf("serialize coinbase tx: %w", err)
+	}
+	if _, err := btcproof.ParseCoinbaseStrict(coinbaseTxData); err != nil {
+		return nil, fmt.Errorf("invalid coinbase tx: %w", err)
+	}
+	return &btcExistenceProof{
+		spv: buildBtcSpv(
+			txHashStr, pending.blockHash.String(), block.Header.Timestamp.Unix(), uint64(pending.blockHeight), append([][]byte(nil), txs...), txIndex,
+		),
+		coinbaseTxData:      coinbaseTxData,
+		coinbaseMerkleProof: merkle.GetMerkleBranch(txs, 0),
+	}, nil
 }
 
 // GetBalance 获取余额

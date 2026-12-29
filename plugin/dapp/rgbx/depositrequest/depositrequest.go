@@ -83,7 +83,10 @@ func (r Request) Validate() error {
 	if r.Chain33Addr == "" {
 		return fmt.Errorf("%w: empty address", ErrInvalidRequest)
 	}
-	if r.AssetSymbol == "" || len(r.AssetSymbol) > MaxSymbolLen {
+	if strings.ContainsAny(r.Chain33Addr, "\r\n") {
+		return fmt.Errorf("%w: address %q", ErrInvalidRequest, r.Chain33Addr)
+	}
+	if r.AssetSymbol == "" || len(r.AssetSymbol) > MaxSymbolLen || strings.ContainsAny(r.AssetSymbol, "\r\n") {
 		return fmt.Errorf("%w: asset symbol %q", ErrInvalidRequest, r.AssetSymbol)
 	}
 	if r.Amount <= 0 {

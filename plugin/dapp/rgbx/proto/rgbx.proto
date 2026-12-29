@@ -207,14 +207,27 @@ message confirmTx {
     // 仅当 pending 资产是 RGB20 类时允许非空；BTC 类提现必须为空。空表示桥本地没有该笔
     // 提现的 consignment 记录（确认照常提交，结算不受影响）。
     bytes             consignmentHash      = 9;
+    // thresholdSig 是 RGB20 提现确认的 TSS 门限组签名（DER）。
+    // 仅 RGB20 类提现必须携带，签名摘要覆盖 burn tx hash、BTC 放款交易 txid（32 字节原始
+    // chainhash 内部字节）与 consignmentHash（见 types.WithdrawConfirmSignDigest）；
+    // 非 RGB20（BTC 类）提现必须为空。空/无效签名一律拒绝，防止单个 guardian 用自造的最小
+    // BTC 交易永久销毁用户锁定的 RGB20 提现。
+    bytes             thresholdSig        = 10;
 }
 
+// btcTxProof carries a Bitcoin transaction inclusion proof against a lightclient header
+// together with the block's coinbase transaction and its inclusion proof (index 0).
+// Both merkle proofs must have the same depth and fold to the header merkle root; the
+// coinbase binding prevents the 64-byte fake-tx (txid(F)||Y) attack because folding the
+// fake tx with an extra branch element cannot match the real coinbase depth.
 message btcTxProof {
-    uint64         blockHeight = 1;
-    uint32         txIndex     = 2;
-    string         blockHash   = 3;
-    bytes          txData      = 4;
-    repeated bytes merkleProof = 5;
+    uint64         blockHeight         = 1;
+    uint32         txIndex             = 2;
+    string         blockHash           = 3;
+    bytes          txData              = 4;
+    repeated bytes merkleProof         = 5;
+    bytes          coinbaseTxData      = 6; // non-witness-serialized coinbase transaction bytes
+    repeated bytes coinbaseMerkleProof = 7; // coinbase inclusion branch (tx index 0)
 }
 
 message commitDKG {

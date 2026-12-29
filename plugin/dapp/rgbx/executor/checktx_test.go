@@ -9,7 +9,6 @@ import (
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/crypto"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
@@ -18,7 +17,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/mock"
@@ -183,6 +181,18 @@ func Test_checkTransfer(t *testing.T) {
 			action:    &rtypes.TransferAsset{FromUtxo: utxoAddr, To: addr, Symbol: "xbtc", Amount: 1},
 		},
 		{
+			expectErr: types.ErrInvalidAddress,
+			action:    &rtypes.TransferAsset{To: "invalidaddr", Symbol: "xbtc", Amount: 1},
+		},
+		{
+			expectErr: types.ErrInvalidAddress,
+			action:    &rtypes.TransferAsset{Symbol: "xbtc", Amount: 1},
+		},
+		{
+			expectErr: types.ErrInvalidAddress,
+			action:    &rtypes.TransferAsset{To: addr, ChangeAddr: "invalidaddr", Symbol: "xbtc", Amount: 1},
+		},
+		{
 			expectErr: types.ErrInsufficientBalance,
 			action:    &rtypes.TransferAsset{To: addr, Symbol: "xbtc", Amount: 2},
 		},
@@ -328,14 +338,9 @@ func Test_checkConfirm(t *testing.T) {
 	spendBuf := new(bytes.Buffer)
 	require.NoError(t, spendTx.SerializeNoWitness(spendBuf))
 	spendTxData := spendBuf.Bytes()
-	spendTxID := spendTx.TxHash()
 
-	// Compute a valid Merkle proof for spendTx
-	leaves := [][]byte{spendTxID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	root := merkle.GetMerkleRoot(leaves)
-	rootHash, err := chainhash.NewHash(root)
-	require.Nil(t, err)
+	// Synthetic block [coinbase, spendTx]: binary merkle proof + coinbase binding.
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &spendTx)
 
 	// Tx state records at (10, 0) for the valid proof case.
 	setTxStateForTest(t, state, []byte("hash10"), &rtypes.MintAsset{Symbol: "y", TotalAmount: 1}, &rtypes.PendingTx{
@@ -373,40 +378,46 @@ func Test_checkConfirm(t *testing.T) {
 	})
 
 	// Consensus-state headers (compact encoding) for each proof height.
-	hdr10 := newTestBtcHeader(t, 10, rootHash.String(), "dead10")
-	hdr11 := newTestBtcHeader(t, 10, rootHash.String(), "dead11") // stored at key 11, Height=10
-	hdr12 := newTestBtcHeader(t, 12, rootHash.String(), "dead12")
+	hdr10 := newTestBtcHeader(t, 10, root, "dead10")
+	hdr11 := newTestBtcHeader(t, 10, root, "dead11") // stored at key 11, Height=10
+	hdr12 := newTestBtcHeader(t, 12, root, "dead12")
 	setBtcHeaderStateForTest(t, state, 10, hdr10)
 	setBtcHeaderStateForTest(t, state, 11, hdr11)
 	setBtcHeaderStateForTest(t, state, 12, hdr12)
-	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: 14})
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: testBtcConfirmedTipHeight()})
 
 	// Proof 1: valid proof for height 10
 	validProof := &rtypes.BtcTxProof{
-		TxData:      spendTxData,
-		BlockHeight: 10,
-		BlockHash:   hdr10.GetHash(),
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              spendTxData,
+		BlockHeight:         10,
+		BlockHash:           hdr10.GetHash(),
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 
 	// Proof 2: valid tx data + merkle proof but header stored at height 11 has Height=10 (mismatch)
 	heightMismatchProof := &rtypes.BtcTxProof{
-		TxData:      spendTxData,
-		BlockHeight: 11,
-		BlockHash:   hdr11.GetHash(),
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              spendTxData,
+		BlockHeight:         11,
+		BlockHash:           hdr11.GetHash(),
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 
 	// Proof 3: tx data is fine but Merkle branch is wrong
 	badBranch := [][]byte{bytes.Repeat([]byte{0xff}, 32)}
 	badMerkleProof := &rtypes.BtcTxProof{
-		TxData:      spendTxData,
-		BlockHeight: 12,
-		BlockHash:   hdr12.GetHash(),
-		TxIndex:     0,
-		MerkleProof: badBranch,
+		TxData:              spendTxData,
+		BlockHeight:         12,
+		BlockHash:           hdr12.GetHash(),
+		TxIndex:             1,
+		MerkleProof:         badBranch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 
 	btcProofCases := []*testCase{

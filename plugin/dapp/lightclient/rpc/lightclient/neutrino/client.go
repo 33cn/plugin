@@ -83,6 +83,10 @@ type neutrinoClient struct {
 	paymentMu sync.Mutex
 	// unlockMu 串行化 Unlock 的 CGGMP 组签名轮次（自动路径与手工路径可能同时到达）。
 	unlockMu sync.Mutex
+	// withdrawConfirmSignMu guards withdrawConfirmSignAt (burn hex -> last RGB20 confirm
+	// signing attempt) so retry loops cannot busy-spin CGGMP rounds.
+	withdrawConfirmSignMu sync.Mutex
+	withdrawConfirmSignAt map[string]time.Time
 	// signedPayments 已签付款的持久记录（nil = 用 walletdb 默认实现）。
 	signedPayments signedPaymentKV
 	// signedTxs 已签名提现的最终原始交易，用于周期重播（nil = 用 walletdb 默认实现）。

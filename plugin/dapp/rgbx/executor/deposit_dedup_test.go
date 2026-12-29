@@ -8,7 +8,6 @@ import (
 
 	"github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -28,16 +27,18 @@ import (
 
 // e1DepositFixture BTC(XBTC) 充值路径的最小可用环境。
 type e1DepositFixture struct {
-	r           *rgbx
-	state       db.DB
-	cfg         *types.Chain33Config
-	txID        chainhash.Hash
-	raw         []byte
-	branch      [][]byte
-	depositAddr string
-	amount      int64
-	pkScript    []byte
-	blockHash   string
+	r                   *rgbx
+	state               db.DB
+	cfg                 *types.Chain33Config
+	txID                chainhash.Hash
+	raw                 []byte
+	branch              [][]byte
+	coinbaseTxData      []byte
+	coinbaseMerkleProof [][]byte
+	depositAddr         string
+	amount              int64
+	pkScript            []byte
+	blockHash           string
 }
 
 func newE1DepositFixture(t *testing.T) *e1DepositFixture {
@@ -81,12 +82,10 @@ func newE1DepositFixtureWithWithdrawCommitment(t *testing.T, withDrawCommitment 
 	require.NoError(t, btcTx.SerializeNoWitness(buf))
 	f.raw = buf.Bytes()
 	f.txID = btcTx.TxHash()
-	leaves := [][]byte{f.txID.CloneBytes()}
-	_, f.branch = merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	var root string
+	f.branch, f.coinbaseTxData, f.coinbaseMerkleProof, root = singleTargetBlockFixture(t, &btcTx)
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "e1-block", Height: 100, MerkleRoot: rootHash.String(),
+		Hash: "e1-block", Height: 100, MerkleRoot: root,
 	})
 	f.blockHash = hdr.GetHash()
 	// B8：链上最小确认数校验读 canonical tip（statedb）。这里给足深度（>= 100 + 6 - 1），
@@ -110,11 +109,13 @@ func (f *e1DepositFixture) deposit(txData []byte) *rtypes.DepositAsset {
 		DepositAddress: f.depositAddr,
 		AssetSymbol:    "btc",
 		TxProof: &rtypes.BtcTxProof{
-			TxData:      txData,
-			BlockHeight: 100,
-			BlockHash:   f.blockHash,
-			TxIndex:     0,
-			MerkleProof: f.branch,
+			TxData:              txData,
+			BlockHeight:         100,
+			BlockHash:           f.blockHash,
+			TxIndex:             1,
+			MerkleProof:         f.branch,
+			CoinbaseTxData:      f.coinbaseTxData,
+			CoinbaseMerkleProof: f.coinbaseMerkleProof,
 		},
 	}
 }
@@ -237,14 +238,10 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 		wire.NewTxOut(400, pkB))
 	var raw bytes.Buffer
 	require.NoError(t, btcTx.SerializeNoWitness(&raw))
-	txID := btcTx.TxHash()
-	leaves := [][]byte{txID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
 
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
-		Hash: "two-users-block", Height: 100, MerkleRoot: rootHash.String(),
+		Hash: "two-users-block", Height: 100, MerkleRoot: root,
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash: "two-users-tip", Height: 100 + uint64(defaultMinBtcConfirmations) - 1,
@@ -260,11 +257,13 @@ func Test_checkDeposit_sameBtcTxPaysTwoUsers(t *testing.T) {
 
 	proof := func() *rtypes.BtcTxProof {
 		return &rtypes.BtcTxProof{
-			TxData:      raw.Bytes(),
-			BlockHeight: 100,
-			BlockHash:   hdr.GetHash(),
-			TxIndex:     0,
-			MerkleProof: branch,
+			TxData:              raw.Bytes(),
+			BlockHeight:         100,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
 		}
 	}
 	depA := &rtypes.DepositAsset{Amount: 600, DepositAddress: userA.depositAddr,

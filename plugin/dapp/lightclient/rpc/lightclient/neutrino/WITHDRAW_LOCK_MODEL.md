@@ -36,8 +36,8 @@
 | ⑦ 写 LocalDB 查询索引 | `exec_local.go:50-82` `ExecLocal_Withdraw` | 由 ⑥ 的 log 写 height/index、按 from、txhash→blockIndex 索引供 `Query_ListPendingTx` 桥轮询（**不是共识判据**） | LocalDB（节点私有，查询索引） |
 | ⑧ 桥拉取 | `rgbx.go:109-170` `pullPendingTx`（每 10s） | `Query_ListPendingTx` → `withdrawReqChan`（`rgbx.go:142-145`） | — |
 | ⑨ 桥构造+签名+广播 | 见 §1.2 | — | 桥本地 bolt（`neutrino.db`） |
-| ⑩ 桥提交确认 | `bitcoin.go:1040` `commitWithdrawConfirm` / `processWithdrawConfirm`（`bitcoin.go:1089`） | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}` | chain33 交易 |
-| ⑪ 确认校验 | `checktx.go:1135` `checkConfirm` → `validate_proof.go:71` `checkWithdrawConfirm` | 终态/去重键检查（`checktx.go:1156-1170`，在 pending 查询之前）→ 读共识 pending（`checktx.go:1172-1185`）→ SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → 确认深度 | — |
+| ⑩ 桥提交确认 | `bitcoin.go:1040` `commitWithdrawConfirm` / `processWithdrawConfirm`（`bitcoin.go:1089`） | 提交 `ConfirmTx{ActionType: TyWithdrawAsset}`；RGB20 先走 TSS 签名轮次填充 `thresholdSig`（`withdrawconfirm.go`） | chain33 交易 |
+| ⑪ 确认校验 | `checktx.go:1135` `checkConfirm` → `validate_proof.go:71` `checkWithdrawConfirm` | 终态/去重键检查（`checktx.go:1156-1170`，在 pending 查询之前）→ 读共识 pending（`checktx.go:1172-1185`）→ SPV 证明 → OP_RETURN 承诺（BTC 与 RGB20 均需）→ （非 RGB20）金额脚本 → 台账 → （RGB20）TSS 门限签名 `thresholdSig` → 确认深度 | — |
 | ⑫ 销毁 | `exec.go` `confirmWithdrawSettlement` | 复验台账 → **从锁定地址 Burn** → 写终态键 `formatWithdrawFinalKey` → `burned += amount`；共识交易记录不再删除（StateDB 无删除语义，终态由 final/used 键表达） | stateDB（共识） |
 
 关键点：
@@ -50,16 +50,22 @@
 
 - 链上 `Confirm`（`checkWithdrawConfirm`，`validate_proof.go`）核对的是：提交者为当前 guardian 节点（paracross 动态成员表 `mavl-paracross-nodes-title-<guardianParachainTitle>`，见 `checktx.go` 的 `checkConfirm`）、
   SPV/merkle 证明有效、BTC 放款交易带 `rgbx:withdraw:<burn>` OP_RETURN 承诺、台账/供应量一致、
+  （RGB20）`thresholdSig` 为门限组对 `(burn tx hash, BTC 放款 txid, consignmentHash)` 的有效 DER 签名、
   确认深度足够；非 RGB20 提现额外核对输出金额与收款脚本，**RGB20 提现有意不核对发票/交付内容**。
-- 因此 Confirm **不能证明用户确实收到了对应的 RGB 资产**（或 consignment 已被用户接受）；它只证明
-  「一笔绑定到本 burn 的 BTC 交易已上链并达到确认数」。
-- 链上依赖 guardian 节点组的诚实性：guardian 被信任为**只对已实际付款的提现**提交 `Confirm`（放款交易已
-  广播/确认且 RGB 资产已按 invoice 交付）。桥侧 fail-closed 流程（BuildWithdrawal → 签名节点
-  `ValidateWithdrawPsbt` 交叉核对 → 签名 → 广播 → 提交 Confirm）是这条假设的落地，而不是链上可验证
-  的约束；guardian 节点密钥泄露或被滥用即可在未付款时销毁锁定余额，故 guardian 节点必须是受控节点。
-- 可选未来加固：`Confirm.ConsignmentHash` 字段已预留（目前只做 32 字节结构校验、仅 RGB20 携带，链上
-  不校验内容）；若未来要求提交并核对 consignment 摘要，可把「这份 consignment 与该笔 burn 的绑定」
-  变成可判定事实，但链上仍无法验证 consignment 内部交付内容。
+- **RGB20 提现确认需要 TSS 门限组签名**（`Confirm.thresholdSig`，字段 10；非 RGB20 必须为空，否则
+  `ErrThresholdSigNotAllowed`）：单个 guardian 不能再用一笔自造的最小 BTC 交易（只带 `rgbx:withdraw:<burn>`
+  OP_RETURN）销毁用户锁定的余额。签名用锁定时那一代的组公钥（`unlockPubkeyForWithdraw`）验证；摘要为
+  `WithdrawConfirmSignDigest` = `sha256("rgbx/withdraw/v1" || 0x00 || u32be(len)||burn || u32be(len)||btcTxid ||
+  u32be(len)||consignmentHash)`，其中 `btcTxid` 是 `wire.MsgTx.TxHash().CloneBytes()`（chainhash 内部字节序，
+  非反转展示字符串），`consignmentHash` 为空或 32 字节 sha256（长度前缀让两者明确区分）。桥侧签名轮次与
+  链上验签共用同一个 `rtypes.WithdrawConfirmSignDigest`，签名类型为
+  `transactionTypeRgbxWithdrawConfirm`（`withdrawconfirm.go`）；签名节点按链上事实核对 pending / Withdraw
+  payload / CrossChainInfo / 终态 / 代数后才签本地派生的摘要。
+- 签名轮次仍依赖门限组的诚实性（门限组必须确认放款交易与 RGB 交付真实）：链上无法验证 consignment
+  内部交付内容，但单个 guardian（或单把泄露密钥）已不足以触发结算。
+- 可选未来加固：`Confirm.ConsignmentHash` 的内容仍未被链上核对（目前只做 32 字节结构校验、仅 RGB20
+  携带）；若未来要求提交并核对 consignment 摘要，可把「这份 consignment 与该笔 burn 的绑定」变成
+  更完整的可判定事实，但链上仍无法验证 consignment 内部交付内容。
 
 ### 1.1.2 BTC 提现 Confirm 的金额结算规则
 
@@ -123,7 +129,7 @@ BTC 提现的 `Confirm` 结算金额校验（`validate_proof.go` `validateWithdr
 | from | to | 触发者 | 授权要求 | 链上判据 |
 |---|---|---|---|---|
 | — | `Locked` | 用户本人 | 用户签名 + `checkWithdraw` 全部先验检查 | `checktx.go:678-749` |
-| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From()` 为链上 guardian 节点组成员（paracross 动态成员表，见 `checktx.go` 的 `checkConfirm`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 + 确认深度 | `validate_proof.go:67-114` |
+| `Locked` | `Settled` | 桥（任何人可提交，但…） | `tx.From()` 为链上 guardian 节点组成员（paracross 动态成员表，见 `checktx.go` 的 `checkConfirm`）+ 有效 SPV/merkle 证明 + OP_RETURN 承诺（BTC 与 RGB20 均需）+ 金额脚本（非 RGB20）+ 台账一致 +（RGB20）`thresholdSig` 门限签名 + 确认深度 | `validate_proof.go:67-190` |
 | `Locked` | `Released` | 桥（提交者无关，门限组出放弃签名） | 门限组对 `UnlockAsset` 的签名（`unlockSig`）+ 台账 / 终态检查 | **已实现**：`checkUnlock` / `Exec_Unlock` |
 
 ### 2.3 禁止的迁移
@@ -399,4 +405,4 @@ Unlock 成功后链上终态键为 `released`（`Query_GetWithdrawFinalState` �
 - 解锁金额取台账记录的 `rec.Amount`，接收方取 `rec.Owner`（= burn 的 `tx.From()`），**不接受调用方指定地址**（见 §4.2-C7）。
 - **解锁不改 `burned`**（从未销毁），不改 `minted`，不改台账记录本身（不可变原则，`operation.go:16-20`）；只新增终态键。
 - `OperationRecord.Settled`（`query.go:228-234` 补算）保持"已结算放款"的既有 bool 语义，released 用**新增字段/新查询**表达，不复用 `Settled`。
-- 「放弃证书」的消息原像口径与充值同形但做 domain separation：充值用 `DepositSignDigest`（`"rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil})`），放弃用 `UnlockSignDigest`（`"rgbx/unlock/v1" || 0x00 || Encode(UnlockAsset{unlockSig:nil})`），两类签名不可互换；复用 btcec 验签路径，禁用 chain33 `VerifyBytes`（双重哈希陷阱）。
+- 「放弃证书」的消息原像口径与充值同形但做 domain separation：充值用 `DepositSignDigest`（`"rgbx/deposit/v1" || 0x00 || Encode(DepositAsset{thresholdSig:nil})`），放弃用 `UnlockSignDigest`（`"rgbx/unlock/v1" || 0x00 || Encode(UnlockAsset{unlockSig:nil})`），提现确认用 `WithdrawConfirmSignDigest`（`"rgbx/withdraw/v1" || 0x00 ||` 三个长度前缀字段：burn tx hash / btc txid / consignmentHash），三类签名不可互换；复用 btcec 验签路径，禁用 chain33 `VerifyBytes`（双重哈希陷阱）。

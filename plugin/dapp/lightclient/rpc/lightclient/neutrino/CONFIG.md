@@ -979,6 +979,10 @@ Ordering and failure semantics:
 - When the withdrawal `Confirm` is built, its `consignmentHash` is `sha256` of the bytes actually
   stored locally. With no local record the bridge logs ERROR and submits the confirm with an empty
   hash: the on-chain payout is never blocked by delivery, and nothing is registered.
+- For RGB20 withdrawals the confirm also carries `thresholdSig`: a TSS group signature over
+  `WithdrawConfirmSignDigest(burnTxHash, btcTxid, consignmentHash)` (domain `rgbx/withdraw/v1`,
+  length-prefixed fields). The bridge runs the signing round before submission and fails closed
+  (never submits an unsigned RGB20 confirm) when signers/TSS are unavailable.
 - Empty `url`: the bridge only saves locally and logs WARN; no upload is attempted. Local saving
   and the confirm hash still work.
 - Consumers should treat `(X-Withdraw-Hash, X-Consignment-Hash)` as the idempotency key: retries

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/common/merkle"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -45,28 +44,26 @@ func installValidDepositProof(t *testing.T, r *rgbx, state db.DB, deposit *rtype
 	tx.TxOut = append(tx.TxOut, wire.NewTxOut(deposit.GetAmount(), script))
 	var raw bytes.Buffer
 	require.NoError(t, tx.SerializeNoWitness(&raw))
-	txID := tx.TxHash()
-	leaves := [][]byte{txID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	rootHash, err := chainhash.NewHash(merkle.GetMerkleRoot(leaves))
-	require.NoError(t, err)
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, tx)
 
 	height := atomic.AddInt64(&depositProofHeightSeq, 1)
 	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:       "deposit-block-" + seed,
 		Height:     uint64(height),
-		MerkleRoot: rootHash.String(),
+		MerkleRoot: root,
 	})
 	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{
 		Hash:   "deposit-tip-" + seed,
 		Height: uint64(height) + uint64(defaultMinBtcConfirmations) - 1,
 	})
 	deposit.TxProof = &rtypes.BtcTxProof{
-		TxData:      raw.Bytes(),
-		BlockHeight: uint64(height),
-		BlockHash:   hdr.GetHash(),
-		TxIndex:     0,
-		MerkleProof: branch,
+		TxData:              raw.Bytes(),
+		BlockHeight:         uint64(height),
+		BlockHash:           hdr.GetHash(),
+		TxIndex:             1,
+		MerkleProof:         branch,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}
 	// Pin a network only if the test has not done so already; deposit script derivation reads it.
 	if _, ok, err := readPinnedBtcNetName(state); err == nil && !ok {

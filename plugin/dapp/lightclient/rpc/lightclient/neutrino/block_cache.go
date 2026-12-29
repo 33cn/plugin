@@ -24,6 +24,9 @@ type btcBlockMeta struct {
 	txIDs  []string
 	time   int64
 	height int64
+	// coinbaseTxData is the non-witness-serialized coinbase transaction (block tx[0])
+	// required to bind the SPV proof to the block's merkle tree.
+	coinbaseTxData []byte
 }
 
 // btcBlockCache is a bounded LRU cache keyed by block hash. A block's contents are
@@ -83,10 +86,11 @@ func (c *btcBlockCache) getOrLoad(hash chainhash.Hash, load func(chainhash.Hash)
 	c.mu.Unlock()
 
 	meta, err := load(hash)
-	// An empty result is never a valid block and must not be cached: callers would then
-	// fail to find any tx in it and return an error instead of falling back.
-	if err == nil && (meta == nil || len(meta.txIDs) == 0) {
-		meta, err = nil, fmt.Errorf("empty block metadata")
+	// An incomplete result is never a valid block and must not be cached: callers would
+	// then fail to find any tx in it (or emit a proof without coinbase data) instead of
+	// falling back.
+	if err == nil && (meta == nil || len(meta.txIDs) == 0 || len(meta.coinbaseTxData) == 0) {
+		meta, err = nil, fmt.Errorf("incomplete block metadata")
 	}
 
 	c.mu.Lock()

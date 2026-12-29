@@ -13,6 +13,7 @@ import (
 	"github.com/33cn/chain33/types"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
+	"github.com/33cn/plugin/plugin/dapp/rgbx/btcproof"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
@@ -135,39 +136,52 @@ func (n *neutrinoClient) buildSpvFromRPC(txHash *chainhash.Hash) (*rgb20.SpvProo
 	if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {
 		return nil, err
 	}
-	buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSizeStripped()))
-	if err := tx.SerializeNoWitness(buf); err != nil {
+	txData, err := btcproof.SerializeNoWitness(&tx)
+	if err != nil {
 		return nil, err
+	}
+	coinbaseTxData, err := n.bw.rawCoinbaseTx(*blockHash)
+	if err != nil {
+		return nil, fmt.Errorf("fetch coinbase tx: %w", err)
+	}
+	if err := validateCoinbaseForBlock(block.Tx, coinbaseTxData); err != nil {
+		return nil, fmt.Errorf("invalid coinbase tx: %w", err)
 	}
 	txs, txIndex, err := buildTxHashesFromVerbose(block.Tx, txHash.String())
 	if err != nil {
 		return nil, err
 	}
-	spv := buildBtcSpv(txHash.String(), verboseTx.BlockHash, verboseTx.Time, uint64(block.Height), txs, txIndex)
+	coinbaseBranch := merkle.GetMerkleBranch(txs, 0)
+	spv := buildBtcSpv(txHash.String(), verboseTx.BlockHash, verboseTx.Time, uint64(block.Height), append([][]byte(nil), txs...), txIndex)
 	return &rgb20.SpvProof{
-		TxData:      buf.Bytes(),
-		BlockHash:   verboseTx.BlockHash,
-		BlockHeight: uint64(block.Height),
-		TxIndex:     txIndex,
-		MerkleProof: spv.BranchProof,
+		TxData:              txData,
+		BlockHash:           verboseTx.BlockHash,
+		BlockHeight:         uint64(block.Height),
+		TxIndex:             txIndex,
+		MerkleProof:         spv.BranchProof,
+		CoinbaseTxData:      coinbaseTxData,
+		CoinbaseMerkleProof: coinbaseBranch,
 	}, nil
 }
 
 func (n *neutrinoClient) buildSpvFromPending(pending *btcPendingTx) (*rgb20.SpvProof, error) {
-	spv, err := n.bw.buildTxExistenceProof(pending)
+	proof, err := n.bw.buildTxExistenceProofWithCoinbase(pending)
 	if err != nil {
 		return nil, err
 	}
+	spv := proof.spv
 	buf := bytes.NewBuffer(make([]byte, 0, pending.tx.SerializeSizeStripped()))
 	if err := pending.tx.SerializeNoWitness(buf); err != nil {
 		return nil, err
 	}
 	return &rgb20.SpvProof{
-		TxData:      buf.Bytes(),
-		BlockHash:   pending.blockHash.String(),
-		BlockHeight: uint64(pending.blockHeight),
-		TxIndex:     spv.GetTxIndex(),
-		MerkleProof: spv.GetBranchProof(),
+		TxData:              buf.Bytes(),
+		BlockHash:           pending.blockHash.String(),
+		BlockHeight:         uint64(pending.blockHeight),
+		TxIndex:             spv.GetTxIndex(),
+		MerkleProof:         spv.GetBranchProof(),
+		CoinbaseTxData:      proof.coinbaseTxData,
+		CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 	}, nil
 }
 
@@ -189,17 +203,15 @@ func (n *neutrinoClient) VerifyDepositSpvWithConfirmations(proof *rtypes.BtcTxPr
 	if proof == nil || len(proof.GetTxData()) == 0 {
 		return "", 0, fmt.Errorf("empty spv proof")
 	}
-	reader := bytes.NewReader(proof.GetTxData())
-	var btcTx wire.MsgTx
-	if err := btcTx.DeserializeNoWitness(reader); err != nil {
+	btcTx, err := btcproof.ParseTxStrict(proof.GetTxData())
+	if err != nil {
+		// A3（纵深）：btcwire 的 DeserializeNoWitness 只按需读取、不校验 reader 耗尽。
+		// 给一笔已上链的支付交易追加尾部字节后，txid、merkle 证明、金额全部不变，只有
+		// 原始字节变了 —— 只做 txid 口径的 SPV 会放行这类"同一笔交易的另一份编码"。
+		if errors.Is(err, btcproof.ErrTxTrailingBytes) {
+			return "", 0, fmt.Errorf("non-canonical spv tx data: %w", err)
+		}
 		return "", 0, fmt.Errorf("decode spv tx: %w", err)
-	}
-	// A3（纵深）：btcwire 的 DeserializeNoWitness 只按需读取、不校验 reader 耗尽。给一笔已上链的
-	// 支付交易追加尾部字节后，txid、merkle 证明、金额全部不变，只有原始字节变了 —— 只做 txid 口径
-	// 的 SPV 会放行这类"同一笔交易的另一份编码"，签名节点便为其签出 C（链上由 txid 口径的重复检查兜底，
-	// 但签名节点不应参与放行）。规范编码要求见 rgbx 执行器 checkDeposit/checkConfirm。
-	if reader.Len() != 0 {
-		return "", 0, fmt.Errorf("non-canonical spv tx data: %d trailing bytes", reader.Len())
 	}
 	header, err := n.getLightBtcHeader(proof.GetBlockHeight())
 	if err != nil {
@@ -208,14 +220,25 @@ func (n *neutrinoClient) VerifyDepositSpvWithConfirmations(proof *rtypes.BtcTxPr
 	if header.GetHash() != proof.GetBlockHash() || header.GetHeight() != proof.GetBlockHeight() {
 		return "", 0, fmt.Errorf("spv header mismatch: expect hash=%s height=%d", proof.GetBlockHash(), proof.GetBlockHeight())
 	}
-	txID := btcTx.TxHash()
-	merkleRoot := merkle.GetMerkleRootFromBranch(proof.GetMerkleProof(), txID.CloneBytes(), proof.GetTxIndex())
 	headerMerkleRoot, err := chainhash.NewHashFromStr(header.GetMerkleRoot())
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid header merkle root: %w", err)
 	}
-	if !bytes.Equal(merkleRoot, headerMerkleRoot.CloneBytes()) {
-		return "", 0, fmt.Errorf("spv merkle root mismatch")
+	if len(proof.GetCoinbaseTxData()) == 0 {
+		return "", 0, fmt.Errorf("empty coinbase tx data")
+	}
+	coinbaseTx, err := btcproof.ParseCoinbaseStrict(proof.GetCoinbaseTxData())
+	if err != nil {
+		return "", 0, fmt.Errorf("decode coinbase tx: %w", err)
+	}
+	txID := btcTx.TxHash()
+	coinbaseTxID := coinbaseTx.TxHash()
+	if err := btcproof.VerifyMerkle(txID.CloneBytes(), proof.GetTxIndex(), proof.GetMerkleProof(),
+		coinbaseTxID.CloneBytes(), proof.GetCoinbaseMerkleProof(), headerMerkleRoot.CloneBytes()); err != nil {
+		if errors.Is(err, btcproof.ErrMerkleRootMismatch) {
+			return "", 0, fmt.Errorf("spv merkle root mismatch: %w", err)
+		}
+		return "", 0, fmt.Errorf("invalid spv merkle proof: %w", err)
 	}
 	return txID.String(), header.GetConfirmations(), nil
 }
