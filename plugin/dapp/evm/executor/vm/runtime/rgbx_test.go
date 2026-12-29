@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"strings"
@@ -39,6 +40,34 @@ func ethAddress(hexAddr string) common.Address {
 	return common.BytesToAddress(gethcommon.HexToAddress(hexAddr).Bytes())
 }
 
+// rgbxOfficialCreationCode returns the compiled RgbxToken creation bytecode
+// (without constructor arguments).
+func rgbxOfficialCreationCode() []byte {
+	return common.FromHex(rgbxgen.RgbxTokenMetaData.Bin)
+}
+
+// rgbxOfficialRuntimeCode extracts the runtime bytecode embedded in the
+// compiled RgbxToken creation code and verifies it against the precompile's
+// configured template hash so fixtures cannot silently drift from production.
+func rgbxOfficialRuntimeCode(t *testing.T) []byte {
+	t.Helper()
+	creation := rgbxOfficialCreationCode()
+	marker := []byte{0x60, 0x00, 0x39, 0x60, 0x00, 0xf3, 0xfe}
+	idx := bytes.Index(creation, marker)
+	require.Greater(t, idx, 0)
+	runtime := creation[idx+len(marker):]
+	require.NotEmpty(t, runtime)
+	hash := common.ToHash(runtime)
+	allowed := false
+	for _, tpl := range rgbxWrapperTemplates {
+		if hash == tpl.runtimeCodeHash {
+			allowed = true
+		}
+	}
+	require.True(t, allowed, "runtime code hash %s does not match template", hash.Hex())
+	return runtime
+}
+
 func withEthAddressDriver(t *testing.T) {
 	t.Helper()
 	prev := common.GetEvmAddressDriver()
@@ -75,6 +104,9 @@ func newRgbxPrecompileEnv(t *testing.T, mappingHeight, transferRevertHeight int6
 	require.NoError(t, err)
 	mdb := state.NewMemoryStateDB(stateDB, localDB, coins, rgbxPrecompileTestHeight, api)
 	mdb.Prepare(common.BytesToHash([]byte("rgbx-precompile")), 0)
+	// Precompile writes are recorded as revertible state changes; open an
+	// initial snapshot just like an EVM call frame does in production.
+	mdb.Snapshot()
 
 	evm := NewEVM(Context{
 		CanTransfer: func(db state.EVMStateDB, s common.Address, v uint64) bool { return db.CanTransfer(s.String(), v) },
@@ -109,11 +141,15 @@ func newRgbxPrecompileEnv(t *testing.T, mappingHeight, transferRevertHeight int6
 		}
 	})
 	env.mdb.CreateAccount(env.wrapper.String(), env.manager.String(), "evm.rgbx.wrapper", "XBTC")
+	env.mdb.SetCode(env.wrapper.String(), rgbxOfficialRuntimeCode(t))
 	return env
 }
 
+// addWrapper creates a wrapper account that already carries the official
+// RgbxToken runtime code, matching a deployed template contract.
 func (e *rgbxPrecompileEnv) addWrapper(addr, creator common.Address) {
 	e.mdb.CreateAccount(addr.String(), creator.String(), "evm.rgbx.wrapper", "XBTC")
+	e.mdb.SetCode(addr.String(), rgbxOfficialRuntimeCode(e.t))
 }
 
 func (e *rgbxPrecompileEnv) seedCrossChainInfo(symbol, wrapped string, kind rtypes.CrossChainAssetKind, precision uint32) {
@@ -179,9 +215,43 @@ func (e *rgbxPrecompileEnv) call(caller common.Address, method string, args ...i
 	return ret, err
 }
 
+// register frame caller models the RgbxToken constructor: during contract
+// creation the runtime code is not yet stored in state, and the active
+// *Contract carries the creation code.
+func (e *rgbxPrecompileEnv) registerFrameCaller(caller common.Address, creationCode []byte) *Contract {
+	c := NewContract(AccountRef(caller), AccountRef(caller), big.NewInt(0), 1_000_000)
+	c.SetCallCode(&caller, common.ToHash(creationCode), creationCode)
+	return c
+}
+
+// callRegisterFromCode invokes register from a simulated constructor frame with
+// the given creation code. Existing fixture runtime code is temporarily
+// cleared so the call observes the real creation-frame state.
+func (e *rgbxPrecompileEnv) callRegisterFromCode(caller common.Address, symbol string, creationCode []byte) ([]byte, error) {
+	e.t.Helper()
+	prevCode := e.mdb.GetCode(caller.String())
+	if len(prevCode) > 0 {
+		e.mdb.SetCode(caller.String(), nil)
+	}
+	c := e.registerFrameCaller(caller, creationCode)
+	ret, _, err := RunStateFulPrecompiledContract(e.evm, c, e.precompile, e.pack("register", symbol), 1_000_000)
+	if err == nil {
+		// Successful registration completes Create: the runtime code is committed.
+		e.mdb.SetCode(caller.String(), rgbxOfficialRuntimeCode(e.t))
+	} else if len(prevCode) > 0 {
+		e.mdb.SetCode(caller.String(), prevCode)
+	}
+	return ret, err
+}
+
+func (e *rgbxPrecompileEnv) callRegister(caller common.Address, symbol string) ([]byte, error) {
+	e.t.Helper()
+	return e.callRegisterFromCode(caller, symbol, rgbxOfficialCreationCode())
+}
+
 func (e *rgbxPrecompileEnv) register(caller common.Address, symbol string) error {
 	e.t.Helper()
-	ret, err := e.call(caller, "register", symbol)
+	ret, err := e.callRegister(caller, symbol)
 	if err != nil {
 		return err
 	}
@@ -274,44 +344,51 @@ func TestRgbxPrecompileRegisterAuthAndValidation(t *testing.T) {
 	// Unregistered, non-superManager-created contract cannot register.
 	rogue := ethAddress("0x2222222222222222222222222222222222222222")
 	env.addWrapper(rogue, ethAddress("0x3333333333333333333333333333333333333333"))
-	_, err := env.call(rogue, "register", "XBTC")
+	_, err := env.callRegister(rogue, "XBTC")
 	require.Error(t, err)
 
 	// EOA (no contract account/creator) cannot register.
-	_, err = env.call(ethAddress("0x4444444444444444444444444444444444444444"), "register", "XBTC")
+	_, err = env.callRegister(ethAddress("0x4444444444444444444444444444444444444444"), "XBTC")
 	require.Error(t, err)
 
 	// Invalid symbol charset is rejected.
-	_, err = env.call(env.wrapper, "register", "XB-TC")
+	_, err = env.callRegister(env.wrapper, "XB-TC")
 	require.Error(t, err)
 	// Unknown asset is rejected.
-	_, err = env.call(env.wrapper, "register", "XDOGE")
+	_, err = env.callRegister(env.wrapper, "XDOGE")
 	require.Error(t, err)
 
 	// PrecisionUnknown sentinel and out-of-range precision are rejected.
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.PrecisionUnknown)
-	_, err = env.call(env.wrapper, "register", "XBTC")
+	_, err = env.callRegister(env.wrapper, "XBTC")
 	require.ErrorIs(t, err, rtypes.ErrAssetPrecisionUnusable)
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.MaxPrecision+1)
-	_, err = env.call(env.wrapper, "register", "XBTC")
+	_, err = env.callRegister(env.wrapper, "XBTC")
 	require.ErrorIs(t, err, rtypes.ErrAssetPrecisionUnusable)
 
-	// Valid asset binds the wrapper and normalizes the symbol.
+	// Valid asset binds the wrapper; the symbol must already be canonical so the
+	// wrapper's symbol() string matches the registered binding.
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
-	require.NoError(t, env.register(env.wrapper, "xbtc"))
+	_, err = env.callRegister(env.wrapper, "xbtc")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "canonical")
+	_, err = env.callRegister(env.wrapper, " XBTC")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "canonical")
+	require.NoError(t, env.register(env.wrapper, "XBTC"))
 	symbol, err := env.mdb.RgbxTokenSymbol(env.wrapper.String())
 	require.NoError(t, err)
 	require.Equal(t, "XBTC", symbol)
 
 	// Idempotent same binding succeeds; rebinding the contract to another symbol fails.
 	require.NoError(t, env.register(env.wrapper, "XBTC"))
-	_, err = env.call(env.wrapper, "register", "XRGB20_USDT")
+	_, err = env.callRegister(env.wrapper, "XRGB20_USDT")
 	require.Error(t, err)
 
 	// Another manager-created wrapper cannot squat the same symbol.
 	second := ethAddress("0x5555555555555555555555555555555555555555")
 	env.addWrapper(second, env.manager)
-	_, err = env.call(second, "register", "XBTC")
+	_, err = env.callRegister(second, "XBTC")
 	require.Error(t, err)
 	// ...but can register a distinct valid symbol.
 	require.NoError(t, env.register(second, "XRGB20_USDT"))
@@ -411,9 +488,19 @@ func TestRgbxPrecompileTransferAndRevert(t *testing.T) {
 	kvs, _ := env.mdb.GetChangedData(outer)
 	require.NotEmpty(t, kvs)
 
+	// Zero-amount and self transfers are successful ERC20 no-ops.
+	ret, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(0))
+	require.NoError(t, err)
+	require.Equal(t, byte(1), ret[31])
+	require.Equal(t, int64(650), env.balance("XBTC", from))
+	require.Equal(t, int64(350), env.balance("XBTC", to))
+	ret, err = env.call(env.wrapper, "transfer", from, from, big.NewInt(100))
+	require.NoError(t, err)
+	require.Equal(t, byte(1), ret[31])
+	require.Equal(t, int64(650), env.balance("XBTC", from))
+	require.Equal(t, int64(350), env.balance("XBTC", to))
+
 	// uint256 -> int64 range / positive checks.
-	_, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(0))
-	require.Error(t, err)
 	overflow := new(big.Int).Lsh(big.NewInt(1), 64)
 	_, err = env.call(env.wrapper, "transfer", from, to, overflow)
 	require.Error(t, err)
@@ -426,9 +513,12 @@ func TestRgbxPrecompileTransferAndRevert(t *testing.T) {
 	_, _, err = env.callRaw(env.wrapper, short[:99])
 	require.Error(t, err)
 
-	// Blacklisted sender or recipient is rejected consistently with the token path.
+	// Blacklisted sender or recipient is rejected consistently with the token path,
+	// including zero-amount no-op transfers.
 	restore := env.cfg.SetBlockedAccountsForTest(0, []string{from.String()})
 	_, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(1))
+	require.ErrorIs(t, err, ctypes.ErrBlockedAccount)
+	_, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(0))
 	require.ErrorIs(t, err, ctypes.ErrBlockedAccount)
 	restore()
 	restore = env.cfg.SetBlockedAccountsForTest(0, []string{to.String()})
@@ -592,7 +682,7 @@ func TestRgbxPrecompileTransferRequiresTransferRevertFork(t *testing.T) {
 	env.seedBalance("XBTC", from, 1000)
 
 	// Registration itself is a write path and must fail closed without the revert fork.
-	_, err := env.call(env.wrapper, "register", "XBTC")
+	_, err := env.callRegister(env.wrapper, "XBTC")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), evmtypes.ForkEVMTransferRevert)
 

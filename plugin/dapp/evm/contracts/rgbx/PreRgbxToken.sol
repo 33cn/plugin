@@ -1,5 +1,5 @@
 //DO NOT EDIT.
-pragma solidity ^0.8.0;
+pragma solidity 0.8.39;
 
 library PreRgbxToken {
     /*
@@ -31,6 +31,7 @@ library PreRgbxToken {
                 revert(add(returnData, 0x20), mload(returnData))
             }
         }
+        require(returnData.length == 32, "RgbxToken: precompile unavailable");
         return abi.decode(returnData, (uint8));
     }
 
@@ -43,6 +44,7 @@ library PreRgbxToken {
                 revert(add(returnData, 0x20), mload(returnData))
             }
         }
+        require(returnData.length == 32, "RgbxToken: precompile unavailable");
         return abi.decode(returnData, (uint256));
     }
 
@@ -55,6 +57,7 @@ library PreRgbxToken {
                 revert(add(returnData, 0x20), mload(returnData))
             }
         }
+        require(returnData.length == 32, "RgbxToken: precompile unavailable");
         return abi.decode(returnData, (uint256));
     }
 

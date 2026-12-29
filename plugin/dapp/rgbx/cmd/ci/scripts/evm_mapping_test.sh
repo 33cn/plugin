@@ -7,6 +7,8 @@
 #   - deploying the per-asset wrapper contract from a superManager key;
 #   - EVM balanceOf / decimals / totalSupply matching rgbx state;
 #   - EVM transfer (wrapper -> precompile -> rgbx account DB) and negative reverts;
+#   - rejecting non-superManager deployments and minimal malicious wrapper creation
+#     code (register/transfer attempted from a non-official constructor);
 #   - moving XBTC back to a normal chain33 account and withdrawing via the existing
 #     rgbx withdraw path.
 #
@@ -185,6 +187,52 @@ function evm_deploy_wrapper() {
     evm_addr_clean "${wrapper}"
 }
 
+# evm_precompile_call_initcode <selector> [32-byte-word-hex ...]
+# Builds a minimal EVM creation bytecode whose constructor CALLs the rgbx
+# precompile (0x200003) with the ABI-encoded calldata and reverts unless the
+# call succeeds. Used to exercise non-official wrapper creation without solc.
+function evm_precompile_call_initcode() {
+    local calldata="$1"; shift
+    local word
+    for word in "$@"; do
+        calldata+="${word}"
+    done
+    while [ "${#calldata}" -lt 256 ]; do
+        calldata+="00"
+    done
+    if [ "${#calldata}" -ne 256 ]; then
+        fail "evm_precompile_call_initcode: calldata must fit 128 bytes, got ${#calldata} hex chars"
+    fi
+    local code="" i offset
+    for i in 0 1 2 3; do
+        offset=$(printf '%02x' $((i * 32)))
+        code+="7f${calldata:$((i * 64)):64}60${offset}52"
+    done
+    # CALL(gas=1000000, to=0x200003, value=0, in=0..100, out=0x80..0x20)
+    # ISZERO; PUSH1 0xbd; JUMPI; RETURN(0,0); JUMPDEST; REVERT(0,0)
+    code+="60206080606460006000730000000000000000000000000000000000200003620f4240f11560bd5760006000f35b60006000fd"
+    printf '%s' "${code}"
+}
+
+# evm_deploy_raw_expect_fail <key> <label> <code_hex>
+function evm_deploy_raw_expect_fail() {
+    local key="$1" label="$2" code="$3"
+    local req resp raw hash bare ty
+    req=$(jq -n --arg code "${code}" --argjson fee "${EVM_DEPLOY_FEE}" --arg alias "${label}" \
+        '{jsonrpc:"2.0",id:1,method:"evm.CreateDeployTx",params:[{code:$code,abi:"",fee:$fee,note:"",alias:$alias,parameter:"",expire:"120s",paraName:"",amount:0}]}')
+    resp=$(curl -s -m 15 -X POST "${EVM_RPC_URL}" -H 'Content-Type: application/json' -d "${req}")
+    raw=$(echo "${resp}" | jq -r '.result // empty')
+    assert_non_empty "${raw}" "malicious wrapper deploy tx creation failed: $(echo "${resp}" | head -c 400)"
+    hash=$(evm_sign_send_tx "${raw}" "${key}")
+    bare=$(normalize_tx_hash "${hash}")
+    wait_main_tx_committed "${bare}" >/dev/null
+    ty=$(main_tx_receipt_ty "${bare}")
+    if [ "${ty}" = "ExecOk" ]; then
+        fail "${label}: non-official wrapper deployment unexpectedly succeeded"
+    fi
+    log_step "  rejected non-official wrapper deployment: ${label} (receipt=${ty})"
+}
+
 function evm_rgbx_transfer() {
     local from_key="$1" to_addr="$2" amount_units="$3" sign_addr_type="$4"
     local amount_decimal hash
@@ -299,7 +347,28 @@ function run_evm_mapping_scenario() {
     if [ "${rogue_ty}" = "ExecOk" ]; then
         fail "non-superManager wrapper deployment unexpectedly succeeded"
     fi
-    log_step "  negative checks ok: over-balance revert + non-superManager deploy rejected"
+    # Negative: a superManager-deployed contract whose creation code is not the
+    # official RgbxToken template cannot register or move RGBx balances. Minimal
+    # constructor bytecode calls the precompile directly and reverts on rejection.
+    local evil_register_code evil_transfer_code wrapper_after_evil
+    evil_register_code=$(evm_precompile_call_initcode "f2c298be" \
+        "0000000000000000000000000000000000000000000000000000000000000020" \
+        "0000000000000000000000000000000000000000000000000000000000000004" \
+        "5842544300000000000000000000000000000000000000000000000000000000")
+    evm_deploy_raw_expect_fail "${EVM_ACCOUNT_KEY}" "maliciousRgbxRegister" "${evil_register_code}"
+    evil_transfer_code=$(evm_precompile_call_initcode "beabacc8" \
+        "$(evm_encode_address "${account}")" \
+        "$(evm_encode_address "${to}")" \
+        "$(evm_encode_uint256 1)")
+    evm_deploy_raw_expect_fail "${EVM_ACCOUNT_KEY}" "maliciousRgbxTransfer" "${evil_transfer_code}"
+    assert_eq "$(evm_asset_balance_units XBTC "${account}")" "${after_account}" \
+        "malicious wrapper must not change sender rgbx balance"
+    assert_eq "$(evm_asset_balance_units XBTC "${to}")" "${after_to}" \
+        "malicious wrapper must not change recipient rgbx balance"
+    wrapper_after_evil=$(evm_addr_clean "$(evm_query_wrapper XBTC)")
+    assert_eq "${wrapper_after_evil}" "${wrapper}" \
+        "malicious wrapper must not change the registered XBTC wrapper"
+    log_step "  negative checks ok: over-balance revert + non-superManager deploy + non-official template rejected"
 
     # 6) Move part of the XBTC back to a normal chain33 address through the existing
     #    rgbx transfer path (thin wrapper around the same account DB).

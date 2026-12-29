@@ -17,6 +17,7 @@ import (
 
 	dbmock "github.com/33cn/chain33/common/db/mocks"
 	ctypes "github.com/33cn/chain33/types"
+	rgbxgen "github.com/33cn/plugin/plugin/dapp/evm/contracts/rgbx/generated"
 	"github.com/33cn/plugin/plugin/dapp/evm/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/stretchr/testify/mock"
@@ -331,6 +332,19 @@ func TestQueryEstimateGasIncludesRgbxPrecompileGas(t *testing.T) {
 	from := addrFromRole(cfg, roleLegitUser)
 	callerAddr := vcomm.StringToAddress(from)
 	require.NotNil(t, callerAddr)
+	// The rgbx precompile only accepts calls from a deployed official RgbxToken
+	// wrapper, so the caller fixture must carry the template runtime code.
+	creation := vcomm.FromHex(rgbxgen.RgbxTokenMetaData.Bin)
+	marker := []byte{0x60, 0x00, 0x39, 0x60, 0x00, 0xf3, 0xfe}
+	idx := bytes.Index(creation, marker)
+	require.Greater(t, idx, 0)
+	exec.mStateDB.CreateAccount(callerAddr.String(), from, "evm.rgbx", "XBTC")
+	exec.mStateDB.SetCode(callerAddr.String(), creation[idx+len(marker):])
+	// CheckInit rebuilds mStateDB from persistent state, so commit the fixture
+	// contract data into StateDB before Query_EstimateGas runs.
+	for _, kv := range exec.mStateDB.GetAccount(callerAddr.String()).GetDataKV() {
+		require.NoError(t, exec.mStateDB.StateDB.Set(kv.GetKey(), kv.GetValue()))
+	}
 	require.NoError(t, exec.mStateDB.StateDB.Set(
 		[]byte("mavl-evm-rgbx-token-"+callerAddr.String()), []byte("XBTC")))
 

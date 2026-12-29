@@ -6,11 +6,14 @@ package executor
 // StateDB shape (no Delete, ForkExecRollback open, receipt KV as the commit set).
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/33cn/chain33/account"
 	apimock "github.com/33cn/chain33/client/mocks"
 	"github.com/33cn/chain33/common/address"
+	"github.com/33cn/chain33/common/db"
 	cexecutor "github.com/33cn/chain33/executor"
 	"github.com/33cn/chain33/system/address/eth"
 	ctypes "github.com/33cn/chain33/types"
@@ -186,4 +189,135 @@ func TestRgbxRegisterTokenRevertCheckKV(t *testing.T) {
 	got, err := f.st.Get([]byte("mavl-evm-rgbx-token-" + f.wrapper))
 	require.NoError(t, err)
 	require.Equal(t, "XBTC", string(got))
+}
+
+// failSetKV fails Set for one key, standing in for a store write error.
+type failSetKV struct {
+	db.KV
+	failKey []byte
+	err     error
+}
+
+func (f failSetKV) Set(key, value []byte) error {
+	if bytes.Equal(key, f.failKey) {
+		return f.err
+	}
+	return f.KV.Set(key, value)
+}
+
+func (f failSetKV) RevertSet(key, originalValue []byte) error {
+	if r, ok := f.KV.(interface {
+		RevertSet(key []byte, originalValue []byte) error
+	}); ok {
+		return r.RevertSet(key, originalValue)
+	}
+	if originalValue == nil {
+		return f.KV.Set(key, nil)
+	}
+	return f.KV.Set(key, originalValue)
+}
+
+// failGetAfterKV fails Get for one key after skip successful calls.
+type failGetAfterKV struct {
+	db.KV
+	key   []byte
+	skip  int
+	calls int
+	err   error
+}
+
+func (f *failGetAfterKV) Get(key []byte) ([]byte, error) {
+	if bytes.Equal(key, f.key) {
+		f.calls++
+		if f.calls > f.skip {
+			return nil, f.err
+		}
+	}
+	return f.KV.Get(key)
+}
+
+func TestRgbxRegisterTokenFailureIsAtomic(t *testing.T) {
+	contractKey := func(wrapper string) []byte {
+		return []byte("mavl-evm-rgbx-token-" + wrapper)
+	}
+	symbolKey := []byte("mavl-evm-rgbx-symbol-XBTC")
+
+	t.Run("second registry write failure rolls back the first", func(t *testing.T) {
+		f := newRgbxRevertFixture(t)
+		f.st.Begin()
+		f.mdb.Snapshot()
+		setErr := errors.New("injected registry set failure")
+		f.mdb.StateDB = failSetKV{KV: f.st, failKey: symbolKey, err: setErr}
+
+		ok, err := f.mdb.RgbxRegisterToken(f.wrapper, "XBTC")
+		require.False(t, ok)
+		require.ErrorIs(t, err, setErr)
+
+		_, err = f.mdb.StateDB.Get(contractKey(f.wrapper))
+		require.ErrorIs(t, err, ctypes.ErrNotFound, "the first key must be rolled back")
+		_, err = f.mdb.StateDB.Get(symbolKey)
+		require.ErrorIs(t, err, ctypes.ErrNotFound)
+	})
+
+	t.Run("capturePreState read failure fails closed without writes", func(t *testing.T) {
+		f := newRgbxRevertFixture(t)
+		f.mdb.Snapshot()
+		readErr := errors.New("injected registry read failure")
+		// First symbol-key Get is the pre-check (returns ErrNotFound); the
+		// second is capturePreState and must fail the registration.
+		f.mdb.StateDB = &failGetAfterKV{KV: f.st, key: symbolKey, skip: 1, err: readErr}
+
+		ok, err := f.mdb.RgbxRegisterToken(f.wrapper, "XBTC")
+		require.False(t, ok)
+		require.ErrorIs(t, err, readErr)
+
+		_, err = f.st.Get(contractKey(f.wrapper))
+		require.ErrorIs(t, err, ctypes.ErrNotFound)
+		_, err = f.st.Get(symbolKey)
+		require.ErrorIs(t, err, ctypes.ErrNotFound)
+	})
+
+	t.Run("missing change tracking fails closed without writes", func(t *testing.T) {
+		f := newRgbxRevertFixture(t)
+		f.mdb.ResetDatas()
+
+		ok, err := f.mdb.RgbxRegisterToken(f.wrapper, "XBTC")
+		require.False(t, ok)
+		require.ErrorContains(t, err, "change tracking")
+
+		_, err = f.st.Get(contractKey(f.wrapper))
+		require.ErrorIs(t, err, ctypes.ErrNotFound)
+		_, err = f.st.Get(symbolKey)
+		require.ErrorIs(t, err, ctypes.ErrNotFound)
+	})
+}
+
+func TestRgbxTransferNoopSemantics(t *testing.T) {
+	f := newRgbxRevertFixture(t)
+	f.st.Begin()
+	outer := f.mdb.Snapshot()
+
+	// Zero amount and self transfer succeed without recording account changes.
+	for _, tc := range []struct {
+		name   string
+		from   common.Address
+		to     common.Address
+		amount int64
+	}{
+		{"zero amount", f.from, f.sink, 0},
+		{"self transfer", f.from, f.from, 100},
+	} {
+		ok, err := f.mdb.RgbxTransfer(tc.from, tc.to, "XBTC", tc.amount)
+		require.NoError(t, err, tc.name)
+		require.True(t, ok, tc.name)
+	}
+	require.Equal(t, int64(1000), f.balance(t, f.from))
+	require.Zero(t, f.balance(t, f.sink))
+	kvs, _ := f.mdb.GetChangedData(outer)
+	require.Empty(t, kvs, "no-op transfers must not write rgbx account state")
+
+	// Negative amounts remain rejected.
+	ok, err := f.mdb.RgbxTransfer(f.from, f.sink, "XBTC", -1)
+	require.False(t, ok)
+	require.ErrorContains(t, err, "negative")
 }

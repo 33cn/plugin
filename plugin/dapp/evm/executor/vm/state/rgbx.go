@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/33cn/chain33/account"
+	"github.com/33cn/chain33/common/log/log15"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
@@ -75,6 +76,11 @@ func (mdb *MemoryStateDB) RgbxRegisterToken(contract, symbol string) (bool, erro
 	if normalized == "" || !rtypes.IsValidSymbolCharset(normalized) {
 		return false, fmt.Errorf("rgbx register: invalid symbol %q", symbol)
 	}
+	// The wrapper binds symbol() to the constructor argument verbatim, so only an
+	// already-canonical symbol (no lowercase/whitespace variants) may register.
+	if symbol != normalized {
+		return false, fmt.Errorf("rgbx register: symbol %q must be canonical %q", symbol, normalized)
+	}
 	if _, err := rtypes.ResolveMappedAsset(mdb.StateDB, normalized); err != nil {
 		return false, err
 	}
@@ -95,6 +101,12 @@ func (mdb *MemoryStateDB) RgbxRegisterToken(contract, symbol string) (bool, erro
 
 	contractKey := rgbxTokenKey(contract)
 	symbolKey := rgbxSymbolKey(normalized)
+	// The two registry writes must be recorded as one revertible change. Without
+	// an active snapshot there is nowhere to record it, so fail closed before
+	// mutating state instead of leaving untracked bindings behind.
+	if mdb.currentVer == nil {
+		return false, errors.New("rgbx register: state change tracking is unavailable")
+	}
 	preState, err := mdb.capturePreState([][]byte{contractKey, symbolKey})
 	if err != nil {
 		return false, err
@@ -103,9 +115,28 @@ func (mdb *MemoryStateDB) RgbxRegisterToken(contract, symbol string) (bool, erro
 		{Key: contractKey, Value: []byte(normalized)},
 		{Key: symbolKey, Value: []byte(contract)},
 	}
-	for _, kv := range kvs {
+	for i, kv := range kvs {
 		if err := mdb.StateDB.Set(kv.GetKey(), kv.GetValue()); err != nil {
-			return false, err
+			// Roll back the keys written before the failure so no orphaned
+			// half-binding is left in state.
+			var rollbackErr error
+			for j := i - 1; j >= 0; j-- {
+				pre := preState[j]
+				var original []byte
+				if pre.existed {
+					original = pre.value
+				}
+				if rerr := mdb.revertAccountKey(pre.key, original); rerr != nil {
+					log15.Error("rgbx register rollback failed", "key", string(pre.key), "err", rerr)
+					if rollbackErr == nil {
+						rollbackErr = rerr
+					}
+				}
+			}
+			if rollbackErr != nil {
+				return false, fmt.Errorf("rgbx register write %x: %w (rollback failed: %v)", kv.GetKey(), err, rollbackErr)
+			}
+			return false, fmt.Errorf("rgbx register write %x: %w", kv.GetKey(), err)
 		}
 	}
 	mdb.addChange(kvChange{preState: preState, data: kvs})
@@ -164,8 +195,8 @@ func (mdb *MemoryStateDB) RgbxTotalSupply(symbol string) (int64, error) {
 // capture the raw account keys before writing, perform account.DB.Transfer and
 // record the receipt KV + pre-state as a revertible transferChange.
 func (mdb *MemoryStateDB) RgbxTransfer(from, to common.Address, symbol string, amount int64) (bool, error) {
-	if amount <= 0 {
-		return false, fmt.Errorf("rgbx transfer amount must be positive: %d", amount)
+	if amount < 0 {
+		return false, fmt.Errorf("rgbx transfer amount must not be negative: %d", amount)
 	}
 	if !mdb.isForkActive(evmtypes.ForkEVMTransferRevert) {
 		return false, fmt.Errorf("rgbx transfer: %s is not active", evmtypes.ForkEVMTransferRevert)
@@ -175,6 +206,11 @@ func (mdb *MemoryStateDB) RgbxTransfer(from, to common.Address, symbol string, a
 	}
 	if _, err := rtypes.ResolveMappedAsset(mdb.StateDB, symbol); err != nil {
 		return false, err
+	}
+	// Standard ERC20 no-op semantics: zero-value and self transfers succeed
+	// without touching balances (validations above still run).
+	if amount == 0 || from == to {
+		return true, nil
 	}
 	accDB, err := mdb.rgbxAccountDB(symbol)
 	if err != nil {
