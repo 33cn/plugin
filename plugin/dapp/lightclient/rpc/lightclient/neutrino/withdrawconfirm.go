@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/33cn/chain33/types"
@@ -89,12 +90,21 @@ func verifyWithdrawConfirmClaim(claim *withdrawConfirmSignPayload, burnHash, btc
 		return fmt.Errorf("withdraw confirm sign refused: generation mismatch: claimed=%d pending=%d",
 			claim.Generation, pending.GetGeneration())
 	}
-	if withdraw.GetGeneration() != pending.GetGeneration() {
-		return fmt.Errorf("withdraw confirm sign refused: generation mismatch: withdraw=%d pending=%d",
-			withdraw.GetGeneration(), pending.GetGeneration())
-	}
+	// pending is the state truth: Exec_Withdraw overwrites the state payload and PendingTx with
+	// the generation active at lock time. The original withdrawal tx payload (read by
+	// getRgbxWithdrawAsset) never carries that generation (omitted -> 0), so the payload must
+	// not be compared on Generation; bind its amount and the asset symbol instead.
 	if withdraw.GetAssetSymbol() == "" || pending.GetAssetSymbol() == "" {
 		return fmt.Errorf("withdraw confirm sign refused: empty asset symbol")
+	}
+	if info.GetAssetSymbol() != "" &&
+		!strings.EqualFold(strings.TrimSpace(info.GetAssetSymbol()), strings.TrimSpace(pending.GetAssetSymbol())) {
+		return fmt.Errorf("withdraw confirm sign refused: asset symbol mismatch: info=%q pending=%q",
+			info.GetAssetSymbol(), pending.GetAssetSymbol())
+	}
+	if withdraw.GetAmount() != pending.GetAmount() {
+		return fmt.Errorf("withdraw confirm sign refused: amount mismatch: withdraw=%d pending=%d",
+			withdraw.GetAmount(), pending.GetAmount())
 	}
 	if !rtypes.IsRgb20CrossChainAsset(info) {
 		return fmt.Errorf("withdraw confirm sign refused: asset %q is not an RGB20 cross-chain asset",

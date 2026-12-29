@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/33cn/chain33/system/crypto/tss"
+	"github.com/33cn/chain33/system/crypto/tss/cggmp"
 	"github.com/33cn/chain33/types"
 	typesmocks "github.com/33cn/chain33/types/mocks"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
@@ -60,12 +62,14 @@ func testWithdrawConfirmPending(generation uint64) *rtypes.PendingTx {
 	}
 }
 
-func testWithdrawConfirmAsset(generation uint64) *rtypes.WithdrawAsset {
+// testWithdrawConfirmAsset models the ORIGINAL withdrawal transaction payload as returned by
+// QueryTransaction: Exec_Withdraw only writes the active generation into consensus state
+// (PendingTx / state payload), so the original payload's Generation stays 0.
+func testWithdrawConfirmAsset() *rtypes.WithdrawAsset {
 	return &rtypes.WithdrawAsset{
 		Amount:          100,
 		DestinationAddr: "rgb:invoice",
 		AssetSymbol:     rtypes.RGB20USDTSymbol,
-		Generation:      generation,
 	}
 }
 
@@ -98,11 +102,12 @@ func Test_withdrawConfirmSignDigestAgreement(t *testing.T) {
 	require.Equal(t, txHash.CloneBytes(), btcTxid, "BTC txid must be chainhash internal bytes")
 
 	claim, burnHash, gotTxid, gotConsignment, err := newWithdrawConfirmSignPayload(
-		confirm, testWithdrawConfirmPending(3), testWithdrawConfirmAsset(3), testWithdrawConfirmRGB20Info())
+		confirm, testWithdrawConfirmPending(3), testWithdrawConfirmAsset(), testWithdrawConfirmRGB20Info())
 	require.NoError(t, err)
 	require.Equal(t, confirm.GetTxHash(), burnHash)
 	require.Equal(t, btcTxid, gotTxid)
 	require.Equal(t, consignmentHash, gotConsignment)
+	require.Equal(t, uint64(3), claim.Generation, "claim generation must come from pending state, not the original payload")
 
 	parsedBurn, parsedTxid, parsedConsignment, err := parseWithdrawConfirmClaim(claim)
 	require.NoError(t, err)
@@ -121,7 +126,7 @@ func Test_withdrawConfirmSignDigestAgreement(t *testing.T) {
 	// An empty consignment hash is rejected: RGB20 confirms must bind a 32-byte consignment hash.
 	emptyConfirm := &rtypes.ConfirmTx{TxHash: confirm.GetTxHash(), BtcTxProof: proof}
 	_, _, _, _, err = newWithdrawConfirmSignPayload(
-		emptyConfirm, testWithdrawConfirmPending(3), testWithdrawConfirmAsset(3), testWithdrawConfirmRGB20Info())
+		emptyConfirm, testWithdrawConfirmPending(3), testWithdrawConfirmAsset(), testWithdrawConfirmRGB20Info())
 	require.ErrorContains(t, err, "consignment hash must be 32 bytes")
 
 	// The proof parser uses the same strict rules as the executor.
@@ -170,9 +175,17 @@ func Test_verifyWithdrawConfirmClaim(t *testing.T) {
 	burn, btcTxid, consignmentHash, err := parseWithdrawConfirmClaim(claim)
 	require.NoError(t, err)
 	pending := testWithdrawConfirmPending(2)
-	withdraw := testWithdrawConfirmAsset(2)
+	withdraw := testWithdrawConfirmAsset()
 	info := testWithdrawConfirmRGB20Info()
+	require.Zero(t, withdraw.GetGeneration(), "original payload carries no generation")
 	require.NoError(t, verifyWithdrawConfirmClaim(claim, burn, btcTxid, consignmentHash, pending, withdraw, info))
+
+	// The original payload's Generation is irrelevant (always 0 after rotation); pending is the
+	// state truth even if some client filled a different payload-level generation.
+	otherPayloadGen := proto.Clone(withdraw).(*rtypes.WithdrawAsset)
+	otherPayloadGen.Generation = 99
+	require.NoError(t, verifyWithdrawConfirmClaim(claim, burn, btcTxid, consignmentHash,
+		pending, otherPayloadGen, info))
 
 	// empty consignment hash is rejected
 	emptyConsignment := make([]byte, 0)
@@ -206,9 +219,12 @@ func Test_verifyWithdrawConfirmClaim(t *testing.T) {
 		{"claim generation mismatch", func(c *withdrawConfirmSignPayload, b, tx, ch []byte, p *rtypes.PendingTx, w *rtypes.WithdrawAsset, i *rtypes.CrossChainInfo) {
 			c.Generation++
 		}, "generation mismatch"},
-		{"withdraw generation mismatch", func(c *withdrawConfirmSignPayload, b, tx, ch []byte, p *rtypes.PendingTx, w *rtypes.WithdrawAsset, i *rtypes.CrossChainInfo) {
-			w.Generation++
-		}, "generation mismatch"},
+		{"withdraw amount mismatch", func(c *withdrawConfirmSignPayload, b, tx, ch []byte, p *rtypes.PendingTx, w *rtypes.WithdrawAsset, i *rtypes.CrossChainInfo) {
+			w.Amount++
+		}, "amount mismatch"},
+		{"pending asset symbol mismatch", func(c *withdrawConfirmSignPayload, b, tx, ch []byte, p *rtypes.PendingTx, w *rtypes.WithdrawAsset, i *rtypes.CrossChainInfo) {
+			i.AssetSymbol = "OTHER_ASSET"
+		}, "asset symbol mismatch"},
 		{"not rgb20 asset", func(c *withdrawConfirmSignPayload, b, tx, ch []byte, p *rtypes.PendingTx, w *rtypes.WithdrawAsset, i *rtypes.CrossChainInfo) {
 			i.AssetKind = uint32(rtypes.CrossChainAssetBtc)
 		}, "not an RGB20"},
@@ -295,7 +311,7 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 	_ = btcTx
 	burn := testWithdrawConfirmBurnHash()
 	pending := testWithdrawConfirmPending(2)
-	withdraw := testWithdrawConfirmAsset(2)
+	withdraw := testWithdrawConfirmAsset()
 	info := testWithdrawConfirmRGB20Info()
 	txid, err := withdrawConfirmBtcTxid(&rtypes.ConfirmTx{TxHash: burn, BtcTxProof: proof})
 	require.NoError(t, err)
@@ -400,6 +416,26 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
 		require.ErrorContains(t, err, "read signed payout record: db down")
 	})
+
+	t.Run("original payload generation 0 signs with pending generation", func(t *testing.T) {
+		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
+		n := newClient(chain, nil)
+		// Only pending generation 2 is present: the signer must select it (and reach the signer
+		// combination check for generation 2), never the original payload's generation 0.
+		ts := &tssService{
+			client: n,
+			cfg:    tssConfig{Threshold: 1},
+			materialsByGen: map[uint64]*generationKeyMaterial{
+				2: {
+					Generation: 2,
+					DKG:        &cggmp.DKGResult{Bks: map[string]*tss.BK{"other": {}}},
+					Refresh:    &cggmp.RefreshResult{Share: []byte{0x01}},
+				},
+			},
+		}
+		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
+		require.ErrorContains(t, err, "invalid signers for generation 2")
+	})
 }
 
 // Test_ensureWithdrawConfirmSigned_btcUnchanged proves BTC-class withdrawals stay on the old
@@ -408,7 +444,7 @@ func Test_ensureWithdrawConfirmSigned_btcUnchanged(t *testing.T) {
 	_, proof := testWithdrawConfirmBtcTx(t)
 	pending := testWithdrawConfirmPending(0)
 	pending.AssetSymbol = "BTC"
-	withdraw := testWithdrawConfirmAsset(0)
+	withdraw := testWithdrawConfirmAsset()
 	withdraw.AssetSymbol = "BTC"
 	info := &rtypes.CrossChainInfo{
 		AssetSymbol: "BTC",
@@ -432,7 +468,7 @@ func Test_ensureWithdrawConfirmSigned_btcUnchanged(t *testing.T) {
 // ThresholdSig, and consecutive retries within the cooldown do not start another signing round.
 func Test_ensureWithdrawConfirmSigned_rgb20FailsClosedWithoutSigners(t *testing.T) {
 	_, proof := testWithdrawConfirmBtcTx(t)
-	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(2),
+	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(),
 		testWithdrawConfirmRGB20Info(), "", nil)
 	oldInterval := withdrawConfirmSignAttemptInterval
 	withdrawConfirmSignAttemptInterval = 30 * time.Second
@@ -457,7 +493,7 @@ func Test_ensureWithdrawConfirmSigned_rgb20FailsClosedWithoutSigners(t *testing.
 		ConsignmentHash: consignmentHash,
 	}
 	err = n.ensureWithdrawConfirmSigned(confirm)
-	require.ErrorContains(t, err, "no tss signers available")
+	require.ErrorContains(t, err, "no tss signers available for generation 2")
 	require.Empty(t, confirm.GetThresholdSig(), "an RGB20 confirm must never be marked signed on failure")
 
 	// Same burn inside the cooldown: skipped without another signing round.
@@ -471,7 +507,7 @@ func Test_ensureWithdrawConfirmSigned_rgb20FailsClosedWithoutSigners(t *testing.
 // payout record is never signed or submitted.
 func Test_ensureWithdrawConfirmSigned_rgb20RefusesMissingConsignmentHash(t *testing.T) {
 	_, proof := testWithdrawConfirmBtcTx(t)
-	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(2),
+	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(),
 		testWithdrawConfirmRGB20Info(), "", nil)
 	burn := testWithdrawConfirmBurnHash()
 	consignmentHash := bytes.Repeat([]byte{0x33}, rtypes.ConsignmentHashLen)
@@ -518,7 +554,7 @@ func Test_ensureWithdrawConfirmSigned_refusesFinalBurn(t *testing.T) {
 	_, proof := testWithdrawConfirmBtcTx(t)
 	for _, state := range []string{withdrawFinalSettled, withdrawFinalReleased} {
 		t.Run(state, func(t *testing.T) {
-			chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(2),
+			chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(),
 				testWithdrawConfirmRGB20Info(), state, nil)
 			n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain}
 			n.tss = &tssService{client: n}
