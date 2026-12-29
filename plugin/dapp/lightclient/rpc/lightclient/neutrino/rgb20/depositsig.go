@@ -1,7 +1,10 @@
 package rgb20
 
 import (
+	"bytes"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,12 +34,54 @@ import (
  * 存整份对象则"签的是什么就重发什么"，不存在这个风险。
  */
 
-// depositSigBucket 已签充值产物的顶层 bucket：key = 付款交易 txid，value = JSON(SignedDepositArtifact)。
+// depositSigBucket 已签充值产物的顶层 bucket：key = 充值身份组合键（见 depositArtifactKey），
+// value = JSON(SignedDepositArtifact)。
+//
+// 一笔 BTC 付款交易可能承载多个 receive（不同用户 / 不同金额 / 不同收款输出，链上去重键是
+// txid+depositAddress+amount），所以 key 不能只用 txid —— 否则同一 txid 的后一笔 receive 会复用
+// 前一笔的签名产物，提交到别人的 DepositAsset（甚至被链上按 txid 去重当成已消费而丢钱）。
 var depositSigBucket = []byte("rgb20-deposit-sig")
+
+// depositArtifactKey 组合键：把区分一笔 receive/claim 的全部身份字段编码进 key。
+// 字符串字段用长度前缀，避免分隔符出现在字段值里时出现歧义。
+func depositArtifactKey(receiveID, txid, depositAddress, assetSymbol, requestID string, amount int64) string {
+	var b strings.Builder
+	write := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+		b.WriteByte('|')
+	}
+	write(receiveID)
+	write(txid)
+	write(depositAddress)
+	write(assetSymbol)
+	write(requestID)
+	b.WriteString(strconv.FormatInt(amount, 10))
+	return b.String()
+}
+
+// artifactKey 从落盘产物自身的字段算 key（Put/load 用）。
+func artifactKey(art *SignedDepositArtifact) string {
+	if art == nil || art.Deposit == nil {
+		return ""
+	}
+	return depositArtifactKey(art.ReceiveID, art.Txid, art.Deposit.DepositAddress,
+		art.Deposit.AssetSymbol, art.Deposit.RequestId, art.Deposit.Amount)
+}
+
+// receiveArtifactKey 从 receive 记录算 key（查询/清理用）。字段顺序与 artifactKey 一致。
+func receiveArtifactKey(rec *ReceiveRecord) string {
+	if rec == nil {
+		return ""
+	}
+	return depositArtifactKey(rec.ReceiveID, rec.Txid, rec.Chain33Addr,
+		rec.AssetSymbol, rec.RequestID, rec.Amount)
+}
 
 // SignedDepositArtifact 一次充值签名轮次的落盘产物（可重发的完整提交对象）。
 type SignedDepositArtifact struct {
-	Txid      string `json:"txid"`      // 付款交易 txid（bucket key，冗余存一份便于排查）
+	Txid      string `json:"txid"`      // 付款交易 txid（身份字段之一，冗余存一份便于排查）
 	ReceiveID string `json:"receiveId"` // 桥侧 receive id
 	Height    uint64 `json:"height"`    // 付款交易所在 BTC 高度（深度门控与观测用）
 	SessionID string `json:"sessionId"` // 产生签名的 TSS session id（排查用）
@@ -54,7 +99,7 @@ type DepositSignatureStore struct {
 	mu      sync.RWMutex
 	store   KVStore
 	metrics *bridgeMetricCounters
-	// cache txid -> artifact
+	// cache artifact key -> artifact
 	cache map[string]*SignedDepositArtifact
 }
 
@@ -74,7 +119,14 @@ func (s *DepositSignatureStore) load() {
 		raw    []byte
 		reason string
 	}
+	type loadedEntry struct {
+		key    []byte
+		raw    []byte
+		art    *SignedDepositArtifact
+		newKey string
+	}
 	var bad []badEntry
+	var entries []loadedEntry
 	_ = s.store.ForEach(depositSigBucket, func(k, v []byte) error {
 		art := &SignedDepositArtifact{}
 		if err := unmarshalJSON(v, art); err != nil || art.Deposit == nil {
@@ -82,7 +134,7 @@ func (s *DepositSignatureStore) load() {
 			if err != nil {
 				reason = "decode: " + err.Error()
 			}
-			log.Error("deposit sig load: bad artifact; quarantining", "txid", string(k), "err", err)
+			log.Error("deposit sig load: bad artifact; quarantining", "key", string(k), "err", err)
 			// Collect first: ForEach holds the store's read lock, so mutation must happen after it.
 			bad = append(bad, badEntry{
 				key:    append([]byte(nil), k...),
@@ -92,30 +144,76 @@ func (s *DepositSignatureStore) load() {
 			return nil
 		}
 		if art.Txid == "" {
+			// Legacy entries were keyed by bare txid; recover it from the key.
 			art.Txid = string(k)
 		}
-		art.durable = true
-		s.cache[art.Txid] = art
+		if art.ReceiveID == "" {
+			// A legacy entry without ReceiveID cannot be safely attributed when several receives
+			// share one txid; quarantine it (the receive path will re-sign idempotently).
+			log.Error("deposit sig load: artifact has no receive id; quarantining", "key", string(k))
+			bad = append(bad, badEntry{
+				key:    append([]byte(nil), k...),
+				raw:    append([]byte(nil), v...),
+				reason: "missing receive id",
+			})
+			return nil
+		}
+		entries = append(entries, loadedEntry{
+			key:    append([]byte(nil), k...),
+			raw:    append([]byte(nil), v...),
+			art:    art,
+			newKey: artifactKey(art),
+		})
 		return nil
 	})
 	for _, b := range bad {
 		if qerr := quarantineRecord(s.store, depositSigBucket, b.key, b.raw, b.reason); qerr != nil {
-			log.Error("deposit sig quarantine failed", "txid", string(b.key), "err", qerr)
+			log.Error("deposit sig quarantine failed", "key", string(b.key), "err", qerr)
 			continue
 		}
 		if s.metrics != nil {
 			s.metrics.inc(metricRecordQuarantined)
 		}
 	}
+	// First load entries already stored under the composite key so legacy migration below can
+	// detect duplicates deterministically.
+	for _, e := range entries {
+		if e.newKey != string(e.key) {
+			continue
+		}
+		e.art.durable = true
+		s.cache[e.newKey] = e.art
+	}
+	for _, e := range entries {
+		if e.newKey == string(e.key) {
+			continue
+		}
+		// Legacy entry keyed by bare txid: migrate to the composite key so later lookups/deletes
+		// address it correctly. If the composite entry already exists, drop the legacy key.
+		if _, exists := s.cache[e.newKey]; exists {
+			if derr := s.store.Delete(depositSigBucket, e.key); derr != nil {
+				log.Error("deposit sig load: drop duplicate legacy artifact", "key", string(e.key), "err", derr)
+			}
+			continue
+		}
+		perr := s.store.Put(depositSigBucket, []byte(e.newKey), e.raw)
+		if perr != nil {
+			log.Error("deposit sig load: migrate legacy artifact", "key", string(e.key), "err", perr)
+		} else if derr := s.store.Delete(depositSigBucket, e.key); derr != nil {
+			log.Error("deposit sig load: delete migrated legacy artifact", "key", string(e.key), "err", derr)
+		}
+		e.art.durable = perr == nil
+		s.cache[e.newKey] = e.art
+	}
 }
 
-// Get 取该付款交易的已签产物；没有则返回 (nil, nil)。
-func (s *DepositSignatureStore) Get(txid string) (*SignedDepositArtifact, error) {
-	if txid == "" {
-		return nil, fmt.Errorf("empty txid")
+// Get 取该 key 对应的已签产物；没有则返回 (nil, nil)。
+func (s *DepositSignatureStore) Get(key string) (*SignedDepositArtifact, error) {
+	if key == "" {
+		return nil, fmt.Errorf("empty artifact key")
 	}
 	s.mu.RLock()
-	art := s.cache[txid]
+	art := s.cache[key]
 	s.mu.RUnlock()
 	return art, nil
 }
@@ -127,24 +225,25 @@ func (s *DepositSignatureStore) Get(txid string) (*SignedDepositArtifact, error)
 // （见 submitDeposit 的"先落盘、再提交"）—— 进程若在落盘成功前重启，产物随之丢失，下一轮重签一份
 // 完全相同的对象即可（重签幂等，只是白花一轮 CGGMP 签名）。
 func (s *DepositSignatureStore) Put(art *SignedDepositArtifact) error {
-	if art == nil || art.Txid == "" || art.Deposit == nil {
+	if art == nil || art.Txid == "" || art.ReceiveID == "" || art.Deposit == nil {
 		return fmt.Errorf("invalid signed deposit artifact")
 	}
 	if art.SignedAt == 0 {
 		art.SignedAt = time.Now().Unix()
 	}
+	key := artifactKey(art)
 	s.mu.Lock()
-	s.cache[art.Txid] = art
+	s.cache[key] = art
 	s.mu.Unlock()
-	return s.persist(art)
+	return s.persist(key, art)
 }
 
 // persist 把产物写进 KVStore（已落盘则直接返回）。
-func (s *DepositSignatureStore) persist(art *SignedDepositArtifact) error {
+func (s *DepositSignatureStore) persist(key string, art *SignedDepositArtifact) error {
 	if art.durable {
 		return nil
 	}
-	if err := s.store.Put(depositSigBucket, []byte(art.Txid), mustJSON(art)); err != nil {
+	if err := s.store.Put(depositSigBucket, []byte(key), mustJSON(art)); err != nil {
 		return err
 	}
 	art.durable = true
@@ -152,14 +251,35 @@ func (s *DepositSignatureStore) persist(art *SignedDepositArtifact) error {
 }
 
 // Delete 删除产物（铸造成功后清理，避免只增不删）。
-func (s *DepositSignatureStore) Delete(txid string) error {
-	if txid == "" {
+func (s *DepositSignatureStore) Delete(key string) error {
+	if key == "" {
 		return nil
 	}
 	s.mu.Lock()
-	delete(s.cache, txid)
+	delete(s.cache, key)
 	s.mu.Unlock()
-	return s.store.Delete(depositSigBucket, []byte(txid))
+	return s.store.Delete(depositSigBucket, []byte(key))
+}
+
+// signedDepositMatchesReceive 复核一份已签产物确实属于当前 receive（查表后在复用前再过一遍，
+// 防止 key 碰撞 / 人工修复的条目 / 同 txid 别的 receive 的产物被误用）。SealScript 只在 receive
+// 已记录 invoice 脚本时核对（未记录时该字段要等侧车校验后才可知，见 resolveDepositSealScript）。
+func signedDepositMatchesReceive(rec *ReceiveRecord, art *SignedDepositArtifact) bool {
+	if rec == nil || art == nil || art.Deposit == nil {
+		return false
+	}
+	d := art.Deposit
+	if art.ReceiveID != rec.ReceiveID || art.Txid != rec.Txid {
+		return false
+	}
+	if d.DepositAddress != rec.Chain33Addr || d.AssetSymbol != rec.AssetSymbol ||
+		d.Amount != rec.Amount || d.RequestId != rec.RequestID {
+		return false
+	}
+	if len(rec.RgbSealScript) > 0 && !bytes.Equal(d.SealScript, rec.RgbSealScript) {
+		return false
+	}
+	return true
 }
 
 // Len 当前条目数（测试/观测用）。

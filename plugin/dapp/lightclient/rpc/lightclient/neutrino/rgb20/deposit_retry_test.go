@@ -299,7 +299,7 @@ func TestSubmitDeposit_ResignsWhenArtifactLost(t *testing.T) {
 	require.Equal(t, 1, adapter1.depositSigs.Len(), "第一轮应已把签名产物落盘")
 
 	// 产物丢失：抹掉 `rgb20-deposit-sig` 里的记录（等价于重启后数据目录被清 / 从旧快照恢复）。
-	require.NoError(t, store.Delete(depositSigBucket, []byte(testDepositTxid)))
+	require.NoError(t, store.Delete(depositSigBucket, []byte(receiveArtifactKey(rec))))
 
 	// 重启：新适配器（新内存缓存）读同一个 store —— 产物不在，只剩待铸造的 receive。
 	bridge2 := &fakeBridge{}
@@ -359,20 +359,22 @@ func TestDepositSignatureStore_RoundTrip(t *testing.T) {
 		Amount: 1000, DepositAddress: "addr", AssetSymbol: "RGB20_USDT",
 		ThresholdSig: []byte("sig"), TxProof: &rtypes.BtcTxProof{TxData: []byte("tx"), BlockHeight: 100},
 	}
-	require.NoError(t, s1.Put(&SignedDepositArtifact{Txid: testDepositTxid, ReceiveID: "r", Height: 100, Deposit: dep}))
+	art0 := &SignedDepositArtifact{Txid: testDepositTxid, ReceiveID: "r", Height: 100, Deposit: dep}
+	require.NoError(t, s1.Put(art0))
 	require.Equal(t, 1, s1.Len())
+	key := artifactKey(art0)
 
 	s2 := newDepositSignatureStore(store, nil)
-	art, err := s2.Get(testDepositTxid)
+	art, err := s2.Get(key)
 	require.NoError(t, err)
 	require.NotNil(t, art)
 	require.True(t, art.durable, "从 store 读出的产物必须是已落盘状态")
 	require.Equal(t, []byte("sig"), art.Deposit.GetThresholdSig())
 	require.Equal(t, uint64(100), art.Deposit.GetTxProof().GetBlockHeight())
 
-	require.NoError(t, s2.Delete(testDepositTxid))
+	require.NoError(t, s2.Delete(key))
 	require.Equal(t, 0, s2.Len())
-	got, err := newDepositSignatureStore(store, nil).Get(testDepositTxid)
+	got, err := newDepositSignatureStore(store, nil).Get(key)
 	require.NoError(t, err)
 	require.Nil(t, got)
 }

@@ -306,10 +306,21 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 		return err
 	}
 
-	// 1) 已有签名产物：只重发。
-	art, err := a.depositSigs.Get(rec.Txid)
+	// 1) 已有签名产物：只重发。按 receive 身份组合键查（一笔 BTC 交易可含多条 receive，
+	//    各自有独立产物），复用前再核一遍产物字段确属本条 receive。
+	artKey := receiveArtifactKey(rec)
+	art, err := a.depositSigs.Get(artKey)
 	if err != nil {
 		return fmt.Errorf("load signed deposit: %w", err)
+	}
+	if art != nil && !signedDepositMatchesReceive(rec, art) {
+		log.Error("submitDeposit: cached signed deposit artifact does not match this receive; discarding",
+			"receiveId", rec.ReceiveID, "txid", rec.Txid)
+		if derr := a.depositSigs.Delete(artKey); derr != nil {
+			log.Error("submitDeposit: discard mismatched signed deposit artifact", "receiveId", rec.ReceiveID,
+				"txid", rec.Txid, "err", derr)
+		}
+		art = nil
 	}
 	if art != nil {
 		return a.submitSignedDeposit(rec, art)
@@ -497,7 +508,7 @@ func (a *Adapter) resolveDepositSealScript(rec *ReceiveRecord) ([]byte, error) {
 // 产物仍在内存缓存里，下一轮 Put 会重试落盘；若在落盘成功前进程重启，产物随之丢失，下一轮会
 // 重新走一轮签名（重签幂等，只是白花一轮 CGGMP 签名），不会卡死这条记录。
 func (a *Adapter) persistArtifactFailed(rec *ReceiveRecord, err error) error {
-	if a.depositNotes.allow("persist-sig:" + rec.Txid) {
+	if a.depositNotes.allow("persist-sig:" + rec.ReceiveID) {
 		log.Error("submitDeposit persist signed deposit failed, withholding submission (the signature is kept in "+
 			"memory and the write is retried next round; losing it to a restart only costs one extra signing round)",
 			"receiveId", rec.ReceiveID, "txid", rec.Txid, "err", err)
@@ -564,7 +575,7 @@ func (a *Adapter) markDepositMinted(rec *ReceiveRecord) error {
 		return err
 	}
 	// 已 minted 的记录不会再被 submitDeposit 碰到，产物留着只会只增不删。
-	if err := a.depositSigs.Delete(rec.Txid); err != nil {
+	if err := a.depositSigs.Delete(receiveArtifactKey(rec)); err != nil {
 		log.Error("markDepositMinted delete signed deposit artifact", "receiveId", rec.ReceiveID,
 			"txid", rec.Txid, "err", err)
 	}
