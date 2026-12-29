@@ -102,17 +102,25 @@ func TestVulnFixWasmExecTransferAddrNormalize(t *testing.T) {
 		require.Nil(t, execTransfer(vulnFixWasmLowerAddr, otherMixed, amount/2))
 		require.Equal(t, amount/2, acc.LoadExecAccount(vulnFixWasmLowerAddr, execAddr).Balance)
 		require.Equal(t, amount/2, acc.LoadExecAccount(vulnFixWasmOtherAddr, execAddr).Balance)
+		require.Equal(t, vulnFixWasmOtherAddr, acc.LoadExecAccount(vulnFixWasmOtherAddr, execAddr).Addr,
+			"分叉后 to 归一化为小写")
 	})
 
-	//分叉前: 保持原行为(不做归一化), 大小写变体自我转账仍可执行, 保证链上共识兼容
-	t.Run("pre-fork behavior unchanged", func(t *testing.T) {
+	//分叉前: dapp 层不做归一化(保持原代码路径), 但 account 层已按 FormatAddrKey 归一化后的
+	//地址比较 from==to, 大小写变体自我转账同样被拒绝, 不会造币
+	t.Run("pre-fork dapp layer not normalized", func(t *testing.T) {
 		wasm, acc, execAddr := initVulnFixWasmCB(t, 1000000)
 		require.False(t, wasm.GetAPI().GetConfig().IsDappFork(wasm.GetHeight(), types2.WasmX, types2.ForkWasmFixAddrNormalize))
 		require.Nil(t, transferToExec(vulnFixWasmLowerAddr, execAddr, amount))
 
-		require.Nil(t, execTransfer(vulnFixWasmLowerAddr, vulnFixWasmMixedAddr, amount),
-			"分叉前保持原行为, 不做归一化")
-		require.Equal(t, 2*amount, acc.LoadExecAccount(vulnFixWasmLowerAddr, execAddr).Balance,
-			"分叉前 from==to 字符串检查被绕过, 同 key 覆盖后余额翻倍(原漏洞行为)")
+		err := execTransfer(vulnFixWasmLowerAddr, vulnFixWasmMixedAddr, amount)
+		require.Equal(t, types.ErrSendSameToRecv, err, "account 层已按归一化地址拒绝自我转账")
+		require.Equal(t, amount, acc.LoadExecAccount(vulnFixWasmLowerAddr, execAddr).Balance, "余额不变, 未造币")
+
+		// 分叉前 dapp 层不做归一化: 新账户的 Addr 保留传入的混合大小写
+		otherMixed := "0x2B8c1e6f4d3a2b1c0f9e8d7c6b5a493827160504"
+		require.Nil(t, execTransfer(vulnFixWasmLowerAddr, otherMixed, amount/2))
+		require.Equal(t, otherMixed, acc.LoadExecAccount(vulnFixWasmOtherAddr, execAddr).Addr,
+			"分叉前 dapp 层不做归一化, 新账户 Addr 保留传入大小写")
 	})
 }
