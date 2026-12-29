@@ -406,6 +406,7 @@ func Test_rgbx_checkConfirm_ownerOutputMissing(t *testing.T) {
 	t.Run("transfer without change address", func(t *testing.T) {
 		addr, _ := util.Genaddress()
 		f := setup(t, "noownerxfer", rtypes.TyTransferAction)
+		f.fundAsset(t, "noownerxfer", 10)
 		f.setPayload(t, &rtypes.TransferAsset{Symbol: "noownerxfer", Amount: 3, FromUtxo: f.pendingUtxo, To: addr})
 		require.Equal(t, ErrConfirmOutputIndexOutOfRange, f.r.checkConfirm(testCommitAddr, "txH", f.confirm))
 	})
@@ -413,6 +414,8 @@ func Test_rgbx_checkConfirm_ownerOutputMissing(t *testing.T) {
 	t.Run("transfer with explicit change address passes", func(t *testing.T) {
 		addr, _ := util.Genaddress()
 		f := setup(t, "ownerxfer", rtypes.TyTransferAction)
+		require.NoError(t, f.state.Set(formatAssetKey("ownerxfer"),
+			types.Encode(&rtypes.RgbxAsset{Symbol: formatSymbol("ownerxfer")})))
 		f.setPayload(t, &rtypes.TransferAsset{
 			Symbol: "ownerxfer", Amount: 3, FromUtxo: f.pendingUtxo, To: addr, ChangeAddr: addr,
 		})

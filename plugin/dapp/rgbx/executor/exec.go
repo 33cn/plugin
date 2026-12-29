@@ -465,6 +465,28 @@ func (r *rgbx) transferConfirmNeedsChangeOutput(transfer *rtypes.TransferAsset) 
 	return accDB.LoadAccount(transfer.GetFromUtxo()).GetBalance() > transfer.GetAmount()
 }
 
+// checkCollectibleTransferOwner re-validates that the current on-chain owner of a collectible
+// still matches the pending transfer's source: the BTC utxo when the transfer spent one, or
+// the pending record's FromAddress otherwise. It is shared by CheckTx (checkConfirm) and Exec
+// (transferAsset) so both reject a stale second pending settlement before any state write.
+func checkCollectibleTransferOwner(asset *rtypes.RgbxAsset, transfer *rtypes.TransferAsset,
+	pending *rtypes.PendingTx, txHash, confirmHash string) error {
+	if rtypes.AssetType(asset.GetType()) != rtypes.Collectible {
+		return nil
+	}
+	source := transfer.GetFromUtxo()
+	if source == "" && pending != nil {
+		source = pending.GetFromAddress()
+	}
+	if source != asset.GetOwner() {
+		elog.Error("collectible transfer source is not current owner", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", transfer.GetSymbol(),
+			"source", source, "owner", asset.GetOwner(), "to", transfer.GetTo())
+		return ErrInvalidAssetSender
+	}
+	return nil
+}
+
 func (r *rgbx) transferAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHash string) (*types.Receipt, error) {
 
 	transfer := &rtypes.TransferAsset{}
@@ -497,6 +519,18 @@ func (r *rgbx) transferAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spe
 		return nil, ErrAssetNotExist
 	}
 	if asset.Type == uint32(rtypes.Collectible) {
+		// A collectible has one owner, so a pending transfer can only settle while its source
+		// still owns the asset. Without this re-check two pending transfers from the same utxo
+		// could both pass CheckTx and whichever settles second would overwrite the first buyer.
+		txState := &rtypes.RgbxTxState{}
+		if err = readTxState(r.GetStateDB(), confirm.GetTxHash(), txState); err != nil {
+			elog.Error("transferAsset read tx state", "txHash", txHash, "confirmHash", confirmHash,
+				"symbol", transfer.GetSymbol(), "err", err)
+			return nil, err
+		}
+		if err = checkCollectibleTransferOwner(asset, transfer, txState.GetPending(), txHash, confirmHash); err != nil {
+			return nil, err
+		}
 		return r.assetReceipt(asset, transfer.GetTo()), nil
 	}
 	accDB, err := r.newAccount(transfer.GetSymbol())

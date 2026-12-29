@@ -133,6 +133,10 @@ func Test_checkConfirm_rejectsHeaderAboveTip(t *testing.T) {
 			const symbol = "stalehdr"
 			f := newE14ConfirmFixture(t, symbol, tc.action)
 			f.setPayload(t, tc.payload(symbol))
+			if tc.action == rtypes.TyTransferAction {
+				require.NoError(t, f.state.Set(formatAssetKey(symbol),
+					types.Encode(&rtypes.RgbxAsset{Symbol: formatSymbol(symbol)})))
+			}
 			// Header at e14ProofHeight remains stored, but the canonical tip was lowered below it.
 			setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
 				Hash: "reorged-tip", Height: e14ProofHeight - 1,

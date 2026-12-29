@@ -398,6 +398,10 @@ func Test_checkConfirm_mintTransferBtcConfirmations(t *testing.T) {
 			const symbol = "b8confirm"
 			f := newE14ConfirmFixture(t, symbol+tc.name, tc.action)
 			f.setPayload(t, tc.payload(symbol+tc.name))
+			if tc.action == rtypes.TyTransferAction {
+				require.NoError(t, f.state.Set(formatAssetKey(symbol+tc.name),
+					types.Encode(&rtypes.RgbxAsset{Symbol: formatSymbol(symbol + tc.name)})))
+			}
 
 			// 少 1 个确认 → 拒（fixture 的 proof height 为 e14ProofHeight）
 			setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{

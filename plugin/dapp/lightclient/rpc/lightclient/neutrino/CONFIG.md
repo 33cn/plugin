@@ -795,7 +795,7 @@ unix socket，提供 `sign-psbt`（用 TSS 组签任意 PSBT，签名节点无�
 #### 4.4.2 签名落盘、重试优先重发（无配置项）
 
 充值签名轮次产出的完整 `DepositAsset`（含 `thresholdSig`）会**落盘**（与 receive/seal 同一个 KVStore
-的顶层 bucket `rgb20-deposit-sig`，key = 付款交易 txid），顺序是**先落盘、再提交**。于是：
+的顶层 bucket `rgb20-deposit-sig`，key = 由 receive 身份/Txid/地址/符号/RequestID/金额组成的复合 key），顺序是**先落盘、再提交**。于是：
 
 - **重试优先重发**这份已签对象，不再驱动签名轮次：不再每 30s 空跑一轮 GG18（签名轮次是整条链路上
   最贵的一步，30s 起）。

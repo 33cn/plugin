@@ -430,3 +430,80 @@ func Test_rgbx_confirmDedup_timeoutRejected(t *testing.T) {
 		require.Equal(t, ErrWithdrawAlreadyConfirmed, f.r.checkConfirm(testCommitAddr, "txH2", timeout))
 	})
 }
+
+// TestConfirmCollectibleSecondPendingTransferRejected covers the collectible double-settle
+// fix: two pending transfers from the same owner utxo are both admissible while the owner
+// matches, but after the first settles the owner changes and the second must be rejected at
+// both checkConfirm and Exec_Confirm (owner stays with the first buyer).
+func TestConfirmCollectibleSecondPendingTransferRejected(t *testing.T) {
+	const symbol = "collectguard"
+	buyer1, _ := util.Genaddress()
+	buyer2, _ := util.Genaddress()
+	f := newE14ConfirmFixture(t, symbol, rtypes.TyTransferAction)
+
+	require.NoError(t, f.state.Set(formatAssetKey(symbol), types.Encode(&rtypes.RgbxAsset{
+		Symbol: formatSymbol(symbol),
+		Type:   uint32(rtypes.Collectible),
+		Owner:  f.pendingUtxo,
+	})))
+	payload1 := &rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: f.pendingUtxo, To: buyer1}
+	f.setPayload(t, payload1)
+
+	secondHash := []byte(symbol + "-tx-2")
+	secondTxData := e14BtcSpendTxData(t, *f.prevHash, secondHash)
+	var secondSpendTx wire.MsgTx
+	require.NoError(t, secondSpendTx.DeserializeNoWitness(bytes.NewReader(secondTxData)))
+	const secondHeight = e14ProofHeight + 1
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &secondSpendTx)
+	secondHdr := setBtcHeaderForTest(t, f.state, &ltypes.BtcHeader{
+		Hash: "e14-collect-second-block", Height: secondHeight, MerkleRoot: root,
+	})
+	setBtcLastHeaderForTest(t, f.state, &ltypes.BtcHeader{
+		Hash: "e14-collect-tip", Height: secondHeight + uint64(defaultMinBtcConfirmations) + 10,
+	})
+	secondConfirm := &rtypes.ConfirmTx{
+		ActionType:    rtypes.TyTransferAction,
+		TxBlockHeight: 0,
+		TxIndex:       1,
+		TxHash:        secondHash,
+		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData:              secondTxData,
+			BlockHeight:         secondHeight,
+			BlockHash:           secondHdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
+		},
+	}
+	secondPending := &rtypes.PendingTx{
+		ActionType:    rtypes.TyTransferAction,
+		TxBlockHeight: 0,
+		TxIndex:       1,
+		TxHash:        secondHash,
+		Utxo:          &rtypes.OutPoint{Hash: f.prevHash.String(), Index: 0},
+	}
+	setTxStateForTest(t, f.state, secondHash,
+		&rtypes.TransferAsset{Symbol: symbol, Amount: 1, FromUtxo: f.pendingUtxo, To: buyer2}, secondPending)
+
+	// Both pending transfers are admissible while the owner still matches the source utxo.
+	require.NoError(t, f.r.checkConfirm(testCommitAddr, "txH-second-0", secondConfirm))
+	require.NoError(t, f.r.checkConfirm(testCommitAddr, "txH-first-0", f.confirm))
+
+	// First confirm settles and transfers ownership to buyer1.
+	recp := testExec(t, f.r, rtypes.NameConfirmAction, f.confirm, nil, 0)
+	require.NotNil(t, recp)
+	applyStateKV(t, f.state, recp.KV)
+	asset := &rtypes.RgbxAsset{}
+	require.NoError(t, readDB(f.state, formatAssetKey(symbol), asset))
+	require.Equal(t, buyer1, asset.GetOwner())
+
+	// Second confirm is rejected in CheckTx and Exec; ownership remains buyer1.
+	require.Equal(t, ErrInvalidAssetSender,
+		f.r.checkConfirm(testCommitAddr, "txH-second-1", secondConfirm))
+	_, err := f.r.Exec_Confirm(secondConfirm, signedTestTx("collect-second-exec"), 0)
+	require.Equal(t, ErrInvalidAssetSender, err)
+	require.NoError(t, readDB(f.state, formatAssetKey(symbol), asset))
+	require.Equal(t, buyer1, asset.GetOwner())
+}

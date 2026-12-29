@@ -1272,6 +1272,33 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 		return nil
 	}
 
+	// A collectible transfer must still be sourced from the current on-chain owner. Two pending
+	// transfers from the same utxo can both be created while the owner matches; once the first
+	// one settles the owner changes and the second must be rejected here (and again at Exec)
+	// instead of overwriting the buyer.
+	if confirm.GetActionType() == rtypes.TyTransferAction {
+		transferPayload := &rtypes.TransferAsset{}
+		if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr != nil {
+			elog.Error("checkConfirm read transfer payload", "action", action,
+				"txHash", txHash, "confirmTxHash", confirmTxHash, "err", terr)
+			return ErrConfirmPayloadNotExist
+		}
+		asset := &rtypes.RgbxAsset{}
+		aerr := readDB(r.GetStateDB(), formatAssetKey(transferPayload.GetSymbol()), asset)
+		if aerr != nil {
+			elog.Error("checkConfirm read transfer asset", "action", action,
+				"txHash", txHash, "confirmTxHash", confirmTxHash,
+				"symbol", transferPayload.GetSymbol(), "err", aerr)
+			if errors.Is(aerr, types.ErrNotFound) {
+				return ErrAssetNotExist
+			}
+			return aerr
+		}
+		if oerr := checkCollectibleTransferOwner(asset, transferPayload, pendingTx, txHash, confirmTxHash); oerr != nil {
+			return oerr
+		}
+	}
+
 	// E14：mint / transfer 的确认去重已在上方（pending 记录读取之前）检查。
 
 	// 内容判据一律以 **merkle 认证过的** BtcTxProof.TxData 为准，不看 UtxoProof.SpendingTx
