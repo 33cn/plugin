@@ -744,9 +744,11 @@ fn sign_psbt(psbt: &Psbt, secret: &[u8; 32]) -> Result<Psbt> {
     Ok(psbt)
 }
 
-/// Finalizing a withdrawal clears its request-index entry (it is no longer a pending build), and
-/// a stale entry left by an older build is removed by an idempotent re-finalize. A stale entry
-/// whose archive is gone must report the finalized terminal state, not "pending build".
+/// Finalizing a withdrawal clears its request-index entry (it is no longer a pending build),
+/// persists the terminal burn-hash mapping, and a stale index entry left by an older build is
+/// removed by an idempotent re-finalize. Missing archives must report the finalized terminal
+/// state, not "pending build" — both via the real terminal mapping and via a legacy stale index
+/// entry (a ledger upgraded from before the terminal mapping).
 #[test]
 fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_finalized() -> Result<()>
 {
@@ -770,7 +772,9 @@ fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_fina
         value: 100_000,
         script_pubkey: tss_script.clone(),
     };
-    let built = engine.build_withdrawal(
+    let burn = [0x55u8; 32];
+    let burn_key = "55".repeat(32);
+    let built = engine.build_withdrawal_with_commitment(
         SYMBOL,
         40_000_000,
         &inv,
@@ -778,6 +782,7 @@ fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_fina
         FEE_RATE,
         &[],
         std::slice::from_ref(&fee),
+        &burn,
     )?;
     let request_key = engine
         .ledger
@@ -795,6 +800,34 @@ fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_fina
         engine.ledger.withdrawal_requests.is_empty(),
         "finalize must remove the request index entry"
     );
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some(txid.to_string()),
+        "finalize must persist the terminal mapping for the chain33 burn hash"
+    );
+
+    // A retry for the finalized burn replays the exact archived build (idempotent), never
+    // re-selects seals; it must not re-populate the request index either.
+    let replay = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+        &burn,
+    )?;
+    assert_eq!(replay.txid, built.txid);
+    assert_eq!(replay.psbt.serialize(), built.psbt.serialize());
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "replaying a finalized build must not re-add a request index entry"
+    );
 
     // Older builds left the index entry behind; an idempotent re-finalize cleans it up.
     engine
@@ -808,21 +841,27 @@ fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_fina
         "idempotent re-finalize must clean a stale index entry"
     );
 
-    // The cleared index survives a restart and does not bring the pending build back.
+    // The cleared index and terminal mapping survive a restart.
     drop(engine);
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
     assert!(engine.ledger.withdrawal_requests.is_empty());
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some(txid.to_string()),
+        "the terminal mapping must survive a restart"
+    );
 
-    // Simulate a legacy stale entry whose archive file is missing: the request is already
-    // finalized, so the error must say so instead of calling it a pending build.
+    // Missing archive with the real terminal mapping: already finalized, not a pending build.
     let archive = engine
         .builds
         .path_for_digest(&key_digest(&stale.seal_set_key));
     std::fs::remove_file(&archive)?;
-    engine.ledger.withdrawal_requests.insert(request_key, stale);
-    engine.save()?;
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             40_000_000,
             &inv,
@@ -830,12 +869,234 @@ fn finalize_clears_withdrawal_request_index_and_rejects_missing_archives_as_fina
             FEE_RATE,
             &[],
             std::slice::from_ref(&fee),
+            &burn,
         )
         .expect_err("a finalized request with no archive must not replay or rebuild");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("already finalized") && !msg.contains("pending build"),
         "unexpected error: {msg}"
+    );
+
+    // Legacy ledger upgraded without the terminal mapping: a stale index entry still reports
+    // the finalized terminal state, not "pending build".
+    engine.ledger.finalized_withdrawal_requests.clear();
+    engine.ledger.withdrawal_requests.insert(request_key, stale);
+    engine.save()?;
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+            &burn,
+        )
+        .expect_err("a finalized request with no archive must not replay or rebuild");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("already finalized") && !msg.contains("pending build"),
+        "unexpected error: {msg}"
+    );
+    Ok(())
+}
+
+/// The real finalized state (no manually reinserted request index) must block every retry path
+/// that could otherwise build a second payout for the same chain33 burn: empty-input retries,
+/// same-seal replays, different-seal replays, and retries after the build archive is pruned.
+#[test]
+fn finalized_withdrawal_blocks_second_payout_before_and_after_prune() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 11);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 12);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("withdraw-finalized-burn");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let burn = [0x66u8; 32];
+    let burn_key = "66".repeat(32);
+    engine.set_build_retain_confirmations(0);
+
+    let built = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+        &burn,
+    )?;
+    let seal_key = engine
+        .ledger
+        .withdrawal_requests
+        .values()
+        .next()
+        .expect("build must index the request")
+        .seal_set_key
+        .clone();
+    let stale = engine
+        .ledger
+        .withdrawal_requests
+        .values()
+        .next()
+        .cloned()
+        .expect("build must index the request");
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    chain.lock().unwrap().add_tx(signed.clone().extract_tx()?);
+    let (txid, _recipient, change_outpoint) = engine.finalize_withdrawal(&signed)?;
+    assert_eq!(txid, built.txid);
+    let change_outpoint = change_outpoint.expect("withdrawal leaves RGB change");
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some(txid.to_string())
+    );
+
+    // Same-seal explicit replay remains idempotent.
+    let same_seal = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        std::slice::from_ref(&seal_key),
+        &[],
+        &burn,
+    )?;
+    assert_eq!(same_seal.txid, built.txid);
+    assert_eq!(same_seal.psbt.serialize(), built.psbt.serialize());
+
+    // Explicit retry with a different seal set is a terminal error.
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            std::slice::from_ref(&change_outpoint),
+            &[],
+            &burn,
+        )
+        .expect_err("a different-seal retry after finalize must be rejected");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("already finalized"), "unexpected error: {msg}");
+
+    // A legacy stale index entry is cleaned up when the archive is pruned, while the terminal
+    // mapping (and finalized record) stay behind to block post-prune retries.
+    engine
+        .ledger
+        .withdrawal_requests
+        .insert("stale-request".to_string(), stale.clone());
+    engine.save()?;
+    {
+        let mut c = chain.lock().unwrap();
+        c.confirmations = 100;
+        c.spend(genesis);
+        c.spend(fee_outpoint);
+    }
+    engine.sync()?;
+    assert_eq!(engine.prune_build_archives()?, 1);
+    assert!(
+        engine.ledger.withdrawal_requests.is_empty(),
+        "pruning the archive must drop stale request-index entries"
+    );
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some(txid.to_string()),
+        "pruning must never drop the terminal burn mapping"
+    );
+
+    // After prune: both retry shapes return the finalized terminal error (with the prune reason)
+    // instead of selecting new seals / rebuilding.
+    for input_seals in [Vec::<String>::new(), vec![seal_key]] {
+        let err = engine
+            .build_withdrawal_with_commitment(
+                SYMBOL,
+                40_000_000,
+                &inv,
+                &tss_addr,
+                FEE_RATE,
+                &input_seals,
+                &[],
+                &burn,
+            )
+            .expect_err("a pruned finalized build must fail as already finalized");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already finalized")
+                && msg.contains("was pruned")
+                && msg.contains(&txid.to_string())
+                && !msg.contains("pending build"),
+            "unexpected error: {msg}"
+        );
+    }
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[change_outpoint],
+            &[],
+            &burn,
+        )
+        .expect_err("a different-seal retry after prune must be rejected");
+    assert!(
+        format!("{err:#}").contains("already finalized"),
+        "unexpected error: {err:#}"
+    );
+
+    // The terminal guard survives a restart.
+    drop(engine);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some(txid.to_string())
+    );
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            &[],
+            &burn,
+        )
+        .expect_err("the finalized terminal guard must survive a restart");
+    assert!(
+        format!("{err:#}").contains("already finalized"),
+        "unexpected error: {err:#}"
     );
     Ok(())
 }

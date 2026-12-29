@@ -259,6 +259,28 @@ impl BuildStore {
         }))
     }
 
+    /// 按**摘要**取回构建记录（`finalized_withdrawals` 只记摘要，不记 seal 集合本身）。
+    ///
+    /// Same contract as [`Self::get`]: `Ok(None)` only when no archive exists for the digest;
+    /// a pruned/corrupt/mismatched archive is an `Err`.
+    pub fn get_by_digest(&self, digest: &str) -> Result<Option<RecordedWithdrawal>> {
+        let path = self.path_for_digest(digest);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw =
+            fs::read(&path).with_context(|| format!("read build archive {}", path.display()))?;
+        let file: BuildFile = serde_json::from_slice(&raw)
+            .map_err(|e| anyhow!("build archive {}: {e}", path.display()))?;
+        if key_digest(&file.seal_set_key) != digest {
+            bail!(
+                "build archive {}: filename digest does not match its seal set, refusing to read",
+                path.display()
+            );
+        }
+        self.get(&file.seal_set_key)
+    }
+
     /// 落盘一条构建记录。返回后**保证已 fsync**：调用方可以放心把它交出去。
     ///
     /// A seal set can only ever have one build: a second build over the same seals is a

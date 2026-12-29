@@ -239,6 +239,14 @@ pub struct Ledger {
     /// restart so an empty-`input_seals` retry finds the recorded build instead of re-selecting
     /// seals.
     pub withdrawal_requests: BTreeMap<String, WithdrawalRequestRec>,
+    /// Terminal index: hex(chain33 burn hash) -> txid of the finalized withdrawal for that burn.
+    ///
+    /// Removing [`Self::withdrawal_requests`] entries at finalize/prune must not reopen the
+    /// duplicate-payout hole: this mapping is never pruned and makes a retry of an already
+    /// finalized burn a terminal error (or an idempotent replay of the exact archived build)
+    /// instead of a fresh seal selection. It grows with finalized withdrawals like
+    /// [`Self::finalized_withdrawals`] (one `hex(hash) -> txid` entry per finalized withdrawal).
+    pub finalized_withdrawal_requests: BTreeMap<String, String>,
     /// Consolidation builds awaiting signature (txid -> record). Persisted together with the
     /// seal reservations above so a restart neither forgets a reserved seal nor loses the pending
     /// build needed to finalize or abandon it.
@@ -278,6 +286,8 @@ struct LedgerFile {
     #[serde(default)]
     withdrawal_requests: BTreeMap<String, WithdrawalRequestRec>,
     #[serde(default)]
+    finalized_withdrawal_requests: BTreeMap<String, String>,
+    #[serde(default)]
     pending_consolidations: BTreeMap<String, PendingConsolidationRec>,
     #[serde(default)]
     pending_settlements: BTreeMap<String, PendingSettlementRec>,
@@ -298,6 +308,7 @@ struct LedgerFileRef<'a> {
     spent_opouts: &'a BTreeSet<String>,
     pending_seal_reservations: &'a BTreeMap<String, String>,
     withdrawal_requests: &'a BTreeMap<String, WithdrawalRequestRec>,
+    finalized_withdrawal_requests: &'a BTreeMap<String, String>,
     pending_consolidations: &'a BTreeMap<String, PendingConsolidationRec>,
     pending_settlements: &'a BTreeMap<String, PendingSettlementRec>,
 }
@@ -319,6 +330,7 @@ impl Ledger {
             spent_opouts: file.spent_opouts,
             pending_seal_reservations: file.pending_seal_reservations,
             withdrawal_requests: file.withdrawal_requests,
+            finalized_withdrawal_requests: file.finalized_withdrawal_requests,
             pending_consolidations: file.pending_consolidations,
             pending_settlements: file.pending_settlements,
             legacy_builds: file.withdrawal_builds,
@@ -348,6 +360,7 @@ impl Ledger {
             spent_opouts: &self.spent_opouts,
             pending_seal_reservations: &self.pending_seal_reservations,
             withdrawal_requests: &self.withdrawal_requests,
+            finalized_withdrawal_requests: &self.finalized_withdrawal_requests,
             pending_consolidations: &self.pending_consolidations,
             pending_settlements: &self.pending_settlements,
         };
@@ -609,6 +622,8 @@ mod tests {
                 seal_set_digest: Some("d".repeat(64)),
             },
         );
+        l.finalized_withdrawal_requests
+            .insert("bb".repeat(32), format!("{:064x}", 1));
         l.save(&path).unwrap();
         let back = Ledger::load(&path).unwrap();
         assert_eq!(back.seals.len(), 1);
@@ -623,6 +638,13 @@ mod tests {
                 .unwrap()
                 .seal_set_digest,
             Some("d".repeat(64))
+        );
+        assert_eq!(
+            back.finalized_withdrawal_requests
+                .get(&"bb".repeat(32))
+                .cloned(),
+            Some(format!("{:064x}", 1)),
+            "the terminal burn index must survive a restart"
         );
         // The hot file must not mention the build archive at all any more.
         let text = fs::read_to_string(&path).unwrap();
@@ -718,6 +740,10 @@ mod tests {
         let rec = l.finalized_withdrawals.get("aa").unwrap();
         assert_eq!(rec.seal_set_digest, None);
         assert_eq!(rec.change_outpoint.as_deref(), Some("aa:2"));
+        assert!(
+            l.finalized_withdrawal_requests.is_empty(),
+            "an older ledger without the terminal burn index must default to empty"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

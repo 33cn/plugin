@@ -1112,7 +1112,9 @@ impl RgbEngine {
         }
         // A finalized request must not keep a stale replay-index entry after its archive is
         // pruned (or was already pruned by an older build): the entry can only ever hit a
-        // tombstone now. Drop it in the same ledger save.
+        // tombstone now. Drop it in the same ledger save. Terminal duplicate-payout protection
+        // does NOT depend on this index: `finalized_withdrawal_requests` keeps the burn-hash
+        // mapping (and `finalized_withdrawals` the digest) for the life of the ledger.
         if !pruned_txids.is_empty() {
             let previous_requests = self.ledger.withdrawal_requests.clone();
             self.ledger
@@ -2793,6 +2795,35 @@ impl RgbEngine {
         Ok(ScriptBuf::new_op_return(data))
     }
 
+    /// Recover the chain33 burn hash from a withdrawal carrier transaction's OP_RETURN
+    /// commitment (`OP_RETURN <"rgbx:withdraw:" || hash>`). `None` for legacy builds without
+    /// a commitment or a malformed OP_RETURN.
+    fn withdrawal_commitment_hash(tx: &Transaction) -> Option<Vec<u8>> {
+        for out in &tx.output {
+            if !out.script_pubkey.is_op_return() {
+                continue;
+            }
+            let Ok(insns) = out
+                .script_pubkey
+                .instructions()
+                .collect::<std::result::Result<Vec<_>, _>>()
+            else {
+                continue;
+            };
+            if let [Instruction::Op(_), Instruction::PushBytes(data)] = insns.as_slice() {
+                if let Some(hash) = data
+                    .as_bytes()
+                    .strip_prefix(Self::WITHDRAW_COMMITMENT_PREFIX)
+                {
+                    if !hash.is_empty() {
+                        return Some(hash.to_vec());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn build_transfer(
         &mut self,
         symbol: &str,
@@ -3350,6 +3381,52 @@ impl RgbEngine {
             change_address,
             chain33_tx_hash,
         );
+        // Terminal guard: a chain33 burn that already has a finalized withdrawal must never fall
+        // through to `select_seals` and build/sign/broadcast a second payout (unbacked loss).
+        // The only allowed outcome is an idempotent replay of the exact archived finalized build
+        // (same seal set ⇒ same txid); everything else — archive pruned, different seals, a
+        // different request for the same burn — is a terminal error.
+        if let Some(burn_key) = (!chain33_tx_hash.is_empty()).then(|| hex_encode(chain33_tx_hash)) {
+            if let Some(finalized_txid) = self
+                .ledger
+                .finalized_withdrawal_requests
+                .get(&burn_key)
+                .cloned()
+            {
+                if !input_seals.is_empty() {
+                    let mut outpoints: Vec<OutPoint> = Vec::with_capacity(input_seals.len());
+                    for s in input_seals {
+                        let outpoint = OutPoint::from_str(s)
+                            .map_err(|e| anyhow!("invalid input seal {s:?}: {e}"))?;
+                        if !outpoints.contains(&outpoint) {
+                            outpoints.push(outpoint);
+                        }
+                    }
+                    let digest = key_digest(&seal_set_key(&outpoints));
+                    let matches = self
+                        .ledger
+                        .finalized_withdrawals
+                        .get(&finalized_txid)
+                        .and_then(|fin| fin.seal_set_digest.as_deref())
+                        .is_some_and(|expected| expected == digest);
+                    if !matches {
+                        return Err(PermanentError(format!(
+                            "withdrawal request was already finalized (txid {finalized_txid}) \
+                             and cannot be rebuilt over a different seal set"
+                        ))
+                        .into());
+                    }
+                }
+                return self.replay_finalized_withdrawal(
+                    &finalized_txid,
+                    symbol,
+                    recipient_invoice,
+                    change_address,
+                    chain33_tx_hash,
+                    &request_key,
+                );
+            }
+        }
         let input_outpoints: Vec<OutPoint> = if input_seals.is_empty() {
             // An empty-`input_seals` retry of a build already made for this request must return
             // that build, not re-select seals: the first build reserved its seals, so selection
@@ -3530,6 +3607,71 @@ impl RgbEngine {
         Ok(outcome)
     }
 
+    /// Handle a retry for a chain33 burn hash that already has a finalized withdrawal.
+    ///
+    /// Only an idempotent replay of the archived finalized build is allowed. The archive is
+    /// located from `finalized_withdrawals[txid].seal_set_digest` (persisted), so the guard
+    /// holds after a restart and after `withdrawal_requests` entries are dropped; when the
+    /// archive is missing or pruned — or the archived build does not match the request — this
+    /// returns a terminal error naming the finalized txid instead of ever building a new payout.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_finalized_withdrawal(
+        &mut self,
+        finalized_txid: &str,
+        symbol: &str,
+        recipient_invoice: &str,
+        change_address: &str,
+        chain33_tx_hash: &[u8],
+        request_key: &str,
+    ) -> Result<BuildTransferOutcome> {
+        let terminal = |detail: String| -> anyhow::Error {
+            PermanentError(format!(
+                "withdrawal request was already finalized (txid {finalized_txid}): {detail}"
+            ))
+            .into()
+        };
+        let Some(digest) = self
+            .ledger
+            .finalized_withdrawals
+            .get(finalized_txid)
+            .and_then(|fin| fin.seal_set_digest.clone())
+        else {
+            return Err(terminal(
+                "its finalized record has no build archive reference".to_string(),
+            ));
+        };
+        let rec = match self.builds.get_by_digest(&digest) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                return Err(terminal(
+                    "its build archive is no longer available".to_string(),
+                ))
+            }
+            Err(e) => {
+                return Err(terminal(format!(
+                    "its build archive cannot be replayed: {e:#}"
+                )))
+            }
+        };
+        if rec.txid != finalized_txid {
+            return Err(terminal(format!(
+                "its build archive holds txid {}",
+                rec.txid
+            )));
+        }
+        match self.replay_recorded_withdrawal(
+            rec,
+            symbol,
+            recipient_invoice,
+            change_address,
+            chain33_tx_hash,
+            request_key,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => Err(terminal(format!("{e:#}"))),
+        }
+    }
+
     /// Re-issue the withdrawal build recorded for a seal set (`RecordedWithdrawal`): the same
     /// unsigned PSBT, consignment and fascia, hence the same txid — an idempotent replay of the
     /// first attempt instead of a second payment for the same on-chain burn.
@@ -3634,9 +3776,12 @@ impl RgbEngine {
         }
         let prior_index = self.ledger.withdrawal_requests.get(request_key).cloned();
         let rec_seal_key = seal_set_key_of_strs(&rec.input_outpoints);
-        let index_changed = prior_index
-            .as_ref()
-            .is_none_or(|r| r.txid != rec.txid || r.seal_set_key != rec_seal_key);
+        // A finalized build is tracked by `finalized_withdrawal_requests`; re-indexing its
+        // request here would just grow `withdrawal_requests` with entries prune has to clean up.
+        let index_changed = !finalized
+            && prior_index
+                .as_ref()
+                .is_none_or(|r| r.txid != rec.txid || r.seal_set_key != rec_seal_key);
         if index_changed {
             self.ledger.withdrawal_requests.insert(
                 request_key.to_string(),
@@ -3821,6 +3966,7 @@ impl RgbEngine {
         let tx = signed_psbt.clone().extract_tx()?;
         let txid = tx.compute_txid();
         verify_signed_psbt(signed_psbt, &tx, "finalize_withdrawal")?;
+        let burn_key = Self::withdrawal_commitment_hash(&tx).map(|h| hex_encode(&h));
 
         // Idempotent re-finalize (e.g. the bridge retrying after its broadcast failed): return the
         // values recorded by the first call instead of double-applying the transition.
@@ -3838,18 +3984,43 @@ impl RgbEngine {
             self.pending_withdrawals.remove(&txid.to_string());
             self.ledger.release_seal_reservations(&txid.to_string());
             // Clean up a replay-index entry left by an older build that did not remove it on
-            // finalize; the finalized record itself is already persisted.
+            // finalize; the finalized record itself is already persisted. Backfill the terminal
+            // burn mapping for withdrawals finalized by an older build.
             let previous_requests = self.ledger.withdrawal_requests.clone();
+            let previous_finalized_requests = self.ledger.finalized_withdrawal_requests.clone();
             self.ledger
                 .withdrawal_requests
                 .retain(|_, rec| rec.txid != txid.to_string());
-            if self.ledger.withdrawal_requests != previous_requests {
+            if let Some(burn_key) = burn_key {
+                self.ledger
+                    .finalized_withdrawal_requests
+                    .entry(burn_key)
+                    .or_insert_with(|| txid.to_string());
+            }
+            if self.ledger.withdrawal_requests != previous_requests
+                || self.ledger.finalized_withdrawal_requests != previous_finalized_requests
+            {
                 if let Err(e) = self.save() {
                     self.ledger.withdrawal_requests = previous_requests;
+                    self.ledger.finalized_withdrawal_requests = previous_finalized_requests;
                     return Err(e);
                 }
             }
             return Ok((txid, fin.recipient_outpoint, fin.change_outpoint));
+        }
+
+        // One chain33 burn can back exactly one payout: refuse to finalize a second,
+        // differently-built transaction carrying the same burn commitment.
+        if let Some(burn_key) = burn_key.as_deref() {
+            if let Some(prior) = self.ledger.finalized_withdrawal_requests.get(burn_key) {
+                if prior != &txid.to_string() {
+                    return Err(PermanentError(format!(
+                        "withdrawal burn {burn_key} was already finalized as txid {prior}; \
+                         refusing to finalize a second payout {txid}"
+                    ))
+                    .into());
+                }
+            }
         }
 
         // Keep the pending entry until the Stock merge succeeded, so a failure here leaves the
@@ -3932,6 +4103,11 @@ impl RgbEngine {
         self.ledger
             .withdrawal_requests
             .retain(|_, rec| rec.txid != txid.to_string());
+        if let Some(burn_key) = burn_key {
+            self.ledger
+                .finalized_withdrawal_requests
+                .insert(burn_key, txid.to_string());
+        }
         self.ledger.finalized_withdrawals.insert(
             txid.to_string(),
             FinalizedWithdrawalRec {
