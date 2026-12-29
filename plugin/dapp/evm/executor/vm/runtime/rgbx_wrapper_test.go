@@ -92,20 +92,30 @@ func TestRgbxWrapperContractDeployAndCall(t *testing.T) {
 	require.Equal(t, int64(200), env.balance("XBTC", user))
 	require.Equal(t, int64(500), env.balance("XBTC", third))
 
-	// Non-superManager deployer cannot construct a wrapper (register rejects).
+	// Registration is permissionless: any deployer of the official template can
+	// register a fresh mapped symbol.
+	env.seedCrossChainInfo("USDT", "XUSDT", rtypes.CrossChainAssetRgb20, 6)
+	usdtABI, err := abi.JSON(strings.NewReader(rgbxgen.RgbxTokenMetaData.ABI))
+	require.NoError(t, err)
+	usdtArgs, err := usdtABI.Pack("", "Wrapped USDT", "XUSDT")
+	require.NoError(t, err)
+	usdtCode := append(common.FromHex(rgbxgen.RgbxTokenMetaData.Bin), usdtArgs...)
 	rogue := ethAddress("0x3333333333333333333333333333333333333333")
 	rogueAddr := ethAddress("0x4444444444444444444444444444444444444444")
-	_, _, _, err = env.evm.Create(AccountRef(rogue), rogueAddr, code, 10_000_000, "evm.rgbx", "XBTC", 0)
-	require.Error(t, err)
-	require.Empty(t, env.mdb.GetCode(rogueAddr.String()))
+	_, _, _, err = env.evm.Create(AccountRef(rogue), rogueAddr, usdtCode, 10_000_000, "evm.rgbx", "XUSDT", 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, env.mdb.GetCode(rogueAddr.String()))
+	wrapper, err := env.mdb.RgbxWrapperOf("XUSDT")
+	require.NoError(t, err)
+	require.Equal(t, rogueAddr.String(), wrapper)
 }
 
 func TestRgbxPrecompileWrapperTemplateEnforcement(t *testing.T) {
 	env := newRgbxPrecompileEnv(t, 0, 0)
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
 
-	// SuperManager-created contract whose creation code is not the official
-	// RgbxToken template cannot register.
+	// A contract whose creation code is not the official RgbxToken template
+	// cannot register.
 	malformed := ethAddress("0x2222222222222222222222222222222222222223")
 	env.mdb.CreateAccount(malformed.String(), env.manager.String(), "evm.rgbx", "XBTC")
 	badCreation := append([]byte(nil), rgbxOfficialCreationCode()...)
@@ -116,13 +126,16 @@ func TestRgbxPrecompileWrapperTemplateEnforcement(t *testing.T) {
 	_, err = env.mdb.RgbxTokenSymbol(malformed.String())
 	require.Error(t, err)
 
-	// A non-SuperManager creator with the official template creation code is
-	// still rejected by the creator check.
+	// Any deployer of the official template creation code can register a fresh
+	// valid symbol (registration is permissionless).
+	env.seedCrossChainInfo("USDT", "XUSDT", rtypes.CrossChainAssetRgb20, 6)
 	rogue := ethAddress("0x2222222222222222222222222222222222222224")
 	env.mdb.CreateAccount(rogue.String(), ethAddress("0x3333333333333333333333333333333333333333").String(), "evm.rgbx", "XBTC")
-	_, err = env.callRegisterFromCode(rogue, "XBTC", rgbxOfficialCreationCode())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "not authorized")
+	_, err = env.callRegisterFromCode(rogue, "XUSDT", rgbxOfficialCreationCode())
+	require.NoError(t, err)
+	symbol, err := env.mdb.RgbxTokenSymbol(rogue.String())
+	require.NoError(t, err)
+	require.Equal(t, "XUSDT", symbol)
 
 	// A deployed contract cannot spoof the creation template by starting its
 	// runtime bytecode with the full official creation code.
@@ -154,6 +167,29 @@ func TestRgbxPrecompileWrapperTemplateEnforcement(t *testing.T) {
 	require.Contains(t, err.Error(), "not a registered wrapper")
 	require.Equal(t, int64(1000), env.balance("XBTC", user))
 	require.Zero(t, env.balance("XBTC", to))
+}
+
+func TestRgbxWrapperInitcodeSuffixIsDataOnly(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	env.seedCrossChainInfo("USDT", "XUSDT", rtypes.CrossChainAssetRgb20, 6)
+
+	wrapperABI, err := abi.JSON(strings.NewReader(rgbxgen.RgbxTokenMetaData.ABI))
+	require.NoError(t, err)
+	ctorArgs, err := wrapperABI.Pack("", "Wrapped USDT", "XUSDT")
+	require.NoError(t, err)
+
+	// Arbitrary payload appended after the ABI-encoded constructor arguments is
+	// only argument calldata; the official creation code returns its embedded
+	// runtime unchanged, so the deployed code is still the official template.
+	junk := []byte{0x00, 0x60, 0x00, 0x60, 0x00, 0xf3, 0xff, 0x7f, 0xde, 0xad, 0xbe, 0xef}
+	code := append(append(common.FromHex(rgbxgen.RgbxTokenMetaData.Bin), ctorArgs...), junk...)
+	addr := ethAddress("0x2222222222222222222222222222222222222227")
+	_, _, _, err = env.evm.Create(AccountRef(env.manager), addr, code, 10_000_000, "evm.rgbx", "XUSDT", 0)
+	require.NoError(t, err)
+	require.Equal(t, rgbxOfficialRuntimeCode(t), env.mdb.GetCode(addr.String()))
+	wrapper, err := env.mdb.RgbxWrapperOf("XUSDT")
+	require.NoError(t, err)
+	require.Equal(t, addr.String(), wrapper)
 }
 
 // rgbxPrecompileCallInitcode mirrors the minimal EVM creation bytecode used by

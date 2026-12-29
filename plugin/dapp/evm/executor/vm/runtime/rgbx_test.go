@@ -116,7 +116,7 @@ func newRgbxPrecompileEnv(t *testing.T, mappingHeight, transferRevertHeight int6
 		cfg:        cfg,
 		mdb:        mdb,
 		evm:        evm,
-		precompile: NewRgbxPrecompile(&RgbxPrecompileConfig{SuperManager: []string{ethAddress("0x9999999999999999999999999999999999999999").String()}}),
+		precompile: NewRgbxPrecompile(),
 		abi:        parsed,
 		wrapper:    ethAddress("0x1111111111111111111111111111111111111111"),
 		manager:    ethAddress("0x9999999999999999999999999999999999999999"),
@@ -332,15 +332,18 @@ func TestRgbxPrecompileRegisterAuthAndValidation(t *testing.T) {
 	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
 	env.seedCrossChainInfo("RGB20_USDT", "XRGB20_USDT", rtypes.CrossChainAssetRgb20, 6)
 
-	// Unregistered, non-superManager-created contract cannot register.
+	// An EOA / plain call (not a contract creation frame) cannot register.
+	eoa := ethAddress("0x4444444444444444444444444444444444444444")
+	_, err := env.call(eoa, "register", "XBTC")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no creation code")
+
+	// A deployed contract (on-chain code present) cannot register via a plain call.
 	rogue := ethAddress("0x2222222222222222222222222222222222222222")
 	env.addWrapper(rogue, ethAddress("0x3333333333333333333333333333333333333333"))
-	_, err := env.callRegister(rogue, "XBTC")
+	_, err = env.call(rogue, "register", "XBTC")
 	require.Error(t, err)
-
-	// EOA (no contract account/creator) cannot register.
-	_, err = env.callRegister(ethAddress("0x4444444444444444444444444444444444444444"), "XBTC")
-	require.Error(t, err)
+	require.Contains(t, err.Error(), "not in contract creation")
 
 	// Invalid symbol charset is rejected.
 	_, err = env.callRegister(env.wrapper, "XB-TC")
@@ -376,12 +379,13 @@ func TestRgbxPrecompileRegisterAuthAndValidation(t *testing.T) {
 	_, err = env.callRegister(env.wrapper, "XRGB20_USDT")
 	require.Error(t, err)
 
-	// Another manager-created wrapper cannot squat the same symbol.
+	// Another official-template wrapper (from any deployer) cannot squat the same symbol,
+	// but can register a distinct valid symbol (registration is permissionless).
 	second := ethAddress("0x5555555555555555555555555555555555555555")
-	env.addWrapper(second, env.manager)
+	env.addWrapper(second, ethAddress("0x3333333333333333333333333333333333333333"))
 	_, err = env.callRegister(second, "XBTC")
 	require.Error(t, err)
-	// ...but can register a distinct valid symbol.
+	require.Contains(t, err.Error(), "already bound")
 	require.NoError(t, env.register(second, "XRGB20_USDT"))
 
 	// Registered wrapper may query; an unregistered wrapper may not.

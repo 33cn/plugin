@@ -2,12 +2,12 @@
 # EVM cross-chain asset mapping (P1/P2) E2E scenario.
 #
 # Covers:
-#   - explicit EVM fork/config on main (addressDriver=eth, preCompile.superManager);
+#   - explicit EVM fork/config on main (addressDriver=eth; preCompile.superManager for the token precompile);
 #   - moving XBTC from a normal chain33 account to an eth-format (0x) account;
-#   - deploying the per-asset wrapper contract from a superManager key;
+#   - deploying the per-asset wrapper contract (permissionless from the official RgbxToken template);
 #   - EVM balanceOf / decimals / totalSupply matching rgbx state;
 #   - EVM transfer (wrapper -> precompile -> rgbx account DB) and negative reverts;
-#   - rejecting non-superManager deployments and minimal malicious wrapper creation
+#   - rejecting duplicate wrapper registrations (write-once binding) and minimal malicious wrapper creation
 #     code (register/transfer attempted from a non-official constructor);
 #   - moving XBTC back to a normal chain33 account and withdrawing via the existing
 #     rgbx withdraw path.
@@ -268,7 +268,7 @@ function run_evm_mapping_scenario() {
         "rgbx XBTC balance of eth-format account after transfer"
     before_to=$(evm_asset_balance_units XBTC "${to}")
 
-    # 3) Reuse an already-registered wrapper or deploy a new one from the superManager key.
+    # 3) Reuse an already-registered wrapper or deploy a new one (permissionless official template).
     local wrapper
     wrapper=$(evm_query_wrapper "${symbol}")
     if [ -n "${wrapper}" ]; then
@@ -333,7 +333,7 @@ function run_evm_mapping_scenario() {
     assert_eq "$(evm_asset_balance_units XBTC "${to}")" "${after_to}" \
         "reverted EVM transfer must not change recipient balance"
 
-    # Negative: a non-superManager deployer cannot construct/register a wrapper.
+    # Negative: a duplicate official wrapper for an already-bound symbol is rejected (write-once binding).
     local rogue_abi rogue_code rogue_req rogue_resp rogue_raw rogue_hash rogue_ty
     rogue_abi=$(cat "${ROOT_DIR}/RgbxToken.abi")
     rogue_code=$(cat "${ROOT_DIR}/RgbxToken.bin" | tr -d '\r\n')
@@ -345,10 +345,10 @@ function run_evm_mapping_scenario() {
     rogue_hash=$(evm_sign_send_tx "${rogue_raw}" "${EVM_TO_KEY}")
     rogue_ty=$(evm_wait_tx_ty "${rogue_hash}")
     if [ "${rogue_ty}" = "ExecOk" ]; then
-        fail "non-superManager wrapper deployment unexpectedly succeeded"
+        fail "duplicate wrapper for already-bound symbol unexpectedly succeeded"
     fi
-    # Negative: a superManager-deployed contract whose creation code is not the
-    # official RgbxToken template cannot register or move RGBx balances. Minimal
+    # Negative: a contract whose creation code is not the official RgbxToken
+    # template cannot register or move RGBx balances. Minimal
     # constructor bytecode calls the precompile directly and reverts on rejection.
     local evil_register_code evil_transfer_code wrapper_after_evil
     evil_register_code=$(evm_precompile_call_initcode "f2c298be" \
@@ -368,7 +368,7 @@ function run_evm_mapping_scenario() {
     wrapper_after_evil=$(evm_addr_clean "$(evm_query_wrapper XBTC)")
     assert_eq "${wrapper_after_evil}" "${wrapper}" \
         "malicious wrapper must not change the registered XBTC wrapper"
-    log_step "  negative checks ok: over-balance revert + non-superManager deploy + non-official template rejected"
+    log_step "  negative checks ok: over-balance revert + duplicate wrapper + non-official template rejected"
 
     # 6) Move part of the XBTC back to a normal chain33 address through the existing
     #    rgbx transfer path (thin wrapper around the same account DB).

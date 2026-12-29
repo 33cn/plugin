@@ -64,10 +64,10 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 每个资产部署一份 `RgbxToken` 包装合约（构造函数参数 `name_`、`symbol_`）。构造函数调用预编译的
 `register(symbol_)`，将**当前合约地址**与符号绑定；注册前校验：
 
-- 合约创建者必须命中 `[exec.sub.evm.preCompile].superManager`（与 `token` 预编译同一套信任锚）；
+- 注册无权限限制（permissionless）：任何部署者只要部署的创建代码是官方模板即可注册；
 - 合约创建代码必须是官方模板：`register` 校验创建交易 init code 以 `RgbxTokenMetaData.Bin` 开头
-  （模板版本列表只增不改）；`superManager` 用普通离线地址即可，不要求合约账户；
-  非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时通过了官方模板校验）；
+  （模板版本列表只增不改）；非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时
+  通过了官方模板校验）；
 - 符号归一化为大写，只允许 ASCII 字母/数字/下划线；
 - 符号必须能在 `CrossChainInfo` 中解析到已登记资产，且精度可用；
 - 地址与符号均只能绑定一次：同一合约不能改绑其它符号，同一符号不能被第二个合约抢注；重复提交
@@ -78,11 +78,13 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 
 ## 4. 安全设计
 
-`token` 预编译的 `from` 取自 calldata，依赖"包装合约由 SuperManager 部署 + Solidity 里
+`token` 预编译的 `from` 取自 calldata，依赖"包装合约由官方模板部署 + Solidity 里
 `from = msg.sender`"兜住。本方案收紧为：
 
 1. **授权注册表**：包装合约必须先注册并与唯一 symbol 绑定；未注册的调用直接 revert。
-   恶意合约既不能自建通道，也不能抢注他人 symbol（只有 superManager 创建的合约能完成注册）。
+   恶意合约既不能自建通道，也不能抢注他人 symbol（注册无权限限制，但只有官方模板创建代码能通过
+   校验；官方代码不可变且无特权函数，因此首个注册合法 symbol 是安全的——语义一致、包装地址可经
+   `RgbxWrapper` 查询、上线前预先注册规划的 symbol 以固定地址与名称）。
 2. **`from` 由包装合约填入 `msg.sender`**（`transferFrom` 在合约内校验 allowance 后填 `from`），
    预编译只接受已注册包装合约的调用，不接受外部地址直接指定转账方；预编译校验 `from`/`to`
    非零地址。
@@ -92,8 +94,8 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
    由包装合约字节码保证：`transfer` 必须传 `from = msg.sender`，`transferFrom` 必须在合约内校验
    allowance 后再传 `from`（`transferFrom` 的 `from != msg.sender` 是合法路径，所以不能用
    `from == 直接调用者` 这类判据）。`ForkEVMRgbxMapping` 默认关闭（`MaxHeight`）；启用前必须审计/
-   核对每个已注册包装合约的源码与部署字节码，且包装合约只允许由 `superManager` 部署。
-   预编译额外强制校验：`register` 校验创建者为 `superManager` 且 init code 为该模板编译产物前缀；
+   核对每个已注册包装合约的源码与部署字节码，且包装合约须由官方模板创建代码部署。
+   预编译额外强制校验：`register` 校验 init code 为该模板编译产物前缀（注册无权限限制）；
    非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时通过了官方模板校验，且链上
    合约代码不可变）；模板字节码变更需追加新模板并配合新 fork 高度。
 3. **资产白名单**：只在 `CrossChainInfo` 中登记、`WrappedSymbol` 与登记符号一致、类别合法且
@@ -118,8 +120,8 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 | 阶段 | 内容 | 状态 / 交付 |
 | --- | --- | --- |
 | P0 | 前置核验 | 已完成，见 §2 |
-| P1 | 只读预编译 + 包装合约 + 单测 | **已实现**：`balanceOf` / `decimals` / `totalSupply` 与 rgbx 状态（账户库 / CrossChainInfo / OperationSupply）逐个对齐；单测覆盖读取、注册授权与校验负例 |
-| P2 | `transfer` + 注册表 + fork 门控 + E2E | **已实现**：transfer、注册表、fork 门控、`IsFriend`、回滚/checkKV 单测；E2E harness `plugin/dapp/rgbx/cmd/ci/scripts/evm_mapping_test.sh` 覆盖 BTC 充值 → 转 eth 格式账户 → 包装合约部署 → 读接口对账 → EVM 转账 → 转回普通地址 → 提现，以及超额转账/非 superManager 部署负例 |
+| P1 | 只读预编译 + 包装合约 + 单测 | **已实现**：`balanceOf` / `decimals` / `totalSupply` 与 rgbx 状态（账户库 / CrossChainInfo / OperationSupply）逐个对齐；单测覆盖读取、注册校验负例 |
+| P2 | `transfer` + 注册表 + fork 门控 + E2E | **已实现**：transfer、注册表、fork 门控、`IsFriend`、回滚/checkKV 单测；E2E harness `plugin/dapp/rgbx/cmd/ci/scripts/evm_mapping_test.sh` 覆盖 BTC 充值 → 转 eth 格式账户 → 包装合约部署 → 读接口对账 → EVM 转账 → 转回普通地址 → 提现，以及超额转账/重复符号注册与恶意模板负例 |
 | P3 | 反向：EVM 内 burn 直接发起提现 | **暂缓**（见 §6） |
 
 当前 P1/P2 交付边界：用户提现走"EVM 账户经现有 rgbx transfer 转回普通链地址 → 现有提现接口"，
@@ -131,7 +133,7 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
   - `plugin/dapp/evm/executor/vm/runtime/rgbx_test.go`：fork 门控、注册权限/符号/资产/精度校验、
     1:1 绑定、读接口与 rgbx 状态一致、transfer 余额/回滚/黑名单/溢出/零地址负例。
   - `plugin/dapp/evm/executor/vm/runtime/rgbx_wrapper_test.go`：部署编译后的 wrapper 字节码，
-    验证构造函数注册与 balanceOf / decimals / totalSupply / transfer（含超额回滚、非 superManager 部署拒绝）。
+    验证构造函数注册与 balanceOf / decimals / totalSupply / transfer（含超额回滚、重复符号拒绝、无权限注册）。
   - `plugin/dapp/evm/executor/transfer_revert_rgbx_checkkv_test.go`：生产 StateDB 形制下的
     `checkKV` + 回滚（转账与注册表写入）。
   - `plugin/dapp/rgbx/executor/is_friend_test.go`：IsFriend 放行/拒绝矩阵（EVM 执行器、账户键形状、
@@ -139,7 +141,7 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
   - `plugin/dapp/evm/executor/fork_config_test.go`：`ForkEVMRgbxMapping` 默认 `MaxHeight` 与配置文件声明检查。
 - E2E（regtest harness）：`plugin/dapp/rgbx/cmd/ci/scripts/evm_mapping_test.sh`，由
   `plugin/dapp/rgbx/cmd/ci/testcase.sh` 在 P2WSH 充值之后调用，并复用同链上已登记的包装合约。主链测试配置在
-  `docker-compose.sh::config_main` 渲染 `addressDriver="eth"`、`preCompile.superManager` 及低高度
+  `docker-compose.sh::config_main` 渲染 `addressDriver="eth"`、`preCompile.superManager`（供 `token` 预编译使用）及低高度
   EVM fork（`ForkEVMTransferRevert=0`、`ForkEVMCompat=0`、`ForkEVMRgbxMapping=0`），并启用主链
   ethrpc（`[rpc.sub.eth] enable=true`、`httpAddr="0.0.0.0:8545"`，compose 发布 `8545:8545`）。
 - 一键环境前置：`./docker-compose.sh env` 在主链/DKG 与 `run_rgb20_env`（含重新发行 RGB20 测试资产
@@ -162,7 +164,7 @@ P3 暂缓前需要拍板的开放项：
 
 - **地址口径**：EVM 侧 `from` 为 eth 格式（0x）地址，提现台账 / pending / unlock 的 owner 与
   地址键如何统一（保持 0x 字符串还是映射到链地址格式）。
-- **注册表归属**：授权注册表由 EVM 执行器侧 superManager 管理，还是迁到 rgbx 治理流程。
+- **注册表归属**：授权注册表是否由 EVM 执行器侧治理（例如后续限制注册者）管理，还是迁到 rgbx 治理流程。
 - **burn 语义**：EVM burn 仅生成既有 `Locked` 提现记录，还是引入独立结算域（后者需要三值终态键）。
 
 ## 7. 尚未决定 / 后续

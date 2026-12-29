@@ -15,19 +15,11 @@ import (
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 )
 
-// RgbxPrecompileConfig configures the rgbx mapping precompile. It mirrors the
-// token precompile's superManager trust anchor: only wrapper contracts whose
-// creator is listed here may register themselves.
-type RgbxPrecompileConfig struct {
-	SuperManager []string `json:"superManager,omitempty"`
-}
-
 // NewRgbxPrecompile creates the stateful precompile for cross-chain rgbx assets.
-func NewRgbxPrecompile(cfg *RgbxPrecompileConfig) StatefulPrecompiledContract {
+// Registration is permissionless: any deployer of the exact official RgbxToken
+// creation code may register a valid mapped symbol.
+func NewRgbxPrecompile() StatefulPrecompiledContract {
 	p := &rgbxPrecompile{}
-	if cfg != nil {
-		p.manage = cfg.SuperManager
-	}
 	abi, err := evmAbi.JSON(strings.NewReader(rgbx.PreRgbxTokenMetaData.ABI))
 	if err != nil {
 		panic(err)
@@ -66,8 +58,7 @@ const (
 )
 
 type rgbxPrecompile struct {
-	abi    evmAbi.ABI
-	manage []string
+	abi evmAbi.ABI
 }
 
 func (r *rgbxPrecompile) RequiredGas(input []byte) uint64 {
@@ -96,37 +87,15 @@ func (r *rgbxPrecompile) encode(name string, v interface{}) ([]byte, error) {
 	return r.abi.Methods[name].Outputs.Pack(v)
 }
 
-// checkCreator is the same contract-creator trust check used by the token
-// precompile: the wrapper contract must have been deployed by a configured
-// superManager address.
-func (r *rgbxPrecompile) creatorOf(evm *EVM, caller ContractRef) string {
-	if evm == nil || evm.StateDB == nil || caller == nil {
-		return ""
-	}
-	account := evm.StateDB.GetAccount(caller.Address().String())
-	if account == nil {
-		return ""
-	}
-	return account.GetCreator()
-}
-
-func (r *rgbxPrecompile) checkCreator(evm *EVM, caller ContractRef) bool {
-	creator := r.creatorOf(evm, caller)
-	if creator == "" {
-		return false
-	}
-	for _, manager := range r.manage {
-		if manager != "" && strings.EqualFold(creator, manager) {
-			return true
-		}
-	}
-	return false
-}
-
 // checkCreationTemplate verifies that the caller is a contract under
 // construction whose initcode is the official RgbxToken creation code (with
-// optional ABI-encoded constructor arguments appended). During Create the
-// runtime code is only stored after the constructor returns, so the creation
+// optional ABI-encoded constructor arguments appended). Registration is
+// permissionless: any deployer of the exact official template may register a
+// valid symbol. The official code is immutable and has no privileged functions,
+// so the first registration of a valid symbol is safe (same code semantics; the
+// wrapper address is discoverable via the RgbxWrapper query, and launch
+// pre-registers planned symbols to pin the expected address/name). During Create
+// the runtime code is only stored after the constructor returns, so the creation
 // code must be read from the active *Contract frame and the on-chain code must
 // still be empty: a deployed contract cannot bypass this by prefixing its
 // runtime bytecode with the template.
@@ -193,11 +162,6 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 		if err = r.rejectReadOnly(evm, "register"); err != nil {
 			return []byte(err.Error()), suppliedGas, err
 		}
-		if !r.checkCreator(evm, caller) {
-			err = fmt.Errorf("rgbx precompile: contract creator %s not authorized", r.creatorOf(evm, caller))
-			log.Error("rgbx precompile register", "caller", caller.Address().String(), "err", err)
-			return []byte(err.Error()), suppliedGas, err
-		}
 		if err = r.checkCreationTemplate(evm, caller); err != nil {
 			log.Error("rgbx precompile register", "caller", caller.Address().String(), "err", err)
 			return []byte(err.Error()), suppliedGas, err
@@ -223,8 +187,8 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 	}
 
 	// Every non-register path requires the caller to be a registered RgbxToken
-	// wrapper: registration can only be completed by a superManager-created
-	// contract whose creation code matches the official template.
+	// wrapper: registration can only be completed through the official template
+	// creation-code check.
 	symbol, err := r.registeredSymbol(evm, caller)
 	if err != nil {
 		return []byte(err.Error()), suppliedGas, err
@@ -275,9 +239,10 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 		}
 		// Trust boundary: the precompile only sees this call's immediate caller (the registered
 		// wrapper contract); the wrapper's own EVM caller (msg.sender) is not observable here.
-		// calldata `from` is trusted only because registered wrappers are superManager-deployed
-		// and audited to pass from = msg.sender for transfer and to enforce allowance for
-		// transferFrom. ForkEVMRgbxMapping is disabled by default; audit wrappers before enabling.
+		// calldata `from` is trusted only because registered wrappers are deployed from the
+		// audited official template, which passes from = msg.sender for transfer and enforces
+		// allowance for transferFrom. ForkEVMRgbxMapping is disabled by default; audit the
+		// official template before enabling.
 		from := common.BytesToAddress(input[4:36])
 		to := common.BytesToAddress(input[36:68])
 		if from.Big().Sign() == 0 || to.Big().Sign() == 0 {

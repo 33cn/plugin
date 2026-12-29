@@ -61,7 +61,8 @@ func (mdb *MemoryStateDB) RgbxWrapperOf(symbol string) (string, error) {
 
 // RgbxRegisterToken writes the wrapper contract -> cross-chain account symbol
 // binding. The caller (the precompile) has already verified that the contract
-// creator is a configured superManager. The binding is 1:1 and write-once: a
+// was created from the official RgbxToken template creation code. The binding
+// is 1:1 and write-once: a
 // contract cannot be rebound to another symbol and a symbol cannot be claimed by
 // a second contract. Both keys are recorded as a revertible change so an EVM
 // revert or failed transaction rolls them back together with the wrapper.

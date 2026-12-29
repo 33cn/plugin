@@ -206,8 +206,8 @@ USER_MAIN_KEY="${USER_MAIN_KEY:-CC38546E9E659D15E6B4893F0AB32A06D103931A8230B0BD
 # Fixed Ethereum-style test accounts (public test keys, not secrets). Signing with
 # wallet sign -p 2 makes tx.From the eth-address form (0x...) so the chain33
 # rgbx account key matches the EVM address the precompile reads/writes.
-# EVM_ACCOUNT also funds wrapper deployment / calls and is in preCompile.superManager;
-# EVM_TO receives the EVM transfer. Both are funded with coins for tx fees.
+# EVM_ACCOUNT also funds wrapper deployment / calls and is in preCompile.superManager
+# (used by the token precompile); EVM_TO receives the EVM transfer. Both are funded with coins for tx fees.
 EVM_ACCOUNT_KEY="${EVM_ACCOUNT_KEY:-c8729f05b10cc74d40feeb00376e11aa5b50e92b369d778b31b6e902c528f141}"
 EVM_ACCOUNT_ADDR="${EVM_ACCOUNT_ADDR:-0xd83b69c56834e85e023b1738e69bfa2f0dd52905}"
 EVM_TO_KEY="${EVM_TO_KEY:-0000000000000000000000000000000000000000000000000000000000000002}"
@@ -403,8 +403,8 @@ EOF
     awk '/^\[rpc\.sub\.eth\]/{f=1;next} /^\[/{f=0} f && /^httpAddr="0\.0\.0\.0:8545"/{ok=1} END{exit !ok}' "${main_cfg}" ||
         fail "chain33.test.toml: [rpc.sub.eth] httpAddr=0.0.0.0:8545 missing"
 
-    # Wrapper contracts must be deployed by a superManager address (same trust anchor as the
-    # token precompile). EVM_ACCOUNT_ADDR is the eth-format chain33 address of a fixed test key.
+    # superManager is the trust anchor for the token precompile; rgbx wrapper deployment does
+    # not require it. EVM_ACCOUNT_ADDR is the eth-format chain33 address of a fixed test key.
     if ! grep -q '^\[exec\.sub\.evm\.preCompile\]' "${main_cfg}" 2>/dev/null; then
         cat >>"${main_cfg}" <<EOF
 
@@ -1668,7 +1668,7 @@ function do_env_only() {
     source "${ROOT_DIR}/testcase.sh"
     # RGB20 env backfills XRGB20_USDT CrossChainInfo precision (no BTC deposit or user
     # transfer); run_evm_env then deploys/reuses both XBTC and XRGB20_USDT wrappers from the
-    # superManager key. Full transfer/withdraw scenario remains E2E-only.
+    # EVM_ACCOUNT key. Full transfer/withdraw scenario remains E2E-only.
     run_rgb20_env
     run_evm_env
     print_env_access_hint
