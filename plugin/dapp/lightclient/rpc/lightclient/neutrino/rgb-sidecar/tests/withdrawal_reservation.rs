@@ -1452,11 +1452,13 @@ fn legacy_finalized_ledger_without_burn_mapping_is_backfilled_at_open() -> Resul
     Ok(())
 }
 
-/// A pre-fix finalized entry whose archive is missing (or already pruned) cannot be backfilled;
-/// open must fail closed with a clear migration error instead of letting a retry build again.
+/// A pre-fix finalized entry whose archive is missing, pruned or corrupt cannot be backfilled;
+/// open must still succeed (leaving it unmapped), while withdrawal builds fail closed so no
+/// second payout can be built.
 #[test]
-fn legacy_finalized_entry_with_missing_or_pruned_archive_fails_closed_at_open() -> Result<()> {
-    for pruned in [false, true] {
+fn legacy_finalized_entry_with_missing_pruned_or_corrupt_archive_opens_unmapped_and_blocks_builds(
+) -> Result<()> {
+    for mode in ["missing", "pruned", "corrupt"] {
         let (rpc, chain) = start_mock_btcd();
         let tss_pubkey = pubkey_hex(&TSS_SECRET);
         let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
@@ -1467,12 +1469,7 @@ fn legacy_finalized_entry_with_missing_or_pruned_archive_fails_closed_at_open() 
             c.add_tx(genesis_funding);
             c.add_tx(fee_funding);
         }
-        let name = if pruned {
-            "legacy-finalized-pruned"
-        } else {
-            "legacy-finalized-missing"
-        };
-        let dir = data_dir(name);
+        let dir = data_dir(&format!("legacy-finalized-{mode}"));
         let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
         let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
         let inv = invoice(&asset.asset_id, 40_000_000)?;
@@ -1502,43 +1499,135 @@ fn legacy_finalized_entry_with_missing_or_pruned_archive_fails_closed_at_open() 
             .get(&txid)
             .and_then(|f| f.seal_set_digest.clone())
             .expect("finalized record must point at its archive");
-        if pruned {
-            assert!(engine.builds.prune_by_digest(
-                &digest,
-                Pruned {
-                    btc_height: 100,
-                    confirm_height: 100,
-                    reason: "test prune".to_string(),
-                }
-            )?);
-        } else {
-            std::fs::remove_file(engine.builds.path_for_digest(&digest))?;
+        let archive = engine.builds.path_for_digest(&digest);
+        match mode {
+            "pruned" => {
+                assert!(engine.builds.prune_by_digest(
+                    &digest,
+                    Pruned {
+                        btc_height: 100,
+                        confirm_height: 100,
+                        reason: "test prune".to_string(),
+                    }
+                )?);
+            }
+            "corrupt" => std::fs::write(&archive, b"not a build archive")?,
+            _ => std::fs::remove_file(&archive)?,
         }
         engine.ledger.finalized_withdrawal_requests.clear();
         engine.save()?;
         drop(engine);
 
-        let err = open_engine(&dir, &rpc, &tss_pubkey)
-            .map(|_| ())
-            .expect_err("an unbackfillable legacy finalized entry must fail open");
+        let mut engine = open_engine(&dir, &rpc, &tss_pubkey).map_err(|e| {
+            anyhow::anyhow!("open must not fail on an unbackfillable legacy entry ({mode}): {e:#}")
+        })?;
+        assert!(
+            engine.ledger.finalized_withdrawal_requests.is_empty(),
+            "{mode}: the entry must stay unmapped"
+        );
+        assert!(
+            engine.ledger.has_unmapped_finalized_withdrawals(),
+            "{mode}: the unmapped guard must see the entry"
+        );
+        let err = engine
+            .build_withdrawal_with_commitment(
+                SYMBOL,
+                40_000_000,
+                &inv,
+                &tss_addr,
+                FEE_RATE,
+                &[],
+                std::slice::from_ref(&fee),
+                &burn,
+            )
+            .expect_err("an unmapped finalized entry must block withdrawal builds");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("ledger migration failed")
-                && msg.contains(&txid)
-                && msg.contains("cannot be backfilled"),
-            "unexpected open error: {msg}"
+            msg.contains("already finalized") && msg.contains("without a chain33 burn mapping"),
+            "{mode}: unexpected build error: {msg}"
         );
-        if pruned {
-            assert!(msg.contains("was pruned"), "unexpected open error: {msg}");
-        }
     }
     Ok(())
 }
 
-/// A finalized archive whose transaction carries no burn commitment cannot be mapped either;
-/// open must fail closed rather than treat the burn as unfinalized.
+/// A conflicting pre-existing burn mapping must not abort startup either: the conflicting
+/// entry stays unmapped and withdrawal builds fail closed.
 #[test]
-fn legacy_finalized_entry_without_commitment_fails_closed_at_open() -> Result<()> {
+fn legacy_finalized_mapping_conflict_opens_unmapped_and_blocks_builds() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 700, 71);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 72);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("legacy-finalized-conflict");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let inv = invoice(&asset.asset_id, 40_000_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let burn = [0x7au8; 32];
+    let burn_key = "7a".repeat(32);
+    let built = engine.build_withdrawal_with_commitment(
+        SYMBOL,
+        40_000_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+        &burn,
+    )?;
+    let signed = sign_psbt(&built.psbt, &TSS_SECRET)?;
+    engine.finalize_withdrawal(&signed)?;
+    engine.ledger.finalized_withdrawal_requests.clear();
+    engine
+        .ledger
+        .finalized_withdrawal_requests
+        .insert(burn_key.clone(), "ab".repeat(32));
+    engine.save()?;
+    drop(engine);
+
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert_eq!(
+        engine
+            .ledger
+            .finalized_withdrawal_requests
+            .get(&burn_key)
+            .cloned(),
+        Some("ab".repeat(32)),
+        "the pre-existing conflicting mapping must not be overwritten"
+    );
+    assert!(engine.ledger.has_unmapped_finalized_withdrawals());
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+            &burn,
+        )
+        .expect_err("a conflicting mapping must still fail closed");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("already finalized"), "unexpected error: {msg}");
+    Ok(())
+}
+
+/// A finalized archive whose transaction carries no burn commitment cannot be mapped either;
+/// open succeeds with the entry left unmapped, and withdrawal builds fail closed.
+#[test]
+fn legacy_finalized_entry_without_commitment_opens_unmapped_and_blocks_builds() -> Result<()> {
     let (rpc, chain) = start_mock_btcd();
     let tss_pubkey = pubkey_hex(&TSS_SECRET);
     let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
@@ -1613,16 +1702,25 @@ fn legacy_finalized_entry_without_commitment_fails_closed_at_open() -> Result<()
     engine.save()?;
     drop(engine);
 
-    let err = open_engine(&dir, &rpc, &tss_pubkey)
-        .map(|_| ())
-        .expect_err("a finalized archive without a burn commitment must fail open");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    assert!(engine.ledger.finalized_withdrawal_requests.is_empty());
+    assert!(engine.ledger.has_unmapped_finalized_withdrawals());
+    let err = engine
+        .build_withdrawal_with_commitment(
+            SYMBOL,
+            40_000_000,
+            &inv,
+            &tss_addr,
+            FEE_RATE,
+            &[],
+            std::slice::from_ref(&fee),
+            &burn,
+        )
+        .expect_err("a commitment-less unmapped finalized entry must block withdrawal builds");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("ledger migration failed")
-            && msg.contains(&new_txid)
-            && msg.contains("cannot be backfilled")
-            && msg.contains("commitment"),
-        "unexpected open error: {msg}"
+        msg.contains("already finalized") && msg.contains("without a chain33 burn mapping"),
+        "unexpected build error: {msg}"
     );
     Ok(())
 }

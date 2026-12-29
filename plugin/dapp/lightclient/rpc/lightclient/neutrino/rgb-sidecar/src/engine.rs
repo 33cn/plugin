@@ -692,7 +692,7 @@ impl RgbEngine {
         // `finalized_withdrawal_requests` entry for their burns. Backfill it from the archived
         // build's OP_RETURN commitment; any finalized entry that cannot be backfilled fails
         // startup closed rather than silently reopening a duplicate-payout path.
-        if Self::migrate_finalized_withdrawal_requests(&mut ledger, &builds)? {
+        if Self::migrate_finalized_withdrawal_requests(&mut ledger, &builds) {
             ledger_dirty = true;
         }
         if ledger_dirty {
@@ -786,14 +786,13 @@ impl RgbEngine {
     /// the archived build when the ledger predates `finalized_withdrawal_requests`. Returns
     /// `true` if the ledger was changed (the caller persists it atomically).
     ///
-    /// Any finalized entry whose burn hash cannot be recovered fails closed: a retry of that burn
-    /// would otherwise miss the terminal guard and could build a second payout.
-    fn migrate_finalized_withdrawal_requests(
-        ledger: &mut Ledger,
-        builds: &BuildStore,
-    ) -> Result<bool> {
+    /// Backfill failures (missing/pruned/corrupt archive, missing digest, txid mismatch,
+    /// commitment-less archive, conflicting mapping) do **not** abort startup: they are logged
+    /// as warnings and the entry is left unmapped, which makes the withdrawal build guard
+    /// (`has_unmapped_finalized_withdrawals`) fail closed rather than bricking the whole sidecar.
+    fn migrate_finalized_withdrawal_requests(ledger: &mut Ledger, builds: &BuildStore) -> bool {
         if ledger.finalized_withdrawals.is_empty() {
-            return Ok(false);
+            return false;
         }
         let mut mapped: std::collections::BTreeSet<String> = ledger
             .finalized_withdrawal_requests
@@ -810,20 +809,27 @@ impl RgbEngine {
             if mapped.contains(&txid) {
                 continue;
             }
-            let burn_key = Self::recover_finalized_burn_key(&txid, &fin, builds).map_err(|e| {
-                anyhow!(
-                    "ledger migration failed: finalized withdrawal {txid} has no chain33 burn \
-                         mapping and it cannot be backfilled from its build archive ({e:#}); \
-                         refusing to start because a retry of that burn could otherwise build a \
-                         second payout. Restore the build archive or reconcile the ledger manually"
-                )
-            })?;
+            let burn_key = match Self::recover_finalized_burn_key(&txid, &fin, builds) {
+                Ok(key) => key,
+                Err(e) => {
+                    eprintln!(
+                        "rgb-sidecar: ledger migration could not backfill the chain33 burn mapping \
+                         for finalized withdrawal {txid} ({e:#}); leaving it unmapped — withdrawal \
+                         builds that could create a new payout will fail closed until this is \
+                         resolved (restore the build archive or reconcile the ledger manually)"
+                    );
+                    continue;
+                }
+            };
             if let Some(existing) = ledger.finalized_withdrawal_requests.get(&burn_key) {
                 if existing != &txid {
-                    bail!(
-                        "ledger migration failed: finalized withdrawals {txid} and {existing} \
-                         both claim chain33 burn hash {burn_key}"
+                    eprintln!(
+                        "rgb-sidecar: ledger migration found a conflicting chain33 burn mapping \
+                         {burn_key} -> {existing} for finalized withdrawal {txid}; leaving it \
+                         unmapped — withdrawal builds that could create a new payout will fail \
+                         closed until this is resolved"
                     );
+                    continue;
                 }
             } else {
                 ledger
@@ -833,7 +839,7 @@ impl RgbEngine {
             }
             mapped.insert(txid);
         }
-        Ok(changed)
+        changed
     }
 
     /// Recover the chain33 burn hash mapped to a finalized withdrawal from its archived build.
