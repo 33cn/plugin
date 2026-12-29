@@ -17,8 +17,10 @@ import (
 //     with usable precision); internal bookkeeping prefixes such as opsupply-,
 //     crosschain-info- and exec- accounts are rejected.
 //
-// Gates: ForkEVMRgbxMapping is the opt-in fork and ForkEVMTransferRevert must be
-// active so value transfers and snapshots roll back correctly; both are required.
+// Gates: ForkEVMRgbxMapping is the opt-in fork; ForkEVMTransferRevert must be
+// active so value transfers and snapshots roll back correctly, and
+// ForkEVMCompat must be active (hard prerequisite for the rgbx EVM mapping);
+// all three are required.
 // The precompile itself only performs transfers for registered wrapper contracts,
 // and each write is captured by the EVM state change/revert path.
 //
@@ -36,7 +38,8 @@ func (r *rgbx) IsFriend(myexec, writekey []byte, othertx *types.Transaction) boo
 		return false
 	}
 	if !cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) ||
-		!cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert) {
+		!cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert) ||
+		!cfg.IsDappFork(r.GetHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMCompat) {
 		return false
 	}
 	exec := cfg.GetParaExec(othertx.Execer)

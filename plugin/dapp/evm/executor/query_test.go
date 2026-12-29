@@ -318,6 +318,7 @@ func TestQueryEstimateGasIncludesRgbxPrecompileGas(t *testing.T) {
 
 	cfg := newTestConfig(t)
 	cfg.SetDappFork(types.ExecutorName, types.ForkEVMRgbxMapping, 0)
+	cfg.SetDappFork(types.ExecutorName, types.ForkEVMCompat, 0)
 	// Disable intrinsic gas so usedGas equals the precompile's fixed gas alone.
 	cfg.SetDappFork("evm", types.ForkIntrinsicGas, ctypes.MaxHeight)
 	exec := newTestExecutor(t, cfg, 0)

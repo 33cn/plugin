@@ -13,7 +13,7 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 | 账本 | 单一，仍是 `rgbx` 执行器下的 `account.DB` |
 | 跨链证明 | 不需要（同一条链内读写） |
 | 新增信任边界 | 无（只新增一个受限的合约可调用入口） |
-| 共识改动 | 有：新预编译 + 新 fork（`ForkEVMRgbxMapping`）+ 依赖既有 `ForkEVMTransferRevert` |
+| 共识改动 | 有：新预编译 + 新 fork（`ForkEVMRgbxMapping`）+ 硬依赖既有 `ForkEVMTransferRevert` 与 `ForkEVMCompat` |
 | 反向（EVM → 比特币） | P3，暂缓，见 §6 |
 
 不适用外部公链 EVM。若目标是外部 EVM，需要 TSS 组签名 + 目标链验签 + burn 去重的跨链证明桥，
@@ -65,13 +65,18 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 `register(symbol_)`，将**当前合约地址**与符号绑定；注册前校验：
 
 - 注册无权限限制（permissionless）：任何部署者只要部署的创建代码是官方模板即可注册；
-- 合约创建代码必须是官方模板：`register` 校验创建交易 init code 以 `RgbxTokenMetaData.Bin` 开头
-  （模板版本列表只增不改）；非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时
-  通过了官方模板校验）；
-- 符号归一化为大写，只允许 ASCII 字母/数字/下划线；
+- 注册时序：只能在 `ForkEVMRgbxMapping` 激活后（且 `ForkEVMTransferRevert`、`ForkEVMCompat` 均已
+  生效）进行，先到先得；fork 前预编译返回空成功，包装合约构造函数因返回值不是 32 字节而 revert，
+  因此**无法 fork 前预注册**，也没有管理员预留或特权注册路径；
+- 合约创建代码必须是官方模板：`register` 校验创建交易 init code 前 4758 字节（官方 `RgbxToken.bin`
+  创建字节码）的 SHA-256 命中 `creationCodePrefixHash`（模板版本列表只增不改；创建字节码后只能
+  追加 ABI 编码构造参数）；非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时通过了
+  官方模板校验）；
+- 符号归一化为大写，只允许 ASCII 字母/数字/下划线，长度上限 `MaxMappedSymbolLength`
+  （`2 * MaxAssetSymbolLength`，超长输入在 Trim/大写/资产后缀枚举前直接拒绝）；
 - 符号必须能在 `CrossChainInfo` 中解析到已登记资产，且精度可用；
-- 地址与符号均只能绑定一次：同一合约不能改绑其它符号，同一符号不能被第二个合约抢注；重复提交
-  同一组绑定幂等成功。
+- 地址与符号均只能绑定一次：同一合约不能改绑其它符号，同一符号不能被第二个合约绑定；重复提交
+  同一组绑定幂等成功。fork 激活后的首个合法注册者决定该符号的包装合约地址与构造函数 `name()`。
 
 包装合约的 ERC20 语义（`allowance` / `approve` / `transferFrom`）在合约内维护；所有实际余额变动
 都落到预编译 → `rgbx` 账户库。
@@ -82,9 +87,11 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 `from = msg.sender`"兜住。本方案收紧为：
 
 1. **授权注册表**：包装合约必须先注册并与唯一 symbol 绑定；未注册的调用直接 revert。
-   恶意合约既不能自建通道，也不能抢注他人 symbol（注册无权限限制，但只有官方模板创建代码能通过
-   校验；官方代码不可变且无特权函数，因此首个注册合法 symbol 是安全的——语义一致、包装地址可经
-   `RgbxWrapper` 查询、上线前预先注册规划的 symbol 以固定地址与名称）。
+   恶意合约无法自建通道（只有官方模板创建代码能通过校验）。注册无权限限制且先到先得：任何
+   部署者都可在 fork 激活后抢占一个合法 symbol，fork 激活区块可能存在注册竞争；官方模板代码
+   不可变且无特权函数，因此首个注册者只决定包装合约地址与构造函数 `name()`，不改变资产语义，
+   也不会造成资金损失。前端与部署必须通过 `RgbxWrapper(symbol)` 查询规范的包装合约地址，展示
+   元数据（名称/精度等）以链上 `CrossChainInfo` 官方记录为准，不信任包装合约 `name()`。
 2. **`from` 由包装合约填入 `msg.sender`**（`transferFrom` 在合约内校验 allowance 后填 `from`），
    预编译只接受已注册包装合约的调用，不接受外部地址直接指定转账方；预编译校验 `from`/`to`
    非零地址。
@@ -95,7 +102,8 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
    allowance 后再传 `from`（`transferFrom` 的 `from != msg.sender` 是合法路径，所以不能用
    `from == 直接调用者` 这类判据）。`ForkEVMRgbxMapping` 默认关闭（`MaxHeight`）；启用前必须审计/
    核对每个已注册包装合约的源码与部署字节码，且包装合约须由官方模板创建代码部署。
-   预编译额外强制校验：`register` 校验 init code 为该模板编译产物前缀（注册无权限限制）；
+   预编译额外强制校验：`register` 校验 init code 前 `creationCodePrefixLen` 字节的 SHA-256 等于
+   `creationCodePrefixHash`（注册无权限限制）；
    非 `register` 路径信任已注册包装合约查找（能完成注册即说明构造时通过了官方模板校验，且链上
    合约代码不可变）；模板字节码变更需追加新模板并配合新 fork 高度。
 3. **资产白名单**：只在 `CrossChainInfo` 中登记、`WrappedSymbol` 与登记符号一致、类别合法且
@@ -104,7 +112,10 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
    - `ForkEVMRgbxMapping`（新 EVM dapp fork，默认 `MaxHeight`，按链显式开启）：未生效时预编译
      返回空成功，模拟"调用空地址"的语义，避免历史区块重放分歧；`rgbx.IsFriend` 也要求该 fork；
    - 所有写路径（注册、transfer、`IsFriend` 放行 rgbx 账户写入）额外要求
-     `ForkEVMTransferRevert` 已生效，否则 fail-closed（保证 snapshot 回滚可用）。
+     `ForkEVMTransferRevert` 已生效，否则 fail-closed（保证 snapshot 回滚可用）；
+   - `ForkEVMCompat` 是硬前置：`ForkEVMRgbxMapping` 已生效而 `ForkEVMCompat` 未生效时，预编译所有
+     方法（含读取）返回 `ForkEVMCompat is not active`，注册/transfer 被拒绝，`IsFriend` 返回
+     false；生产配置必须保证 `ForkEVMCompat` 激活高度不晚于 `ForkEVMRgbxMapping`。
 5. **黑名单一致**：与 `token` 路径共用同一份 EVM 账户黑名单判定（`from`/`to` 任一命中即拒）。
 6. **金额与精度校验**：`transfer` 拒绝 `uint256 → int64` 溢出、零/负金额；`decimals` 与
    资产解析拒绝 `PrecisionUnknown` 哨兵及超上限精度。
@@ -130,15 +141,21 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 ### 5.1 测试覆盖与运行入口
 
 - 单测：
-  - `plugin/dapp/evm/executor/vm/runtime/rgbx_test.go`：fork 门控、注册权限/符号/资产/精度校验、
-    1:1 绑定、读接口与 rgbx 状态一致、transfer 余额/回滚/黑名单/溢出/零地址负例。
+  - `plugin/dapp/evm/executor/vm/runtime/rgbx_test.go`：fork 门控（含 `ForkEVMCompat` 硬前置、
+    fork 前注册失败）、注册权限/符号长度/资产/精度校验、1:1 绑定、读接口与 rgbx 状态一致、
+    transfer 余额/回滚/黑名单/溢出/零地址/自转账余额检查负例。
   - `plugin/dapp/evm/executor/vm/runtime/rgbx_wrapper_test.go`：部署编译后的 wrapper 字节码，
-    验证构造函数注册与 balanceOf / decimals / totalSupply / transfer（含超额回滚、重复符号拒绝、无权限注册）。
+    验证构造函数注册与 balanceOf / decimals / totalSupply / transfer（含超额与自转账回滚、
+    transferFrom 自转账回滚不扣 allowance、重复符号拒绝、无权限注册）。
   - `plugin/dapp/evm/executor/transfer_revert_rgbx_checkkv_test.go`：生产 StateDB 形制下的
     `checkKV` + 回滚（转账与注册表写入）。
   - `plugin/dapp/rgbx/executor/is_friend_test.go`：IsFriend 放行/拒绝矩阵（EVM 执行器、账户键形状、
     已登记资产、fork 门控）。
   - `plugin/dapp/evm/executor/fork_config_test.go`：`ForkEVMRgbxMapping` 默认 `MaxHeight` 与配置文件声明检查。
+- 合约产物一致性：`plugin/dapp/evm/contracts/rgbx/check_artifacts.sh`（CI `ci_rgbx` 前置步骤）用
+  固定 solc 0.8.39（optimizer runs=200、berlin）重编 `.sol`，校验 `RgbxToken.bin`/`.abi`、
+  `generated/rgbx.go` 与运行时 `creationCodePrefixLen/Hash` 常量一致；单测
+  `TestRgbxTokenArtifactMatchesTemplateHash` 校验 `.bin` 与运行时常量。
 - E2E（regtest harness）：`plugin/dapp/rgbx/cmd/ci/scripts/evm_mapping_test.sh`，由
   `plugin/dapp/rgbx/cmd/ci/testcase.sh` 在 P2WSH 充值之后调用，并复用同链上已登记的包装合约。主链测试配置在
   `docker-compose.sh::config_main` 渲染 `addressDriver="eth"`、`preCompile.superManager`（供 `token` 预编译使用）及低高度
@@ -173,6 +190,8 @@ P3 暂缓前需要拍板的开放项：
 - 注册表目前每个资产一份 wrapper 合约（便于各自命名与元数据），未提供工厂合约；是否提供统一工厂
   留作后续易用性优化。
 - `name` / `symbol` 当前由包装合约构造参数提供，地址与符号绑定写入注册表时只校验符号与
-  `CrossChainInfo.WrappedSymbol` 一致，不强制 `name()` 与链上记录一致。
+  `CrossChainInfo.WrappedSymbol` 一致，不强制 `name()` 与链上记录一致；注册是 fork 激活后的先到
+  先得，因此展示名称与包装地址必须经 `RgbxWrapper(symbol)` 与链上官方 `CrossChainInfo` 元数据
+  校验，不得直接信任 `name()` 或假定固定地址。
 - 多链部署时 `CrossChainAssetPrefix` 非 `X` 的资产解析已通过枚举映射符号后缀兼容，但包装合约符号
   仍应与链上 `WrappedSymbol` 保持一致。

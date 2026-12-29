@@ -18,6 +18,7 @@ func newIsFriendTestDriver(t *testing.T, mappingForkHeight, transferRevertForkHe
 	cfg := ctypes.NewChain33Config(cfgStr)
 	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping, mappingForkHeight)
 	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert, transferRevertForkHeight)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, 0)
 
 	api := new(apimock.QueueProtocolAPI)
 	api.On("GetConfig").Return(cfg)
@@ -101,4 +102,13 @@ func TestRgbxIsFriendRequiresTransferRevertFork(t *testing.T) {
 	seedIsFriendAsset(t, r)
 	evmTx = &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
 	require.True(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), evmTx))
+}
+
+func TestRgbxIsFriendRequiresEVMCompatFork(t *testing.T) {
+	r, cfg := newIsFriendTestDriver(t, 0, 0)
+	seedIsFriendAsset(t, r)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, ctypes.MaxHeight)
+	evmTx := &ctypes.Transaction{Execer: []byte(cfg.ExecName(evmtypes.ExecutorName))}
+	require.False(t, r.IsFriend([]byte("rgbx"), []byte("mavl-rgbx-XBTC-0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), evmTx),
+		"ForkEVMRgbxMapping + ForkEVMTransferRevert without ForkEVMCompat must not allow writes")
 }

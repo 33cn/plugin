@@ -17,7 +17,7 @@ contract RgbxToken {
         _name = name_;
         _symbol = symbol_;
         // The constructor caller is the contract itself, so registration binds
-        // this deployed address to symbol_ (creator must be a superManager).
+        // this deployed address to symbol_ (official template registration is permissionless).
         PreRgbxToken.register(symbol_);
     }
 

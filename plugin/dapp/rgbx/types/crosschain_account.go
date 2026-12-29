@@ -19,6 +19,12 @@ const (
 	// OperationSupplyKeyPrefix is the state key prefix of the supply accumulator
 	// (key = prefix + normalized cross-chain account symbol).
 	OperationSupplyKeyPrefix = RgbxStateKeyPrefix + "opsupply-"
+	// MaxMappedSymbolLength bounds a mapped cross-chain account symbol
+	// (mapping prefix + original asset symbol). The original asset symbol is
+	// capped at MaxAssetSymbolLength; allowing the same length for the mapped
+	// prefix keeps every valid mapped symbol while strictly bounding suffix
+	// enumeration in FindCrossChainInfoByAccountSymbol.
+	MaxMappedSymbolLength = 2 * MaxAssetSymbolLength
 )
 
 var (
@@ -103,8 +109,14 @@ func FindCrossChainInfoByAccountSymbol(kv db.KV, accountSymbol string) (*CrossCh
 	if kv == nil {
 		return nil, ErrMappedAssetUnavailable
 	}
+	// Reject oversized input before TrimSpace/ToUpper or the suffix scan below,
+	// which is O(len^2) in key lookups and would otherwise be cheap to trigger
+	// from a fixed-gas precompile call.
+	if len(accountSymbol) > MaxMappedSymbolLength {
+		return nil, ErrMappedAssetUnavailable
+	}
 	mapped := FormatSymbol(strings.TrimSpace(accountSymbol))
-	if mapped == "" || !IsValidSymbolCharset(mapped) {
+	if len(mapped) == 0 || len(mapped) > MaxMappedSymbolLength || !IsValidSymbolCharset(mapped) {
 		return nil, ErrMappedAssetUnavailable
 	}
 	candidates := make([]string, 0, len(mapped))

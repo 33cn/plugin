@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/hex"
 	"math/big"
 	"os"
 	"strings"
@@ -300,6 +301,19 @@ func TestRgbxWrapperERC20NoopSemantics(t *testing.T) {
 	require.Zero(t, env.balance("XBTC", spender))
 	requireTransferLog(logs, 1)
 
+	// Self transfer above balance reverts and emits no Transfer event (S1).
+	_, logs, err = call(user, "transfer", user, big.NewInt(1001))
+	require.Error(t, err)
+	require.Empty(t, logs)
+	require.Equal(t, int64(1000), env.balance("XBTC", user))
+
+	// Self transfer equal to balance succeeds.
+	out, logs, err = call(user, "transfer", user, big.NewInt(1000))
+	require.NoError(t, err)
+	require.Equal(t, byte(1), out[31])
+	requireTransferLog(logs, 1)
+	require.Equal(t, int64(1000), env.balance("XBTC", user))
+
 	// Zero-amount transfer: successful no-op, balance unchanged, Transfer event emitted.
 	out, logs, err = call(user, "transfer", spender, big.NewInt(0))
 	require.NoError(t, err)
@@ -332,6 +346,16 @@ func TestRgbxWrapperERC20NoopSemantics(t *testing.T) {
 	require.Equal(t, big.NewInt(150), decodeUint256(t, out))
 	require.Equal(t, int64(1000), env.balance("XBTC", user))
 
+	// transferFrom self-transfer above balance reverts: allowance deduction is
+	// rolled back with the call and no Transfer event is emitted (S1).
+	_, logs, err = call(spender, "transferFrom", user, user, big.NewInt(1001))
+	require.Error(t, err)
+	require.Empty(t, logs)
+	out, _, err = call(user, "allowance", user, spender)
+	require.NoError(t, err)
+	require.Equal(t, big.NewInt(150), decodeUint256(t, out))
+	require.Equal(t, int64(1000), env.balance("XBTC", user))
+
 	// Normal transferFrom still moves balances and consumes allowance.
 	out, logs, err = call(spender, "transferFrom", user, third, big.NewInt(100))
 	require.NoError(t, err)
@@ -344,18 +368,18 @@ func TestRgbxWrapperERC20NoopSemantics(t *testing.T) {
 	require.Equal(t, int64(100), env.balance("XBTC", third))
 }
 
-func TestRgbxTokenArtifactsMatchGenerated(t *testing.T) {
-	want := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rgbxgen.RgbxTokenMetaData.Bin)), "0x")
-	paths := []string{
-		"../../../contracts/rgbx/RgbxToken.bin",
-		"../../../../rgbx/cmd/ci/RgbxToken.bin",
-	}
-	for _, rel := range paths {
-		data, err := os.ReadFile(rel)
-		require.NoError(t, err, rel)
-		got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(string(data))), "0x")
-		require.Equal(t, want, got, "compiled artifact %s must match generated RgbxTokenMetaData.Bin", rel)
-	}
+func TestRgbxTokenArtifactMatchesTemplateHash(t *testing.T) {
+	const rel = "../../../contracts/rgbx/RgbxToken.bin"
+	data, err := os.ReadFile(rel)
+	require.NoError(t, err, rel)
+	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(string(data)), "0x"))
+	require.NoError(t, err, rel)
+	require.Len(t, rgbxWrapperTemplates, 1)
+	tpl := rgbxWrapperTemplates[0]
+	require.Equal(t, tpl.creationCodePrefixLen, len(raw),
+		"compiled artifact %s length must match template creationCodePrefixLen", rel)
+	require.Equal(t, tpl.creationCodePrefixHash, common.ToHash(raw),
+		"compiled artifact %s hash must match template creationCodePrefixHash", rel)
 }
 
 type fixedReturnPrecompile struct {

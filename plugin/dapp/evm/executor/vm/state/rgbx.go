@@ -20,7 +20,8 @@ const (
 	// checkKV machinery treats them like any other EVM state key.
 	rgbxTokenKeyPrefix = "mavl-evm-rgbx-token-"
 	// rgbxSymbolKeyPrefix maps a normalized cross-chain account symbol to the one
-	// wrapper contract that owns it (1:1 binding; prevents symbol squatting).
+	// wrapper contract that owns it (1:1 write-once binding; first registration
+	// at/after the fork claims the symbol, later registrations fail).
 	rgbxSymbolKeyPrefix = "mavl-evm-rgbx-symbol-"
 )
 
@@ -45,8 +46,11 @@ func (mdb *MemoryStateDB) RgbxTokenSymbol(contract string) (string, error) {
 // RgbxWrapperOf returns the wrapper contract bound to a cross-chain account
 // symbol. types.ErrNotFound means the symbol is not registered.
 func (mdb *MemoryStateDB) RgbxWrapperOf(symbol string) (string, error) {
+	if len(symbol) > rtypes.MaxMappedSymbolLength {
+		return "", types.ErrNotFound
+	}
 	normalized := rtypes.FormatSymbol(strings.TrimSpace(symbol))
-	if normalized == "" || !rtypes.IsValidSymbolCharset(normalized) {
+	if normalized == "" || len(normalized) > rtypes.MaxMappedSymbolLength || !rtypes.IsValidSymbolCharset(normalized) {
 		return "", types.ErrNotFound
 	}
 	value, err := mdb.StateDB.Get(rgbxSymbolKey(normalized))
@@ -70,11 +74,19 @@ func (mdb *MemoryStateDB) RgbxRegisterToken(contract, symbol string) (bool, erro
 	if contract == "" {
 		return false, errors.New("rgbx register: empty contract address")
 	}
+	// Bound the symbol before TrimSpace/ToUpper or the asset suffix scan so a
+	// huge string cannot turn a fixed-gas register call into unbounded work.
+	if len(symbol) == 0 || len(symbol) > rtypes.MaxMappedSymbolLength {
+		return false, fmt.Errorf("rgbx register: invalid symbol length %d", len(symbol))
+	}
 	if !mdb.isForkActive(evmtypes.ForkEVMTransferRevert) {
 		return false, fmt.Errorf("rgbx register: %s is not active", evmtypes.ForkEVMTransferRevert)
 	}
+	if !mdb.isForkActive(evmtypes.ForkEVMCompat) {
+		return false, fmt.Errorf("rgbx register: %s is not active", evmtypes.ForkEVMCompat)
+	}
 	normalized := rtypes.FormatSymbol(strings.TrimSpace(symbol))
-	if normalized == "" || !rtypes.IsValidSymbolCharset(normalized) {
+	if normalized == "" || len(normalized) > rtypes.MaxMappedSymbolLength || !rtypes.IsValidSymbolCharset(normalized) {
 		return false, fmt.Errorf("rgbx register: invalid symbol %q", symbol)
 	}
 	// The wrapper binds symbol() to the constructor argument verbatim, so only an
@@ -202,20 +214,31 @@ func (mdb *MemoryStateDB) RgbxTransfer(from, to common.Address, symbol string, a
 	if !mdb.isForkActive(evmtypes.ForkEVMTransferRevert) {
 		return false, fmt.Errorf("rgbx transfer: %s is not active", evmtypes.ForkEVMTransferRevert)
 	}
+	if !mdb.isForkActive(evmtypes.ForkEVMCompat) {
+		return false, fmt.Errorf("rgbx transfer: %s is not active", evmtypes.ForkEVMCompat)
+	}
 	if mdb.isBlockedAccount(from.String(), to.String()) {
 		return false, fmt.Errorf("%w: rgbx transfer %s -> %s", types.ErrBlockedAccount, from.String(), to.String())
 	}
 	if _, err := rtypes.ResolveMappedAsset(mdb.StateDB, symbol); err != nil {
 		return false, err
 	}
-	// Standard ERC20 no-op semantics: zero-value and self transfers succeed
-	// without touching balances (validations above still run).
-	if amount == 0 || from == to {
+	// Standard ERC20 no-op semantics: zero-value transfers succeed without
+	// touching balances (validations above still run).
+	if amount == 0 {
 		return true, nil
 	}
 	accDB, err := mdb.rgbxAccountDB(symbol)
 	if err != nil {
 		return false, err
+	}
+	// Self transfers are net-zero but, like ERC20, still require sufficient
+	// balance; only the balance check runs, no state is written.
+	if from == to {
+		if accDB.LoadAccount(from.String()).GetBalance() < amount {
+			return false, types.ErrNoBalance
+		}
+		return true, nil
 	}
 	preState, err := mdb.capturePreState([][]byte{
 		accDB.AccountKey(from.String()),

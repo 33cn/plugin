@@ -12,6 +12,12 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+      - name: Set up Node for solc contract check
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check RgbxToken contract artifacts
+        run: plugin/dapp/evm/contracts/rgbx/check_artifacts.sh
       - name: Set up Golang
         uses: actions/setup-go@v5
         with:

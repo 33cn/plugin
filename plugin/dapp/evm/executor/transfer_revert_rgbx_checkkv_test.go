@@ -8,6 +8,7 @@ package executor
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/33cn/chain33/account"
@@ -19,6 +20,7 @@ import (
 	ctypes "github.com/33cn/chain33/types"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
 	evmstate "github.com/33cn/plugin/plugin/dapp/evm/executor/vm/state"
+	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
@@ -44,6 +46,7 @@ func newRgbxRevertFixture(t *testing.T) *rgbxRevertFixture {
 	t.Cleanup(func() { common.InitEvmAddressDriver(prevDriver) })
 
 	cfg.SetDappFork("evm", "ForkEVMRgbxMapping", 0)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, 0)
 	require.NoError(t, st.Set(rtypes.FormatCrossChainInfoKey("BTC"), ctypes.Encode(&rtypes.CrossChainInfo{
 		AssetSymbol:   "BTC",
 		WrappedSymbol: "XBTC",
@@ -316,8 +319,24 @@ func TestRgbxTransferNoopSemantics(t *testing.T) {
 	kvs, _ := f.mdb.GetChangedData(outer)
 	require.Empty(t, kvs, "no-op transfers must not write rgbx account state")
 
+	// Self transfer above balance fails (S1); equal-to-balance succeeds as a no-op.
+	ok, err := f.mdb.RgbxTransfer(f.from, f.from, "XBTC", 1001)
+	require.False(t, ok)
+	require.ErrorIs(t, err, ctypes.ErrNoBalance)
+	ok, err = f.mdb.RgbxTransfer(f.from, f.from, "XBTC", 1000)
+	require.NoError(t, err)
+	require.True(t, ok)
+	kvs, _ = f.mdb.GetChangedData(outer)
+	require.Empty(t, kvs)
+	require.Equal(t, int64(1000), f.balance(t, f.from))
+
+	// Oversized symbols are rejected at state entry before any asset scan (I6).
+	ok, err = f.mdb.RgbxRegisterToken("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", strings.Repeat("A", 64*1024))
+	require.False(t, ok)
+	require.ErrorContains(t, err, "length")
+
 	// Negative amounts remain rejected.
-	ok, err := f.mdb.RgbxTransfer(f.from, f.sink, "XBTC", -1)
+	ok, err = f.mdb.RgbxTransfer(f.from, f.sink, "XBTC", -1)
 	require.False(t, ok)
 	require.ErrorContains(t, err, "negative")
 }

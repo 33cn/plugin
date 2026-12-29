@@ -13,6 +13,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/model"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 // NewRgbxPrecompile creates the stateful precompile for cross-chain rgbx assets.
@@ -31,20 +32,28 @@ func NewRgbxPrecompile() StatefulPrecompiledContract {
 // rgbxWrapperTemplate describes one official RgbxToken wrapper build that the
 // precompile trusts.
 //
-// creationCodePrefix is the compiled creation bytecode (RgbxTokenMetaData.Bin);
-// a deployment's initcode is this exact prefix followed by ABI-encoded
-// constructor arguments.
+// A deployment's initcode is the compiled RgbxToken creation bytecode followed
+// by ABI-encoded constructor arguments. The template prefix is identified by
+// its length and SHA-256 (not by keeping the full bytecode in the consensus
+// binary); the precompile hashes only the first creationCodePrefixLen bytes of
+// initcode and compares.
 //
 // Template versions are append-only: a RgbxToken template update must be gated
 // behind a new fork and keep the old entries here so already-deployed wrappers
 // remain callable.
 type rgbxWrapperTemplate struct {
-	creationCodePrefix []byte
+	creationCodePrefixLen int
+	// creationCodePrefixHash is SHA-256 of the compiled creation bytecode
+	// (plugin/dapp/evm/contracts/rgbx/RgbxToken.bin; solc 0.8.39, optimizer
+	// runs=200, evmVersion=berlin). TestRgbxTokenArtifactMatchesTemplateHash ties
+	// this constant to the artifact file.
+	creationCodePrefixHash common.Hash
 }
 
 var rgbxWrapperTemplates = []rgbxWrapperTemplate{
 	{
-		creationCodePrefix: common.FromHex(rgbx.RgbxTokenMetaData.Bin),
+		creationCodePrefixLen:  4758,
+		creationCodePrefixHash: common.BytesToHash(common.FromHex("7473c2d60050f5e3187b20a76a5dac829a10c7839d3d760e087ad41b43fedb81")),
 	},
 }
 
@@ -93,8 +102,12 @@ func (r *rgbxPrecompile) encode(name string, v interface{}) ([]byte, error) {
 // permissionless: any deployer of the exact official template may register a
 // valid symbol. The official code is immutable and has no privileged functions,
 // so the first registration of a valid symbol is safe (same code semantics; the
-// wrapper address is discoverable via the RgbxWrapper query, and launch
-// pre-registers planned symbols to pin the expected address/name). During Create
+// wrapper address is discoverable via the RgbxWrapper query). Registration is
+// first-come at/after ForkEVMRgbxMapping activation; it cannot happen before the
+// fork (the precompile returns empty success and the wrapper constructor
+// reverts) and there is no admin reservation. Frontends must resolve the
+// canonical wrapper via RgbxWrapper(symbol) and use official asset metadata for
+// display rather than trusting wrapper name(). During Create
 // the runtime code is only stored after the constructor returns, so the creation
 // code must be read from the active *Contract frame and the on-chain code must
 // still be empty: a deployed contract cannot bypass this by prefixing its
@@ -112,7 +125,8 @@ func (r *rgbxPrecompile) checkCreationTemplate(evm *EVM, caller ContractRef) err
 		return fmt.Errorf("rgbx precompile: caller %s has no creation code", addr)
 	}
 	for _, tpl := range rgbxWrapperTemplates {
-		if bytes.HasPrefix(contract.Code, tpl.creationCodePrefix) {
+		if len(contract.Code) >= tpl.creationCodePrefixLen &&
+			common.ToHash(contract.Code[:tpl.creationCodePrefixLen]) == tpl.creationCodePrefixHash {
 			return nil
 		}
 	}
@@ -134,7 +148,9 @@ func (r *rgbxPrecompile) registeredSymbol(evm *EVM, caller ContractRef) (string,
 //
 // Fork gate: before ForkEVMRgbxMapping the contract behaves like a call to an
 // empty address (empty success, all gas returned), matching the historical
-// state so replaying old blocks cannot diverge.
+// state so replaying old blocks cannot diverge. Once ForkEVMRgbxMapping is
+// active, ForkEVMCompat must also be active; otherwise every method fails closed
+// with an error so the feature cannot run on the pre-compat CREATE semantics.
 // rejectReadOnly refuses state writes while the surrounding EVM execution is in a
 // read-only / STATICCALL context (opcodes are guarded by the interpreter, but a precompile
 // bypasses the opcode write check and must enforce it itself).
@@ -150,8 +166,13 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 		return nil, suppliedGas, errors.New("rgbx precompile: missing state")
 	}
 	cfg := evm.StateDB.GetConfig()
-	if cfg == nil || !cfg.IsDappFork(evm.StateDB.GetBlockHeight(), evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) {
+	height := evm.StateDB.GetBlockHeight()
+	if cfg == nil || !cfg.IsDappFork(height, evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping) {
 		return nil, suppliedGas, nil
+	}
+	if !cfg.IsDappFork(height, evmtypes.ExecutorName, evmtypes.ForkEVMCompat) {
+		err = fmt.Errorf("rgbx precompile: %s is not active", evmtypes.ForkEVMCompat)
+		return []byte(err.Error()), suppliedGas, err
 	}
 	if len(input) < 4 {
 		return nil, suppliedGas, errors.New("rgbx precompile: input too short")
@@ -177,6 +198,11 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 			err = errors.New("rgbx precompile: invalid register symbol")
 			return []byte(err.Error()), suppliedGas, err
 		}
+		if len(symbol) == 0 || len(symbol) > rtypes.MaxMappedSymbolLength {
+			err = fmt.Errorf("rgbx precompile: invalid register symbol length %d", len(symbol))
+			log.Error("rgbx precompile register", "caller", caller.Address().String(), "symbolLen", len(symbol), "err", err)
+			return []byte(err.Error()), suppliedGas, err
+		}
 		ok, err = evm.StateDB.RgbxRegisterToken(caller.Address().String(), symbol)
 		if err != nil {
 			log.Error("rgbx precompile register", "caller", caller.Address().String(), "symbol", symbol, "err", err)
@@ -193,7 +219,6 @@ func (r *rgbxPrecompile) Run(evm *EVM, caller ContractRef, input []byte, supplie
 	if err != nil {
 		return []byte(err.Error()), suppliedGas, err
 	}
-	height := evm.StateDB.GetBlockHeight()
 
 	switch {
 	case bytes.Equal(action, r.methodID("balanceOf")):

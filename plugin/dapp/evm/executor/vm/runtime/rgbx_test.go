@@ -77,6 +77,9 @@ func newRgbxPrecompileConfig(t *testing.T, mappingHeight, transferRevertHeight i
 	cfg := ctypes.NewChain33Config(cfgStr)
 	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping, mappingHeight)
 	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert, transferRevertHeight)
+	// ForkEVMCompat is a hard prerequisite for the rgbx precompile; fixtures
+	// activate it at height 0 unless a test overrides it to test the gate.
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, 0)
 	return cfg
 }
 
@@ -348,6 +351,12 @@ func TestRgbxPrecompileRegisterAuthAndValidation(t *testing.T) {
 	// Invalid symbol charset is rejected.
 	_, err = env.callRegister(env.wrapper, "XB-TC")
 	require.Error(t, err)
+	// Oversized symbols are rejected at the entry check before TrimSpace/ToUpper
+	// or the asset suffix scan (I6: unbounded work under fixed register gas).
+	oversized := strings.Repeat("A", 64*1024)
+	_, err = env.callRegister(env.wrapper, oversized)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "length")
 	// Unknown asset is rejected.
 	_, err = env.callRegister(env.wrapper, "XDOGE")
 	require.Error(t, err)
@@ -494,6 +503,14 @@ func TestRgbxPrecompileTransferAndRevert(t *testing.T) {
 	require.Equal(t, byte(1), ret[31])
 	require.Equal(t, int64(650), env.balance("XBTC", from))
 	require.Equal(t, int64(350), env.balance("XBTC", to))
+	// Self transfer above balance must fail like any ERC20 transfer (S1).
+	_, err = env.call(env.wrapper, "transfer", from, from, big.NewInt(651))
+	require.ErrorIs(t, err, ctypes.ErrNoBalance)
+	require.Equal(t, int64(650), env.balance("XBTC", from))
+	ret, err = env.call(env.wrapper, "transfer", from, from, big.NewInt(650))
+	require.NoError(t, err)
+	require.Equal(t, byte(1), ret[31])
+	require.Equal(t, int64(650), env.balance("XBTC", from))
 
 	// uint256 -> int64 range / positive checks.
 	overflow := new(big.Int).Lsh(big.NewInt(1), 64)
@@ -693,4 +710,63 @@ func TestRgbxPrecompileTransferRequiresTransferRevertFork(t *testing.T) {
 	ret, err := env.call(env.wrapper, "balanceOf", from)
 	require.NoError(t, err)
 	require.Equal(t, big.NewInt(1000), decodeUint256(t, ret))
+}
+
+func TestRgbxPrecompileRequiresEVMCompatFork(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, 0, 0)
+	env.cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, ctypes.MaxHeight)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+	from := ethAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	to := ethAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	env.seedBalance("XBTC", from, 1000)
+
+	// Registration fails closed while ForkEVMCompat is inactive.
+	_, err := env.callRegister(env.wrapper, "XBTC")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), evmtypes.ForkEVMCompat)
+	_, err = env.mdb.RgbxTokenSymbol(env.wrapper.String())
+	require.True(t, errors.Is(err, ctypes.ErrNotFound))
+
+	// Seed the registry directly to isolate the transfer/read gates.
+	require.NoError(t, env.mdb.StateDB.Set([]byte("mavl-evm-rgbx-token-"+env.wrapper.String()), []byte("XBTC")))
+	_, err = env.call(env.wrapper, "transfer", from, to, big.NewInt(1))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), evmtypes.ForkEVMCompat)
+	require.Equal(t, int64(1000), env.balance("XBTC", from))
+	require.Zero(t, env.balance("XBTC", to))
+
+	// All precompile paths are gated while Compat is inactive.
+	_, err = env.call(env.wrapper, "balanceOf", from)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), evmtypes.ForkEVMCompat)
+
+	// Activating Compat restores registration and transfers.
+	env.cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat, 0)
+	require.NoError(t, env.register(env.wrapper, "XBTC"))
+	ret, err := env.call(env.wrapper, "transfer", from, to, big.NewInt(10))
+	require.NoError(t, err)
+	require.Equal(t, byte(1), ret[31])
+	require.Equal(t, int64(990), env.balance("XBTC", from))
+	require.Equal(t, int64(10), env.balance("XBTC", to))
+}
+
+func TestRgbxWrapperDeployBeforeForkReverts(t *testing.T) {
+	env := newRgbxPrecompileEnv(t, ctypes.MaxHeight, 0)
+	env.seedCrossChainInfo("BTC", "XBTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision)
+
+	wrapperABI, err := abi.JSON(strings.NewReader(rgbxgen.RgbxTokenMetaData.ABI))
+	require.NoError(t, err)
+	ctorArgs, err := wrapperABI.Pack("", "Wrapped BTC", "XBTC")
+	require.NoError(t, err)
+	code := append(common.FromHex(rgbxgen.RgbxTokenMetaData.Bin), ctorArgs...)
+	deployAddr := ethAddress("0x2222222222222222222222222222222222222222")
+
+	// Pre-fork register returns empty success, which the wrapper constructor
+	// rejects (requires a 32-byte return), so no wrapper can be registered
+	// before ForkEVMRgbxMapping activates.
+	_, _, _, err = env.evm.Create(AccountRef(env.manager), deployAddr, code, 10_000_000, "evm.rgbx", "XBTC", 0)
+	require.Error(t, err)
+	require.Empty(t, env.mdb.GetCode(deployAddr.String()))
+	_, err = env.mdb.RgbxTokenSymbol(deployAddr.String())
+	require.ErrorIs(t, err, ctypes.ErrNotFound)
 }
