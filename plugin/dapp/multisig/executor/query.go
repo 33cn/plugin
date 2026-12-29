@@ -250,12 +250,15 @@ func (m *MultiSig) Query_MultiSigTxConfirmedWeight(in *mty.ReqMultiSigTxInfo) (t
 	if multiSigTx == nil {
 		return nil, mty.ErrTxidNotExist
 	}
-	var totalWeight uint64
-	for _, owner := range multiSigTx.ConfirmedOwner {
-		totalWeight += owner.Weight
+	multiSigAcc, err := getMultiSigAccount(db, addr)
+	if err != nil {
+		return nil, err
 	}
-
-	return &mty.Uint64{Data: totalWeight}, nil
+	useCurWeight := false
+	if multiSigAcc != nil {
+		useCurWeight = m.GetAPI().GetConfig().IsDappFork(m.GetHeight(), mty.MultiSigX, mty.ForkMultiSigFixStaleWeight)
+	}
+	return &mty.Uint64{Data: confirmedWeight(multiSigAcc, multiSigTx, useCurWeight)}, nil
 }
 
 // Query_MultiSigAccUnSpentToday  获取指定资产当日还能使用的免多重签名的余额

@@ -1,5 +1,12 @@
 changelog
 
+## [1.77.8](https://github.com/33cn/plugin/compare/v1.77.7...v1.77.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* **multisig:** recompute confirmation weights from current owners ([d3b5f44](https://github.com/33cn/plugin/commit/d3b5f44bb5a8ca3bd1eef7075e9bf0302cca9c6d))
+
 ## [1.77.7](https://github.com/33cn/plugin/compare/v1.77.6...v1.77.7) (2026-12-26)
 
 
