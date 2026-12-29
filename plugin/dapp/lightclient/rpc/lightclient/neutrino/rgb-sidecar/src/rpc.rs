@@ -525,8 +525,16 @@ impl BtcdRpc {
                 Err(e) if is_no_tx_info(&e) => return Ok(txs),
                 Err(e) => return Err(e),
             };
-            let returned = value.as_array().map(|a| a.len()).unwrap_or(0);
-            txs.extend(self.parse_search_result(script, value));
+            let returned = value
+                .as_array()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "searchrawtransactions {address}: expected an array result, got {}",
+                        json_kind(&value)
+                    )
+                })?
+                .len();
+            txs.extend(self.parse_search_result(script, value)?);
             fetched += returned;
             pages += 1;
             // btcd returns exactly `count` entries whenever more are available, so a short page
@@ -592,44 +600,96 @@ impl BtcdRpc {
             .collect()
     }
 
-    fn parse_search_result(&self, script: &ScriptBuf, res: serde_json::Value) -> Vec<AddrTx> {
-        let arr = res.as_array().cloned().unwrap_or_default();
+    /// Parse one `searchrawtransactions` reply page.
+    ///
+    /// Every structural field the UTXO view depends on is required: a missing or malformed txid,
+    /// output index or scriptPubKey is an **error**, never skipped. Skipping an unparsable entry
+    /// would silently drop a live UTXO, mark the reply complete, and let `sync` irreversibly
+    /// demote a `Minted` seal to `Consumed`.
+    fn parse_search_result(
+        &self,
+        script: &ScriptBuf,
+        res: serde_json::Value,
+    ) -> Result<Vec<AddrTx>> {
+        let arr = res.as_array().ok_or_else(|| {
+            anyhow!(
+                "searchrawtransactions: expected an array result, got {}",
+                json_kind(&res)
+            )
+        })?;
         let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(txid) = item
-                .get("txid")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Txid::from_str(s).ok())
-            else {
-                continue;
+        for (idx, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                anyhow::bail!(
+                    "searchrawtransactions: entry {idx} is {}, expected an object",
+                    json_kind(item)
+                );
+            }
+            let txid_str = item.get("txid").and_then(|v| v.as_str()).ok_or_else(|| {
+                anyhow!("searchrawtransactions: entry {idx} is missing a string txid")
+            })?;
+            let txid = Txid::from_str(txid_str).map_err(|e| {
+                anyhow!("searchrawtransactions: entry {idx} has an invalid txid {txid_str:?}: {e}")
+            })?;
+            let confirmations = match item.get("confirmations") {
+                None | Some(serde_json::Value::Null) => 0,
+                Some(v) => v.as_i64().ok_or_else(|| {
+                    anyhow!(
+                        "searchrawtransactions: entry {idx} ({txid}) has an invalid confirmations value"
+                    )
+                })?,
             };
-            let confirmations = item
-                .get("confirmations")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let vouts = item.get("vout").and_then(|v| v.as_array()).ok_or_else(|| {
+                anyhow!("searchrawtransactions: entry {idx} ({txid}) is missing a vout array")
+            })?;
             let mut outputs = Vec::new();
-            if let Some(vouts) = item.get("vout").and_then(|v| v.as_array()) {
-                for vo in vouts {
-                    let Some(n) = vo.get("n").and_then(|v| v.as_u64()) else {
-                        continue;
+            for (vout_idx, vo) in vouts.iter().enumerate() {
+                if !vo.is_object() {
+                    anyhow::bail!(
+                        "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] is {}, expected an object",
+                        json_kind(vo)
+                    );
+                }
+                let n_raw = vo.get("n").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow!(
+                        "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] is missing a valid n"
+                    )
+                })?;
+                let n = u32::try_from(n_raw).map_err(|_| {
+                    anyhow!(
+                        "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] has n={n_raw} out of u32 range"
+                    )
+                })?;
+                let hex = vo
+                    .pointer("/scriptPubKey/hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] is missing scriptPubKey.hex"
+                        )
+                    })?;
+                let bytes = Vec::<u8>::from_hex(hex).map_err(|e| {
+                    anyhow!(
+                        "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] has invalid scriptPubKey.hex: {e}"
+                    )
+                })?;
+                if bytes == script.as_bytes() {
+                    let value_btc = match vo.get("value") {
+                        None | Some(serde_json::Value::Null) => 0.0,
+                        Some(v) => v.as_f64().ok_or_else(|| {
+                            anyhow!(
+                                "searchrawtransactions: entry {idx} ({txid}) vout[{vout_idx}] has an invalid value"
+                            )
+                        })?,
                     };
-                    let Some(hex) = vo.pointer("/scriptPubKey/hex").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let Ok(bytes) = Vec::<u8>::from_hex(hex) else {
-                        continue;
-                    };
-                    if bytes == script.as_bytes() {
-                        let value_btc = vo.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        outputs.push((
-                            n as u32,
-                            TxOutInfo {
-                                value: (value_btc * 100_000_000.0).round() as u64,
-                                script_pubkey: ScriptBuf::from_bytes(bytes),
-                                confirmations: confirmations.max(0) as u64,
-                            },
-                        ));
-                    }
+                    outputs.push((
+                        n,
+                        TxOutInfo {
+                            value: (value_btc * 100_000_000.0).round() as u64,
+                            script_pubkey: ScriptBuf::from_bytes(bytes),
+                            confirmations: confirmations.max(0) as u64,
+                        },
+                    ));
                 }
             }
             out.push(AddrTx {
@@ -638,7 +698,18 @@ impl BtcdRpc {
                 outputs,
             });
         }
-        out
+        Ok(out)
+    }
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
     }
 }
 
@@ -728,6 +799,8 @@ mod tests {
         entries: HashMap<String, Vec<Value>>,
         /// address -> JSON-RPC error object served for it (any request).
         errors: HashMap<String, Value>,
+        /// address -> raw `result` override (malformed replies for parser tests).
+        raw_results: HashMap<String, Value>,
         /// Ignore `skip` and always return a full first page (drives the page cap).
         always_full: bool,
         http_requests: usize,
@@ -739,6 +812,7 @@ mod tests {
             Self {
                 entries: HashMap::new(),
                 errors: HashMap::new(),
+                raw_results: HashMap::new(),
                 always_full: false,
                 http_requests: 0,
                 calls: Vec::new(),
@@ -802,6 +876,8 @@ mod tests {
             let address = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
             if let Some(err) = s.errors.get(address) {
                 (Value::Null, err.clone())
+            } else if let Some(raw) = s.raw_results.get(address) {
+                (raw.clone(), Value::Null)
             } else {
                 let skip = params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let count = params.get(3).and_then(|v| v.as_u64()).unwrap_or(100) as usize;
@@ -1085,6 +1161,106 @@ mod tests {
                 .len(),
             3,
             "the walk must stop at the bound instead of looping"
+        );
+    }
+    fn assert_malformed_rejected(name: &str, result: Value) {
+        let script = test_script(0x99);
+        let address = address_of(&script);
+        let mut state = MockState::new();
+        state.raw_results.insert(address, result);
+        let state = Arc::new(Mutex::new(state));
+        let rpc = mock_rpc(&state);
+        let err = rpc
+            .search_txs_for_script(&script)
+            .expect_err(&format!("{name}: malformed reply must fail"));
+        assert!(
+            !format!("{err:#}").is_empty(),
+            "{name}: error must carry a reason"
+        );
+        let slots = rpc.search_txs_for_scripts(&[script]);
+        assert!(
+            matches!(slots.as_slice(), [Err(_)]),
+            "{name}: batched path must surface the same error"
+        );
+    }
+
+    #[test]
+    fn malformed_search_results_are_errors_not_silently_skipped() {
+        let script = test_script(0x99);
+        let hex = script.as_bytes().to_hex_string(Case::Lower);
+        let good_txid = test_txid(7).to_string();
+        assert_malformed_rejected("non-array result", json!({"unexpected": "object"}));
+        assert_malformed_rejected("null result", Value::Null);
+        assert_malformed_rejected("entry not an object", json!(["not-an-object"]));
+        assert_malformed_rejected(
+            "missing txid",
+            json!([{
+                "confirmations": 1,
+                "vout": [{"n": 0, "value": 0.00001, "scriptPubKey": {"hex": hex}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "invalid txid",
+            json!([{
+                "txid": "not-a-txid",
+                "confirmations": 1,
+                "vout": [{"n": 0, "value": 0.00001, "scriptPubKey": {"hex": hex}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "missing vout n",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [{"value": 0.00001, "scriptPubKey": {"hex": hex}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "invalid vout n",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [{"n": "0", "value": 0.00001, "scriptPubKey": {"hex": hex}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "vout n out of range",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [{"n": u32::MAX as u64 + 1, "value": 0.00001, "scriptPubKey": {"hex": hex}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "missing scriptPubKey.hex",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [{"n": 0, "value": 0.00001, "scriptPubKey": {}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "bad scriptPubKey hex",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [{"n": 0, "value": 0.00001, "scriptPubKey": {"hex": "zz"}}],
+            }]),
+        );
+        assert_malformed_rejected(
+            "missing vout array",
+            json!([{"txid": good_txid, "confirmations": 1}]),
+        );
+        assert_malformed_rejected(
+            "malformed non-matching vout",
+            json!([{
+                "txid": good_txid,
+                "confirmations": 1,
+                "vout": [
+                    {"n": 0, "value": 0.00001, "scriptPubKey": {"hex": hex}},
+                    {"n": 1, "value": 0.00001, "scriptPubKey": {"hex": "not-hex"}},
+                ],
+            }]),
         );
     }
 }

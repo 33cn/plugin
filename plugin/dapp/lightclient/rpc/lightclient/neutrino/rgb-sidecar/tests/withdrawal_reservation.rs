@@ -78,12 +78,13 @@ fn pending_withdrawal_reserves_its_seals_and_abandon_releases_them() -> Result<(
     assert!(engine.ledger.is_seal_reserved(&genesis.to_string()));
     assert_eq!(first.used_fee_inputs, vec![fee_outpoint.to_string()]);
 
-    // A second build with no input_seals must not pick the reserved seal.
+    // A second build for a different request with no input_seals must not pick the reserved seal.
+    let other_inv = invoice(&asset.asset_id, 30_000_000)?;
     let err = engine
         .build_withdrawal(
             SYMBOL,
-            40_000_000,
-            &inv,
+            30_000_000,
+            &other_inv,
             &tss_addr,
             FEE_RATE,
             &[],
@@ -113,6 +114,130 @@ fn pending_withdrawal_reserves_its_seals_and_abandon_releases_them() -> Result<(
         std::slice::from_ref(&fee),
     )?;
     assert_ne!(rebuilt.txid, first.txid);
+    Ok(())
+}
+
+#[test]
+fn empty_input_seals_retry_replays_same_build_and_abandon_clears_index() -> Result<()> {
+    let (rpc, chain) = start_mock_btcd();
+    let tss_pubkey = pubkey_hex(&TSS_SECRET);
+    let (tss_addr, tss_script) = p2wpkh(&TSS_SECRET);
+    let (genesis_funding, genesis) = funding_tx(&tss_script, 200_000, 1);
+    let (fee_funding, fee_outpoint) = funding_tx(&tss_script, 100_000, 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.add_tx(genesis_funding);
+        c.add_tx(fee_funding);
+    }
+    let dir = data_dir("reserve-request-retry");
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+
+    let deposit =
+        |engine: &mut RgbEngine, input: OutPoint, amount: i64| -> Result<(OutPoint, OutPoint)> {
+            let created = engine.create_receive(SYMBOL, amount, None, None)?;
+            let pay = engine.build_transfer(
+                SYMBOL,
+                &[input],
+                &created.invoice,
+                &tss_script,
+                FEE_RATE,
+                RECIPIENT_BTC,
+            )?;
+            {
+                let mut c = chain.lock().unwrap();
+                c.add_tx(pay.psbt.unsigned_tx.clone());
+                for txin in &pay.psbt.unsigned_tx.input {
+                    c.spend(txin.previous_output);
+                }
+            }
+            engine.provide_consignment(&pay.consignment, Some(&created.receive_id))?;
+            Ok((
+                OutPoint {
+                    txid: pay.txid,
+                    vout: pay.recipient_vout,
+                },
+                OutPoint {
+                    txid: pay.txid,
+                    vout: pay.change_vout.expect("deposit leaves change"),
+                },
+            ))
+        };
+    let (_r1, c1) = deposit(&mut engine, genesis, 10_000)?;
+    let (_r2, _c2) = deposit(&mut engine, c1, 20_000)?;
+    engine.sync()?;
+    let minted = engine
+        .list_seals(SYMBOL)
+        .into_iter()
+        .filter(|s| s.status == SealStatus::Minted)
+        .count();
+    assert!(minted >= 2, "fixture needs at least two minted seals");
+
+    let inv = invoice(&asset.asset_id, 1_000)?;
+    let tss_addr = tss_addr.to_string();
+    let fee = FeeInputCandidate {
+        outpoint: fee_outpoint,
+        value: 100_000,
+        script_pubkey: tss_script.clone(),
+    };
+    let first = engine.build_withdrawal(
+        SYMBOL,
+        1_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    let reservations_before = engine.ledger.pending_seal_reservations.clone();
+    assert!(!reservations_before.is_empty());
+    assert_eq!(engine.ledger.withdrawal_requests.len(), 1);
+
+    // Simulate a lost response + sidecar restart: the request index and reservation persist.
+    drop(engine);
+    let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
+    let retried = engine.build_withdrawal(
+        SYMBOL,
+        1_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert_eq!(retried.txid, first.txid, "retry must return the same txid");
+    assert_eq!(
+        retried.psbt.serialize(),
+        first.psbt.serialize(),
+        "retry must return the same PSBT"
+    );
+    assert_eq!(
+        retried.consignment, first.consignment,
+        "retry must return the same consignment"
+    );
+    assert_eq!(
+        engine.ledger.pending_seal_reservations, reservations_before,
+        "retry must not add or change reservations"
+    );
+    assert_eq!(engine.ledger.withdrawal_requests.len(), 1);
+
+    // Abandon releases the reservation and removes the request index.
+    assert!(engine.abandon_withdrawal(&first.txid.to_string())?);
+    assert!(engine.ledger.pending_seal_reservations.is_empty());
+    assert!(engine.ledger.withdrawal_requests.is_empty());
+    let fresh = engine.build_withdrawal(
+        SYMBOL,
+        1_000,
+        &inv,
+        &tss_addr,
+        FEE_RATE,
+        &[],
+        std::slice::from_ref(&fee),
+    )?;
+    assert_ne!(
+        fresh.txid, first.txid,
+        "after abandon a fresh build may create a new transaction"
+    );
     Ok(())
 }
 
@@ -182,6 +307,7 @@ fn two_pending_withdrawals_select_disjoint_seals() -> Result<()> {
         script_pubkey: tss_script.clone(),
     };
     let inv = invoice(&asset.asset_id, 1_000)?;
+    let inv2 = invoice(&asset.asset_id, 2_000)?;
     let first = engine.build_withdrawal(
         SYMBOL,
         1_000,
@@ -193,8 +319,8 @@ fn two_pending_withdrawals_select_disjoint_seals() -> Result<()> {
     )?;
     let second = engine.build_withdrawal(
         SYMBOL,
-        1_000,
-        &inv,
+        2_000,
+        &inv2,
         &tss_addr,
         FEE_RATE,
         &[],

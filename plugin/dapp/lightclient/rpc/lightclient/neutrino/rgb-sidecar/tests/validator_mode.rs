@@ -29,6 +29,8 @@ use rgb_sidecar::store::{stock_path, DB_FILE};
 use rgb_sidecar::validator::ValidatorEngine;
 use tonic::{Code, Request};
 
+use rgb_sidecar::invoice::{consignment_from_bytes_with_resolver, consignment_to_bytes};
+
 const TSS_SECRET: [u8; 32] = [0x11; 32];
 const SYMBOL: &str = "USDT";
 const ISSUED: i64 = 100_000_000;
@@ -50,6 +52,10 @@ struct Fixture {
 /// A full engine that issues a contract and builds one deposit consignment, plus the declaration
 /// a validator needs to describe that contract.
 fn fixture(name: &str) -> Result<Fixture> {
+    fixture_with_broadcast(name, true)
+}
+
+fn fixture_with_broadcast(name: &str, broadcast_anchor: bool) -> Result<Fixture> {
     let (rpc, chain) = start_mock_btcd();
     let tss_pubkey = pubkey_hex(&TSS_SECRET);
     let (_addr, tss_script) = p2wpkh(&TSS_SECRET);
@@ -67,9 +73,11 @@ fn fixture(name: &str) -> Result<Fixture> {
         FEE_RATE,
         RECIPIENT_BTC,
     )?;
-    // The anchor has to be readable by the validator's btcd view as well (the consignment embeds
-    // it, but a real node would also serve it).
-    chain.lock().unwrap().add_tx(pay.psbt.unsigned_tx.clone());
+    // Most fixtures also publish the anchor so the validator's btcd view can serve it; the
+    // unbroadcast case intentionally leaves it out (the consignment embeds it).
+    if broadcast_anchor {
+        chain.lock().unwrap().add_tx(pay.psbt.unsigned_tx.clone());
+    }
 
     Ok(Fixture {
         rpc,
@@ -349,5 +357,90 @@ fn validator_enforces_the_expected_delivery_amount() -> Result<()> {
         matched.error
     );
     assert_eq!(matched.recipient_amount, AMOUNT);
+    Ok(())
+}
+
+/// B1: a signing node validating an unbroadcast withdrawal/transfer anchor has neither the tx in
+/// its local anchor cache nor on btcd; the consignment embeds it, and inspection must resolve the
+/// witness from that same embedded bundle so the recipient seal (and expected amount) is found.
+#[test]
+fn validator_validates_an_embedded_unbroadcast_anchor() -> Result<()> {
+    let fx = fixture_with_broadcast("validator-unbroadcast-issuer", false)?;
+    let engine = ValidatorEngine::open(validator_config(
+        &data_dir("validator-unbroadcast"),
+        &fx,
+        Network::Regtest,
+        true,
+    ))?;
+
+    let insp = engine.validate_consignment(&fx.consignment, Some(AMOUNT), Some(&fx.tss_script))?;
+    assert!(
+        insp.valid,
+        "an embedded unbroadcast anchor must validate: {:?}",
+        insp.error
+    );
+    assert_eq!(insp.recipient_amount, AMOUNT);
+    assert_eq!(
+        insp.recipient_seal_script.as_deref(),
+        Some(fx.tss_script.as_bytes()),
+        "the recipient seal must be resolved from the embedded witness tx"
+    );
+    assert!(
+        insp.recipient_seal.is_some(),
+        "the recipient seal outpoint must be produced"
+    );
+
+    // A full engine that never built this tx (no local_anchors entry) takes the same path.
+    let mut fresh = open_engine(
+        &data_dir("validator-unbroadcast-fresh"),
+        &fx.rpc,
+        &fx.tss_pubkey,
+    )?;
+    let insp = fresh.validate_consignment(&fx.consignment, Some(AMOUNT), Some(&fx.tss_script))?;
+    assert!(
+        insp.valid,
+        "a non-builder full engine must validate the embedded anchor: {:?}",
+        insp.error
+    );
+    assert_eq!(
+        insp.recipient_seal_script.as_deref(),
+        Some(fx.tss_script.as_bytes())
+    );
+    Ok(())
+}
+
+/// A tampered embedded witness (its RGB commitment output is rewritten) must be rejected by the
+/// consensus validation, never accepted on the strength of the embedded bytes alone.
+#[test]
+fn validator_rejects_a_tampered_embedded_witness() -> Result<()> {
+    let fx = fixture_with_broadcast("validator-tampered-issuer", false)?;
+    let engine = ValidatorEngine::open(validator_config(
+        &data_dir("validator-tampered"),
+        &fx,
+        Network::Regtest,
+        false,
+    ))?;
+
+    let mut consignment = consignment_from_bytes_with_resolver(&fx.consignment, None)?;
+    let last = consignment
+        .bundles
+        .len()
+        .checked_sub(1)
+        .expect("consignment carries a terminal bundle");
+    assert!(!consignment.bundles[last].tx.output.is_empty());
+    // Rewrite the OP_RETURN commitment output: the anchor no longer commits to the bundle.
+    consignment.bundles[last].tx.output[0].script_pubkey =
+        bitcoin::ScriptBuf::new_op_return([0xde, 0xad]);
+    let tampered = consignment_to_bytes(&consignment)?;
+
+    let insp = engine.validate_consignment(&tampered, Some(AMOUNT), Some(&fx.tss_script))?;
+    assert!(
+        !insp.valid,
+        "a tampered embedded witness tx must not validate"
+    );
+    assert!(
+        insp.error.is_some(),
+        "rejection carries an error message, never an empty success"
+    );
     Ok(())
 }

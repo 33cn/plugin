@@ -236,13 +236,21 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         "the change seal must be spendable again now that its tx is on chain"
     );
 
-    // ---- 3. the hazard: a naive rebuild picks another seal (and another fee input)
-    // `_new_outpoint` is the only reserved candidate now (the first fee UTXO was spent), so the
-    // rebuild has to spend the change seal plus this new fee input.
+    // ---- 3. the hazard: a naive rebuild for a different request picks another seal (and
+    // another fee input). `_new_outpoint` is the only reserved candidate now (the first fee UTXO
+    // was spent), so the rebuild has to spend the change seal plus this new fee input.
+    let naive_invoice = build_address_invoice(
+        Network::Regtest,
+        &p2wpkh(&[0x33; 32]).1,
+        asset.asset_id.parse()?,
+        InflatableFungibleAsset::schema().schema_id(),
+        WITHDRAW as u64,
+        None,
+    )?;
     let naive = engine.build_withdrawal(
         SYMBOL,
         WITHDRAW,
-        &user_invoice,
+        &naive_invoice,
         &tss_addr,
         FEE_RATE,
         &[],
@@ -375,7 +383,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     // error, not a quiet substitution with somebody else's build.
     let other_invoice = build_address_invoice(
         Network::Regtest,
-        &p2wpkh(&[0x33; 32]).1,
+        &p2wpkh(&[0x44; 32]).1,
         asset.asset_id.parse()?,
         InflatableFungibleAsset::schema().schema_id(),
         WITHDRAW as u64,

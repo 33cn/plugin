@@ -10,9 +10,9 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bitcoin::absolute::LockTime;
-use bitcoin::hashes::Hash as _;
+use bitcoin::hashes::{sha256, Hash as _};
 use bitcoin::script::Instruction;
 use bitcoin::sighash::SighashCache;
 use bitcoin::Network;
@@ -53,7 +53,7 @@ use crate::invoice::{
 };
 use crate::ledger::{
     AssetRec, FinalizedWithdrawalRec, Ledger, PendingConsolidationRec, PendingSettlementRec,
-    PrevoutRec, ReceiveRec, RecordedWithdrawal,
+    PrevoutRec, ReceiveRec, RecordedWithdrawal, WithdrawalRequestRec,
 };
 use crate::rpc::{BtcdRpc, TransactionConfirmation};
 use crate::store::{open_stock, stock_path, StockSnapshot};
@@ -268,8 +268,14 @@ pub struct ConsignmentInspection {
     pub schema_id: String,
     pub valid: bool,
     pub error: Option<String>,
-    /// seal outpoints closed by the transition (its inputs), resolved from the Stock.
+    /// seal outpoints closed by the consignment's transitions (its inputs, history included),
+    /// resolved from the Stock or, when the Stock has no state for the contract (validator
+    /// profile), from the consignment's own bundled genesis/transitions.
     pub closed_seals: Vec<String>,
+    /// seal outpoints closed by the terminal (last bundle's) transition(s) — the seals this
+    /// delivery actually spends. Used by `apply_expected_closed_seals` so the caller's expected
+    /// input set is matched against this transition rather than against historical closes.
+    pub terminal_closed_seals: Vec<String>,
     /// outpoints opened by the transition + amounts (witness-txid:vout).
     pub opened_seals: Vec<OpenedSealInfo>,
     /// the opened seal at the recipient's registered RGB seal script (or, for legacy
@@ -298,13 +304,13 @@ pub fn apply_expected_closed_seals(inspection: &mut ConsignmentInspection, expec
         out.dedup();
         out
     };
-    let got = normalize(&inspection.closed_seals);
+    let got = normalize(&inspection.terminal_closed_seals);
     let want = normalize(expected);
     if got != want {
         inspection.valid = false;
         inspection.error = Some(format!(
             "closed seals {:?} do not match expected {:?}",
-            inspection.closed_seals, expected
+            inspection.terminal_closed_seals, expected
         ));
         inspection.opened_seals.clear();
     }
@@ -3320,14 +3326,54 @@ impl RgbEngine {
         // 提现在 select_seals 阶段会报 "0 minted seals"（充值 settle 路径在 test_sim 里
         // 会显式 sync，提现路径漏了这步）。
         self.sync()?;
+        let request_key = withdrawal_request_key(
+            symbol,
+            amount,
+            recipient_invoice,
+            change_address,
+            chain33_tx_hash,
+        );
         let input_outpoints: Vec<OutPoint> = if input_seals.is_empty() {
+            // An empty-`input_seals` retry of a build already made for this request must return
+            // that build, not re-select seals: the first build reserved its seals, so selection
+            // would skip them and pick a different set (or fail), building a second, conflicting
+            // payment for the same burn.
+            if let Some(indexed) = self.ledger.withdrawal_requests.get(&request_key).cloned() {
+                match self.builds.get(&indexed.seal_set_key)? {
+                    Some(rec) => {
+                        return self.replay_recorded_withdrawal(
+                            rec,
+                            symbol,
+                            recipient_invoice,
+                            change_address,
+                            chain33_tx_hash,
+                            &request_key,
+                        );
+                    }
+                    None => bail!(
+                        "withdrawal request already has pending build {} but its build archive ({}) is missing",
+                        indexed.txid,
+                        indexed.seal_set_key
+                    ),
+                }
+            }
             let (seals, _total) = self.ledger.select_seals(symbol, amount)?;
             seals
                 .iter()
                 .map(|s| OutPoint::from_str(&s.outpoint))
                 .collect::<Result<_, _>>()?
         } else {
-            self.replay_input_seals(symbol, input_seals)?
+            let outpoints = self.replay_input_seals(symbol, input_seals)?;
+            let key = seal_set_key(&outpoints);
+            if let Some(indexed) = self.ledger.withdrawal_requests.get(&request_key) {
+                if indexed.seal_set_key != key {
+                    bail!(
+                        "withdrawal request already has pending build {} over different seals",
+                        indexed.txid
+                    );
+                }
+            }
+            outpoints
         };
         let change_script = Address::from_str(change_address)?
             .require_network(self.cfg.network)
@@ -3357,6 +3403,7 @@ impl RgbEngine {
                 recipient_invoice,
                 change_address,
                 chain33_tx_hash,
+                &request_key,
             );
         }
         let outcome = self.build_transfer_inner(
@@ -3404,11 +3451,18 @@ impl RgbEngine {
         // Reserve the spent seals for this pending build before persisting the ledger: a second
         // withdrawal/consolidation must not select the same seals while this build is in flight.
         self.ledger.reserve_seals(&txid_str, &input_seal_strings)?;
+        self.ledger.withdrawal_requests.insert(
+            request_key.clone(),
+            WithdrawalRequestRec {
+                txid: txid_str.clone(),
+                seal_set_key: seal_key.clone(),
+            },
+        );
         if let Err(e) = self.save() {
-            // The archive stays on disk so a retry replays it, but the in-memory reservation must
-            // not outlive the failed save: otherwise an in-process retry with empty `input_seals`
-            // would skip these seals at selection time and never reach the archive lookup.
+            // The archive stays on disk so a retry replays it, but the in-memory reservation and
+            // request index must not outlive the failed save.
             self.ledger.release_seal_reservations(&txid_str);
+            self.ledger.withdrawal_requests.remove(&request_key);
             return Err(e);
         }
         let all_input_outpoints = outcome
@@ -3451,6 +3505,7 @@ impl RgbEngine {
         recipient_invoice: &str,
         change_address: &str,
         chain33_tx_hash: &[u8],
+        request_key: &str,
     ) -> Result<BuildTransferOutcome> {
         if rec.asset_symbol != symbol {
             return Err(anyhow!(
@@ -3531,15 +3586,44 @@ impl RgbEngine {
             .map(|i| i.previous_output.to_string())
             .filter(|op| !seal_set.contains(op))
             .collect();
+        let finalized = self.ledger.finalized_withdrawals.contains_key(&rec.txid);
         // Re-arm the reservation for an unfinalized build (sticky replay of the same txid is
         // allowed to keep it). Finalized builds already consumed their seals.
-        if !self.ledger.finalized_withdrawals.contains_key(&rec.txid) {
+        if !finalized {
             self.ledger.reserve_seals(&rec.txid, &rec.input_outpoints)?;
+        }
+        let prior_index = self.ledger.withdrawal_requests.get(request_key).cloned();
+        let rec_seal_key = seal_set_key_of_strs(&rec.input_outpoints);
+        let index_changed = prior_index
+            .as_ref()
+            .is_none_or(|r| r.txid != rec.txid || r.seal_set_key != rec_seal_key);
+        if index_changed {
+            self.ledger.withdrawal_requests.insert(
+                request_key.to_string(),
+                WithdrawalRequestRec {
+                    txid: rec.txid.clone(),
+                    seal_set_key: rec_seal_key,
+                },
+            );
+        }
+        if !finalized || index_changed {
             if let Err(e) = self.save() {
                 // Match the fresh-build path: a failed ledger save must not leave the
-                // in-memory reservation behind, otherwise an in-process retry with empty
-                // input_seals would skip the seal before reaching the archive replay.
-                self.ledger.release_seal_reservations(&rec.txid);
+                // in-memory reservation/index behind, otherwise an in-process retry wouldn't see
+                // the same state.
+                if !finalized {
+                    self.ledger.release_seal_reservations(&rec.txid);
+                }
+                match prior_index {
+                    Some(prev) => {
+                        self.ledger
+                            .withdrawal_requests
+                            .insert(request_key.to_string(), prev);
+                    }
+                    None => {
+                        self.ledger.withdrawal_requests.remove(request_key);
+                    }
+                }
                 return Err(e);
             }
         }
@@ -3633,8 +3717,12 @@ impl RgbEngine {
             self.builds.remove(&key)?;
         }
         let previous_reservations = self.ledger.pending_seal_reservations.clone();
+        let previous_requests = self.ledger.withdrawal_requests.clone();
         let removed_pending = self.pending_withdrawals.remove(txid);
         self.ledger.release_seal_reservations(txid);
+        self.ledger
+            .withdrawal_requests
+            .retain(|_, rec| rec.txid != txid);
         if let Err(e) = self.save() {
             // Roll back the in-memory bookkeeping; the archive is already gone, and the retry
             // will treat the missing archive as an idempotent remove and persist the release.
@@ -3642,6 +3730,7 @@ impl RgbEngine {
                 self.pending_withdrawals.insert(txid.to_string(), p);
             }
             self.ledger.pending_seal_reservations = previous_reservations;
+            self.ledger.withdrawal_requests = previous_requests;
             return Err(e);
         }
         Ok(true)
@@ -4359,6 +4448,7 @@ pub(crate) fn inspect_consignment<V: SealScriptView + ?Sized>(
     let asset_id = consignment.contract_id().to_string();
     let schema_id = consignment.schema_id().to_string();
     let closed_seals = resolve_closed_seals(stock, consignment);
+    let terminal_closed_seals = resolve_terminal_closed_seals(stock, consignment);
     let (opened, recipient, recipient_script, recipient_amount) =
         inspect_opened_seals(view, consignment, expected_amount, expected_seal_script);
     ConsignmentInspection {
@@ -4367,6 +4457,7 @@ pub(crate) fn inspect_consignment<V: SealScriptView + ?Sized>(
         valid: false,
         error: None,
         closed_seals,
+        terminal_closed_seals,
         opened_seals: opened,
         recipient_seal: recipient,
         recipient_seal_script: recipient_script,
@@ -4375,25 +4466,63 @@ pub(crate) fn inspect_consignment<V: SealScriptView + ?Sized>(
 }
 
 /// Resolve the Bitcoin outpoints closed by a consignment's transition inputs, using the Stock's
-/// assignment state (opout -> seal).
+/// assignment state (opout -> seal) when it has the contract, otherwise the consignment's own
+/// bundled genesis/transitions (the validator profile never imports contract state).
+fn opout_seal_map(
+    stock: &SqliteStock,
+    consignment: &Consignment<true>,
+) -> HashMap<Opout, OutPoint> {
+    let mut opout_to_seal = consignment_opout_seals(consignment);
+    let contract_id = consignment.contract_id();
+    if let Ok(state) = stock.contract_state(contract_id) {
+        for a in state.fungible_all(None).filter_map(Result::ok) {
+            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+        }
+        for a in state.data_all(None).filter_map(Result::ok) {
+            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+        }
+        for a in state.rights_all(None).filter_map(Result::ok) {
+            opout_to_seal.insert(a.opout, a.seal.to_outpoint());
+        }
+    }
+    opout_to_seal
+}
+
+/// Build `opout -> seal outpoint` from the consignment alone: genesis allocations plus every
+/// transition's opened allocations, resolving `WitnessTx` seals against the bundle's witness
+/// transaction (the same anchor the Stock records when it accepts the bundle).
+fn consignment_opout_seals(consignment: &Consignment<true>) -> HashMap<Opout, OutPoint> {
+    let mut opout_to_seal = HashMap::new();
+    let genesis_id = consignment.genesis.id();
+    for (ty, assigns) in consignment.genesis.assignments.iter() {
+        for idx in 0..assigns.len_u16() {
+            if let Ok(Some(seal)) = assigns.revealed_seal_at(idx) {
+                opout_to_seal.insert(Opout::new(genesis_id, *ty, idx), seal.to_outpoint());
+            }
+        }
+    }
+    for bundle in consignment.bundled_witnesses() {
+        let witness_id = bundle.witness_id();
+        for kt in bundle.bundle().known_transitions.iter() {
+            for (ty, assigns) in kt.transition.assignments.iter() {
+                for idx in 0..assigns.len_u16() {
+                    if let Ok(Some(seal)) = assigns.revealed_seal_at(idx) {
+                        let outpoint = seal.resolve(witness_id).to_outpoint();
+                        opout_to_seal.insert(Opout::new(kt.opid, *ty, idx), outpoint);
+                    }
+                }
+            }
+        }
+    }
+    opout_to_seal
+}
+
+/// Resolve the Bitcoin outpoints closed by a consignment's transition inputs (history included).
 pub(crate) fn resolve_closed_seals(
     stock: &SqliteStock,
     consignment: &Consignment<true>,
 ) -> Vec<String> {
-    let contract_id = consignment.contract_id();
-    let Ok(state) = stock.contract_state(contract_id) else {
-        return vec![];
-    };
-    let mut opout_to_seal: HashMap<Opout, OutPoint> = HashMap::new();
-    for a in state.fungible_all(None).filter_map(Result::ok) {
-        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-    }
-    for a in state.data_all(None).filter_map(Result::ok) {
-        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-    }
-    for a in state.rights_all(None).filter_map(Result::ok) {
-        opout_to_seal.insert(a.opout, a.seal.to_outpoint());
-    }
+    let opout_to_seal = opout_seal_map(stock, consignment);
     let mut out = Vec::new();
     for bundle in consignment.bundled_witnesses() {
         for kt in bundle.bundle().known_transitions.iter() {
@@ -4401,6 +4530,27 @@ pub(crate) fn resolve_closed_seals(
                 if let Some(o) = opout_to_seal.get(&opout) {
                     out.push(o.to_string());
                 }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the Bitcoin outpoints closed by the terminal (last bundle's) transition(s) — the
+/// seals this delivery actually spends, without historical closes from ancestor bundles.
+fn resolve_terminal_closed_seals(
+    stock: &SqliteStock,
+    consignment: &Consignment<true>,
+) -> Vec<String> {
+    let Some(bundle) = consignment.bundles.last() else {
+        return vec![];
+    };
+    let opout_to_seal = opout_seal_map(stock, consignment);
+    let mut out = Vec::new();
+    for kt in bundle.bundle().known_transitions.iter() {
+        for opout in kt.transition.inputs().into_iter() {
+            if let Some(o) = opout_to_seal.get(&opout) {
+                out.push(o.to_string());
             }
         }
     }
@@ -4487,8 +4637,11 @@ fn inspect_opened_seals<V: SealScriptView + ?Sized>(
 /// registered RGB seal script (preferred) or the legacy shared TSS script; the validator profile
 /// accepts any script, and the signing node binds the reported script to its own derivation.
 ///
-/// The witness transaction is resolved through the view: for the full engine that includes the
-/// local anchor cache (an unbroadcast withdrawal anchor); for the validator it is the node only.
+/// The witness transaction is the one embedded in the consignment's witness bundle — the same
+/// source `OffchainResolver` serves to consensus validation. An unbroadcast anchor (withdrawal /
+/// consolidation) is neither on the node nor in another node's local anchor cache, so resolving
+/// from the chain-only view would hide the recipient seal on validator profiles and non-builder
+/// full engines. Fall back to the view only for a placeholder bundle without a transaction.
 fn receipt_in_bundle<V: SealScriptView + ?Sized>(
     view: &V,
     bundle: &WitnessBundle,
@@ -4496,7 +4649,11 @@ fn receipt_in_bundle<V: SealScriptView + ?Sized>(
     expected_seal_script: Option<&ScriptBuf>,
 ) -> Option<(String, i64, ScriptBuf)> {
     let wtxid = bundle.witness_id();
-    let tx = view.witness_tx(&wtxid)?;
+    let tx = if bundle.tx.input.is_empty() && bundle.tx.output.is_empty() {
+        view.witness_tx(&wtxid)?
+    } else {
+        bundle.tx.clone()
+    };
     let mut best: Option<(String, i64, ScriptBuf, bool)> = None;
     for kt in bundle.bundle().known_transitions.iter() {
         for assigns in kt.transition.assignments.values() {
@@ -5786,6 +5943,30 @@ fn single_key_witness_script_pubkey(ws: &ScriptBuf) -> Option<&[u8]> {
         _ => return None,
     };
     (pk.len() == 33 || pk.len() == 65).then_some(pk)
+}
+
+/// Stable identity of one withdrawal request (everything that stays the same across retries of
+/// the same chain33 burn), used to find an already-built withdrawal when `input_seals` is empty.
+fn withdrawal_request_key(
+    symbol: &str,
+    amount: i64,
+    recipient_invoice: &str,
+    change_address: &str,
+    chain33_tx_hash: &[u8],
+) -> String {
+    let mut buf = Vec::new();
+    for part in [
+        b"rgb-sidecar-withdrawal-request-v1".as_slice(),
+        symbol.as_bytes(),
+        &amount.to_le_bytes(),
+        recipient_invoice.as_bytes(),
+        change_address.as_bytes(),
+        chain33_tx_hash,
+    ] {
+        buf.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        buf.extend_from_slice(part);
+    }
+    format!("sha256:{}", sha256::Hash::hash(&buf))
 }
 
 pub fn seal_set_key(seals: &[OutPoint]) -> String {

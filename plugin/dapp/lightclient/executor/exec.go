@@ -19,7 +19,18 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 		elog.Error("Exec_BtcHeaders", "loadBtcChainState err", err)
 		return nil, ErrBtcGetLastHeader
 	}
-	plan, err := planBtcHeaders(state, headers.GetHeaders(), l.GetStateDB())
+	isBootstrap := len(state.GetNodes()) == 0
+	var anchor *btcTrustedAnchor
+	if isBootstrap && len(headers.GetHeaders()) > 0 {
+		params := ltypes.GetBtcChainParams(lightCfg.BtcNetName)
+		anchor, err = resolveBootstrapAnchor(headers.GetHeaders()[0], params)
+		if err != nil {
+			elog.Error("Exec_BtcHeaders resolve bootstrap anchor err", err)
+			return nil, err
+		}
+	}
+	plan, err := planBtcHeadersWithAnchor(state, headers.GetHeaders(), l.GetStateDB(),
+		bootstrapBtcAnchorNode(anchor))
 	if err != nil {
 		elog.Error("Exec_BtcHeaders", "planBtcHeaders err", err)
 		return nil, err
@@ -52,16 +63,6 @@ func (l *lightclient) Exec_BtcHeaders(headers *ltypes.BtcHeaders, tx *types.Tran
 	// 未切换（本批是一条合法的、但累积工作量不占优的分叉）：不改 canonical 链，
 	// 也不写任何状态——只留日志，运维据此能看到"收到了更轻的分叉"。
 	if plan.switched {
-		isBootstrap := len(state.GetNodes()) == 0
-		var anchor *btcTrustedAnchor
-		if isBootstrap {
-			params := ltypes.GetBtcChainParams(lightCfg.BtcNetName)
-			anchor, err = resolveBootstrapAnchor(headers.GetHeaders()[0], params)
-			if err != nil {
-				elog.Error("Exec_BtcHeaders resolve bootstrap anchor err", err)
-				return nil, err
-			}
-		}
 		receipt.KV = append(receipt.KV,
 			&types.KeyValue{
 				Key:   btcLastHeaderKey(),

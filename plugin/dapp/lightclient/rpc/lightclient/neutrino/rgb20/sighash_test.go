@@ -28,6 +28,7 @@ func checkSweepSighash(adapter *Adapter, psbtBytes []byte) error {
 func checkConsolidateSighash(adapter *Adapter, psbtBytes []byte) error {
 	return adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        psbtBytes,
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  []string{"aa:0"},
 		Amount:      1,

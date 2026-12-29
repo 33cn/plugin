@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 
 	pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
@@ -81,6 +82,44 @@ func chainhashFromHex(t *testing.T, hexByte string) chainhash.Hash {
 	return h
 }
 
+// consolidationValidation 构造侧车对一份合并非签 PSBT 的有效 RGB consignment 校验结果：
+// 关闭声明的输入 seal、在 PSBT txid 的共享 seal 输出上打开合计金额的收款 seal。
+func consolidationValidation(t *testing.T, psbtBytes []byte, sealOuts []string, amount int64,
+	poolScript []byte) *pb.ConsignmentValidation {
+	t.Helper()
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	require.NoError(t, err)
+	anchor := p.UnsignedTx.TxHash().String()
+	poolVout := -1
+	for i, out := range p.UnsignedTx.TxOut {
+		if bytes.Equal(out.PkScript, poolScript) {
+			poolVout = i
+			break
+		}
+	}
+	require.GreaterOrEqual(t, poolVout, 0, "fixture must contain the shared seal output")
+	outpoint := fmt.Sprintf("%s:%d", anchor, poolVout)
+	return &pb.ConsignmentValidation{
+		Valid:               true,
+		Amount:              amount,
+		AssetId:             mockSidecarAssetID,
+		ClosedSeals:         append([]string(nil), sealOuts...),
+		RecipientSeal:       outpoint,
+		RecipientSealScript: append([]byte(nil), poolScript...),
+		OpenedSeals: []*pb.OpenedSeal{
+			{Outpoint: outpoint, Amount: amount, AssetId: mockSidecarAssetID},
+		},
+	}
+}
+
+func repeatedConsolidationValidation(v *pb.ConsignmentValidation, n int) []*pb.ConsignmentValidation {
+	out := make([]*pb.ConsignmentValidation, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
 func TestValidateConsolidatePsbt_accepts_the_expected_shape(t *testing.T) {
 	mock := NewMockSidecar()
 	bridge := &fakeBridge{}
@@ -90,9 +129,12 @@ func TestValidateConsolidatePsbt_accepts_the_expected_shape(t *testing.T) {
 	for _, op := range f.sealOuts {
 		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
 	}
+	mock.ValidateResp = repeatedConsolidationValidation(
+		consolidationValidation(t, f.psbt, f.sealOuts, f.totalAsset, f.poolScript), 1)
 
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        f.psbt,
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -111,8 +153,11 @@ func TestValidateConsolidatePsbt_enforces_local_seal_asset_symbol(t *testing.T) 
 	for _, op := range f.sealOuts {
 		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
 	}
+	mock.ValidateResp = repeatedConsolidationValidation(
+		consolidationValidation(t, f.psbt, f.sealOuts, f.totalAsset, f.poolScript), 2)
 	base := ValidateConsolidateRequest{
 		Psbt:        f.psbt,
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -174,6 +219,7 @@ func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
 	// The fixture's inputs are fine; declaring a *different* seal set must be rejected.
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        f.psbt,
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  []string{f.sealOuts[0]},
 		Amount:      f.totalAsset,
@@ -190,6 +236,7 @@ func TestValidateConsolidatePsbt_rejects_wrong_inputs(t *testing.T) {
 	require.NoError(t, p.Serialize(&buf))
 	err = adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        buf.Bytes(),
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -216,6 +263,7 @@ func TestValidateConsolidatePsbt_rejects_a_non_pool_output(t *testing.T) {
 	require.NoError(t, p.Serialize(&buf))
 	err = adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        buf.Bytes(),
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -237,6 +285,7 @@ func TestValidateConsolidatePsbt_rejects_fee_above_the_cap(t *testing.T) {
 
 	err := adapter.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        f.psbt,
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -270,11 +319,14 @@ func consolidationAdapter(t *testing.T) (*Adapter, *MockSidecar, *fakeBridge, fu
 		InputAmounts:     []int64{1_500, 1_500},
 		InputSeals:       f.sealOuts,
 		UsedFeeInputs:    []string{feeOut.String()},
+		Consignment:      []byte("consignment"),
 		Txid:             "aa",
 		Fee:              5_000,
 		SharedSealScript: f.poolScript,
 		TotalAmount:      f.totalAsset,
 	}
+	mock.ValidateResp = repeatedConsolidationValidation(
+		consolidationValidation(t, f.psbt, f.sealOuts, f.totalAsset, f.poolScript), 4)
 	mock.FinalizeConsolidationResp = &pb.FinalizeConsolidationResponse{
 		Txid:         "aa",
 		SealOutpoint: "aa:1",
@@ -419,6 +471,7 @@ func TestConsolidate_ValidationFailureAbandonsBuiltPsbt(t *testing.T) {
 	badPsbt := buf.Bytes()
 	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{
 		Psbt:        badPsbt,
+		Consignment: []byte("consignment"),
 		InputSeals:  f.sealOuts,
 		TotalAmount: f.totalAsset,
 		Txid:        "bad-txid",
@@ -471,6 +524,7 @@ func TestConsolidate_ValidationFailureClearsBuiltRecord(t *testing.T) {
 	require.NoError(t, p.Serialize(&buf))
 	mock.BuildConsolidationResp = &pb.BuildConsolidationResponse{
 		Psbt:        buf.Bytes(),
+		Consignment: []byte("consignment"),
 		InputSeals:  f.sealOuts,
 		TotalAmount: f.totalAsset,
 		Txid:        "bad-txid",
@@ -651,6 +705,7 @@ func TestValidateConsolidatePsbt_rejects_userDepositScriptOutputs(t *testing.T) 
 	bridge.registerDepositScript(userDeposit, "1AmRYcURfDGxBhiaJAvEGdRkvkoM7ztn1u")
 
 	baseReq := ValidateConsolidateRequest{
+		Consignment: []byte("consignment"),
 		AssetSymbol: "RGB20_USDT",
 		InputSeals:  f.sealOuts,
 		Amount:      f.totalAsset,
@@ -856,4 +911,81 @@ func signedPSBTTxid(t *testing.T, psbtBytes []byte) string {
 	txid, _, ok := finalizedConsolidationFromMarker(psbtBytes)
 	require.True(t, ok)
 	return txid
+}
+
+// TestValidateConsolidatePsbt_requires_a_bound_rgb_consignment pins I3: PSBT structure/fees alone
+// are not enough; a consolidation PSBT must carry a valid RGB consignment that closes exactly the
+// PSBT seal inputs and opens the total amount on the shared seal script anchored at this txid.
+func TestValidateConsolidatePsbt_requires_a_bound_rgb_consignment(t *testing.T) {
+	mock := NewMockSidecar()
+	bridge := &fakeBridge{}
+	adapter, cleanup := newTestAdapter(t, mock, bridge)
+	defer cleanup()
+	f := newConsolidationFixture(t, bridge, 5_000)
+	for _, op := range f.sealOuts {
+		_ = adapter.seals.Add(&Seal{Outpoint: op, AssetSymbol: "RGB20_USDT", Amount: 1_500})
+	}
+	baseReq := ValidateConsolidateRequest{
+		Psbt:        f.psbt,
+		Consignment: []byte("consignment"),
+		AssetSymbol: "RGB20_USDT",
+		InputSeals:  f.sealOuts,
+		Amount:      f.totalAsset,
+		FeeRate:     2,
+		MaxFeeRate:  50,
+	}
+	validResp := func() *pb.ConsignmentValidation {
+		return consolidationValidation(t, f.psbt, f.sealOuts, f.totalAsset, f.poolScript)
+	}
+
+	t.Run("missing consignment fails closed", func(t *testing.T) {
+		req := baseReq
+		req.Consignment = nil
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&req),
+			"consolidation validation requires the RGB consignment")
+		require.Empty(t, mock.validateRequests(), "no sidecar call without a consignment")
+	})
+
+	t.Run("valid consignment sends the exact binding expectations to the sidecar", func(t *testing.T) {
+		mock.ValidateResp = []*pb.ConsignmentValidation{validResp()}
+		require.NoError(t, adapter.ValidateConsolidatePsbt(&baseReq))
+		reqs := mock.validateRequests()
+		require.Len(t, reqs, 1)
+		require.Equal(t, baseReq.Consignment, reqs[0].GetConsignment())
+		require.Equal(t, f.totalAsset, reqs[0].GetExpectedAmount())
+		require.Equal(t, f.poolScript, reqs[0].GetExpectedRecipientSeal())
+		require.Equal(t, f.sealOuts, reqs[0].GetExpectedClosedSeals())
+	})
+
+	t.Run("sidecar-invalid consignment is rejected", func(t *testing.T) {
+		mock.ValidateResp = []*pb.ConsignmentValidation{
+			{Valid: false, ErrorMessage: "tampered RGB transition"},
+		}
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&baseReq),
+			"consolidation consignment invalid: tampered RGB transition")
+	})
+
+	t.Run("consignment anchored at another tx is rejected", func(t *testing.T) {
+		resp := validResp()
+		resp.RecipientSeal = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:1"
+		mock.ValidateResp = []*pb.ConsignmentValidation{resp}
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&baseReq),
+			"does not match the psbt output")
+	})
+
+	t.Run("consignment for another contract is rejected", func(t *testing.T) {
+		resp := validResp()
+		resp.AssetId = "rgb:other-contract"
+		mock.ValidateResp = []*pb.ConsignmentValidation{resp}
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&baseReq),
+			"does not match asset")
+	})
+
+	t.Run("consignment that leaves an input seal unclosed is rejected", func(t *testing.T) {
+		resp := validResp()
+		resp.ClosedSeals = resp.ClosedSeals[:1]
+		mock.ValidateResp = []*pb.ConsignmentValidation{resp}
+		require.ErrorContains(t, adapter.ValidateConsolidatePsbt(&baseReq),
+			"is not closed by the consignment")
+	})
 }

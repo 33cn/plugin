@@ -356,6 +356,10 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	if strings.TrimSpace(contract.AssetID) == "" {
 		return nil, fmt.Errorf("asset %s has no contract id configured", req.AssetSymbol)
 	}
+	if contract.MinWithdraw > 0 && req.Amount < contract.MinWithdraw {
+		return nil, fmt.Errorf("withdraw amount %d is below minimum %d for %s",
+			req.Amount, contract.MinWithdraw, req.AssetSymbol)
+	}
 	// A1：用户 invoice 的收款脚本 / 合约 id / 金额必须绑定到实际交付。协调者自检与每个签名节点
 	// 都独立解析（签名节点解析链上 pending 的 TargetAddress），不采信对方声称的脚本。
 	invoiceBinding, err := a.ResolveWithdrawInvoice(req.RecipientInvoice, contract.AssetID)
@@ -492,6 +496,13 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	buildOwned := false
 	if !replayBuild {
 		if perr := a.persistPendingAbandon(rsp.Psbt); perr != nil {
+			// The build is never sticky-recorded (and never signed), so the reserved fee inputs
+			// are not spent by any finalized transaction: release them. If the immediate or
+			// background AbandonWithdrawal fails, the sidecar only holds an unsigned build
+			// archive that can no longer be finalized by this bridge.
+			if len(candidates) > 0 {
+				a.bridge.ReleaseWithdrawFeeInputs(candidates)
+			}
 			if aerr := a.abandonPendingWithdrawBuild(ctx, rsp.Psbt); aerr != nil {
 				log.Error("withdraw persist pending abandon failed and immediate abandon failed",
 					"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", perr, "abandonErr", aerr)
@@ -642,8 +653,18 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// Finalize（send_end）。
 	fin, err := a.sidecar.Load().FinalizeWithdrawal(ctx, &pb.FinalizeWithdrawalRequest{PsbtSigned: signedPsbt})
 	if err != nil {
+		// A transport-level failure leaves the outcome ambiguous: the sidecar may already have
+		// consumed the sealed inputs and recorded the finalized transaction. Keep the fee-input
+		// leases so no other flow can spend inputs that the finalized transaction requires.
+		if isAmbiguousSidecarFinalizeError(err) {
+			leaseCommitted = true
+		}
 		return nil, fmt.Errorf("sidecar FinalizeWithdrawal: %w", err)
 	}
+	// Once FinalizeWithdrawal succeeds the sidecar has consumed the sealed inputs and the
+	// finalized transaction spends these fee inputs. Any later failure (persistence, broadcast)
+	// must keep the leases: retrying will replay/broadcast the same finalized transaction.
+	leaseCommitted = true
 
 	// txid ↔ chain33 提现哈希 映射（跨重启）。
 	if err := a.putTxidMap(fin.Txid, req.Chain33TxHash); err != nil {
@@ -698,7 +719,6 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		"change_seal":     fin.ChangeSealOutpoint,
 	})
 
-	leaseCommitted = true
 	return &WithdrawResult{
 		Psbt:          rsp.Psbt,
 		Consignment:   rsp.Consignment,
@@ -706,6 +726,28 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 		RecipientSeal: fin.RecipientSealOutpoint,
 		ChangeSeal:    fin.ChangeSealOutpoint,
 	}, nil
+}
+
+// isAmbiguousSidecarFinalizeError reports whether a FinalizeWithdrawal RPC error leaves it
+// unknown whether the sidecar applied the finalize (timeout / connection loss / canceled / unknown).
+// Deterministic rejection codes (e.g. InvalidArgument, FailedPrecondition) are pre-finalize: the
+// sidecar rolls back its local state and the input seals were not consumed.
+func isAmbiguousSidecarFinalizeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		// Non-status errors are not a definitive pre-finalize rejection; treat as ambiguous so
+		// fee-input leases are kept rather than risking a finalized tx whose inputs get reused.
+		return true
+	}
+	switch st.Code() {
+	case codes.DeadlineExceeded, codes.Unavailable, codes.Canceled, codes.Unknown:
+		return true
+	default:
+		return false
+	}
 }
 
 // unsignedWithdrawTxid derives the txid of an unsigned withdrawal PSBT (segwit witness data

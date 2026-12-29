@@ -55,9 +55,10 @@ const (
 	// 核对、必须由本地配置显式打开；扫集有自己的一套完整核对，是生产路径。
 	transactionTypeBtcSweep = "btc-sweep"
 	// transactionTypeRgb20Consolidate seal 合并 PSBT 的签名通知类型：Payload = 合并上下文
-	// （rgb20.ConsolidateSignPayload JSON：输入 seal 集合、金额、费率），Psbt = 待签交易。
-	// 签名节点独立核对"输入正是那组 seal、输出只有一枚共享 seal 脚本 + 主池找零、费率在
-	// [1, 治理上限]"后参与签名（见 rgb20.Adapter.ValidateConsolidatePsbt）。
+	// （rgb20.ConsolidateSignPayload JSON：输入 seal 集合、金额、费率、侧车构造的 RGB
+	// consignment），Psbt = 待签交易。签名节点独立核对"输入正是那组 seal、输出只有一枚共享
+	// seal 脚本 + 主池找零、费率在 [1, 治理上限]，且 consignment 是绑定这笔 PSBT 的有效 RGB
+	// 状态转移"后参与签名（见 rgb20.Adapter.ValidateConsolidatePsbt）。
 	transactionTypeRgb20Consolidate = "rgb20-consolidate"
 
 	// Database bucket and keys
@@ -1471,6 +1472,7 @@ func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20
 	maxRate := int64(t.client.withdrawMaxFeeRateSatPerVbyteForSymbol(actualSymbol))
 	return &rgb20.ValidateConsolidateRequest{
 		Psbt:        psbtBytes,
+		Consignment: payload.Consignment,
 		AssetSymbol: payload.AssetSymbol,
 		InputSeals:  payload.InputSeals,
 		Amount:      payload.Amount,
@@ -1484,6 +1486,9 @@ func (t *tssService) consolidateValidateRequest(psbtBytes []byte, payload *rgb20
 func (t *tssService) signConsolidatePsbt(req *rgb20.ConsolidateSignRequest) ([]byte, error) {
 	if req == nil || len(req.Psbt) == 0 {
 		return nil, fmt.Errorf("invalid consolidation sign request: empty psbt")
+	}
+	if len(req.Consignment) == 0 {
+		return nil, fmt.Errorf("invalid consolidation sign request: missing RGB consignment")
 	}
 	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
 	if err != nil {

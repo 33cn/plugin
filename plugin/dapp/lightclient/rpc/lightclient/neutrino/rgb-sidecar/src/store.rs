@@ -209,16 +209,33 @@ impl StockSnapshot {
     /// Overwrite the database at `db_path` with this snapshot. The caller must have closed every
     /// connection to the database before calling.
     ///
-    /// The snapshot is copied into a temporary database beside `db_path` first and only renamed
-    /// over the live file after the copy completed, so a failed restore (disk full, unreadable
-    /// snapshot, ...) leaves the original database untouched instead of half-overwritten.
+    /// The snapshot is copied into a temporary database beside `db_path` and fsynced first. The
+    /// live database and its SQLite sidecars are then **moved aside** (never deleted first), the
+    /// temporary database is renamed into place and the parent directory is fsynced, and only
+    /// then are the backups removed. Any failure before that commit point rolls the live files
+    /// back from their backups, so a failed restore leaves the original database intact and
+    /// usable instead of half-overwritten or missing.
     pub fn restore(&self) -> Result<(), StoreError> {
+        self.restore_with_hook(|_| Ok(()))
+    }
+
+    fn restore_with_hook(
+        &self,
+        mut hook: impl FnMut(RestoreHookPoint) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self.db_path.with_file_name(format!(
             ".stock-restore-{}-{seq}.sqlite",
             std::process::id()
         ));
+        let backup_base = self
+            .db_path
+            .with_file_name(format!(".stock-backup-{}-{seq}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&backup_base);
+        for suffix in SIDECAR_SUFFIXES {
+            let _ = std::fs::remove_file(sidecar_path(&backup_base, suffix));
+        }
         let copy = (|| -> Result<(), StoreError> {
             let src = Connection::open(&self.path)
                 .map_err(|e| StoreError::at(&self.path, format!("open stock snapshot: {e}")))?;
@@ -231,6 +248,10 @@ impl StockSnapshot {
             }
             drop(dst);
             drop(src);
+            let file = std::fs::File::open(&tmp)
+                .map_err(|e| StoreError::at(&tmp, format!("open restored stock for fsync: {e}")))?;
+            file.sync_all()
+                .map_err(|e| StoreError::at(&tmp, format!("fsync restored stock: {e}")))?;
             Ok(())
         })();
         if let Err(e) = copy {
@@ -238,29 +259,60 @@ impl StockSnapshot {
             return Err(e);
         }
 
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = self.db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar = PathBuf::from(sidecar);
-            match std::fs::remove_file(&sidecar) {
-                Ok(()) => {}
+        // Keep the original database and its sidecars intact under backup names until the new
+        // database is durably in place. A crash or error in between can then roll back.
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut move_failed: Option<StoreError> = None;
+        let mut sources = Vec::with_capacity(1 + SIDECAR_SUFFIXES.len());
+        sources.push(self.db_path.clone());
+        for suffix in SIDECAR_SUFFIXES {
+            sources.push(sidecar_path(&self.db_path, suffix));
+        }
+        for src in sources {
+            let backup = if src == self.db_path {
+                backup_base.clone()
+            } else {
+                let suffix = src
+                    .strip_prefix(&self.db_path)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("");
+                sidecar_path(&backup_base, suffix)
+            };
+            match std::fs::rename(&src, &backup) {
+                Ok(()) => moved.push((src, backup)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(StoreError::at(
-                        &sidecar,
-                        format!("remove stale stock sidecar before restore: {e}"),
+                    move_failed = Some(StoreError::at(
+                        &src,
+                        format!("move stock aside to backup before restore: {e}"),
                     ));
+                    break;
                 }
             }
         }
-        std::fs::rename(&tmp, &self.db_path).map_err(|e| {
+        if let Some(e) = move_failed {
+            let _ = rollback_backups(&moved);
             let _ = std::fs::remove_file(&tmp);
-            StoreError::at(
+            return Err(e);
+        }
+        if let Err(e) = hook(RestoreHookPoint::BackupsMoved) {
+            return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp, &self.db_path) {
+            let e = StoreError::at(
                 &self.db_path,
                 format!("replace stock with restored snapshot: {e}"),
-            )
-        })?;
+            );
+            return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+        }
+        if let Err(e) = sync_parent_dir(&self.db_path) {
+            return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+        }
+        if let Err(e) = hook(RestoreHookPoint::Renamed) {
+            return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+        }
 
         let mode = match self.journal_mode.to_ascii_lowercase().as_str() {
             "delete" | "truncate" | "persist" | "memory" | "wal" | "off" => {
@@ -269,22 +321,121 @@ impl StockSnapshot {
             _ => "delete".to_string(),
         };
         if mode != "delete" {
-            let conn = Connection::open(&self.db_path).map_err(|e| {
-                StoreError::at(&self.db_path, format!("reopen restored stock: {e}"))
-            })?;
-            let _: String = conn
-                .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
-                    row.get(0)
-                })
-                .map_err(|e| {
-                    StoreError::at(
-                        &self.db_path,
-                        format!("restore stock journal mode ({mode}): {e}"),
-                    )
+            let pragma = (|| -> Result<(), StoreError> {
+                let conn = Connection::open(&self.db_path).map_err(|e| {
+                    StoreError::at(&self.db_path, format!("reopen restored stock: {e}"))
                 })?;
+                let _: String = conn
+                    .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|e| {
+                        StoreError::at(
+                            &self.db_path,
+                            format!("restore stock journal mode ({mode}): {e}"),
+                        )
+                    })?;
+                Ok(())
+            })();
+            if let Err(e) = pragma {
+                return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+            }
         }
+        if let Err(e) = hook(RestoreHookPoint::PragmaApplied) {
+            return Err(self.rollback_after_failed_restore(&moved, &tmp, e));
+        }
+
+        // Committed: drop the backups. Cleanup failure does not undo a durable restore; the
+        // backup files are inert and can be removed later.
+        for (_, backup) in moved {
+            if let Err(e) = std::fs::remove_file(&backup) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "rgb-sidecar: could not remove stock restore backup {}: {e}",
+                        backup.display()
+                    );
+                }
+            }
+        }
+        let _ = sync_parent_dir(&self.db_path);
         Ok(())
     }
+
+    /// Undo a restore that failed after moving the live files aside: remove the new database
+    /// (and any sidecars it created) and move the backups back. If moving the backups back also
+    /// fails the original error is returned with the rollback failure attached.
+    fn rollback_after_failed_restore(
+        &self,
+        moved: &[(PathBuf, PathBuf)],
+        tmp: &Path,
+        cause: StoreError,
+    ) -> StoreError {
+        let _ = std::fs::remove_file(tmp);
+        for suffix in [""].into_iter().chain(SIDECAR_SUFFIXES) {
+            let path = if suffix.is_empty() {
+                self.db_path.clone()
+            } else {
+                sidecar_path(&self.db_path, suffix)
+            };
+            let _ = std::fs::remove_file(&path);
+        }
+        match rollback_backups(moved) {
+            Ok(()) => {
+                let _ = sync_parent_dir(&self.db_path);
+                cause
+            }
+            Err(rb) => StoreError::at(
+                &self.db_path,
+                format!("{cause}; rolling back stock restore backups also failed: {rb}"),
+            ),
+        }
+    }
+}
+
+const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Test-only injection points inside [`StockSnapshot::restore_with_hook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreHookPoint {
+    BackupsMoved,
+    Renamed,
+    PragmaApplied,
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn rollback_backups(moved: &[(PathBuf, PathBuf)]) -> Result<(), StoreError> {
+    let mut first_err: Option<StoreError> = None;
+    for (original, backup) in moved.iter().rev() {
+        match std::fs::rename(backup, original) {
+            Ok(()) => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(StoreError::at(
+                        original,
+                        format!("restore stock backup {}: {e}", backup.display()),
+                    ));
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), StoreError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file = std::fs::File::open(dir)
+        .map_err(|e| StoreError::at(dir, format!("open stock directory for fsync: {e}")))?;
+    file.sync_all()
+        .map_err(|e| StoreError::at(dir, format!("fsync stock directory: {e}")))?;
+    Ok(())
 }
 
 impl Drop for StockSnapshot {
@@ -511,6 +662,139 @@ mod test {
         assert!(
             names.iter().all(|n| !n.starts_with(".stock-restore-")),
             "failed restore must clean up its temporary file: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_with_post_snapshot_data(name: &str) -> (PathBuf, StockSnapshot) {
+        let dir = dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(stock_path(&dir)).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let mut stock = open_stock(&dir).unwrap();
+        stock
+            .import_schema_definition(InflatableFungibleAsset::schema_definition())
+            .unwrap();
+        let snapshot = StockSnapshot::take(&stock_path(&dir)).unwrap();
+        stock
+            .import_schema_definition(BridgedFungibleAsset::schema_definition())
+            .unwrap();
+        drop(stock);
+        (dir, snapshot)
+    }
+
+    fn assert_restore_failed_intact(dir: &Path) {
+        let stock =
+            open_stock(dir).expect("the original database must still open after a failed restore");
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(
+            stock.schema(BFA_SCHEMA_ID).is_ok(),
+            "the live database must keep the rows written after the snapshot"
+        );
+        let mode: String = Connection::open(stock_path(dir))
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with(".stock-restore-") && !n.starts_with(".stock-backup-")),
+            "failed restore must clean up temporary and backup files: {names:?}"
+        );
+    }
+
+    #[test]
+    fn restore_failure_after_moving_sidecars_rolls_back_to_original() {
+        let (dir, snapshot) = snapshot_with_post_snapshot_data("restore-fail-moved");
+        let err = snapshot
+            .restore_with_hook(|point| {
+                if point == RestoreHookPoint::BackupsMoved {
+                    Err(StoreError::at(
+                        &snapshot.db_path,
+                        "injected failure after backup move",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("injected failure must fail the restore");
+        assert!(format!("{err}").contains("injected failure"));
+        assert_restore_failed_intact(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_failure_after_rename_rolls_back_to_original() {
+        let (dir, snapshot) = snapshot_with_post_snapshot_data("restore-fail-rename");
+        let err = snapshot
+            .restore_with_hook(|point| {
+                if point == RestoreHookPoint::Renamed {
+                    Err(StoreError::at(
+                        &snapshot.db_path,
+                        "injected failure after rename",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("injected failure must fail the restore");
+        assert!(format!("{err}").contains("injected failure"));
+        assert_restore_failed_intact(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_failure_after_pragma_rolls_back_to_original() {
+        let (dir, snapshot) = snapshot_with_post_snapshot_data("restore-fail-pragma");
+        let err = snapshot
+            .restore_with_hook(|point| {
+                if point == RestoreHookPoint::PragmaApplied {
+                    Err(StoreError::at(
+                        &snapshot.db_path,
+                        "injected failure after pragma",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("injected failure must fail the restore");
+        assert!(format!("{err}").contains("injected failure"));
+        assert_restore_failed_intact(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_restore_leaves_no_backup_or_temp_files() {
+        let (dir, snapshot) = snapshot_with_post_snapshot_data("restore-clean");
+        snapshot.restore().unwrap();
+        let stock = open_stock(&dir).unwrap();
+        assert!(stock.schema(IFA_SCHEMA_ID).is_ok());
+        assert!(
+            stock.schema(BFA_SCHEMA_ID).is_err(),
+            "successful restore must return to the snapshot state"
+        );
+        drop(stock);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with(".stock-restore-") && !n.starts_with(".stock-backup-")),
+            "successful restore must clean up temporary and backup files: {names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

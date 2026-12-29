@@ -16,10 +16,16 @@ mod common;
 use anyhow::{anyhow, Result};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, Psbt, ScriptBuf, Witness};
-use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
-use rgb_sidecar::engine::{
-    FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals, RgbEngine, RollbackFailurePhase,
+use common::{
+    data_dir, engine_config, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd,
+    MockChain,
 };
+use rgb_sidecar::config::ContractDecl;
+use rgb_sidecar::engine::{
+    apply_expected_closed_seals, FeeInputCandidate, FeeInputsInsufficient, NotEnoughSeals,
+    RgbEngine, RollbackFailurePhase,
+};
+use rgb_sidecar::validator::ValidatorEngine;
 use rgb_sidecar::SealStatus;
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +44,8 @@ struct Harness {
     rpc: String,
     dir: std::path::PathBuf,
     tss_pubkey: String,
+    asset_id: String,
+    genesis_hex: String,
 }
 
 fn harness(name: &str) -> Result<Harness> {
@@ -49,7 +57,7 @@ fn harness(name: &str) -> Result<Harness> {
 
     let dir = data_dir(name);
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
-    engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
+    let asset = engine.issue_asset_at(SYMBOL, "Tether USD", 8, ISSUED as u64, genesis)?;
     Ok(Harness {
         engine,
         chain,
@@ -58,6 +66,8 @@ fn harness(name: &str) -> Result<Harness> {
         rpc,
         dir,
         tss_pubkey,
+        asset_id: asset.asset_id,
+        genesis_hex: asset.genesis_consignment_hex,
     })
 }
 
@@ -775,5 +785,116 @@ fn finalize_consolidation_rollback_reopen_failure_poisons_engine() -> Result<()>
     }
     // The contract is still in the live ledger; only stock access is refused.
     assert!(h.engine.ledger.asset(SYMBOL).is_some());
+    Ok(())
+}
+
+/// The consolidation consignment is the RGB transition carried to signing nodes: it must close
+/// exactly the PSBT seal inputs, open the total amount on the shared seal script anchored at the
+/// PSBT txid, and validate on a validator-profile sidecar that holds no local anchor cache and
+/// no Stock contract state (expected_closed_seals resolves from the consignment itself).
+#[test]
+fn consolidation_consignment_binds_inputs_and_validates_on_a_validator() -> Result<()> {
+    let (mut h, seals) = three_seals("consolidate-consignment")?;
+    let (fee_tx, fee_outpoint) = funding_tx(&h.tss_script, 100_000, 82);
+    h.chain.lock().unwrap().add_tx(fee_tx);
+    let built = h
+        .engine
+        .build_consolidation(
+            SYMBOL,
+            3,
+            3,
+            0,
+            10,
+            &[fee_candidate(fee_outpoint, 100_000, &h.tss_script)],
+        )?
+        .expect("threshold reached");
+    let input_seals: Vec<String> = seals.iter().map(|o| o.to_string()).collect();
+    let mut sorted_input_seals = input_seals.clone();
+    sorted_input_seals.sort();
+    let shared = h.engine.shared_seal_script().clone();
+
+    let insp = h.engine.validate_consignment(
+        &built.consignment,
+        Some(built.total_amount),
+        Some(&shared),
+    )?;
+    assert!(
+        insp.valid,
+        "consolidation consignment must validate: {:?}",
+        insp.error
+    );
+    let mut terminal = insp.terminal_closed_seals.clone();
+    terminal.sort();
+    assert_eq!(
+        terminal, sorted_input_seals,
+        "the terminal transition must close exactly the PSBT seal inputs"
+    );
+    assert_eq!(
+        insp.recipient_seal.as_deref(),
+        Some(format!("{}:1", built.txid).as_str()),
+        "the opened seal must be anchored at the consolidation txid"
+    );
+    assert_eq!(
+        insp.recipient_seal_script.as_deref(),
+        Some(shared.as_bytes()),
+        "the opened seal must pay the shared seal script"
+    );
+    let mut checked = insp.clone();
+    apply_expected_closed_seals(&mut checked, &input_seals);
+    assert!(checked.valid, "expected input seals must match");
+    let mut wrong = insp.clone();
+    apply_expected_closed_seals(&mut wrong, &["00".repeat(32) + ":0"]);
+    assert!(!wrong.valid, "a mismatched expected seal set must fail");
+
+    // Validator profile: no local_anchors, no contract state in the stock, and the anchor is not
+    // on btcd; validation + closed-seal resolution must still work from the consignment.
+    let vcfg = || {
+        let mut cfg = engine_config(
+            &data_dir("consolidate-consignment-validator"),
+            &h.rpc,
+            &h.tss_pubkey,
+        );
+        cfg.contracts = vec![ContractDecl {
+            symbol: SYMBOL.to_string(),
+            asset_id: h.asset_id.clone(),
+            genesis_consignment: Some(h.genesis_hex.clone()),
+            genesis_consignment_file: None,
+        }];
+        cfg
+    };
+    let validator = ValidatorEngine::open(vcfg())?;
+    let vinsp = validator.validate_consignment(
+        &built.consignment,
+        Some(built.total_amount),
+        Some(&shared),
+    )?;
+    assert!(
+        vinsp.valid,
+        "validator must validate the unbroadcast consolidation consignment: {:?}",
+        vinsp.error
+    );
+    assert_eq!(
+        vinsp.terminal_closed_seals.len(),
+        input_seals.len(),
+        "validator must resolve every closed seal from the consignment"
+    );
+    assert!(
+        vinsp
+            .terminal_closed_seals
+            .iter()
+            .all(|s| input_seals.contains(s)),
+        "validator closed seals must equal the PSBT input seals: {:?}",
+        vinsp.terminal_closed_seals
+    );
+    assert_eq!(
+        vinsp.recipient_seal_script.as_deref(),
+        Some(shared.as_bytes())
+    );
+    let mut vchecked = vinsp.clone();
+    apply_expected_closed_seals(&mut vchecked, &input_seals);
+    assert!(
+        vchecked.valid,
+        "validator must enforce the expected input seals"
+    );
     Ok(())
 }

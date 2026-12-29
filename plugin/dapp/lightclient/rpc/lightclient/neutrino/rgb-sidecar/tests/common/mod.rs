@@ -44,6 +44,8 @@ pub struct MockChain {
     /// If set, `gettxout` for exactly this outpoint returns a JSON-RPC error (test hook for
     /// transient node failures; all other slots still answer normally).
     pub fail_txout: Option<OutPoint>,
+    /// address -> raw `searchrawtransactions` result override (malformed reply injection).
+    pub malformed_search: HashMap<String, Value>,
 }
 
 impl MockChain {
@@ -149,39 +151,44 @@ fn handle_request(chain: &Arc<Mutex<MockChain>>, req: &Value) -> Value {
         }
         "searchrawtransactions" => {
             let addr = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-            let script = Address::from_str(addr)
-                .ok()
-                .and_then(|a| a.require_network(Network::Regtest).ok())
-                .map(|a| a.script_pubkey());
-            let chain = chain.lock().unwrap();
-            let mut out = Vec::new();
-            for (txid, tx) in chain.txs.iter() {
-                let Some(script) = script.as_ref() else {
-                    continue;
-                };
-                let outputs: Vec<Value> = tx
-                    .output
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| &o.script_pubkey == script)
-                    .map(|(n, o)| {
-                        json!({
-                            "n": n,
-                            "value": o.value.to_sat() as f64 / 100_000_000.0,
-                            "scriptPubKey": {"hex": to_hex(o.script_pubkey.as_bytes())},
+            let malformed = chain.lock().unwrap().malformed_search.get(addr).cloned();
+            if let Some(raw) = malformed {
+                (raw, Value::Null)
+            } else {
+                let script = Address::from_str(addr)
+                    .ok()
+                    .and_then(|a| a.require_network(Network::Regtest).ok())
+                    .map(|a| a.script_pubkey());
+                let chain = chain.lock().unwrap();
+                let mut out = Vec::new();
+                for (txid, tx) in chain.txs.iter() {
+                    let Some(script) = script.as_ref() else {
+                        continue;
+                    };
+                    let outputs: Vec<Value> = tx
+                        .output
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| &o.script_pubkey == script)
+                        .map(|(n, o)| {
+                            json!({
+                                "n": n,
+                                "value": o.value.to_sat() as f64 / 100_000_000.0,
+                                "scriptPubKey": {"hex": to_hex(o.script_pubkey.as_bytes())},
+                            })
                         })
-                    })
-                    .collect();
-                if outputs.is_empty() {
-                    continue;
+                        .collect();
+                    if outputs.is_empty() {
+                        continue;
+                    }
+                    out.push(json!({
+                        "txid": txid,
+                        "confirmations": 100,
+                        "vout": outputs,
+                    }));
                 }
-                out.push(json!({
-                    "txid": txid,
-                    "confirmations": 100,
-                    "vout": outputs,
-                }));
+                (Value::Array(out), Value::Null)
             }
-            (Value::Array(out), Value::Null)
         }
         _ => (
             Value::Null,

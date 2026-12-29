@@ -291,6 +291,10 @@ type ConsolidateSignPayload struct {
 	AssetSymbol string   `json:"assetSymbol"`
 	Amount      int64    `json:"amount"`
 	FeeRate     int64    `json:"feeRate"`
+	// Consignment 侧车为这次合并构造的 RGB 自转移 consignment。签名节点必须独立跑
+	// ValidateConsignment 并把它锚定到 PSBT（收款 seal outpoint = PSBT txid:共享 seal 输出，
+	// 关闭的 seal 恰好是 PSBT 的 seal 输入），否则一笔只花 BTC 不更新 RGB 状态的交易会被签字。
+	Consignment []byte `json:"consignment,omitempty"`
 }
 
 // ConsolidateSignRequest 合并签名请求（协调者 → TSS 组）。
@@ -302,6 +306,9 @@ type ConsolidateSignRequest struct {
 // ValidateConsolidateRequest 签名节点对一笔合并 PSBT 的核对输入。
 type ValidateConsolidateRequest struct {
 	Psbt []byte
+	// Consignment 侧车构造的 RGB 自转移 consignment；缺失即拒绝（fail-closed）。签名节点用
+	// 侧车 ValidateConsignment 校验它，并核对它绑定的就是这笔 PSBT 的输入 seal 与共享 seal 输出。
+	Consignment []byte
 	// AssetSymbol 协调者声明的资产符号（声称值）。ValidateConsolidatePsbt 用本地 SealIndex
 	// 解析出的 seal 输入实际资产符号与之核对，并用实际符号决定治理费率上限。
 	AssetSymbol string
@@ -464,14 +471,19 @@ func (a *Adapter) Consolidate(ctx context.Context, req *ConsolidateRequest) (res
 	}
 	a.bridge.ReleaseWithdrawFeeInputs(unusedCandidates)
 
+	if len(built.GetConsignment()) == 0 {
+		return nil, fmt.Errorf("sidecar BuildConsolidation returned no RGB consignment")
+	}
 	payload := ConsolidateSignPayload{
 		InputSeals:  append([]string(nil), built.GetInputSeals()...),
 		AssetSymbol: req.AssetSymbol,
 		Amount:      built.GetTotalAmount(),
 		FeeRate:     feeRate,
+		Consignment: append([]byte(nil), built.GetConsignment()...),
 	}
 	if err := a.ValidateConsolidatePsbt(&ValidateConsolidateRequest{
 		Psbt:        built.GetPsbt(),
+		Consignment: payload.Consignment,
 		AssetSymbol: payload.AssetSymbol,
 		InputSeals:  payload.InputSeals,
 		Amount:      payload.Amount,
@@ -733,6 +745,14 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 	if req == nil || len(req.Psbt) == 0 {
 		return fmt.Errorf("invalid consolidation validate request")
 	}
+	// Fail-closed: without the RGB consignment there is no state transition to validate, and
+	// signing the PSBT would burn the input seals without updating RGB state.
+	if len(req.Consignment) == 0 {
+		return fmt.Errorf("consolidation validation requires the RGB consignment")
+	}
+	if a == nil || a.sidecar.Load() == nil {
+		return fmt.Errorf("sidecar unavailable")
+	}
 	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
 	if err != nil {
 		return fmt.Errorf("decode psbt: %w", err)
@@ -770,6 +790,7 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 
 	// ---- 输出侧 ----
 	poolOutputs := 0
+	poolVout := -1
 	var poolValue int64
 	var totalOutput int64
 	for i, out := range p.UnsignedTx.TxOut {
@@ -782,6 +803,7 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 		}
 		if bytes.Equal(out.PkScript, poolScript) {
 			poolOutputs++
+			poolVout = i
 			poolValue = out.Value
 			continue
 		}
@@ -802,14 +824,18 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 	if req.Amount <= 0 {
 		return fmt.Errorf("consolidation amount must be positive, got %d", req.Amount)
 	}
-	known, sum := 0, int64(0)
+	var sum int64
 	for _, op := range sealInputs {
-		if seal, ok := a.seals.Get(op); ok && seal.Amount > 0 {
-			known++
-			sum += seal.Amount
+		seal, ok := a.seals.Get(op)
+		if !ok {
+			return fmt.Errorf("consolidation seal input %s is not in the local seal index", op)
 		}
+		if seal.Amount <= 0 {
+			return fmt.Errorf("consolidation seal input %s has no positive local amount", op)
+		}
+		sum += seal.Amount
 	}
-	if known == len(sealInputs) && sum != req.Amount {
+	if sum != req.Amount {
 		return fmt.Errorf("consolidation amount %d does not match the local seals total %d", req.Amount, sum)
 	}
 
@@ -829,7 +855,81 @@ func (a *Adapter) ValidateConsolidatePsbt(req *ValidateConsolidateRequest) error
 		return fmt.Errorf("consolidation effective fee rate above governance cap: fee=%d basis=%d cap=%d",
 			fee, feeUpperBasis, req.MaxFeeRate)
 	}
+
+	// ---- RGB 状态转移（consignment）----
+	// 仅核对 BTC 交易形状不够：一笔输入脚本/金额/费率都合法、但没有任何有效 RGB 转移（或
+	// consignment 锚在别处）的交易一样能让签名节点签字，广播后输入 seal 被烧掉而 RGB 状态
+	// 未更新。必须由侧车校验 consignment 并核对它绑定的正是这笔 PSBT：金额 = 输入 seal 合计、
+	// 收款 seal 脚本 = 共享 seal 脚本、关闭的 seal 恰好是 PSBT 的 seal 输入、打开的收款 seal
+	// 锚定在 PSBT txid 的共享 seal 输出上。
+	expectedAssetID := a.consolidationAssetID(actualSymbol)
+	if expectedAssetID == "" {
+		return fmt.Errorf("consolidation asset %q has no configured contract id", actualSymbol)
+	}
+	v, err := a.sidecar.Load().ValidateConsignment(a.ctx, &pb.ValidateConsignmentRequest{
+		Consignment:           req.Consignment,
+		ExpectedAmount:        req.Amount,
+		ExpectedRecipientSeal: poolScript,
+		ExpectedClosedSeals:   sealInputs,
+	})
+	if err != nil {
+		return fmt.Errorf("validate consolidation consignment: %w", err)
+	}
+	if !v.GetValid() {
+		return fmt.Errorf("consolidation consignment invalid: %s", v.GetErrorMessage())
+	}
+	if v.GetAssetId() != expectedAssetID {
+		return fmt.Errorf("consolidation consignment asset contract %q does not match asset %q (%s)",
+			v.GetAssetId(), actualSymbol, expectedAssetID)
+	}
+	if !bytes.Equal(v.GetRecipientSealScript(), poolScript) {
+		return fmt.Errorf("consolidation consignment recipient seal script %x does not match the shared seal script %x",
+			v.GetRecipientSealScript(), poolScript)
+	}
+	anchor := p.UnsignedTx.TxHash().String()
+	expectedSealOutpoint := fmt.Sprintf("%s:%d", anchor, poolVout)
+	if v.GetRecipientSeal() != expectedSealOutpoint {
+		return fmt.Errorf("consolidation consignment anchor seal %q does not match the psbt output %q",
+			v.GetRecipientSeal(), expectedSealOutpoint)
+	}
+	if v.GetAmount() != req.Amount {
+		return fmt.Errorf("consolidation consignment amount %d does not match the declared amount %d",
+			v.GetAmount(), req.Amount)
+	}
+	closedSet := make(map[string]struct{}, len(v.GetClosedSeals()))
+	for _, cs := range v.GetClosedSeals() {
+		closedSet[strings.ToLower(strings.TrimSpace(cs))] = struct{}{}
+	}
+	for _, op := range sealInputs {
+		if _, ok := closedSet[strings.ToLower(strings.TrimSpace(op))]; !ok {
+			return fmt.Errorf("consolidation seal input %s is not closed by the consignment", op)
+		}
+	}
+	for _, seal := range v.GetOpenedSeals() {
+		if aid := seal.GetAssetId(); aid != "" && aid != expectedAssetID {
+			return fmt.Errorf("consolidation opened seal %s belongs to asset contract %q, expected %q",
+				seal.GetOutpoint(), aid, expectedAssetID)
+		}
+	}
 	return nil
+}
+
+// consolidationAssetID 按规范化符号查本节点注册的合约 id（规范化比较避免大小写差异绕过）。
+func (a *Adapter) consolidationAssetID(symbol string) string {
+	if a == nil || a.reg == nil {
+		return ""
+	}
+	if c, ok := a.reg.Get(symbol); ok {
+		return c.AssetID
+	}
+	for _, s := range a.reg.Symbols() {
+		if normalizeConsolidateAssetSymbol(s) == symbol {
+			if c, ok := a.reg.Get(s); ok {
+				return c.AssetID
+			}
+		}
+	}
+	return ""
 }
 
 // isConsolidationSealScript 判断输入脚本是否是桥控制的 RGB seal：

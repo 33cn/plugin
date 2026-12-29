@@ -13,6 +13,7 @@ use bitcoin::{OutPoint, ScriptBuf};
 use common::{data_dir, funding_tx, open_engine, p2wpkh, pubkey_hex, start_mock_btcd, MockChain};
 use rgb_sidecar::engine::{AnchorPending, RgbEngine};
 use rgb_sidecar::SealStatus;
+use serde_json::json;
 use std::sync::Mutex;
 
 const TSS_SECRET: [u8; 32] = [0x11; 32];
@@ -180,6 +181,70 @@ fn gettxout_error_does_not_demote_a_minted_seal() -> Result<()> {
 
     // Once the node answers again (genuine null = spent), demotion proceeds.
     h.chain.lock().unwrap().fail_txout = None;
+    h.engine.sync()?;
+    assert_eq!(status_of(&h, recipient), Some(SealStatus::Consumed));
+    Ok(())
+}
+
+#[test]
+fn malformed_search_result_does_not_demote_a_minted_seal() -> Result<()> {
+    let mut h = harness("lifecycle-malformed-search")?;
+    h.chain.lock().unwrap().confirmations = 10;
+    let genesis = h.genesis;
+    let seal_script = h.engine.shared_seal_script().clone();
+    let created = h.engine.create_receive_with_min_confirmations(
+        SYMBOL,
+        1_000,
+        None,
+        Some(&seal_script),
+        0,
+    )?;
+    let pay = h.engine.build_transfer(
+        SYMBOL,
+        &[genesis],
+        &created.invoice,
+        &h.tss_script,
+        FEE_RATE,
+        RECIPIENT_BTC,
+    )?;
+    {
+        let mut c = h.chain.lock().unwrap();
+        c.add_tx(pay.psbt.unsigned_tx.clone());
+        for txin in &pay.psbt.unsigned_tx.input {
+            c.spend(txin.previous_output);
+        }
+    }
+    h.engine
+        .provide_consignment(&pay.consignment, Some(&created.receive_id))?;
+    let recipient = OutPoint {
+        txid: pay.txid,
+        vout: pay.recipient_vout,
+    };
+    h.engine.sync()?;
+    assert_eq!(status_of(&h, recipient), Some(SealStatus::Minted));
+
+    // The seal is spent on the mock chain, but the address-index reply for its script is
+    // malformed (entry without txid). The parser must error, the wallet view is incomplete, and
+    // `sync` must not irreversibly demote the Minted seal. The main TSS script still answers
+    // normally, so the sweep is not empty and reaches the demotion gate.
+    {
+        let mut c = h.chain.lock().unwrap();
+        c.spend(recipient);
+        let addr = bitcoin::Address::from_script(&seal_script, bitcoin::Network::Regtest)
+            .unwrap()
+            .to_string();
+        c.malformed_search
+            .insert(addr, json!([{"confirmations": 1, "vout": []}]));
+    }
+    h.engine.sync()?;
+    assert_eq!(
+        status_of(&h, recipient),
+        Some(SealStatus::Minted),
+        "a malformed searchrawtransactions reply must not be read as 'spent'"
+    );
+
+    // Once the node answers valid JSON again (genuine absence = spent), demotion proceeds.
+    h.chain.lock().unwrap().malformed_search.clear();
     h.engine.sync()?;
     assert_eq!(status_of(&h, recipient), Some(SealStatus::Consumed));
     Ok(())

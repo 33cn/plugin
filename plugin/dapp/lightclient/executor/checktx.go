@@ -105,27 +105,31 @@ func (l *lightclient) checkBtcHeaders(tx *types.Transaction, headers *ltypes.Btc
 	chainCtx := newBtcChainContext(params)
 	timeSource := blockchain.NewMedianTime()
 
-	// B3/B4：本批必须挂到 canonical 链最近窗口里的某个节点上（分叉点可回退但深度受限），
-	// 且挂载/选链决策与 Exec 同源（见 planBtcHeaders）。超深度的分叉在这里就被拒（fail-closed）。
-	if _, err = planBtcHeaders(state, list, l.GetStateDB()); err != nil {
-		elog.Error("checkBtcHeaders planBtcHeaders reject", "firstHeight", list[0].GetHeight(),
-			"firstHash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
-		return err
-	}
-
 	// isBootstrap：链上还没有任何 BTC 头。有锚点的网络只接受最高锚点的直接子块（且该锚点必须
 	// 配置了可信头上下文）；无锚点的网络只接受创世或接创世的首个头（见 resolveBootstrapAnchor）。
 	isBootstrap := len(state.GetNodes()) == 0
-	var prevCtx blockchain.HeaderCtx
-	var prevHeader *ltypes.BtcHeader
-	var anchorHeight uint64
+	var anchor *btcTrustedAnchor
 	if isBootstrap {
-		anchor, err := resolveBootstrapAnchor(list[0], params)
+		anchor, err = resolveBootstrapAnchor(list[0], params)
 		if err != nil {
 			elog.Error("checkBtcHeaders bootstrap anchor reject", "height", list[0].GetHeight(),
 				"hash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
 			return err
 		}
+	}
+
+	// B3/B4：本批必须挂到 canonical 链最近窗口里的某个节点上（分叉点可回退但深度受限），
+	// 且挂载/选链决策与 Exec 同源（见 planBtcHeadersWithAnchor）。超深度的分叉在这里就被拒（fail-closed）。
+	if _, err = planBtcHeadersWithAnchor(state, list, l.GetStateDB(), bootstrapBtcAnchorNode(anchor)); err != nil {
+		elog.Error("checkBtcHeaders planBtcHeaders reject", "firstHeight", list[0].GetHeight(),
+			"firstHash", list[0].GetHash(), "prevHash", list[0].GetPreviousHash(), "err", err)
+		return err
+	}
+
+	var prevCtx blockchain.HeaderCtx
+	var prevHeader *ltypes.BtcHeader
+	var anchorHeight uint64
+	if isBootstrap {
 		anchorHeight = anchor.Height
 		switch {
 		case anchor.Height > 0:

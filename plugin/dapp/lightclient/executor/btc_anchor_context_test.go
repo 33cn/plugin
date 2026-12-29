@@ -244,3 +244,61 @@ func TestBtcAnchorMissingAncestorAboveAnchorFailsClosed(t *testing.T) {
 	_, _, err = e.submit([]*ltypes.BtcHeader{next})
 	require.ErrorIs(t, err, ErrBtcHeaderContextMissing)
 }
+
+// TestBtcBootstrapAnchorKeepsAnchorInWindow verifies that bootstrapping from a trusted
+// checkpoint with fewer than btcWorkWindowSize headers still keeps the anchor node (height H,
+// work=0) in the chain-state window, so a later legal fork branching from H can attach and
+// be selected by chainwork instead of failing with ErrBtcHeaderUnknownAncestor.
+func TestBtcBootstrapAnchorKeepsAnchorInWindow(t *testing.T) {
+	const anchorHeight = 2016
+	regtest := &chaincfg.RegressionNetParams
+	ts := types.Now().Add(-time.Hour)
+	anchor := mineBtcHeaderFrom(t, regtest.GenesisHash.String(), anchorHeight,
+		regtest.PowLimitBits, ts)
+	installTestBtcCheckpoints(t, regtest.Net, map[uint64]*ltypes.BtcHeader{anchorHeight: anchor})
+
+	e := newBtcNetTester(t, "regtest")
+
+	// Bootstrap with only 3 headers (H+1..H+3), far below the 25-node window.
+	var batch []*ltypes.BtcHeader
+	prev := anchor
+	for height := uint64(anchorHeight + 1); height <= anchorHeight+3; height++ {
+		prev = mineBtcHeader(t, prev, height, regtest.PowLimitBits, e.nextTimestamp())
+		batch = append(batch, prev)
+	}
+	_, log, err := e.submit(batch)
+	require.NoError(t, err)
+	require.True(t, log.GetCanonicalSwitched())
+
+	state := e.chainState()
+	require.Equal(t, []uint64{anchorHeight, anchorHeight + 1, anchorHeight + 2, anchorHeight + 3}, chainHeights(state))
+	require.Equal(t, anchor.GetHash(), chainNodeHashes(state)[anchorHeight])
+	require.Empty(t, state.GetNodes()[0].GetWork(), "anchor is the work origin (work=0)")
+
+	// A competing heavier fork branching directly from H must attach and switch canonical.
+	var fork []*ltypes.BtcHeader
+	prev = anchor
+	for height := uint64(anchorHeight + 1); height <= anchorHeight+5; height++ {
+		prev = mineBtcHeader(t, prev, height, regtest.PowLimitBits, e.nextTimestamp())
+		fork = append(fork, prev)
+	}
+	_, log, err = e.submit(fork)
+	require.NoError(t, err)
+	require.True(t, log.GetCanonicalSwitched())
+	require.EqualValues(t, anchorHeight, log.GetForkHeight())
+	require.Equal(t, fork[len(fork)-1].GetHash(), e.tip().GetHash())
+	state = e.chainState()
+	require.Equal(t, []uint64{anchorHeight, anchorHeight + 1, anchorHeight + 2, anchorHeight + 3, anchorHeight + 4, anchorHeight + 5},
+		chainHeights(state))
+	require.Equal(t, fork[0].GetHash(), chainNodeHashes(state)[anchorHeight+1])
+	require.Equal(t, anchor.GetHash(), chainNodeHashes(state)[anchorHeight])
+
+	// A lighter fork branching from H is still accepted (valid) but does not switch canonical.
+	lighter := []*ltypes.BtcHeader{
+		mineBtcHeader(t, anchor, anchorHeight+1, regtest.PowLimitBits, e.nextTimestamp()),
+	}
+	_, log, err = e.submit(lighter)
+	require.NoError(t, err)
+	require.False(t, log.GetCanonicalSwitched())
+	require.Equal(t, fork[len(fork)-1].GetHash(), e.tip().GetHash())
+}

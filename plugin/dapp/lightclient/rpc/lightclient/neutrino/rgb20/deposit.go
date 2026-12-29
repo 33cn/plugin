@@ -79,6 +79,10 @@ func (a *Adapter) CreateReceive(ctx context.Context, req *DepositRequest) (*Rece
 	if !ok {
 		return nil, fmt.Errorf("asset not registered: %s", req.AssetSymbol)
 	}
+	if contract.MinDeposit > 0 && req.Amount < contract.MinDeposit {
+		return nil, fmt.Errorf("deposit amount %d is below minimum %d for %s",
+			req.Amount, contract.MinDeposit, req.AssetSymbol)
+	}
 	if a.bridge == nil {
 		return nil, fmt.Errorf("chain33 bridge not set, cannot derive the RGB seal script")
 	}

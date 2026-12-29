@@ -3,9 +3,12 @@ package neutrino
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	rgb20pb "github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20/pb"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -73,7 +76,7 @@ func buildConsolidateAssetTestPSBT(t *testing.T, poolScript []byte, ops []string
 
 // newConsolidateTestService builds a signer-side tssService wired to a real rgb20 adapter
 // (mock sidecar) whose local SealIndex holds the given seal outpoints.
-func newConsolidateTestService(t *testing.T, seals map[string]string) (*tssService, *stubRgb20Bridge) {
+func newConsolidateTestService(t *testing.T, seals map[string]string) (*tssService, *stubRgb20Bridge, *rgb20.MockSidecar) {
 	t.Helper()
 	mock := rgb20.NewMockSidecar()
 	mock.Assets = append(mock.Assets, &rgb20pb.AssetInfo{
@@ -97,11 +100,33 @@ func newConsolidateTestService(t *testing.T, seals map[string]string) (*tssServi
 	for outpoint, symbol := range seals {
 		require.NoError(t, adapter.Seals().Add(&rgb20.Seal{Outpoint: outpoint, AssetSymbol: symbol, Amount: 1_000}))
 	}
-	return &tssService{client: &neutrinoClient{rgb20: adapter}}, bridge
+	return &tssService{client: &neutrinoClient{rgb20: adapter}}, bridge, mock
+}
+
+// consolidateAssetValidation 构造与 buildConsolidateAssetTestPSBT 匹配的侧车校验结果（txid 锚定
+// 在 PSBT txid 的 vout 0 共享 seal 输出）。
+func consolidateAssetValidation(t *testing.T, psbtBytes []byte, sealOuts []string, amount int64,
+	poolScript []byte) *rgb20pb.ConsignmentValidation {
+	t.Helper()
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	require.NoError(t, err)
+	anchor := p.UnsignedTx.TxHash().String()
+	outpoint := fmt.Sprintf("%s:0", anchor)
+	return &rgb20pb.ConsignmentValidation{
+		Valid:               true,
+		Amount:              amount,
+		AssetId:             mockSidecarAssetID,
+		ClosedSeals:         append([]string(nil), sealOuts...),
+		RecipientSeal:       outpoint,
+		RecipientSealScript: append([]byte(nil), poolScript...),
+		OpenedSeals: []*rgb20pb.OpenedSeal{
+			{Outpoint: outpoint, Amount: amount, AssetId: mockSidecarAssetID},
+		},
+	}
 }
 
 func TestConsolidateValidateRequest_UsesVerifiedSealAssetSymbol(t *testing.T) {
-	ts, bridge := newConsolidateTestService(t, map[string]string{
+	ts, bridge, mock := newConsolidateTestService(t, map[string]string{
 		consolidateSealOpA: "RGB20_USDT",
 		consolidateSealOpB: "RGB20_USDT",
 	})
@@ -124,9 +149,13 @@ func TestConsolidateValidateRequest_UsesVerifiedSealAssetSymbol(t *testing.T) {
 		AssetSymbol: "RGB20_USDT",
 		Amount:      2_000,
 		FeeRate:     2,
+		Consignment: []byte("consignment"),
 	}
 
 	t.Run("matching symbol uses the asset override", func(t *testing.T) {
+		mock.ValidateResp = []*rgb20pb.ConsignmentValidation{
+			consolidateAssetValidation(t, psbtBytes, base.InputSeals, base.Amount, bridge.poolScript),
+		}
 		req, err := ts.consolidateValidateRequest(psbtBytes, &base)
 		require.NoError(t, err)
 		require.Equal(t, int64(100), req.MaxFeeRate,
@@ -177,7 +206,7 @@ func TestConsolidateValidateRequest_UsesVerifiedSealAssetSymbol(t *testing.T) {
 
 func TestConsolidateValidateRequest_RejectsUnknownOrMixedSeals(t *testing.T) {
 	t.Run("unknown seal is rejected before any cap lookup", func(t *testing.T) {
-		ts, bridge := newConsolidateTestService(t, map[string]string{
+		ts, bridge, _ := newConsolidateTestService(t, map[string]string{
 			consolidateSealOpA: "RGB20_USDT",
 		})
 		ts.client.bridgeConfig = effectiveFeeRateReader(t, "RGB20_USDT", 100, 20)
@@ -193,7 +222,7 @@ func TestConsolidateValidateRequest_RejectsUnknownOrMixedSeals(t *testing.T) {
 	})
 
 	t.Run("seals of different assets are rejected", func(t *testing.T) {
-		ts, bridge := newConsolidateTestService(t, map[string]string{
+		ts, bridge, _ := newConsolidateTestService(t, map[string]string{
 			consolidateSealOpA: "RGB20_USDT",
 			consolidateSealOpB: "RGB20_OTHER",
 		})
@@ -238,4 +267,48 @@ func TestRgb20WithdrawMaxFeeRate_EffectivePerSymbol(t *testing.T) {
 	require.Equal(t, int64(100), n.Rgb20WithdrawMaxFeeRate("RGB20_USDT"))
 	require.Equal(t, int64(20), n.Rgb20WithdrawMaxFeeRate("RGB20_OTHER"))
 	require.Equal(t, int64(20), n.Rgb20WithdrawMaxFeeRate(rtypes.BTCSymbol))
+}
+
+// TestHandleRgb20ConsolidateSign_RejectsMissingOrForgedRGBConsignment pins I3's signing-node
+// gate: a consolidation PSBT whose scripts, amounts and fee are valid but which carries no RGB
+// transition (missing or sidecar-invalid consignment) must be refused before any signing.
+func TestHandleRgb20ConsolidateSign_RejectsMissingOrForgedRGBConsignment(t *testing.T) {
+	ts, bridge, mock := newConsolidateTestService(t, map[string]string{
+		consolidateSealOpA: "RGB20_USDT",
+		consolidateSealOpB: "RGB20_USDT",
+	})
+	psbtBytes := buildConsolidateAssetTestPSBT(t, bridge.poolScript,
+		[]string{consolidateSealOpA, consolidateSealOpB})
+	payload := rgb20.ConsolidateSignPayload{
+		InputSeals:  []string{consolidateSealOpA, consolidateSealOpB},
+		AssetSymbol: "RGB20_USDT",
+		Amount:      2_000,
+		FeeRate:     2,
+	}
+
+	t.Run("missing consignment is refused", func(t *testing.T) {
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		err = ts.handleRgb20ConsolidateSign(&ltypes.TssSignNotify{
+			Payload: body,
+			Psbt:    psbtBytes,
+		})
+		require.ErrorContains(t, err, "consolidation validation requires the RGB consignment")
+		require.Empty(t, mock.ValidateResp, "sidecar must not be consulted without a consignment")
+	})
+
+	t.Run("forged consignment rejected by the sidecar is refused", func(t *testing.T) {
+		forged := payload
+		forged.Consignment = []byte("forged-rgb-transition")
+		body, err := json.Marshal(forged)
+		require.NoError(t, err)
+		mock.ValidateResp = []*rgb20pb.ConsignmentValidation{
+			{Valid: false, ErrorMessage: "rgb transition invalid"},
+		}
+		err = ts.handleRgb20ConsolidateSign(&ltypes.TssSignNotify{
+			Payload: body,
+			Psbt:    psbtBytes,
+		})
+		require.ErrorContains(t, err, "consolidation consignment invalid: rgb transition invalid")
+	})
 }

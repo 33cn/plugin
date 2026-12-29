@@ -88,6 +88,21 @@ pub struct ReceiveRec {
     pub min_confirmations: u32,
 }
 
+/// Index entry for an empty-`input_seals` retry of a withdrawal built under a stable request
+/// identity (symbol, amount, recipient invoice, change address, chain33 burn hash).
+///
+/// An empty-`input_seals` retry is otherwise indistinguishable from a fresh withdrawal: once the
+/// first build reserved its seals, `select_seals` skips them and picks a different set (or
+/// fails), so the archived build can never be reached and a second, conflicting payment can be
+/// built for the same burn. This index points that retry back at the already-built archive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WithdrawalRequestRec {
+    /// txid of the built (and possibly already finalized) transaction.
+    pub txid: String,
+    /// Archive key (`engine::seal_set_key`) of the build's seal set.
+    pub seal_set_key: String,
+}
+
 /// A withdrawal whose RGB transition has already been merged into the Stock.
 ///
 /// Persisted (not just kept in memory) so `finalize_withdrawal` stays idempotent **across a
@@ -219,6 +234,10 @@ pub struct Ledger {
     /// Persisted so a sidecar restart does not forget the reservation; released (and the seal
     /// consumed) by `finalize_withdrawal`/`finalize_consolidation`, or by the abandon paths.
     pub pending_seal_reservations: BTreeMap<String, String>,
+    /// Stable request identity -> build index for withdrawal retries (see
+    /// [`WithdrawalRequestRec`]). Kept until the build is abandoned; survives restart so an
+    /// empty-`input_seals` retry finds the recorded build instead of re-selecting seals.
+    pub withdrawal_requests: BTreeMap<String, WithdrawalRequestRec>,
     /// Consolidation builds awaiting signature (txid -> record). Persisted together with the
     /// seal reservations above so a restart neither forgets a reserved seal nor loses the pending
     /// build needed to finalize or abandon it.
@@ -256,6 +275,8 @@ struct LedgerFile {
     #[serde(default)]
     pending_seal_reservations: BTreeMap<String, String>,
     #[serde(default)]
+    withdrawal_requests: BTreeMap<String, WithdrawalRequestRec>,
+    #[serde(default)]
     pending_consolidations: BTreeMap<String, PendingConsolidationRec>,
     #[serde(default)]
     pending_settlements: BTreeMap<String, PendingSettlementRec>,
@@ -275,6 +296,7 @@ struct LedgerFileRef<'a> {
     finalized_withdrawals: &'a BTreeMap<String, FinalizedWithdrawalRec>,
     spent_opouts: &'a BTreeSet<String>,
     pending_seal_reservations: &'a BTreeMap<String, String>,
+    withdrawal_requests: &'a BTreeMap<String, WithdrawalRequestRec>,
     pending_consolidations: &'a BTreeMap<String, PendingConsolidationRec>,
     pending_settlements: &'a BTreeMap<String, PendingSettlementRec>,
 }
@@ -295,6 +317,7 @@ impl Ledger {
             finalized_withdrawals: file.finalized_withdrawals,
             spent_opouts: file.spent_opouts,
             pending_seal_reservations: file.pending_seal_reservations,
+            withdrawal_requests: file.withdrawal_requests,
             pending_consolidations: file.pending_consolidations,
             pending_settlements: file.pending_settlements,
             legacy_builds: file.withdrawal_builds,
@@ -323,6 +346,7 @@ impl Ledger {
             finalized_withdrawals: &self.finalized_withdrawals,
             spent_opouts: &self.spent_opouts,
             pending_seal_reservations: &self.pending_seal_reservations,
+            withdrawal_requests: &self.withdrawal_requests,
             pending_consolidations: &self.pending_consolidations,
             pending_settlements: &self.pending_settlements,
         };

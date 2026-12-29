@@ -193,6 +193,27 @@ type btcHeadersPlan struct {
 // 因此 CheckTx 与 Exec 可以复用同一套确定性逻辑。sdb 是共识 statedb 的逐高度头表，
 // 用于在切换到更短分支后把新窗口补回满（见 backfillBtcWorkWindow）。
 func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sdb dbm.KV) (*btcHeadersPlan, error) {
+	return planBtcHeadersWithAnchor(state, headers, sdb, nil)
+}
+
+// bootstrapBtcAnchorNode 把受信任的 bootstrap 锚点转成窗口节点（work=0，即本链 work 原点）。
+// 高度 0（创世）由 chaincfg 合成、不落盘，也不放入窗口，保持无锚点网络的行为不变。
+func bootstrapBtcAnchorNode(anchor *btcTrustedAnchor) *ltypes.BtcChainNode {
+	if anchor == nil || anchor.Height == 0 {
+		return nil
+	}
+	return &ltypes.BtcChainNode{
+		Height: anchor.Height,
+		Hash:   anchor.Hash,
+		Work:   encodeBtcWork(new(big.Int)),
+	}
+}
+
+// planBtcHeadersWithAnchor 同 planBtcHeaders，但在 bootstrap 时把受信任锚点节点也放进新窗口：
+// 窗口因此覆盖锚点 H，后续从 H 分叉的合法重组可以定位到挂载点（而不必等锚点 height 到达窗口）。
+// 锚点只在高度/父哈希与本批首个头匹配时加入，工作量仍从本批首个头起算（锚点 work=0）。
+func planBtcHeadersWithAnchor(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sdb dbm.KV,
+	anchor *ltypes.BtcChainNode) (*btcHeadersPlan, error) {
 	if len(headers) == 0 {
 		return nil, types.ErrInvalidParam
 	}
@@ -200,11 +221,17 @@ func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sd
 	plan := &btcHeadersPlan{headers: headers, tip: headers[len(headers)-1]}
 
 	attachWork := new(big.Int)
+	var bootstrapAnchor *ltypes.BtcChainNode
 	if len(nodes) == 0 {
 		// bootstrap：链上还没有任何索引，本批首个头的父块必须锚定到创世或已知 checkpoint
-		// （见 checkBootstrapAnchor），该锚点不在窗口里，工作量从本批首个头起算。
+		// （见 checkBootstrapAnchor），工作量从本批首个头起算。
 		if headers[0].GetHeight() > 0 {
 			plan.forkHeight = headers[0].GetHeight() - 1
+		}
+		if anchor != nil && headers[0].GetHeight() > 0 &&
+			anchor.GetHeight() == plan.forkHeight &&
+			anchor.GetHash() == headers[0].GetPreviousHash() {
+			bootstrapAnchor = anchor
 		}
 	} else {
 		attach, err := findBtcAttachNode(state, headers[0])
@@ -232,7 +259,10 @@ func planBtcHeaders(state *ltypes.BtcChainState, headers []*ltypes.BtcHeader, sd
 
 	// 切换：新窗口 = 旧窗口里 <= forkHeight 的节点（分叉点及其之前，两条链共有）+ 本批节点，
 	// 再截取最近 btcWorkWindowSize 个（新 tip 更低时，被替换掉的旧分支节点会自然滑出窗口）。
-	newNodes := make([]*ltypes.BtcChainNode, 0, len(nodes)+len(headers))
+	newNodes := make([]*ltypes.BtcChainNode, 0, len(nodes)+len(headers)+1)
+	if bootstrapAnchor != nil {
+		newNodes = append(newNodes, bootstrapAnchor)
+	}
 	for _, node := range nodes {
 		if node.GetHeight() <= plan.forkHeight {
 			newNodes = append(newNodes, node)
