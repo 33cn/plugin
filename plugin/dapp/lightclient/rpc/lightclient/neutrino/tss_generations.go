@@ -1254,7 +1254,11 @@ func anchorGenerationMatchesMaterial(it *rtypes.CrossChainGenerationInfo,
 func checkAbsentSymbolAnchor(symbol string, target *generationKeyMaterial,
 	queryGenerations func(string) ([]*rtypes.CrossChainGenerationInfo, error),
 	queryHeight func() (int64, error)) error {
-	if target == nil || target.PublicKey == nil {
+	if target == nil {
+		return &errGenerationDKGRefused{Symbol: symbol, Generation: 0,
+			Reason: "target generation material is missing"}
+	}
+	if target.PublicKey == nil {
 		return &errGenerationDKGRefused{Symbol: symbol, Generation: target.Generation,
 			Reason: "target generation material is missing"}
 	}

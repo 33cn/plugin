@@ -437,3 +437,21 @@ func TestVerifyGenerationOnChain_terminalSubmitRefusal(t *testing.T) {
 		})
 	}
 }
+
+// TestIsTerminalDKGCommitError_textSentinels ensures plain text forms of the three shared
+// DKG sentinels (without errors.Is matching) are still treated as terminal.
+func TestIsTerminalDKGCommitError_textSentinels(t *testing.T) {
+	for _, sentinel := range []error{
+		rtypes.ErrDkgAnchorKeyMismatch,
+		rtypes.ErrDkgGenerationMismatch,
+		rtypes.ErrDkgAnchorUnavailable,
+	} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			err := errors.New(sentinel.Error())
+			require.False(t, errors.Is(err, sentinel), "premise: text-only error must not match errors.Is")
+			require.True(t, isTerminalDKGCommitError(err))
+			require.True(t, isTerminalDKGCommitError(fmt.Errorf("wrapped: %s", sentinel.Error())))
+		})
+	}
+	require.False(t, isTerminalDKGCommitError(errors.New("some other error")))
+}

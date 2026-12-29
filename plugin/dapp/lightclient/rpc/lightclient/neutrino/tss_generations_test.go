@@ -1752,3 +1752,23 @@ func Test_isDuplicateRotationSubmitError_OnlyCanonicalErrDupTx(t *testing.T) {
 		})
 	}
 }
+
+// Test_checkAbsentSymbolAnchor_nilTarget ensures a nil target material is refused without
+// dereferencing it, while still keeping the target generation in the refusal when only the
+// public key is missing.
+func Test_checkAbsentSymbolAnchor_nilTarget(t *testing.T) {
+	err := checkAbsentSymbolAnchor("RGB20_NEW", nil, nil, nil)
+	require.Error(t, err)
+	var refusal *errGenerationDKGRefused
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, "RGB20_NEW", refusal.Symbol)
+	require.Equal(t, uint64(0), refusal.Generation)
+	require.Equal(t, "target generation material is missing", refusal.Reason)
+
+	err = checkAbsentSymbolAnchor("RGB20_NEW", &generationKeyMaterial{Generation: 3}, nil, nil)
+	require.Error(t, err)
+	var keyRefusal *errGenerationDKGRefused
+	require.ErrorAs(t, err, &keyRefusal)
+	require.Equal(t, uint64(3), keyRefusal.Generation)
+	require.Equal(t, "target generation material is missing", keyRefusal.Reason)
+}
