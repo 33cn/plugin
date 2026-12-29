@@ -2518,77 +2518,81 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 			log.Error("handleSignNotify handleWithdrawConfirmSign", "err", err)
 		}
 		return
+	case transactionTypeWithdraw:
+		t.handleWithdrawSignNotify(notify)
+		return
+	default:
+		// Fail closed: unknown or unsupported TxType must never reach parsing/signing.
+		// In particular transactionTypeDeposit is not a signing request type.
+		log.Error("handleSignNotify unsupported tx type, refusing to sign", "type", notify.TxType,
+			"payload", hex.EncodeToString(notify.Payload))
+		return
 	}
+}
 
+// handleWithdrawSignNotify validates and signs a legacy native BTC withdrawal (including bump/replacement).
+// Only called for transactionTypeWithdraw.
+func (t *tssService) handleWithdrawSignNotify(notify *ltypes.TssSignNotify) {
 	tx, inputAmounts, err := t.parseTxFromNotify(notify)
 	if err != nil {
 		log.Error("handleSignNotify parseTxFromNotify", "type", notify.TxType, "err", err)
 		return
 	}
 
-	withdrawGeneration := t.activeGeneration()
-	if notify.TxType == transactionTypeWithdraw {
-		chain33WithdrawHash := notify.Payload
-		if err = t.checkStickyInput(chain33WithdrawHash, tx); err != nil {
-			log.Error("handleSignNotify checkStickyInput", "err", err,
-				"withDrawHash", hex.EncodeToString(chain33WithdrawHash), "btcHash", tx.TxHash().String())
-			return
-		}
-		pendingTx, err := t.checkNonOfficialWithdrawSign(chain33WithdrawHash)
-		if err != nil {
-			log.Error("handleSignNotify checkNonOfficialWithdrawSign", "type", notify.TxType,
-				"withDrawHash", hex.EncodeToString(chain33WithdrawHash), "btcHash", tx.TxHash().String(), "err", err)
-			return
-		}
-		req := pending2WithdrawRequest(pendingTx)
-		withdrawGeneration = req.generation
-		if isWithdrawBumpNotify(notify) {
-			// 加价替换：先在链上加价请求/上一版交易的约束下核对交易本身的费率，
-			// 再用同一套提现校验（目标地址、金额、dust、费用区间）复核一遍。
-			effective, verr := t.validateWithdrawReplacement(tx, inputAmounts, req, pendingTx, notify)
-			if verr != nil {
-				log.Error("handleSignNotify validateWithdrawReplacement", "err", verr,
-					"withdrawHash", hex.EncodeToString(chain33WithdrawHash), "btcTxid", tx.TxHash().String())
-				return
-			}
-			// validateWithdrawTx 用 req.feeRate 做手续费区间校验；替换的合法费率来自链上请求
-			// （经 dust 封顶），不是原始提现费率。
-			req.feeRate = effective
-		}
-		err = t.validateWithdrawTx(tx, inputAmounts, req)
-		if err != nil {
-			log.Error("handleSignNotify validateWithdrawTx", "err", err,
+	chain33WithdrawHash := notify.Payload
+	if err = t.checkStickyInput(chain33WithdrawHash, tx); err != nil {
+		log.Error("handleSignNotify checkStickyInput", "err", err,
+			"withDrawHash", hex.EncodeToString(chain33WithdrawHash), "btcHash", tx.TxHash().String())
+		return
+	}
+	pendingTx, err := t.checkNonOfficialWithdrawSign(chain33WithdrawHash)
+	if err != nil {
+		log.Error("handleSignNotify checkNonOfficialWithdrawSign", "type", notify.TxType,
+			"withDrawHash", hex.EncodeToString(chain33WithdrawHash), "btcHash", tx.TxHash().String(), "err", err)
+		return
+	}
+	req := pending2WithdrawRequest(pendingTx)
+	withdrawGeneration := req.generation
+	if isWithdrawBumpNotify(notify) {
+		// 加价替换：先在链上加价请求/上一版交易的约束下核对交易本身的费率，
+		// 再用同一套提现校验（目标地址、金额、dust、费用区间）复核一遍。
+		effective, verr := t.validateWithdrawReplacement(tx, inputAmounts, req, pendingTx, notify)
+		if verr != nil {
+			log.Error("handleSignNotify validateWithdrawReplacement", "err", verr,
 				"withdrawHash", hex.EncodeToString(chain33WithdrawHash), "btcTxid", tx.TxHash().String())
 			return
 		}
+		// validateWithdrawTx 用 req.feeRate 做手续费区间校验；替换的合法费率来自链上请求
+		// （经 dust 封顶），不是原始提现费率。
+		req.feeRate = effective
+	}
+	err = t.validateWithdrawTx(tx, inputAmounts, req)
+	if err != nil {
+		log.Error("handleSignNotify validateWithdrawTx", "err", err,
+			"withdrawHash", hex.EncodeToString(chain33WithdrawHash), "btcTxid", tx.TxHash().String())
+		return
 	}
 
-	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
+	if err = validateSignSessionNonce(notify.SessionNonce); err != nil {
 		log.Error("handleSignNotify", "type", notify.TxType, "err", err)
 		return
 	}
-	if notify.TxType == transactionTypeWithdraw {
-		// Every participating signer persists "I signed a payment for this burn" immediately after
-		// its signing round succeeds and before the handler reports success. The record is what
-		// makes this node refuse a later Unlock for the same burn (threshold-intersection safety).
-		err = t.signAndRecordOnParticipant(notify.Payload, func() error {
-			return t.signBtcTxForGeneration(tx, inputAmounts, notify.Signers, notify.SessionNonce, withdrawGeneration)
-		})
-	} else {
-		err = t.signBtcTxForGeneration(tx, inputAmounts, notify.Signers, notify.SessionNonce, t.activeGeneration())
-	}
+	// Every participating signer persists "I signed a payment for this burn" immediately after
+	// its signing round succeeds and before the handler reports success. The record is what
+	// makes this node refuse a later Unlock for the same burn (threshold-intersection safety).
+	err = t.signAndRecordOnParticipant(notify.Payload, func() error {
+		return t.signBtcTxForGeneration(tx, inputAmounts, notify.Signers, notify.SessionNonce, withdrawGeneration)
+	})
 	if err != nil {
 		log.Error("handleSignNotify signBtcTx", "type", notify.TxType, "err", err)
 		return
 	}
-	if notify.TxType == transactionTypeWithdraw {
-		stickyUTXO := &UTXO{
-			OutPoint: tx.TxIn[len(tx.TxIn)-1].PreviousOutPoint,
-		}
-		if err = t.client.setWithdrawStickyUTXO(notify.Payload, stickyUTXO); err != nil {
-			log.Error("handleSignNotify setWithdrawStickyUTXO", "err", err,
-				"withdrawHash", hex.EncodeToString(notify.Payload), "btcHash", tx.TxHash().String())
-		}
+	stickyUTXO := &UTXO{
+		OutPoint: tx.TxIn[len(tx.TxIn)-1].PreviousOutPoint,
+	}
+	if err = t.client.setWithdrawStickyUTXO(notify.Payload, stickyUTXO); err != nil {
+		log.Error("handleSignNotify setWithdrawStickyUTXO", "err", err,
+			"withdrawHash", hex.EncodeToString(notify.Payload), "btcHash", tx.TxHash().String())
 	}
 	log.Debug("handleSignNotify success", "txType", notify.TxType,
 		"payload", hex.EncodeToString(notify.Payload), "btcHash", tx.TxHash().String())
