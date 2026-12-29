@@ -65,6 +65,9 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
 `register(symbol_)`，将**当前合约地址**与符号绑定；注册前校验：
 
 - 合约创建者必须命中 `[exec.sub.evm.preCompile].superManager`（与 `token` 预编译同一套信任锚）；
+- 合约创建代码必须是官方模板：`register` 校验创建交易 init code 以 `RgbxTokenMetaData.Bin` 开头，
+  非 `register` 调用校验被调用合约运行时字节码的 SHA-256 命中允许哈希列表（模板版本列表只增不改）；
+  `superManager` 用普通离线地址即可，不要求合约账户；
 - 符号归一化为大写，只允许 ASCII 字母/数字/下划线；
 - 符号必须能在 `CrossChainInfo` 中解析到已登记资产，且精度可用；
 - 地址与符号均只能绑定一次：同一合约不能改绑其它符号，同一符号不能被第二个合约抢注；重复提交
@@ -90,6 +93,9 @@ fork 门控 + E2E 场景）已实现**；P3（EVM 内 burn 直接发起提现）
    allowance 后再传 `from`（`transferFrom` 的 `from != msg.sender` 是合法路径，所以不能用
    `from == 直接调用者` 这类判据）。`ForkEVMRgbxMapping` 默认关闭（`MaxHeight`）；启用前必须审计/
    核对每个已注册包装合约的源码与部署字节码，且包装合约只允许由 `superManager` 部署。
+   预编译额外强制校验：`register` 校验 init code 为该模板编译产物前缀，非 `register` 路径校验调用方
+   运行时代码哈希命中允许列表（未知/空代码 fail-closed），因此绕过模板字节码的合约无法使用预编译；
+   模板字节码变更需追加新哈希版本并配合新 fork 高度。
 3. **资产白名单**：只在 `CrossChainInfo` 中登记、`WrappedSymbol` 与登记符号一致、类别合法且
    精度可用的 symbol 可被映射；内部记账符号（`opsupply-`、`crosschain-info-` 等）不可暴露。
 4. **fork 门控**：
