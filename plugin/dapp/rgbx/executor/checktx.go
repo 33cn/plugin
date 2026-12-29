@@ -1306,16 +1306,16 @@ func (r *rgbx) checkConfirm(fromAddr, txHash string, confirm *rtypes.ConfirmTx) 
 	}
 
 	// Mirror Exec_Confirm's deterministic owner/change output check: a mint (or a transfer
-	// without an explicit ChangeAddr) needs an output at opRetIdx+1, so reject it at mempool
-	// admission with the same error instead of letting a block fail at execution time.
+	// without an explicit ChangeAddr that owes positive change) needs an output at opRetIdx+1,
+	// so reject it at mempool admission with the same error instead of letting a block fail at
+	// execution time.
 	nextOutIdx := opRetOutIdx + 1
 	if nextOutIdx >= len(btcTx.TxOut) {
 		needsOwnerOutput := confirm.GetActionType() == rtypes.TyMintAction
 		if confirm.GetActionType() == rtypes.TyTransferAction {
 			transferPayload := &rtypes.TransferAsset{}
-			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil &&
-				transferPayload.GetChangeAddr() == "" {
-				needsOwnerOutput = true
+			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil {
+				needsOwnerOutput = r.transferConfirmNeedsChangeOutput(transferPayload)
 			}
 		}
 		if needsOwnerOutput {

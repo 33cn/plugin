@@ -194,16 +194,16 @@ func (r *rgbx) Exec_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, in
 	}
 
 	// The opRetIdx+1 output is the default owner (mint) / change owner (transfer without an
-	// explicit ChangeAddr). If the certified BTC tx has no such output, fail with an explicit
-	// error instead of silently minting/crediting an unspendable "frozen" utxo.
+	// explicit ChangeAddr that owes positive change). If the certified BTC tx has no such
+	// output, fail with an explicit error instead of silently minting/crediting an unspendable
+	// "frozen" utxo.
 	nextOutIdx := int(confirm.GetUtxoProof().GetOpRetOutputIdx()) + 1
 	if nextOutIdx >= len(btcTx.TxOut) {
 		needsOwnerOutput := confirm.ActionType == rtypes.TyMintAction
 		if confirm.ActionType == rtypes.TyTransferAction {
 			transferPayload := &rtypes.TransferAsset{}
-			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil &&
-				transferPayload.GetChangeAddr() == "" {
-				needsOwnerOutput = true
+			if terr := readTxPayload(r.GetStateDB(), confirm.GetTxHash(), transferPayload); terr == nil {
+				needsOwnerOutput = r.transferConfirmNeedsChangeOutput(transferPayload)
 			}
 		}
 		if needsOwnerOutput {
@@ -415,6 +415,33 @@ func (r *rgbx) mintAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHa
 	receipt.Logs = append(receipt.Logs, mintReceipt.Logs...)
 	return receipt, nil
 
+}
+
+// transferConfirmNeedsChangeOutput reports whether a transfer confirmation requires the
+// opRetIdx+1 output as its default change-owner utxo. It mirrors transferAsset's change logic:
+// an explicit ChangeAddr never needs it, Collectible and cross-chain transfers have no change,
+// and a full-balance transfer (balance - amount <= 0) owes no change. Only a positive change
+// amount actually transfers to the opRetIdx+1 utxo.
+func (r *rgbx) transferConfirmNeedsChangeOutput(transfer *rtypes.TransferAsset) bool {
+	if transfer == nil || transfer.GetChangeAddr() != "" {
+		return false
+	}
+	if isCrossChainSymbol(transfer.GetSymbol()) {
+		return false
+	}
+	asset := &rtypes.RgbxAsset{}
+	if err := readDB(r.GetStateDB(), formatAssetKey(transfer.GetSymbol()), asset); err != nil {
+		// transferAsset rejects the confirm later; keep the historical owner-output requirement.
+		return true
+	}
+	if rtypes.AssetType(asset.GetType()) == rtypes.Collectible {
+		return false
+	}
+	accDB, err := r.newAccount(transfer.GetSymbol())
+	if err != nil {
+		return true
+	}
+	return accDB.LoadAccount(transfer.GetFromUtxo()).GetBalance() > transfer.GetAmount()
 }
 
 func (r *rgbx) transferAsset(confirm *rtypes.ConfirmTx, txHash, confirmHash, spendHash string) (*types.Receipt, error) {
