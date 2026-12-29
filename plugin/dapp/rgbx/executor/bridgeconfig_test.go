@@ -1344,3 +1344,162 @@ func TestBridgeConfig_PendingDuringTimelockNotLost(t *testing.T) {
 	require.Equal(t, int64(2000), effective.GetMaxPerWindow1H())
 	require.True(t, effective.GetPauseDeposit())
 }
+
+// TestBridgeConfig_FirstAssetCreatedUnderGlobalInheritsEffective covers timelock
+// classification against the merged effective config: a first asset record whose value is
+// looser than the global value it inherits must wait out the timelock.
+func TestBridgeConfig_FirstAssetCreatedUnderGlobalInheritsEffective(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+	r.SetEnv(1000, 0, 0)
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{
+		LimitsEnabled:                 true,
+		WithdrawMaxFeeRateSatPerVbyte: 50,
+	})
+
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:                   "usdt",
+		WithdrawMaxFeeRateSatPerVbyte: 1000,
+		Fields:                        []string{rtypes.BridgeConfigFieldWithdrawMaxFeeRateSatPerVbyte},
+	}, "first-asset-looser")
+	pending := mustPending(t, r, "usdt")
+	require.NotNil(t, pending, "50 -> 1000 is a loosening and must be timelocked")
+	require.Equal(t, int64(1000)+bridgeConfigTimelockBlocks, pending.ActivationHeight)
+	effective, err := r.effectiveBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, uint32(50), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+
+	r.SetEnv(pending.ActivationHeight, 0, 0)
+	effective, err = r.effectiveBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, uint32(1000), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+}
+
+// TestBridgeConfig_ZeroAssetFieldInheritingGlobalIsLoosening covers an asset field left at
+// 0 (inheriting the global value): raising it above the inherited global value loosens the
+// effective config and must wait out the timelock.
+func TestBridgeConfig_ZeroAssetFieldInheritingGlobalIsLoosening(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+	r.SetEnv(2000, 0, 0)
+	setBridgeConfigForTest(t, state, "", &rtypes.BridgeConfigApply{
+		LimitsEnabled:                 true,
+		WithdrawMaxFeeRateSatPerVbyte: 50,
+	})
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		AssetSymbol:   "usdt",
+		LimitsEnabled: true,
+	})
+
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:                   "usdt",
+		WithdrawMaxFeeRateSatPerVbyte: 200,
+		Fields:                        []string{rtypes.BridgeConfigFieldWithdrawMaxFeeRateSatPerVbyte},
+	}, "zero-field-looser")
+	pending := mustPending(t, r, "usdt")
+	require.NotNil(t, pending, "inherited 50 -> 200 is a loosening and must be timelocked")
+	effective, err := r.effectiveBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, uint32(50), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+	r.SetEnv(pending.ActivationHeight, 0, 0)
+	effective, err = r.effectiveBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, uint32(200), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+
+	// A tightening value (inherited 200 -> 20) still applies immediately.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol:                   "usdt",
+		WithdrawMaxFeeRateSatPerVbyte: 20,
+		Fields:                        []string{rtypes.BridgeConfigFieldWithdrawMaxFeeRateSatPerVbyte},
+	}, "zero-field-tighter")
+	require.Nil(t, mustPending(t, r, "usdt"))
+	effective, err = r.effectiveBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.Equal(t, uint32(20), effective.GetWithdrawMaxFeeRateSatPerVbyte())
+}
+
+// TestBridgeConfig_MaskedFirstGlobalApplyKeepsLimitsEnabled covers a masked first global
+// apply that names only pauseDeposit: limitsEnabled must default to true so the global
+// master switch does not silently disable an existing asset's numeric limits.
+func TestBridgeConfig_MaskedFirstGlobalApplyKeepsLimitsEnabled(t *testing.T) {
+	r, state, from := newWithdrawConfigFixture(t, bridgeConfigTestChainCfg())
+	r.GetAPI().(*mocks.QueueProtocolAPI).On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setBridgeConfigForTest(t, state, "usdt", &rtypes.BridgeConfigApply{
+		AssetSymbol:   "usdt",
+		LimitsEnabled: true,
+		MaxPerTx:      10,
+	})
+
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		PauseDeposit: true,
+		Fields:       []string{rtypes.BridgeConfigFieldPauseDeposit},
+	}, "global-pause-only")
+
+	global, err := r.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.NotNil(t, global)
+	require.True(t, global.GetPauseDeposit())
+	require.True(t, global.GetLimitsEnabled(), "unlisted limitsEnabled defaults on for a masked first record")
+	asset, err := r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.True(t, numericLimitsEnabled(global, asset))
+
+	// The existing asset limit is still enforced after the global record appears.
+	require.ErrorIs(t, r.checkWithdraw(from, "tx", rgb20Withdraw(100)), ErrBridgeWithdrawLimitExceeded)
+	require.NoError(t, r.checkWithdraw(from, "tx", rgb20Withdraw(10)))
+}
+
+// TestBridgeConfig_FirstGlobalExplicitLimitsOffIsTimelocked covers an explicit
+// limitsEnabled=false on the first global record: it would loosen every asset whose limits
+// are on, so it must not apply immediately.
+func TestBridgeConfig_FirstGlobalExplicitLimitsOffIsTimelocked(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+	r.SetEnv(1000, 0, 0)
+
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		LimitsEnabled: false,
+		Fields:        []string{rtypes.BridgeConfigFieldLimitsEnabled},
+	}, "global-limits-off")
+	pending := mustPending(t, r, "")
+	require.NotNil(t, pending, "turning off the master limits switch loosens existing assets")
+	global, err := r.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.Nil(t, global, "not effective before the timelock")
+
+	r.SetEnv(pending.ActivationHeight, 0, 0)
+	global, err = r.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.NotNil(t, global)
+	require.False(t, global.GetLimitsEnabled())
+}
+
+func TestBridgeConfig_FirstFullSnapshotRecordKeepsLimitsEnabled(t *testing.T) {
+	r, state, api := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	setCrossChainInfoForTest(t, state, "usdt", rtypes.CrossChainAssetRgb20, 6, []byte{0x02})
+
+	// First asset record created by a full snapshot (no mask) with limitsEnabled omitted:
+	// defaults on instead of silently disabling the maxPerTx it sets.
+	applyAndApproveBridgeConfig(t, r, state, &rtypes.BridgeConfigApply{
+		AssetSymbol: "usdt", MaxPerTx: 1_000_000,
+	}, "full-first")
+	effective, err := r.loadBridgeConfig("usdt")
+	require.NoError(t, err)
+	require.True(t, effective.GetLimitsEnabled())
+	require.Equal(t, int64(1_000_000), effective.GetMaxPerTx())
+
+	// Global first record via full snapshot also defaults on.
+	r2, state2, api2 := newBridgeConfigTestExec(t, bridgeConfigTestChainCfg())
+	api2.On("QueryChain", mock.Anything).Return(&types.ReplyString{}, nil)
+	applyAndApproveBridgeConfig(t, r2, state2, &rtypes.BridgeConfigApply{
+		PauseDeposit: true,
+	}, "full-global-first")
+	global, err := r2.loadBridgeConfig("")
+	require.NoError(t, err)
+	require.True(t, global.GetLimitsEnabled())
+	require.True(t, global.GetPauseDeposit())
+}

@@ -592,6 +592,13 @@ func mergeBridgeConfig(base, src *rtypes.BridgeConfigApply) *rtypes.BridgeConfig
 	if len(src.GetFields()) == 0 {
 		merged := proto.Clone(src).(*rtypes.BridgeConfigApply)
 		merged.Fields = nil
+		// A first record created by a full snapshot has no mask to say whether the unset
+		// limitsEnabled bool means "off" or was simply omitted. Fail safe: creating a record
+		// must not silently disable numeric limits; disabling requires an explicit masked
+		// apply naming limitsEnabled.
+		if base == nil && !merged.LimitsEnabled {
+			merged.LimitsEnabled = true
+		}
 		return merged
 	}
 	merged := &rtypes.BridgeConfigApply{}
@@ -600,12 +607,29 @@ func mergeBridgeConfig(base, src *rtypes.BridgeConfigApply) *rtypes.BridgeConfig
 	}
 	merged.AssetSymbol = src.GetAssetSymbol()
 	merged.Fields = nil
+	// Creating a record with a mask must not read an unlisted limitsEnabled as "off": the
+	// zero value of the bool would silently switch numeric limits off for an asset whose
+	// record (or global master switch) is being created. Default it on unless the mask names
+	// the field explicitly.
+	if base == nil && !bridgeConfigMaskNames(src.GetFields(), rtypes.BridgeConfigFieldLimitsEnabled) {
+		merged.LimitsEnabled = true
+	}
 	for _, name := range src.GetFields() {
 		if set, ok := bridgeConfigMaskedFields[name]; ok {
 			set(merged, src)
 		}
 	}
 	return merged
+}
+
+// bridgeConfigMaskNames reports whether name is present in a field mask.
+func bridgeConfigMaskNames(fields []string, name string) bool {
+	for _, field := range fields {
+		if field == name {
+			return true
+		}
+	}
+	return false
 }
 
 // bridgeConfigTightens reports whether every difference between base and next makes the
@@ -819,7 +843,28 @@ func (r *rgbx) Exec_BridgeConfigApprove(approve *rtypes.BridgeConfigApprove, _ *
 	}
 	activatedPending := pendingRecord != nil && !pendingRecord.Cancelled &&
 		r.GetHeight() >= pendingRecord.ActivationHeight
-	if bridgeConfigTightens(base, effective) {
+	// Classify the change by the merged configs the executor actually enforces: inherited
+	// global values (shared knobs, master limits switch, pause flags) count on both sides.
+	// For the global record, compare its raw values; on first creation the implicit old
+	// global had limits enabled (a missing global record does not disable asset limits).
+	var baseEff, nextEff *rtypes.BridgeConfigApply
+	if symbol == "" {
+		nextEff = effective
+		if base != nil {
+			baseEff = base
+		} else {
+			baseEff = &rtypes.BridgeConfigApply{LimitsEnabled: true}
+		}
+	} else {
+		global, err := r.loadBridgeConfig("")
+		if err != nil {
+			elog.Error("Exec_BridgeConfigApprove load global config", "applyId", id, "err", err)
+			return nil, err
+		}
+		baseEff = mergeEffectiveBridgeConfig(global, base)
+		nextEff = mergeEffectiveBridgeConfig(global, effective)
+	}
+	if bridgeConfigTightens(baseEff, nextEff) {
 		// Tightening (or the bootstrap config) applies now. It also cancels a loosening that
 		// was waiting out its timelock: a protective vote supersedes a pending relaxation.
 		// base already includes an activated pending snapshot, so writing effective keeps the
