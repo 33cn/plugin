@@ -352,6 +352,14 @@ func (failingSignedPaymentStore) PutOnce([]byte) error {
 	return errors.New("storage write failed")
 }
 
+func (failingSignedPaymentStore) PutSignedPayout([]byte, []byte, []byte) error {
+	return errors.New("storage write failed")
+}
+
+func (failingSignedPaymentStore) SignedPayouts([]byte) ([]signedPayoutRecord, error) {
+	return nil, errors.New("storage read failed")
+}
+
 // Test_signedPayment_recordFailureBlocksRelease 写失败必须返回错误（调用方据此不返回/不广播签名）；
 // 读失败必须按"已签名"处理（fail-closed），否则无法证明未签名时会错误放行解锁。
 func Test_signedPayment_recordFailureBlocksRelease(t *testing.T) {

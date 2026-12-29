@@ -151,24 +151,10 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 	// M1：RGB20 提现确认必须携带门限组签名。签名覆盖 (burnTxHash, BTC 放款交易 txid,
 	// consignmentHash)，用锁定时那代的组公钥（unlockPubkeyForWithdraw）验签，使单个 guardian
 	// 无法凭自造的最小 BTC 交易（只带 OP_RETURN 承诺）永久销毁用户锁定的 RGB20 余额。
+	// RGB20 确认还必须携带 32 字节 consignmentHash（空哈希无意义，且门限签名必须绑定它）。
 	if rtypes.IsRgb20CrossChainAsset(info) {
-		if len(confirm.GetThresholdSig()) == 0 {
-			elog.Error("checkWithdrawConfirm missing rgb20 threshold sig", "txHash", txHash,
-				"confirmHash", confirmHash, "symbol", pendingTx.GetAssetSymbol(),
-				"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
-			return ErrInvalidThresholdSig
-		}
-		pubkey, perr := r.unlockPubkeyForWithdraw(withdraw)
-		if perr != nil {
-			elog.Error("checkWithdrawConfirm generation pubkey", "txHash", txHash,
-				"symbol", withdraw.GetAssetSymbol(), "generation", withdraw.GetGeneration(), "err", perr)
-			return perr
-		}
-		btcTxHash := btcTx.TxHash()
-		digest := rtypes.WithdrawConfirmSignDigest(confirm.GetTxHash(), btcTxHash.CloneBytes(),
-			confirm.GetConsignmentHash())
-		if err = verifyGroupSignature(pubkey, confirm.GetThresholdSig(), digest); err != nil {
-			elog.Error("checkWithdrawConfirm verify threshold sig", "txHash", txHash,
+		if err = r.verifyWithdrawConfirmThresholdSig(confirm, withdraw, btcTx); err != nil {
+			elog.Error("checkWithdrawConfirm rgb20 threshold sig", "txHash", txHash,
 				"confirmHash", confirmHash, "symbol", pendingTx.GetAssetSymbol(),
 				"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
 			return err
@@ -176,6 +162,64 @@ func (r *rgbx) checkWithdrawConfirm(txHash, confirmHash string, confirm *rtypes.
 	}
 	// B8：链上最小确认数（放最后，理由见 checkBtcConfirmations 的注释）。
 	return r.checkBtcConfirmations("withdrawConfirm", txHash, confirm.GetBtcTxProof(), 0)
+}
+
+// verifyWithdrawConfirmThresholdSig enforces the M1 RGB20 confirm gate: a 32-byte consignment
+// hash and a non-empty TSS group signature over (burnTxHash, btcTxid, consignmentHash) made by
+// the generation that locked the withdrawal.
+func (r *rgbx) verifyWithdrawConfirmThresholdSig(confirm *rtypes.ConfirmTx,
+	withdraw *rtypes.WithdrawAsset, btcTx *wire.MsgTx) error {
+	if len(confirm.GetConsignmentHash()) != rtypes.ConsignmentHashLen {
+		elog.Error("verifyWithdrawConfirmThresholdSig invalid consignment hash length",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()),
+			"consignmentHashLen", len(confirm.GetConsignmentHash()), "expectLen", rtypes.ConsignmentHashLen)
+		return ErrInvalidConsignmentHash
+	}
+	if len(confirm.GetThresholdSig()) == 0 {
+		elog.Error("verifyWithdrawConfirmThresholdSig missing rgb20 threshold sig",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
+		return ErrInvalidThresholdSig
+	}
+	pubkey, err := r.unlockPubkeyForWithdraw(withdraw)
+	if err != nil {
+		elog.Error("verifyWithdrawConfirmThresholdSig generation pubkey",
+			"symbol", withdraw.GetAssetSymbol(), "generation", withdraw.GetGeneration(), "err", err)
+		return err
+	}
+	btcTxHash := btcTx.TxHash()
+	digest := rtypes.WithdrawConfirmSignDigest(confirm.GetTxHash(), btcTxHash.CloneBytes(),
+		confirm.GetConsignmentHash())
+	return verifyGroupSignature(pubkey, confirm.GetThresholdSig(), digest)
+}
+
+// verifyWithdrawConfirmThresholdSigFromProof is the Exec-side defense-in-depth wrapper: it
+// parses the certified BTC tx from the confirm proof and re-runs the same RGB20 threshold gate
+// as CheckTx (so Exec cannot settle an RGB20 withdrawal without a valid group signature).
+func (r *rgbx) verifyWithdrawConfirmThresholdSigFromProof(confirm *rtypes.ConfirmTx,
+	withdraw *rtypes.WithdrawAsset) error {
+	if len(confirm.GetConsignmentHash()) != rtypes.ConsignmentHashLen {
+		elog.Error("verifyWithdrawConfirmThresholdSigFromProof invalid consignment hash length",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()),
+			"consignmentHashLen", len(confirm.GetConsignmentHash()), "expectLen", rtypes.ConsignmentHashLen)
+		return ErrInvalidConsignmentHash
+	}
+	if len(confirm.GetThresholdSig()) == 0 {
+		elog.Error("verifyWithdrawConfirmThresholdSigFromProof missing rgb20 threshold sig",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
+		return ErrInvalidThresholdSig
+	}
+	if confirm.GetBtcTxProof() == nil || len(confirm.GetBtcTxProof().GetTxData()) == 0 {
+		elog.Error("verifyWithdrawConfirmThresholdSigFromProof missing btc tx proof",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()))
+		return ErrInvalidBtcTxProof
+	}
+	btcTx, err := btcproof.ParseTxStrict(confirm.GetBtcTxProof().GetTxData())
+	if err != nil {
+		elog.Error("verifyWithdrawConfirmThresholdSigFromProof parse btc tx",
+			"burnTxHash", hex.EncodeToString(confirm.GetTxHash()), "err", err)
+		return ErrInvalidBtcTxProof
+	}
+	return r.verifyWithdrawConfirmThresholdSig(confirm, withdraw, btcTx)
 }
 
 // checkRgbAssetIdentity requires the RGB asset identity recorded by crossChainAssetMeta:

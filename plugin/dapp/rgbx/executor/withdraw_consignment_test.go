@@ -9,6 +9,9 @@ import (
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,9 +52,11 @@ func Test_confirmWithdrawSettlement_consignmentHash(t *testing.T) {
 	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
 	r.SetStateDB(state)
 
-	// 链上登记为 RGB20：Exec 侧据此允许登记 consignment 哈希。
+	// 链上登记为 RGB20：Exec 侧据此允许登记 consignment 哈希，并用该代组公钥复验门限签名。
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
 	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
-		rtypes.MaxPrecision, []byte{0x02})
+		rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
 	setTxStatePayloadForTest(t, state, burn,
 		&rtypes.WithdrawAsset{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 100})
 	recordBurnForTest(t, r.(*rgbx), state, rtypes.RGB20USDTSymbol, 100, burn)
@@ -64,10 +69,35 @@ func Test_confirmWithdrawSettlement_consignmentHash(t *testing.T) {
 
 	consignment := []byte("raw-consignment-bytes")
 	hash := sha256.Sum256(consignment)
-	recp, err := r.(*rgbx).confirmWithdrawSettlement(&rtypes.ConfirmTx{
+	// F2 Exec defense-in-depth: a valid RGB20 confirm must carry the threshold signature over
+	// (burn, btc txid from the proof, consignmentHash).
+	payTx := wire.NewMsgTx(wire.TxVersion)
+	payTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_TRUE}))
+	confirmTx := &rtypes.ConfirmTx{
 		TxHash:          burn,
 		ConsignmentHash: hash[:],
-	}, "tx", "confirm")
+		BtcTxProof:      &rtypes.BtcTxProof{TxData: serializeBtcTxForTest(t, payTx)},
+	}
+	confirmTx.ThresholdSig = signWithdrawConfirmProof(t, priv, confirmTx)
+
+	// Missing threshold signature must be refused at Exec.
+	noSig := *confirmTx
+	noSig.ThresholdSig = nil
+	_, err = r.(*rgbx).confirmWithdrawSettlement(&noSig, "tx", "confirm")
+	require.Equal(t, ErrInvalidThresholdSig, err)
+	// Tampered/thrown-away signature must be refused at Exec.
+	badSig := *confirmTx
+	badSig.ThresholdSig = append([]byte(nil), confirmTx.ThresholdSig...)
+	badSig.ThresholdSig[0] ^= 0xff
+	_, err = r.(*rgbx).confirmWithdrawSettlement(&badSig, "tx", "confirm")
+	require.Error(t, err)
+	// Empty consignment hash must be refused at Exec.
+	emptyHash := *confirmTx
+	emptyHash.ConsignmentHash = nil
+	_, err = r.(*rgbx).confirmWithdrawSettlement(&emptyHash, "tx", "confirm")
+	require.Equal(t, ErrInvalidConsignmentHash, err)
+
+	recp, err := r.(*rgbx).confirmWithdrawSettlement(confirmTx, "tx", "confirm")
 	require.NoError(t, err)
 	require.NotNil(t, recp)
 	applyStateKV(t, state, recp.KV)

@@ -2,6 +2,7 @@ package neutrino
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -289,17 +290,47 @@ func (n *neutrinoClient) SubmitConfirm(confirm *rtypes.ConfirmTx) error {
 	return err
 }
 
+// rgb20WithdrawPayoutMaterial extracts the payout material a withdrawal PSBT round covers:
+// the non-witness BTC txid (witness signatures do not change it) and sha256(consignment).
+// It parses the PSBT with the same parser as ValidateWithdrawPsbt/signPsbt.
+func rgb20WithdrawPayoutMaterial(psbtBytes, consignment []byte) (btcTxid, consignmentHash []byte, err error) {
+	if len(psbtBytes) == 0 {
+		return nil, nil, fmt.Errorf("rgb20 withdraw payout material: empty psbt")
+	}
+	if len(consignment) == 0 {
+		return nil, nil, fmt.Errorf("rgb20 withdraw payout material: empty consignment")
+	}
+	p, err := psbt.NewFromRawBytes(bytes.NewReader(psbtBytes), false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("rgb20 withdraw payout material: decode psbt: %w", err)
+	}
+	if p.UnsignedTx == nil {
+		return nil, nil, fmt.Errorf("rgb20 withdraw payout material: psbt missing unsigned tx")
+	}
+	txHash := p.UnsignedTx.TxHash()
+	sum := sha256.Sum256(consignment)
+	return txHash.CloneBytes(), sum[:], nil
+}
+
 // SignPsbt 通过 TSS 组对 RGB20 提现 PSBT 签名：把提现上下文（chain33 提现哈希、金额、费率、
 // 同步高度门槛、收款 invoice、consignment）一并下发，签名节点据此独立核对后参与 CGGMP 组签名（E11）。
 func (n *neutrinoClient) SignPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
+	if req == nil {
+		return nil, fmt.Errorf("invalid rgb20 withdraw sign request: nil")
+	}
+	btcTxid, consignmentHash, err := rgb20WithdrawPayoutMaterial(req.Psbt, req.Consignment)
+	if err != nil {
+		return nil, err
+	}
 	signed, err := n.tss.signPsbt(req)
 	if err != nil {
 		return nil, err
 	}
-	// Signing succeeded: persist the fact before handing the signed PSBT back for finalize/broadcast.
-	// A failed write must not release the signature (fail-closed).
-	if err := n.recordSignedPayment(req.Chain33TxHash); err != nil {
-		log.Error("SignPsbt recordSignedPayment, refuse to release the signed PSBT",
+	// Signing succeeded: persist the signed-payment fact and the payout material (btc txid +
+	// consignment hash) before handing the signed PSBT back for finalize/broadcast. A failed
+	// write must not release the signature (fail-closed).
+	if err := n.recordSignedPaymentWithPayout(req.Chain33TxHash, btcTxid, consignmentHash); err != nil {
+		log.Error("SignPsbt recordSignedPaymentWithPayout, refuse to release the signed PSBT",
 			"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", err)
 		return nil, err
 	}
@@ -328,16 +359,17 @@ func (n *neutrinoClient) SignConsolidatePsbt(req *rgb20.ConsolidateSignRequest) 
 
 // attachRgb20ConsignmentHash 为 RGB20 提现的确认交易填入 consignment 哈希（sha256，32 字节）。
 //
-// 哈希必须来自**本地实际保存的 consignment 字节**（见 rgb20.Adapter.WithdrawConsignmentHash）：
-// 前端/审计用它把链上登记值与外部服务收到的那份交付物对上。本地没有记录（落盘失败、数据目录
-// 被清、从旧快照恢复）时只记 ERROR 并让哈希留空 —— 确认照常提交，结算绝不能等交付。
+// 哈希必须来自**本地实际保存的 consignment 字节**（见 rgb20.Adapter.WithdrawConsignmentHash），
+// 并且必须与本节点在提现 PSBT 签名轮次落盘的 (burn, btcTxid) 已签名付款材料一致：前端/审计用它
+// 把链上登记值与外部服务收到的那份交付物对上，门限签名也绑定这个哈希。任一缺失/不一致都返回
+// 错误 —— 确认不得在哈希缺失时提交（fail-closed，由调用方重试）。
 //
 // 判据是 txid 的提现标记（不是 IsKnownRgbTxid：后者也含充值收款），BTC 提现不走这里。
-func (n *neutrinoClient) attachRgb20ConsignmentHash(confirm *rtypes.ConfirmTx, btcPending *btcPendingTx) {
+func (n *neutrinoClient) attachRgb20ConsignmentHash(confirm *rtypes.ConfirmTx, btcPending *btcPendingTx) error {
 	if n == nil {
-		return
+		return nil
 	}
-	attachRgb20ConsignmentHashFrom(confirm, btcPending, n.rgb20)
+	return attachRgb20ConsignmentHashFrom(confirm, btcPending, n.rgb20, n.signedPaymentStore())
 }
 
 // rgb20ConsignmentSource 是「某笔 RGB20 提现的 consignment 交付事实」的最小查询面。
@@ -347,24 +379,67 @@ type rgb20ConsignmentSource interface {
 	WithdrawConsignmentHash(chain33Hash []byte) []byte
 }
 
+// attachRgb20ConsignmentHashFrom fills confirm.ConsignmentHash for an RGB20 withdrawal confirm.
+// The hash must match the signed-payout record for (burn, btcTxid) that the nodes validated and
+// signed in the withdraw PSBT round. When the local consignment file is missing, the recorded
+// hash is used as a fallback only if it is unambiguous; any mismatch or missing record is an
+// error (fail-closed; the caller retries and never submits an RGB20 confirm without a hash).
 func attachRgb20ConsignmentHashFrom(confirm *rtypes.ConfirmTx, btcPending *btcPendingTx,
-	src rgb20ConsignmentSource) {
+	src rgb20ConsignmentSource, store signedPaymentKV) error {
 
 	if src == nil || confirm == nil || btcPending == nil {
-		return
+		return nil
 	}
 	if !src.IsRgb20WithdrawTxid(btcPending.txHash.String()) {
-		return
+		return nil
 	}
-	hash := src.WithdrawConsignmentHash(btcPending.chain33WithdrawTxHash)
-	if len(hash) != rtypes.ConsignmentHashLen {
-		log.Error("buildWithdrawConfirm rgb20 consignment hash unavailable; submitting confirm without it",
-			"btcTxid", btcPending.txHash.String(),
-			"chain33Hash", hex.EncodeToString(btcPending.chain33WithdrawTxHash),
-			"hashLen", len(hash))
-		return
+	burn := btcPending.chain33WithdrawTxHash
+	if len(burn) != rtypes.OperationIDLen {
+		return fmt.Errorf("rgb20 confirm consignment hash: burn tx hash must be %d bytes, got %d",
+			rtypes.OperationIDLen, len(burn))
 	}
-	confirm.ConsignmentHash = hash
+	if store == nil {
+		return fmt.Errorf("rgb20 confirm consignment hash: signed payment store unavailable")
+	}
+	localHash := src.WithdrawConsignmentHash(burn)
+	if len(localHash) != 0 && len(localHash) != rtypes.ConsignmentHashLen {
+		return fmt.Errorf("rgb20 confirm consignment hash: malformed local hash length %d", len(localHash))
+	}
+	records, err := store.SignedPayouts(burn)
+	if err != nil {
+		return fmt.Errorf("rgb20 confirm consignment hash: read signed payout records: %w", err)
+	}
+	txid := btcPending.txHash.CloneBytes()
+	var matched [][]byte
+	for _, rec := range records {
+		if bytes.Equal(rec.BtcTxid, txid) && len(rec.ConsignmentHash) == rtypes.ConsignmentHashLen {
+			matched = append(matched, rec.ConsignmentHash)
+		}
+	}
+	if len(matched) == 0 {
+		return fmt.Errorf("rgb20 confirm consignment hash: no signed payout record for burn %s btcTxid %s",
+			hex.EncodeToString(burn), btcPending.txHash.String())
+	}
+	if len(localHash) == rtypes.ConsignmentHashLen {
+		for _, h := range matched {
+			if bytes.Equal(h, localHash) {
+				confirm.ConsignmentHash = append([]byte(nil), localHash...)
+				return nil
+			}
+		}
+		return fmt.Errorf("rgb20 confirm consignment hash: local hash %s does not match signed payout record",
+			hex.EncodeToString(localHash))
+	}
+	// Local consignment bytes are missing: fall back to the recorded hash only when unique.
+	hash := matched[0]
+	for _, h := range matched[1:] {
+		if !bytes.Equal(h, hash) {
+			return fmt.Errorf("rgb20 confirm consignment hash: ambiguous signed payout records for burn %s btcTxid %s",
+				hex.EncodeToString(burn), btcPending.txHash.String())
+		}
+	}
+	confirm.ConsignmentHash = append([]byte(nil), hash...)
+	return nil
 }
 
 // BroadcastRawTx 广播一笔已定稿的原始交易（扫集用）。

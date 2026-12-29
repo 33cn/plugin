@@ -1267,7 +1267,12 @@ func (n *neutrinoClient) buildWithdrawConfirm(btcPending *btcPendingTx, pendingT
 			CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 		},
 	}
-	n.attachRgb20ConsignmentHash(confirm, btcPending)
+	if err := n.attachRgb20ConsignmentHash(confirm, btcPending); err != nil {
+		log.Error("buildWithdrawConfirm attach rgb20 consignment hash, retry later",
+			"btcTxHash", btcPending.txHash.String(),
+			"chain33WithdrawTxHash", hex.EncodeToString(btcPending.chain33WithdrawTxHash), "err", err)
+		return nil
+	}
 	return confirm
 }
 

@@ -453,3 +453,49 @@ func Test_execCommitDKG_rgb20_pubkey(t *testing.T) {
 	require.Equal(t, pub, info.GetPubkey())
 	require.Equal(t, waddr.String(), info.GetTssAddress())
 }
+
+// Test_checkDeposit_rgb20_rejectsWithdrawPayoutMarker covers F3: the RGB20 deposit branch must
+// apply the same `rgbx:withdraw:` marker guard as the BTC branch, so a withdrawal payout tx
+// cannot be replayed as an RGB20 deposit even when all other RGB20 fields look valid.
+func Test_checkDeposit_rgb20_rejectsWithdrawPayoutMarker(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pub := priv.PubKey().SerializeCompressed()
+	userPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	depAddr := address.PubKeyToAddr(-1, userPriv.PubKey().SerializeCompressed())
+
+	btcTx := wire.NewMsgTx(wire.TxVersion)
+	btcTx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_0, 0x14}))
+	addWithdrawCommitmentOutput(t, btcTx, bytes.Repeat([]byte{0xaa}, rtypes.OperationIDLen))
+	var buf bytes.Buffer
+	require.NoError(t, btcTx.SerializeNoWitness(&buf))
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, btcTx)
+
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := mockGuardianAPI(t, state, testCommitAddr)
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "hash1", Height: 100, MerkleRoot: root})
+	r.SetAPI(api)
+	r.SetStateDB(state)
+	setCrossChainInfoForTest(t, state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
+		rtypes.MaxPrecision, pub)
+
+	dep := &rtypes.DepositAsset{
+		Amount:         1000,
+		DepositAddress: depAddr,
+		AssetSymbol:    rtypes.RGB20USDTSymbol,
+		TxProof: &rtypes.BtcTxProof{
+			TxData:              buf.Bytes(),
+			BlockHeight:         100,
+			BlockHash:           hdr.GetHash(),
+			TxIndex:             1,
+			MerkleProof:         branch,
+			CoinbaseTxData:      coinbaseTxData,
+			CoinbaseMerkleProof: coinbaseBranch,
+		},
+	}
+	err = r.checkDeposit("tx-rgb20-withdraw-payout", dep)
+	require.ErrorIs(t, err, ErrDepositTxIsWithdrawPayout)
+}

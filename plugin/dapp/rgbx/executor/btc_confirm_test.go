@@ -354,7 +354,8 @@ func Test_checkWithdrawConfirm_btcConfirmations(t *testing.T) {
 	require.NoError(t, err)
 	setCrossChainInfoForTest(t, f.state, rtypes.RGB20USDTSymbol, rtypes.CrossChainAssetRgb20,
 		rtypes.MaxPrecision, priv.PubKey().SerializeCompressed())
-	rgb20 := &rtypes.ConfirmTx{TxHash: burnTxHash, BtcTxProof: f.deposit(f.raw).TxProof}
+	rgb20 := &rtypes.ConfirmTx{TxHash: burnTxHash, BtcTxProof: f.deposit(f.raw).TxProof,
+		ConsignmentHash: bytes.Repeat([]byte{0xab}, rtypes.ConsignmentHashLen)}
 	rgb20Pending := &rtypes.PendingTx{AssetSymbol: rtypes.RGB20USDTSymbol, Amount: 1}
 	// S2：RGB20 分支的结算前置台账（payload + burn 记录 + 已铸造供应量；链上由
 	// Exec_Withdraw / Exec_Deposit 写入），否则会在深度判定之前先报台账错误。

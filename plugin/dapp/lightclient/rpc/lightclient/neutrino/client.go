@@ -95,6 +95,9 @@ type neutrinoClient struct {
 	// 本进程仍必须拒绝该 burn 的 Unlock（重启后失去，那是存储故障的固有边界）。
 	signedPaymentMu  sync.Mutex
 	signedPaymentMem map[string]struct{}
+	// signedPayoutMem 是 RGB20 提现已签名付款材料 (btcTxid, consignmentHash) 的进程内兜底，
+	// 与 signedPaymentMem 同一生命周期/语义。
+	signedPayoutMem map[string][]signedPayoutRecord
 
 	// deposits 用户 P2WSH 充值脚本的 watch 集（program ↔ userID，见 deposit_address.go）。
 	// **所有节点都要有**：签名节点凭它认定"这个输入脚本是用户充值脚本"（IsUserDepositScript），

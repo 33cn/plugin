@@ -57,17 +57,26 @@ func Test_checkWithdrawConfirm_rgb20ThresholdSig(t *testing.T) {
 		require.NoError(t, f.r.checkWithdrawConfirm("tx", "confirm", c, pending))
 	})
 
-	t.Run("empty consignment hash is signed as distinct message", func(t *testing.T) {
+	t.Run("empty consignment hash rejected even with a valid signature over it", func(t *testing.T) {
 		emptyDigest := rtypes.WithdrawConfirmSignDigest(burnTxHash, btcTxHash, nil)
 		c := newConfirm()
 		c.ConsignmentHash = nil
 		c.ThresholdSig = signDigest(priv, emptyDigest)
-		require.NoError(t, f.r.checkWithdrawConfirm("tx", "confirm", c, pending))
+		require.Equal(t, ErrInvalidConsignmentHash, f.r.checkWithdrawConfirm("tx", "confirm", c, pending))
 
 		// Signature over the empty-consignment digest must not verify when a 32-byte hash is set.
 		c2 := newConfirm()
 		c2.ThresholdSig = c.ThresholdSig
 		require.Equal(t, ErrInvalidThresholdSig, f.r.checkWithdrawConfirm("tx", "confirm", c2, pending))
+	})
+
+	t.Run("malformed consignment hash length rejected", func(t *testing.T) {
+		for _, n := range []int{0, 1, 31, 33} {
+			c := newConfirm()
+			c.ConsignmentHash = bytes.Repeat([]byte{0xab}, n)
+			c.ThresholdSig = signDigest(priv, goodDigest)
+			require.Equal(t, ErrInvalidConsignmentHash, f.r.checkWithdrawConfirm("tx", "confirm", c, pending))
+		}
 	})
 
 	t.Run("missing signature rejected", func(t *testing.T) {

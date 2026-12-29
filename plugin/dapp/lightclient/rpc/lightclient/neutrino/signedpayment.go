@@ -1,9 +1,12 @@
 package neutrino
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
+	"sort"
 
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcwallet/walletdb"
 )
 
@@ -15,9 +18,24 @@ import (
 // 本记录在签名成功之后、返回/广播之前写入，作为"这笔不能再解锁"的后验事实。
 //
 // 它只写一次、永不清除：清除它等于抹掉"曾经签过"的证据。
+//
+// 除 burn 级存在标记（遗留形态，值 "signed"）外，RGB20 提现签名还记录本轮实际核对并签名的
+// 付款材料 (btcTxid, consignmentHash)，供后续确认签名（thresholdSig）验证"只对验证过的放款签名"。
+// 同一 burn 可以有多组不同记录（加价/重建后的多笔放款都签过），每条都永久保留。
 var signedPaymentBucket = []byte("rgbx-signed-payment")
 
-const signedPaymentMarker = "signed"
+const (
+	signedPaymentMarker = "signed"
+	// signedPayoutKeyPrefix 前缀 + burn(32B) + btcTxid(32B) + consignmentHash(32B)。
+	signedPayoutKeyPrefix = "p:"
+	signedPayoutKeyLen    = 2 + 32 + 32 + 32
+)
+
+// signedPayoutRecord 是一次 RGB20 提现 PSBT 签名轮次实际验证并签名的付款材料。
+type signedPayoutRecord struct {
+	BtcTxid         []byte
+	ConsignmentHash []byte
+}
 
 // signedPaymentKV 是持久记录的读写面。生产用 walletdb（与 withdraw state 同一引擎），
 // 单测注入错误实现以验证 fail-closed。
@@ -25,10 +43,38 @@ type signedPaymentKV interface {
 	Has(burnTxHash []byte) (bool, error)
 	// PutOnce 幂等：已存在时不重复写。
 	PutOnce(burnTxHash []byte) error
+	// PutSignedPayout 幂等记录一组已签名的 (burn, btcTxid, consignmentHash) 付款材料，
+	// 同时写 burn 级存在标记（保证 Unlock 拒签语义覆盖该 burn）。
+	PutSignedPayout(burnTxHash, btcTxid, consignmentHash []byte) error
+	// SignedPayouts 返回该 burn 已记录的全部付款材料（可能为多组）。
+	SignedPayouts(burnTxHash []byte) ([]signedPayoutRecord, error)
 }
 
 type walletSignedPaymentKV struct {
 	db walletdb.DB
+}
+
+func signedPayoutKey(burnTxHash, btcTxid, consignmentHash []byte) []byte {
+	key := make([]byte, 0, signedPayoutKeyLen)
+	key = append(key, signedPayoutKeyPrefix...)
+	key = append(key, burnTxHash...)
+	key = append(key, btcTxid...)
+	key = append(key, consignmentHash...)
+	return key
+}
+
+func validateSignedPayoutMaterial(burnTxHash, btcTxid, consignmentHash []byte) error {
+	if len(burnTxHash) != rtypes.OperationIDLen {
+		return fmt.Errorf("signed payout: burn tx hash must be %d bytes, got %d", rtypes.OperationIDLen, len(burnTxHash))
+	}
+	if len(btcTxid) != rtypes.OperationIDLen {
+		return fmt.Errorf("signed payout: btc txid must be %d bytes, got %d", rtypes.OperationIDLen, len(btcTxid))
+	}
+	if len(consignmentHash) != rtypes.ConsignmentHashLen {
+		return fmt.Errorf("signed payout: consignment hash must be %d bytes, got %d",
+			rtypes.ConsignmentHashLen, len(consignmentHash))
+	}
+	return nil
 }
 
 func (w *walletSignedPaymentKV) Has(burnTxHash []byte) (bool, error) {
@@ -63,6 +109,70 @@ func (w *walletSignedPaymentKV) PutOnce(burnTxHash []byte) error {
 	})
 }
 
+func (w *walletSignedPaymentKV) PutSignedPayout(burnTxHash, btcTxid, consignmentHash []byte) error {
+	if w == nil || w.db == nil {
+		return fmt.Errorf("signed payment store is not initialized")
+	}
+	if err := validateSignedPayoutMaterial(burnTxHash, btcTxid, consignmentHash); err != nil {
+		return err
+	}
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(signedPaymentBucket)
+		if err != nil {
+			return err
+		}
+		if bucket.Get(burnTxHash) == nil {
+			if err := bucket.Put(burnTxHash, []byte(signedPaymentMarker)); err != nil {
+				return err
+			}
+		}
+		key := signedPayoutKey(burnTxHash, btcTxid, consignmentHash)
+		if bucket.Get(key) != nil {
+			return nil
+		}
+		return bucket.Put(key, []byte(signedPaymentMarker))
+	})
+}
+
+func (w *walletSignedPaymentKV) SignedPayouts(burnTxHash []byte) ([]signedPayoutRecord, error) {
+	if w == nil || w.db == nil {
+		return nil, fmt.Errorf("signed payment store is not initialized")
+	}
+	if len(burnTxHash) != rtypes.OperationIDLen {
+		return nil, fmt.Errorf("signed payout: burn tx hash must be %d bytes, got %d",
+			rtypes.OperationIDLen, len(burnTxHash))
+	}
+	prefix := append([]byte(signedPayoutKeyPrefix), burnTxHash...)
+	var out []signedPayoutRecord
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(signedPaymentBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(k, _ []byte) error {
+			if len(k) != signedPayoutKeyLen || !bytes.HasPrefix(k, prefix) {
+				return nil
+			}
+			rec := signedPayoutRecord{
+				BtcTxid:         append([]byte(nil), k[2+rtypes.OperationIDLen:2+rtypes.OperationIDLen+rtypes.OperationIDLen]...),
+				ConsignmentHash: append([]byte(nil), k[signedPayoutKeyLen-rtypes.ConsignmentHashLen:]...),
+			}
+			out = append(out, rec)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].BtcTxid, out[j].BtcTxid); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].ConsignmentHash, out[j].ConsignmentHash) < 0
+	})
+	return out, nil
+}
+
 // signedPaymentStore 返回本节点使用的记录存储（测试可注入 n.signedPayments）。
 func (n *neutrinoClient) signedPaymentStore() signedPaymentKV {
 	if n.signedPayments != nil {
@@ -88,6 +198,35 @@ func (n *neutrinoClient) signedPaymentInMemory(burnTxHash []byte) bool {
 	return ok
 }
 
+func (n *neutrinoClient) markSignedPayoutInMemory(burnTxHash, btcTxid, consignmentHash []byte) {
+	n.signedPaymentMu.Lock()
+	defer n.signedPaymentMu.Unlock()
+	if n.signedPayoutMem == nil {
+		n.signedPayoutMem = make(map[string][]signedPayoutRecord)
+	}
+	key := string(burnTxHash)
+	for _, rec := range n.signedPayoutMem[key] {
+		if bytes.Equal(rec.BtcTxid, btcTxid) && bytes.Equal(rec.ConsignmentHash, consignmentHash) {
+			return
+		}
+	}
+	n.signedPayoutMem[key] = append(n.signedPayoutMem[key], signedPayoutRecord{
+		BtcTxid:         append([]byte(nil), btcTxid...),
+		ConsignmentHash: append([]byte(nil), consignmentHash...),
+	})
+}
+
+func (n *neutrinoClient) signedPayoutInMemory(burnTxHash, btcTxid, consignmentHash []byte) bool {
+	n.signedPaymentMu.Lock()
+	defer n.signedPaymentMu.Unlock()
+	for _, rec := range n.signedPayoutMem[string(burnTxHash)] {
+		if bytes.Equal(rec.BtcTxid, btcTxid) && bytes.Equal(rec.ConsignmentHash, consignmentHash) {
+			return true
+		}
+	}
+	return false
+}
+
 // recordSignedPayment 在签名成功之后落盘。**调用方必须在返回/广播签名之前调用它，并传播错误**：
 // 写失败时签名不得离开本节点（fail-closed）。
 //
@@ -100,6 +239,20 @@ func (n *neutrinoClient) recordSignedPayment(burnTxHash []byte) error {
 	n.markSignedPaymentInMemory(burnTxHash)
 	if err := n.signedPaymentStore().PutOnce(burnTxHash); err != nil {
 		return fmt.Errorf("signed payment: persist %s: %w", hex.EncodeToString(burnTxHash), err)
+	}
+	return nil
+}
+
+// recordSignedPaymentWithPayout 在 RGB20 提现签名成功之后落盘本轮实际验证并签名的付款材料。
+// 与 recordSignedPayment 同一顺序/语义：写失败返回错误（调用方不得释放签名）；进程内兜底照写。
+func (n *neutrinoClient) recordSignedPaymentWithPayout(burnTxHash, btcTxid, consignmentHash []byte) error {
+	if err := validateSignedPayoutMaterial(burnTxHash, btcTxid, consignmentHash); err != nil {
+		return err
+	}
+	n.markSignedPaymentInMemory(burnTxHash)
+	n.markSignedPayoutInMemory(burnTxHash, btcTxid, consignmentHash)
+	if err := n.signedPaymentStore().PutSignedPayout(burnTxHash, btcTxid, consignmentHash); err != nil {
+		return fmt.Errorf("signed payout: persist %s: %w", hex.EncodeToString(burnTxHash), err)
 	}
 	return nil
 }
@@ -122,6 +275,25 @@ func (n *neutrinoClient) hasSignedPayment(burnTxHash []byte) bool {
 		return true
 	}
 	return signed
+}
+
+// hasSignedPayout 报告本节点是否记录了**完全相同**的 (burn, btcTxid, consignmentHash)
+// 已签名付款材料。写失败后的进程内兜底也算记录；读失败按"没有"拒绝（确认签名 fail-closed）。
+// 只有遗留 burn 级标记（无 payout 记录）一律返回 false，不能用于确认签名。
+func (n *neutrinoClient) hasSignedPayout(burnTxHash, btcTxid, consignmentHash []byte) (bool, error) {
+	if err := validateSignedPayoutMaterial(burnTxHash, btcTxid, consignmentHash); err != nil {
+		return false, err
+	}
+	records, err := n.signedPaymentStore().SignedPayouts(burnTxHash)
+	if err != nil {
+		return false, err
+	}
+	for _, rec := range records {
+		if bytes.Equal(rec.BtcTxid, btcTxid) && bytes.Equal(rec.ConsignmentHash, consignmentHash) {
+			return true, nil
+		}
+	}
+	return n.signedPayoutInMemory(burnTxHash, btcTxid, consignmentHash), nil
 }
 
 // paymentSignatureMayExist 汇总两条"付款签名可能已经存在"的证据：
@@ -149,6 +321,17 @@ func (t *tssService) recordSignerPayment(burnTxHash []byte) error {
 	return nil
 }
 
+// recordSignerPayout 是 RGB20 提现付款签名的落盘关卡：记录本轮验证并签名的付款材料。
+func (t *tssService) recordSignerPayout(burnTxHash, btcTxid, consignmentHash []byte) error {
+	if t == nil || t.client == nil {
+		return fmt.Errorf("signed payout: no bridge to persist the record")
+	}
+	if err := t.client.recordSignedPaymentWithPayout(burnTxHash, btcTxid, consignmentHash); err != nil {
+		return fmt.Errorf("signed payout: refuse to release the signing result: %w", err)
+	}
+	return nil
+}
+
 // signAndRecordOnParticipant 执行一轮签名，并在成功之后、返回成功之前落盘记录。
 // 签名失败不写记录；落盘失败则整个调用失败（调用方不得把签名结果当成可用）。
 func (t *tssService) signAndRecordOnParticipant(burnTxHash []byte, sign func() error) error {
@@ -156,6 +339,15 @@ func (t *tssService) signAndRecordOnParticipant(burnTxHash []byte, sign func() e
 		return err
 	}
 	return t.recordSignerPayment(burnTxHash)
+}
+
+// signAndRecordPayoutOnParticipant 同 signAndRecordOnParticipant，额外记录本轮付款材料。
+func (t *tssService) signAndRecordPayoutOnParticipant(burnTxHash, btcTxid, consignmentHash []byte,
+	sign func() error) error {
+	if err := sign(); err != nil {
+		return err
+	}
+	return t.recordSignerPayout(burnTxHash, btcTxid, consignmentHash)
 }
 
 // ensureNoPaymentSignature 是签名节点在 Unlock 轮次的门：本节点只要产出过该 burn 的付款签名，

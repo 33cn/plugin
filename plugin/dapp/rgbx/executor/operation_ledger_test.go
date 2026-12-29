@@ -464,10 +464,11 @@ func Test_CheckTx_withdrawConfirmRequiresLedger(t *testing.T) {
 
 	action := &rtypes.RgbxAction{Ty: rtypes.TyConfirmAction, Value: &rtypes.RgbxAction_Confirm{}}
 	confirm := &rtypes.ConfirmTx{
-		ActionType:    rtypes.TyWithdrawAsset,
-		TxBlockHeight: 3,
-		TxIndex:       0,
-		TxHash:        burnTxHash,
+		ActionType:      rtypes.TyWithdrawAsset,
+		TxBlockHeight:   3,
+		TxIndex:         0,
+		TxHash:          burnTxHash,
+		ConsignmentHash: bytes.Repeat([]byte{0xcd}, rtypes.ConsignmentHashLen),
 		BtcTxProof: &rtypes.BtcTxProof{
 			TxData:              buf.Bytes(),
 			BlockHeight:         100,

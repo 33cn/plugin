@@ -687,7 +687,7 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// consignment 交付：先落盘（确认交易要登记的 sha256 必须来自实际保存的字节），再异步上传。
 	// 两步都是 best-effort —— 磁盘/外部服务的异常绝不能阻塞广播与链上结算（钱已经在链上锁定）。
 	if err := a.SaveWithdrawConsignment(req.Chain33TxHash, rsp.Consignment); err != nil {
-		log.Error("Withdraw save consignment; confirm will carry no consignment hash",
+		log.Error("Withdraw save consignment failed; confirm will fall back to the signed payout record",
 			"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", err)
 	}
 	// 交付的字节与确认交易登记的哈希必须同源：优先发布**已保存/已存在**的那一份

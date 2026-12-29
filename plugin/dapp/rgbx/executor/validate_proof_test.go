@@ -780,10 +780,11 @@ func Test_checkWithdrawConfirm_burnReplayGuard(t *testing.T) {
 	action.Value = value
 	confirmOf := func(burn []byte, idx int) *rtypes.ConfirmTx {
 		c := &rtypes.ConfirmTx{
-			ActionType:    rtypes.TyWithdrawAsset,
-			TxBlockHeight: 3,
-			TxIndex:       int64(idx),
-			TxHash:        burn,
+			ActionType:      rtypes.TyWithdrawAsset,
+			TxBlockHeight:   3,
+			TxIndex:         int64(idx),
+			TxHash:          burn,
+			ConsignmentHash: bytes.Repeat([]byte{0xcd}, rtypes.ConsignmentHashLen),
 			BtcTxProof: &rtypes.BtcTxProof{
 				TxData:              buf.Bytes(),
 				BlockHeight:         100,

@@ -30,7 +30,7 @@ var errWithdrawConfirmSignCooldown = errors.New("withdraw confirm signing cooldo
 //
 // 它不参与签名本身：双方各自按链上事实重建被签元组，再对 WithdrawConfirmSignDigest 签名。
 // 字段长度约定：BurnTxHash = 32 字节 chain33 交易哈希；BtcTxid = 32 字节 BTC txid 的
-// chainhash 内部字节（非反转的展示字符串）；ConsignmentHash = 空或 32 字节 sha256。
+// chainhash 内部字节（非反转的展示字符串）；ConsignmentHash = 32 字节 sha256（必填）。
 type withdrawConfirmSignPayload struct {
 	BurnTxHash      string `json:"burnTxHash"`
 	BtcTxid         string `json:"btcTxid"`
@@ -51,11 +51,12 @@ func parseWithdrawConfirmClaim(claim *withdrawConfirmSignPayload) (burnHash, btc
 	if err != nil || len(btcTxid) != rtypes.OperationIDLen {
 		return nil, nil, nil, fmt.Errorf("invalid withdraw confirm btc txid %q", claim.BtcTxid)
 	}
-	if claim.ConsignmentHash != "" {
-		consignmentHash, err = hex.DecodeString(claim.ConsignmentHash)
-		if err != nil || len(consignmentHash) != rtypes.ConsignmentHashLen {
-			return nil, nil, nil, fmt.Errorf("invalid withdraw confirm consignment hash %q", claim.ConsignmentHash)
-		}
+	if claim.ConsignmentHash == "" {
+		return nil, nil, nil, fmt.Errorf("invalid withdraw confirm consignment hash: empty")
+	}
+	consignmentHash, err = hex.DecodeString(claim.ConsignmentHash)
+	if err != nil || len(consignmentHash) != rtypes.ConsignmentHashLen {
+		return nil, nil, nil, fmt.Errorf("invalid withdraw confirm consignment hash %q", claim.ConsignmentHash)
 	}
 	return burnHash, btcTxid, consignmentHash, nil
 }
@@ -80,8 +81,8 @@ func verifyWithdrawConfirmClaim(claim *withdrawConfirmSignPayload, burnHash, btc
 	if len(btcTxid) != rtypes.OperationIDLen {
 		return fmt.Errorf("withdraw confirm sign refused: btc txid must be 32 bytes, got %d", len(btcTxid))
 	}
-	if len(consignmentHash) != 0 && len(consignmentHash) != rtypes.ConsignmentHashLen {
-		return fmt.Errorf("withdraw confirm sign refused: consignment hash must be empty or 32 bytes, got %d",
+	if len(consignmentHash) != rtypes.ConsignmentHashLen {
+		return fmt.Errorf("withdraw confirm sign refused: consignment hash must be 32 bytes, got %d",
 			len(consignmentHash))
 	}
 	if claim.Generation != pending.GetGeneration() {
@@ -133,8 +134,8 @@ func newWithdrawConfirmSignPayload(confirm *rtypes.ConfirmTx, pending *rtypes.Pe
 		return nil, nil, nil, nil, err
 	}
 	consignmentHash := confirm.GetConsignmentHash()
-	if len(consignmentHash) != 0 && len(consignmentHash) != rtypes.ConsignmentHashLen {
-		return nil, nil, nil, nil, fmt.Errorf("withdraw confirm: consignment hash must be empty or 32 bytes, got %d",
+	if len(consignmentHash) != rtypes.ConsignmentHashLen {
+		return nil, nil, nil, nil, fmt.Errorf("withdraw confirm: consignment hash must be 32 bytes, got %d",
 			len(consignmentHash))
 	}
 	claim := &withdrawConfirmSignPayload{
@@ -217,9 +218,24 @@ func (n *neutrinoClient) ensureWithdrawConfirmSigned(confirm *rtypes.ConfirmTx) 
 	if err := ensureUnlockNotFinal(n, burnHash); err != nil {
 		return fmt.Errorf("withdraw confirm: %w", err)
 	}
+	if len(confirm.GetConsignmentHash()) != rtypes.ConsignmentHashLen {
+		return fmt.Errorf("withdraw confirm: rgb20 confirm requires a %d-byte consignment hash, got %d",
+			rtypes.ConsignmentHashLen, len(confirm.GetConsignmentHash()))
+	}
 	claim, burnHash, btcTxid, consignmentHash, err := newWithdrawConfirmSignPayload(confirm, pending, withdraw, info)
 	if err != nil {
 		return err
+	}
+	// The coordinator signs only the payout it validated and signed itself in the withdraw PSBT
+	// round; a confirm whose (burn, btcTxid, consignmentHash) has no local signed-payout record
+	// must not proceed (fail-closed).
+	recorded, err := n.hasSignedPayout(burnHash, btcTxid, consignmentHash)
+	if err != nil {
+		return fmt.Errorf("withdraw confirm: read signed payout record: %w", err)
+	}
+	if !recorded {
+		return fmt.Errorf("withdraw confirm: no matching signed payout record for burn %s",
+			hex.EncodeToString(burnHash))
 	}
 	if !n.takeWithdrawConfirmSignSlot(burnHash) {
 		return errWithdrawConfirmSignCooldown
@@ -284,6 +300,16 @@ func (t *tssService) handleWithdrawConfirmSign(notify *ltypes.TssSignNotify) err
 	}
 	if err := ensureUnlockNotFinal(t.client, burnHash); err != nil {
 		return fmt.Errorf("withdraw confirm sign refused: %w", err)
+	}
+	// Bind the confirm signature to the payout this node actually validated and signed in the
+	// withdraw PSBT round. Legacy burn-only markers have no payout record and are refused here.
+	recorded, err := t.client.hasSignedPayout(burnHash, btcTxid, consignmentHash)
+	if err != nil {
+		return fmt.Errorf("withdraw confirm sign refused: read signed payout record: %w", err)
+	}
+	if !recorded {
+		return fmt.Errorf("withdraw confirm sign refused: no matching signed payout record for burn %s txid %s",
+			claim.BurnTxHash, claim.BtcTxid)
 	}
 	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
 		return err

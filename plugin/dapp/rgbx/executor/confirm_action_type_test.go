@@ -166,10 +166,11 @@ func TestConfirmLegalActionTypesStillSettle(t *testing.T) {
 		mintForTest(t, r, state, rtypes.RGB20USDTSymbol, "depositor", withdraw.GetAmount(), "legal")
 
 		confirm := &rtypes.ConfirmTx{
-			ActionType:    rtypes.TyWithdrawAsset,
-			TxBlockHeight: 3,
-			TxIndex:       0,
-			TxHash:        burnTxHash,
+			ActionType:      rtypes.TyWithdrawAsset,
+			TxBlockHeight:   3,
+			TxIndex:         0,
+			TxHash:          burnTxHash,
+			ConsignmentHash: bytes.Repeat([]byte{0xcd}, rtypes.ConsignmentHashLen),
 			BtcTxProof: &rtypes.BtcTxProof{
 				TxData:              buf.Bytes(),
 				BlockHeight:         100,

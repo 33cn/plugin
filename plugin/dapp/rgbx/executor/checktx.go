@@ -1085,6 +1085,13 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 	// RGB20 分支：跳过链上 OP_RETURN 承诺与链上金额校验（RGB 金额在 consignment 内，由侧车验证），
 	// 改验 TSS 阈值签名 thresholdSig（btcec 直验 C=sha256("rgbx/deposit/v1"||0x00||Encode(DepositAsset{thresholdSig:nil}))）。
 	if rtypes.IsRgb20CrossChainAsset(info) {
+		// F3：与 BTC 分支同一判据 —— 带 `rgbx:withdraw:` 承诺的 BTC 交易是提现放款，绝不能
+		// 反过来当充值证明（否则放款交易可被重放成 RGB20 充值）。
+		if hasWithdrawCommitmentMarker(btcTx) {
+			elog.Error("checkDeposit rgb20 btc tx is a withdrawal payout", "txHash", txHash,
+				"symbol", canonical, "depositAddr", deposit.GetDepositAddress())
+			return ErrDepositTxIsWithdrawPayout
+		}
 		// Fail closed until the asset identity (contract / schema / seal-script version) has been
 		// recorded, and require the beneficiary seal to be this user's dedicated RGB seal script.
 		if err := checkRgbAssetIdentity(txHash, info); err != nil {

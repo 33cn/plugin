@@ -86,7 +86,8 @@ func (a *Adapter) GetWithdrawConsignment(chain33Hash []byte) ([]byte, error) {
 }
 
 // WithdrawConsignmentHash 返回该笔提现**实际保存的** consignment 字节的 sha256。
-// 本地没有记录（或记录为空）时返回 nil —— 调用方据此提交不带哈希的确认，而不是猜一个值。
+// 本地没有记录（或记录为空）时返回 nil —— 调用方不得猜值，确认流程只在有已签名付款材料
+// 可对照时回落，否则 fail-closed。
 func (a *Adapter) WithdrawConsignmentHash(chain33Hash []byte) []byte {
 	data, err := a.GetWithdrawConsignment(chain33Hash)
 	if err != nil || len(data) == 0 {

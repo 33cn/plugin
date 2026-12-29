@@ -290,6 +290,27 @@ func (r *rgbx) confirmWithdrawSettlement(confirm *rtypes.ConfirmTx, txHash, conf
 			"payloadAmount", withdraw.GetAmount())
 		return nil, ErrOperationAmountMismatch
 	}
+	// F2 defense in depth: Exec may be reached without CheckTx. For RGB20 withdrawals re-verify
+	// the M1 threshold signature (and require a 32-byte consignment hash) before any state is
+	// written, matching the Exec_Deposit/Exec_Unlock pattern. BTC-class records have no
+	// CrossChainInfo in older fixtures/state; only fail closed when the confirm carries
+	// RGB20-only fields but the asset record cannot be read.
+	info, infoErr := r.getCrossChainInfo(withdraw.GetAssetSymbol())
+	if infoErr == nil && rtypes.IsRgb20CrossChainAsset(info) {
+		if err := r.verifyWithdrawConfirmThresholdSigFromProof(confirm, withdraw); err != nil {
+			elog.Error("confirmWithdrawSettlement rgb20 threshold sig", "txHash", txHash,
+				"confirmHash", confirmHash, "symbol", withdraw.GetAssetSymbol(), "err", err)
+			return nil, err
+		}
+	} else if infoErr != nil && (len(confirm.GetThresholdSig()) > 0 || len(confirm.GetConsignmentHash()) > 0) {
+		elog.Error("confirmWithdrawSettlement getCrossChainInfo", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", withdraw.GetAssetSymbol(), "err", infoErr)
+		return nil, ErrGetCrossChainInfo
+	} else if infoErr == nil && len(confirm.GetThresholdSig()) > 0 {
+		elog.Error("confirmWithdrawSettlement threshold sig on non-rgb20 asset", "txHash", txHash,
+			"confirmHash", confirmHash, "symbol", withdraw.GetAssetSymbol())
+		return nil, ErrThresholdSigNotAllowed
+	}
 	accDB, err := r.newAccount(symbol)
 	if err != nil {
 		return nil, err

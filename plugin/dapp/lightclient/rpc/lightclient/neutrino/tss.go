@@ -2656,10 +2656,16 @@ func (t *tssService) handleRgb20WithdrawSign(notify *ltypes.TssSignNotify) error
 	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
 		return err
 	}
-	// Every participating signer persists the signed-payment fact after its PSBT signing round
-	// succeeds and before reporting success; a failed write fails the handler (the signed PSBT is
-	// not released). This is what lets the node refuse a later Unlock for the same burn.
-	if err := t.signAndRecordOnParticipant(payload.Chain33TxHash, func() error {
+	btcTxid, consignmentHash, err := rgb20WithdrawPayoutMaterial(psbtBytes, consignment)
+	if err != nil {
+		return err
+	}
+	// Every participating signer persists the signed-payment fact and the payout material it
+	// validated (btc txid + consignment hash) after its PSBT signing round succeeds and before
+	// reporting success; a failed write fails the handler (the signed PSBT is not released).
+	// This is what lets the node refuse a later Unlock for the same burn, and it binds any later
+	// confirm threshold signature to the payout this node actually validated and signed.
+	if err := t.signAndRecordPayoutOnParticipant(payload.Chain33TxHash, btcTxid, consignmentHash, func() error {
 		_, err := t.signPsbtInternal(psbtBytes, notify.Signers, notify.SessionNonce)
 		return err
 	}); err != nil {
