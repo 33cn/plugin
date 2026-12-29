@@ -14,6 +14,34 @@ groups:
             The BTC main pool at the asset's TSS address holds {{ $value | humanize }} sats,
             below the 0.05 BTC threshold. New BTC withdrawals may not be payable.
 
+      - alert: RgbxBridgeFloatMissing
+        expr: absent(rgbx_bridge_float_sats)
+        for: 30m
+        labels:
+          severity: warning
+          runbook: monitoring/runbooks/RgbxBridgeFloatLow.md
+        annotations:
+          summary: "BTC bridge float metric is missing"
+          description: >-
+            The reconcile job does not export rgbx_bridge_float_sats, so the BTC main
+            pool balance is not monitored (for example the job runs without -btc-rpc or
+            the BTC RPC query keeps failing). The low-float alert cannot fire while this
+            metric is absent.
+
+      - alert: RgbxReconcileFailed
+        expr: max(rgbx_reconcile_up) == 0 or max(rgbx_reconcile_ok) == 0
+        for: 10m
+        labels:
+          severity: critical
+          runbook: monitoring/runbooks/RgbxReconcileStale.md
+        annotations:
+          summary: "Reconciliation run failed or finished unhealthy"
+          description: >-
+            The last reconcile run reported rgbx_reconcile_up=0 (a source query failed,
+            exit code 2) or rgbx_reconcile_ok=0 (errors or mismatches). The run timestamp
+            still advances on failure, so RgbxReconcileStale alone cannot detect this.
+            Check the job stderr and logs for the failing source.
+
       - alert: RgbxReconcileMismatch
         expr: sum(rgbx_reconcile_diff_count) > 0
         for: 10m

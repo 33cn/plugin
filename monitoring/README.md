@@ -185,7 +185,9 @@ go build -o monitoring/bin/rgbx-reconcile ./plugin/dapp/rgbx/cmd/reconcile/
 | 告警 | 级别 | runbook |
 |---|---|---|
 | `RgbxBridgeFloatLow` | critical | `runbooks/RgbxBridgeFloatLow.md` |
+| `RgbxBridgeFloatMissing` | warning | `runbooks/RgbxBridgeFloatLow.md` |
 | `RgbxReconcileMismatch` | critical | `runbooks/RgbxReconcileMismatch.md` |
+| `RgbxReconcileFailed` | critical | `runbooks/RgbxReconcileStale.md` |
 | `RgbxReconcileStale` | warning | `runbooks/RgbxReconcileStale.md` |
 | `RgbxPendingMintTimeout` | warning | `runbooks/RgbxPendingMintTimeout.md` |
 | `RgbxDepositScannerStalled` | warning | `runbooks/RgbxDepositScannerStalled.md` |
