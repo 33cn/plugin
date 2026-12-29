@@ -239,46 +239,36 @@ fn commitment_withdrawal_without_rgb_change_has_four_outputs() -> Result<()> {
     Ok(())
 }
 
-/// Withdrawals without a burn commitment (legacy tests only) keep the OpretFirst layout: vout 0
-/// remains an OP_RETURN commitment host and no P2TR tapret host is added.
+/// Withdrawal builds must name the 32-byte chain33 burn hash: an empty or malformed hash is
+/// rejected before any seal selection or archive/reservation is created (never a silent
+/// commitment-less withdrawal that would bypass the terminal guard).
 #[test]
-fn withdrawal_without_commitment_keeps_opret_host() -> Result<()> {
-    let (mut engine, dir, tss_addr, _genesis, fee, asset_id) = setup("opret-legacy")?;
-    let recipient_script = p2wpkh(&USER_SECRET).1;
+fn withdrawal_requires_a_32_byte_chain33_burn_hash() -> Result<()> {
+    let (mut engine, dir, tss_addr, _genesis, fee, asset_id) = setup("burn-hash-required")?;
     let inv = invoice(&asset_id, 40_000_000)?;
-    let built = engine.build_withdrawal(
-        SYMBOL,
-        40_000_000,
-        &inv,
-        &tss_addr,
-        FEE_RATE,
-        &[],
-        std::slice::from_ref(&fee),
-    )?;
-    let tx = &built.psbt.unsigned_tx;
-    assert_eq!(
-        tx.output.len(),
-        4,
-        "OP_RETURN host + recipient + RGB change seal + plain change"
-    );
+    for bad in [vec![], vec![0x11u8; 31], vec![0x11u8; 33]] {
+        let err = engine
+            .build_withdrawal_with_commitment(
+                SYMBOL,
+                40_000_000,
+                &inv,
+                &tss_addr,
+                FEE_RATE,
+                &[],
+                std::slice::from_ref(&fee),
+                &bad,
+            )
+            .expect_err("empty/malformed chain33 burn hash must be rejected");
+        assert!(
+            format!("{err:#}").contains("exactly 32 bytes"),
+            "unexpected error: {err:#}"
+        );
+    }
+    assert!(engine.ledger.pending_seal_reservations.is_empty());
+    assert!(engine.ledger.withdrawal_requests.is_empty());
     assert!(
-        tx.output[0].script_pubkey.is_op_return(),
-        "legacy withdrawal without commitment keeps the OpretFirst host"
-    );
-    assert_eq!(tx.output[0].value.to_sat(), 0);
-    assert!(
-        !tx.output.iter().any(|o| is_p2tr(&o.script_pubkey)),
-        "no tapret P2TR output in the legacy OpretFirst layout"
-    );
-    let insp = engine.validate_consignment(
-        &built.consignment,
-        Some(40_000_000),
-        Some(&recipient_script),
-    )?;
-    assert!(
-        insp.valid,
-        "legacy consignment validation failed: {:?}",
-        insp.error
+        !engine.builds.dir().exists() || std::fs::read_dir(engine.builds.dir())?.next().is_none(),
+        "a rejected build must not write an archive"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

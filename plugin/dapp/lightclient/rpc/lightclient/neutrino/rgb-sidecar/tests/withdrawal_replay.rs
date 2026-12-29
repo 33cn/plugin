@@ -151,7 +151,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let tss_addr = engine.tss_address().to_string();
 
     // ---- 1. first build + finalize ------------------------------------------------
-    let first = engine.build_withdrawal(
+    let first = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -159,6 +159,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         FEE_RATE,
         &[],
         &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+        &[0x11u8; 32],
     )?;
     let first_inputs = inputs_of(&first.psbt);
     assert_eq!(
@@ -173,8 +174,8 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let tx = &first.psbt.unsigned_tx;
     assert_eq!(
         tx.output.len(),
-        4,
-        "opreturn + recipient + RGB change seal + plain change"
+        5,
+        "tapret host + recipient + RGB change seal + plain change + burn OP_RETURN"
     );
     assert_eq!(first.change_vout, Some(2));
     assert_eq!(
@@ -203,10 +204,13 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     let fee = total_in - total_out;
     assert_eq!(
         fee,
-        (10 + 41 * 2 + 31 * 4 + 68 * 2) * FEE_RATE,
-        "the carrier fee keeps the shared 4-output byte model (with RGB change)"
+        (10 + 41 * 2 + 31 * 5 + 68 * 2 + 57) * FEE_RATE,
+        "the carrier fee covers the tapret host and burn OP_RETURN (with RGB change)"
     );
-    assert_eq!(tx.output[3].value.to_sat(), total_in - 546 - 546 - fee);
+    assert_eq!(
+        tx.output[3].value.to_sat(),
+        total_in - 546 - 546 - 546 - fee
+    );
     assert_eq!(total_in, total_out + fee, "inputs == outputs + fee exactly");
     let first_txid = first.txid.to_string();
     let signed = sign_psbt(&first.psbt, &TSS_SECRET)?;
@@ -247,7 +251,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         WITHDRAW as u64,
         None,
     )?;
-    let naive = engine.build_withdrawal(
+    let naive = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &naive_invoice,
@@ -255,6 +259,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         FEE_RATE,
         &[],
         &[fee_candidate(new_outpoint, NEW_UTXO_BTC, &tss_script)],
+        &[0x22u8; 32],
     )?;
     assert_ne!(
         naive.txid.to_string(),
@@ -270,7 +275,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     // ---- 4. sidecar restart, then the replay build --------------------------------
     drop(engine);
     let mut engine = open_engine(&dir, &rpc, &tss_pubkey)?;
-    let replay = engine.build_withdrawal(
+    let replay = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -278,6 +283,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         FEE_RATE,
         &[seal_outpoint.to_string()], // what the bridge records as the sticky seals
         &[],                          // replay re-issues the recorded PSBT; candidates are unused
+        &[0x11u8; 32],
     )?;
     assert_eq!(
         replay.txid.to_string(),
@@ -331,7 +337,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
 
     // ---- 7. the seals are verified, not trusted ----------------------------------
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -339,6 +345,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             FEE_RATE,
             &[fee_outpoint.to_string()],
             &[],
+            &[0x33u8; 32],
         )
         .expect_err("an outpoint carrying no RGB state must be rejected");
     assert!(
@@ -347,7 +354,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     );
     let unknown = "0202020202020202020202020202020202020202020202020202020202020202:0";
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -355,6 +362,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             FEE_RATE,
             &[unknown.to_string()],
             &[],
+            &[0x33u8; 32],
         )
         .expect_err("an unknown outpoint must be rejected");
     assert!(
@@ -363,7 +371,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     );
     // The replay list is only meaningful for the asset it was recorded for.
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             "OTHER",
             WITHDRAW,
             &user_invoice,
@@ -371,6 +379,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             FEE_RATE,
             &[seal_outpoint.to_string()],
             &[],
+            &[0x33u8; 32],
         )
         .expect_err("an unknown asset must be rejected");
     assert!(
@@ -390,7 +399,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
         None,
     )?;
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &other_invoice,
@@ -398,6 +407,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             FEE_RATE,
             &[seal_outpoint.to_string()],
             &[],
+            &[0x33u8; 32],
         )
         .expect_err("a recorded build must not be re-issued for a different recipient");
     assert!(
@@ -418,7 +428,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
     // 整个目录就是"重放存档"，删掉它等价于改前的 `withdrawal_builds.clear()`。
     std::fs::remove_dir_all(dir.join("builds")).unwrap();
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -428,6 +438,7 @@ fn failed_broadcast_is_replayed_not_rebuilt() -> Result<()> {
             // A fee candidate lets the rebuild get past fee funding, so it fails on the real
             // hazard: the spent seal is no longer in the wallet's watch set (its value is unknown).
             &[fee_candidate(new_outpoint, NEW_UTXO_BTC, &tss_script)],
+            &[0x44u8; 32],
         )
         .expect_err("without the record the retry must fail closed, not build a second payment");
     assert!(
@@ -475,7 +486,7 @@ fn archive_written_before_ledger_save_is_replayed_on_empty_seal_retry() -> Resul
     // The ledger state before the build: no reservation, no pending withdrawal.
     let ledger_path = dir.join("ledger.json");
     let ledger_before = std::fs::read(&ledger_path)?;
-    let first = engine.build_withdrawal(
+    let first = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -483,6 +494,7 @@ fn archive_written_before_ledger_save_is_replayed_on_empty_seal_retry() -> Resul
         FEE_RATE,
         &[],
         std::slice::from_ref(&fee),
+        &[0x99u8; 32],
     )?;
     assert!(engine.ledger.is_seal_reserved(&seal_outpoint.to_string()));
     assert_eq!(
@@ -503,7 +515,7 @@ fn archive_written_before_ledger_save_is_replayed_on_empty_seal_retry() -> Resul
     );
 
     // Retry with empty input_seals: the same seal is selected, the archive is found and replayed.
-    let retried = engine.build_withdrawal(
+    let retried = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -511,6 +523,7 @@ fn archive_written_before_ledger_save_is_replayed_on_empty_seal_retry() -> Resul
         FEE_RATE,
         &[],
         std::slice::from_ref(&fee),
+        &[0x99u8; 32],
     )?;
     assert_eq!(
         retried.txid, first.txid,
@@ -579,7 +592,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     let archive_dir = dir.join("builds");
 
     // ---- 1. 构建：归档落盘，且**不是**在热账本里 ----
-    let first = engine.build_withdrawal(
+    let first = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -587,6 +600,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
         FEE_RATE,
         &[],
         &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+        &[0x99u8; 32],
     )?;
     let first_txid = first.txid.to_string();
     let seal_key = seal_outpoint.to_string();
@@ -685,7 +699,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     assert_eq!(engine.prune_build_archives()?, 0);
 
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -693,6 +707,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
             FEE_RATE,
             std::slice::from_ref(&seal_key),
             &[],
+            &[0x99u8; 32],
         )
         .expect_err("a pruned build must fail loudly, never silently rebuild");
     let msg = format!("{err:#}");
@@ -721,7 +736,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
     );
     engine.save()?;
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -729,6 +744,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
             FEE_RATE,
             &[],
             &[],
+            &[0x99u8; 32],
         )
         .expect_err("a pruned build must not be replayed via the request index");
     let msg = format!("{err:#}");
@@ -737,7 +753,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
         "unexpected error: {msg}"
     );
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -745,6 +761,7 @@ fn build_archive_is_pruned_only_after_finalize_and_confirmation() -> Result<()> 
             FEE_RATE,
             &[format!("{}", seal_outpoint)],
             &[],
+            &[0x99u8; 32],
         )
         .expect_err("the tombstone must survive a restart");
     assert!(
@@ -783,7 +800,7 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
         None,
     )?;
     let tss_addr = engine.tss_address().to_string();
-    let first = engine.build_withdrawal(
+    let first = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -791,6 +808,7 @@ fn legacy_ledger_builds_are_migrated_to_the_archive() -> Result<()> {
         FEE_RATE,
         &[],
         &[fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script)],
+        &[0x99u8; 32],
     )?;
     let seal_key = seal_outpoint.to_string();
     drop(engine);
@@ -951,7 +969,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
     let fee = fee_candidate(fee_outpoint, FEE_UTXO_BTC, &tss_script);
 
     // First build writes the archive and reserves the seal.
-    let first = engine.build_withdrawal(
+    let first = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -959,6 +977,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
         FEE_RATE,
         &[],
         std::slice::from_ref(&fee),
+        &[0x99u8; 32],
     )?;
     assert!(engine.ledger.is_seal_reserved(&seal_outpoint.to_string()));
 
@@ -979,7 +998,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
     let blocker = dir.join("ledger.json.tmp");
     std::fs::create_dir(&blocker)?;
     let err = engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &user_invoice,
@@ -987,6 +1006,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
             FEE_RATE,
             &[],
             std::slice::from_ref(&fee),
+            &[0x99u8; 32],
         )
         .expect_err("a failed ledger save during replay must surface");
     assert!(
@@ -1001,7 +1021,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
 
     // Retry with empty input_seals: the released seal is selectable again and the retry must
     // replay the archived build byte-for-byte rather than build a conflicting tx.
-    let retried = engine.build_withdrawal(
+    let retried = engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -1009,6 +1029,7 @@ fn replay_releases_reservation_when_save_fails() -> Result<()> {
         FEE_RATE,
         &[],
         std::slice::from_ref(&fee),
+        &[0x99u8; 32],
     )?;
     assert_eq!(
         retried.txid, first.txid,

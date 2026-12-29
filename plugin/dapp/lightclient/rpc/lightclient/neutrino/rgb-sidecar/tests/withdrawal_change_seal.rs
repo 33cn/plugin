@@ -2,8 +2,9 @@
 //!
 //! Two dust-sized RGB seals (2 × 546 sat) already cover the old 3-output target
 //! (`recipient dust + fee`), so the old builder picked no fee candidate and then failed on
-//! `change_btc <= recipient_btc` forever. These tests pin the 4-output funding model: the
-//! target must also fund the 546-sat RGB change seal and a non-dust plain change output.
+//! `change_btc <= recipient_btc` forever. These tests pin the withdrawal funding model: the
+//! target must also fund the tapret host, the 546-sat RGB change seal, the chain33 burn
+//! OP_RETURN and a non-dust plain change output.
 
 mod common;
 
@@ -131,7 +132,7 @@ fn two_seal_inputs_with_change_pull_a_fee_candidate() -> Result<()> {
     let cand = f.candidate(25_000, 9)?;
     let invoice = f.withdrawal_invoice(1_500)?;
 
-    let built = f.engine.build_withdrawal(
+    let built = f.engine.build_withdrawal_with_commitment(
         SYMBOL,
         1_500,
         &invoice,
@@ -139,6 +140,7 @@ fn two_seal_inputs_with_change_pull_a_fee_candidate() -> Result<()> {
         FEE_RATE,
         &[r1.to_string(), r2.to_string()],
         std::slice::from_ref(&cand),
+        &[0x99u8; 32],
     )?;
 
     assert_eq!(
@@ -152,10 +154,9 @@ fn two_seal_inputs_with_change_pull_a_fee_candidate() -> Result<()> {
     let tx = &built.psbt.unsigned_tx;
     assert_eq!(
         tx.output.len(),
-        4,
-        "opreturn + recipient + RGB change seal + plain change"
+        5,
+        "tapret host + recipient + RGB change seal + plain change + burn OP_RETURN"
     );
-    assert_eq!(tx.output[1].value.to_sat(), RECIPIENT_DUST);
     assert_eq!(
         tx.output[2].value.to_sat(),
         RECIPIENT_DUST,
@@ -176,8 +177,8 @@ fn two_seal_inputs_with_change_pull_a_fee_candidate() -> Result<()> {
         })
         .sum();
     assert_eq!(total_in, 2 * RECIPIENT_DUST + cand.value);
-    let fee = (10 + 41 * 3 + 31 * 4 + 68 * 3) * FEE_RATE;
-    let expected_plain = total_in - RECIPIENT_DUST - RECIPIENT_DUST - fee;
+    let fee = (10 + 41 * 3 + 31 * 5 + 68 * 3 + 57) * FEE_RATE;
+    let expected_plain = total_in - 3 * RECIPIENT_DUST - fee;
     assert!(expected_plain >= PLAIN_CHANGE_DUST);
     assert_eq!(tx.output[3].value.to_sat(), expected_plain);
     assert_eq!(
@@ -197,7 +198,7 @@ fn two_seal_inputs_with_change_fail_clearly_when_candidates_run_out() -> Result<
 
     let err = f
         .engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             1_500,
             &invoice,
@@ -205,8 +206,9 @@ fn two_seal_inputs_with_change_fail_clearly_when_candidates_run_out() -> Result<
             FEE_RATE,
             &[r1.to_string(), r2.to_string()],
             &[tiny],
+            &[0x99u8; 32],
         )
-        .expect_err("2 × 546 sat seals + a 100 sat candidate still cannot fund 4 outputs");
+        .expect_err("2 × 546 sat seals + a 100 sat candidate still cannot fund 5 outputs");
 
     assert!(
         err.is::<FeeInputsInsufficient>(),
@@ -215,8 +217,8 @@ fn two_seal_inputs_with_change_fail_clearly_when_candidates_run_out() -> Result<
     let msg = format!("{err:#}");
     assert!(msg.contains("1192"), "error must report total BTC: {msg}");
     assert!(
-        msg.contains("cannot cover") && msg.contains("1847"),
-        "error must report the 4-output need: {msg}"
+        msg.contains("cannot cover") && msg.contains("2481"),
+        "error must report the 5-output need: {msg}"
     );
     assert!(
         !msg.contains("sub-dust plain change"),
@@ -235,7 +237,7 @@ fn single_seal_input_still_pulls_a_candidate_and_builds_valid_change() -> Result
     let cand = f.candidate(20_000, 11)?;
     let invoice = f.withdrawal_invoice(600)?;
 
-    let built = f.engine.build_withdrawal(
+    let built = f.engine.build_withdrawal_with_commitment(
         SYMBOL,
         600,
         &invoice,
@@ -243,12 +245,13 @@ fn single_seal_input_still_pulls_a_candidate_and_builds_valid_change() -> Result
         FEE_RATE,
         &[r1.to_string()],
         std::slice::from_ref(&cand),
+        &[0x99u8; 32],
     )?;
 
     assert_eq!(built.used_fee_inputs, vec![cand.outpoint.to_string()]);
     assert_eq!(built.change_amount, 400);
     let tx = &built.psbt.unsigned_tx;
-    assert_eq!(tx.output.len(), 4);
+    assert_eq!(tx.output.len(), 5);
     assert_eq!(tx.output[2].value.to_sat(), RECIPIENT_DUST);
     let total_in: u64 = built
         .psbt
@@ -262,8 +265,8 @@ fn single_seal_input_still_pulls_a_candidate_and_builds_valid_change() -> Result
                 .to_sat()
         })
         .sum();
-    let fee = (10 + 41 * 2 + 31 * 4 + 68 * 2) * FEE_RATE;
-    let expected_plain = total_in - RECIPIENT_DUST - RECIPIENT_DUST - fee;
+    let fee = (10 + 41 * 2 + 31 * 5 + 68 * 2 + 57) * FEE_RATE;
+    let expected_plain = total_in - 3 * RECIPIENT_DUST - fee;
     assert!(expected_plain >= PLAIN_CHANGE_DUST);
     assert_eq!(tx.output[3].value.to_sat(), expected_plain);
 

@@ -677,6 +677,7 @@ impl RgbEngine {
         // `prune_build_archives`），给错也裁不掉东西。
         let builds = BuildStore::new(cfg.builds_dir());
         let legacy = ledger.take_legacy_builds();
+        let mut ledger_dirty = !legacy.is_empty();
         if !legacy.is_empty() {
             for (key, rec) in &legacy {
                 builds.put(key, rec)?;
@@ -686,6 +687,15 @@ impl RgbEngine {
                     }
                 }
             }
+        }
+        // Legacy upgrade path: ledgers finalized before the terminal burn index existed have no
+        // `finalized_withdrawal_requests` entry for their burns. Backfill it from the archived
+        // build's OP_RETURN commitment; any finalized entry that cannot be backfilled fails
+        // startup closed rather than silently reopening a duplicate-payout path.
+        if Self::migrate_finalized_withdrawal_requests(&mut ledger, &builds)? {
+            ledger_dirty = true;
+        }
+        if ledger_dirty {
             ledger.save(&cfg.ledger_path())?;
         }
         let rpc = Arc::new(BtcdRpc::connect(
@@ -770,6 +780,94 @@ impl RgbEngine {
         engine.load_pending_consolidations()?;
         engine.recover_pending_settlements()?;
         Ok(engine)
+    }
+
+    /// Ensure every finalized withdrawal has a terminal chain33-burn mapping, backfilling from
+    /// the archived build when the ledger predates `finalized_withdrawal_requests`. Returns
+    /// `true` if the ledger was changed (the caller persists it atomically).
+    ///
+    /// Any finalized entry whose burn hash cannot be recovered fails closed: a retry of that burn
+    /// would otherwise miss the terminal guard and could build a second payout.
+    fn migrate_finalized_withdrawal_requests(
+        ledger: &mut Ledger,
+        builds: &BuildStore,
+    ) -> Result<bool> {
+        if ledger.finalized_withdrawals.is_empty() {
+            return Ok(false);
+        }
+        let mut mapped: std::collections::BTreeSet<String> = ledger
+            .finalized_withdrawal_requests
+            .values()
+            .cloned()
+            .collect();
+        let entries: Vec<(String, FinalizedWithdrawalRec)> = ledger
+            .finalized_withdrawals
+            .iter()
+            .map(|(txid, fin)| (txid.clone(), fin.clone()))
+            .collect();
+        let mut changed = false;
+        for (txid, fin) in entries {
+            if mapped.contains(&txid) {
+                continue;
+            }
+            let burn_key = Self::recover_finalized_burn_key(&txid, &fin, builds).map_err(|e| {
+                anyhow!(
+                    "ledger migration failed: finalized withdrawal {txid} has no chain33 burn \
+                         mapping and it cannot be backfilled from its build archive ({e:#}); \
+                         refusing to start because a retry of that burn could otherwise build a \
+                         second payout. Restore the build archive or reconcile the ledger manually"
+                )
+            })?;
+            if let Some(existing) = ledger.finalized_withdrawal_requests.get(&burn_key) {
+                if existing != &txid {
+                    bail!(
+                        "ledger migration failed: finalized withdrawals {txid} and {existing} \
+                         both claim chain33 burn hash {burn_key}"
+                    );
+                }
+            } else {
+                ledger
+                    .finalized_withdrawal_requests
+                    .insert(burn_key, txid.clone());
+                changed = true;
+            }
+            mapped.insert(txid);
+        }
+        Ok(changed)
+    }
+
+    /// Recover the chain33 burn hash mapped to a finalized withdrawal from its archived build.
+    fn recover_finalized_burn_key(
+        txid: &str,
+        fin: &FinalizedWithdrawalRec,
+        builds: &BuildStore,
+    ) -> Result<String> {
+        let digest = fin
+            .seal_set_digest
+            .as_deref()
+            .ok_or_else(|| anyhow!("the finalized record has no build archive digest"))?;
+        let rec = builds
+            .get_by_digest(digest)?
+            .ok_or_else(|| anyhow!("build archive {digest} is missing"))?;
+        if rec.txid != txid {
+            bail!(
+                "build archive {digest} holds txid {} instead of {txid}",
+                rec.txid
+            );
+        }
+        let psbt = Psbt::deserialize(&hex_decode(&rec.psbt_hex)?)
+            .map_err(|e| anyhow!("build archive {digest}: bad psbt: {e}"))?;
+        let archived_txid = psbt.unsigned_tx.compute_txid();
+        if archived_txid.to_string() != txid {
+            bail!(
+                "build archive {digest}: archived PSBT txid {archived_txid} does not match \
+                 finalized txid {txid}"
+            );
+        }
+        let hash = Self::withdrawal_commitment_hash(&psbt.unsigned_tx).ok_or_else(|| {
+            anyhow!("the archived withdrawal transaction has no valid rgbx:withdraw commitment")
+        })?;
+        Ok(hex_encode(&hash))
     }
 
     /// Restore persisted pending consolidation builds into memory and confirm their seal
@@ -2755,6 +2853,9 @@ impl RgbEngine {
     /// state) to the `recipient_invoice` beneficiary, with change to `change_script`.
     const WITHDRAW_COMMITMENT_PREFIX: &[u8] = b"rgbx:withdraw:";
 
+    /// Length of the chain33 transaction hash embedded in a withdrawal commitment.
+    const CHAIN33_TX_HASH_LEN: usize = 32;
+
     /// Dust paid to the tapret host output of a withdrawal carrier transaction. The host is a
     /// P2TR key-path output under the BIP341 NUMS key (no known private key), so its dust is
     /// unspendable: the output exists only to carry the RGB tapret commitment.
@@ -2783,8 +2884,12 @@ impl RgbEngine {
     /// `OP_RETURN <"rgbx:withdraw:" || chain33TxHash>`. It matches the BTC withdrawal commitment
     /// format so the chain validates RGB20 confirmations with the same predicate.
     fn withdrawal_commitment_script(chain33_tx_hash: &[u8]) -> Result<ScriptBuf> {
-        if chain33_tx_hash.is_empty() {
-            return Err(anyhow!("empty withdrawal commitment hash"));
+        if chain33_tx_hash.len() != Self::CHAIN33_TX_HASH_LEN {
+            return Err(anyhow!(
+                "invalid chain33 withdrawal hash length: expected {} bytes, got {}",
+                Self::CHAIN33_TX_HASH_LEN,
+                chain33_tx_hash.len()
+            ));
         }
         let mut data =
             Vec::with_capacity(Self::WITHDRAW_COMMITMENT_PREFIX.len() + chain33_tx_hash.len());
@@ -2815,7 +2920,7 @@ impl RgbEngine {
                     .as_bytes()
                     .strip_prefix(Self::WITHDRAW_COMMITMENT_PREFIX)
                 {
-                    if !hash.is_empty() {
+                    if hash.len() == Self::CHAIN33_TX_HASH_LEN {
                         return Some(hash.to_vec());
                     }
                 }
@@ -3328,32 +3433,11 @@ impl RgbEngine {
     /// never select a main-pool UTXO itself (that would race the BTC withdrawal path). If the seal
     /// BTC plus these candidates cannot cover recipient dust + fee, the build fails with
     /// [`FeeInputsInsufficient`].
-    #[allow(clippy::too_many_arguments)] // Public entry point; callers pass the request fields directly.
-    pub fn build_withdrawal(
-        &mut self,
-        symbol: &str,
-        amount: i64,
-        recipient_invoice: &str,
-        change_address: &str,
-        fee_rate: u64,
-        input_seals: &[String],
-        fee_candidates: &[FeeInputCandidate],
-    ) -> Result<BuildTransferOutcome> {
-        self.build_withdrawal_with_commitment(
-            symbol,
-            amount,
-            recipient_invoice,
-            change_address,
-            fee_rate,
-            input_seals,
-            fee_candidates,
-            &[],
-        )
-    }
-
-    /// Build a withdrawal whose BTC payout transaction carries the chain33 burn commitment
+    ///
+    /// A withdrawal always carries its chain33 burn commitment
     /// (`rgbx:withdraw:<chain33_tx_hash>` OP_RETURN), so on-chain Confirm can bind the BTC
-    /// transaction to this burn. `chain33_tx_hash` empty keeps the legacy shape (tests only).
+    /// transaction to this burn and the terminal guard can key on it. `chain33_tx_hash` must be
+    /// the 32-byte chain33 withdrawal transaction hash; empty or malformed hashes are rejected.
     #[allow(clippy::too_many_arguments)]
     pub fn build_withdrawal_with_commitment(
         &mut self,
@@ -3368,6 +3452,14 @@ impl RgbEngine {
     ) -> Result<BuildTransferOutcome> {
         if amount <= 0 {
             return Err(anyhow!("withdrawal amount must be positive, got {amount}"));
+        }
+        if chain33_tx_hash.len() != Self::CHAIN33_TX_HASH_LEN {
+            return Err(PermanentError(format!(
+                "chain33 withdrawal hash must be exactly {} bytes, got {}",
+                Self::CHAIN33_TX_HASH_LEN,
+                chain33_tx_hash.len()
+            ))
+            .into());
         }
         // 先从链上对账 seal 生命周期：上一笔提现的 change seal 只有在其锚定 tx 上链后
         // （PendingMint -> Minted，sync 依据 TSS UTXO 集合推导）才可花。否则紧接的下一笔
@@ -3426,6 +3518,16 @@ impl RgbEngine {
                     &request_key,
                 );
             }
+        }
+        // Fail closed if a finalized withdrawal somehow has no burn mapping (e.g. a ledger
+        // tampered with after open): never let an unmapped legacy entry reach `select_seals`.
+        if self.ledger.has_unmapped_finalized_withdrawals() {
+            return Err(PermanentError(
+                "ledger has already finalized withdrawals without a chain33 burn mapping; \
+                 refusing to select seals for a possible second payout"
+                    .to_string(),
+            )
+            .into());
         }
         let input_outpoints: Vec<OutPoint> = if input_seals.is_empty() {
             // An empty-`input_seals` retry of a build already made for this request must return

@@ -345,7 +345,7 @@ fn main() -> Result<()> {
     let mut first_result: Option<(String, String, Option<String>)> = None;
     for round in 1..=2u32 {
         let before = engine.get_balance("USDT").0;
-        let w = engine.build_withdrawal(
+        let w = engine.build_withdrawal_with_commitment(
             "USDT",
             WITHDRAW_AMOUNT,
             &user_invoice,
@@ -353,6 +353,7 @@ fn main() -> Result<()> {
             2,
             &[],
             &[],
+            &[round as u8; 32],
         )?;
         let inputs: Vec<String> = w
             .psbt

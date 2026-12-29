@@ -102,7 +102,7 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
     let mut f = setup("fee-candidates")?;
     let cand = candidate(f.fee_outpoint, FAT_WALLET_UTXO_BTC, &f.tss_script);
 
-    let built = f.engine.build_withdrawal(
+    let built = f.engine.build_withdrawal_with_commitment(
         SYMBOL,
         WITHDRAW,
         &f.invoice,
@@ -110,6 +110,7 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
         FEE_RATE,
         &[],
         std::slice::from_ref(&cand),
+        &[0x99u8; 32],
     )?;
     assert_eq!(
         inputs_of(&built.psbt),
@@ -127,7 +128,7 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
     f.engine.abandon_withdrawal(&built.txid.to_string())?;
     let err = f
         .engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &f.invoice,
@@ -135,6 +136,7 @@ fn fee_inputs_come_only_from_candidates() -> Result<()> {
             FEE_RATE,
             &[],
             &[],
+            &[0x99u8; 32],
         )
         .expect_err("no candidates ⇒ no fee input ⇒ the build must fail");
     assert!(
@@ -160,7 +162,7 @@ fn sidecar_never_self_selects_a_main_pool_fee_utxo() -> Result<()> {
     // Sanity: the wallet really can see the fat UTXO (this is what the old self-selection used).
     let err = f
         .engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &f.invoice,
@@ -168,6 +170,7 @@ fn sidecar_never_self_selects_a_main_pool_fee_utxo() -> Result<()> {
             FEE_RATE,
             &[],
             &[],
+            &[0x99u8; 32],
         )
         .expect_err("empty candidates must not fall back to a wallet UTXO");
     assert!(
@@ -196,7 +199,7 @@ fn insufficient_candidate_is_the_typed_error() -> Result<()> {
     };
     let err = f
         .engine
-        .build_withdrawal(
+        .build_withdrawal_with_commitment(
             SYMBOL,
             WITHDRAW,
             &f.invoice,
@@ -204,6 +207,7 @@ fn insufficient_candidate_is_the_typed_error() -> Result<()> {
             FEE_RATE,
             &[],
             &[tiny_candidate],
+            &[0x99u8; 32],
         )
         .expect_err("a 400 sat candidate cannot cover dust + fee");
     assert!(

@@ -374,6 +374,20 @@ impl Ledger {
         self.assets.values().find(|a| a.symbol == symbol)
     }
 
+    /// Whether some finalized withdrawal has no terminal chain33-burn mapping pointing at it.
+    /// `RgbEngine::open` backfills these from the build archive; any remaining unmapped entry
+    /// must fail closed on the withdrawal build path instead of reaching seal selection.
+    pub fn has_unmapped_finalized_withdrawals(&self) -> bool {
+        let mapped: BTreeSet<&str> = self
+            .finalized_withdrawal_requests
+            .values()
+            .map(String::as_str)
+            .collect();
+        self.finalized_withdrawals
+            .keys()
+            .any(|txid| !mapped.contains(txid.as_str()))
+    }
+
     pub fn upsert_asset(&mut self, rec: AssetRec) {
         self.assets.insert(rec.asset_id.clone(), rec);
     }
