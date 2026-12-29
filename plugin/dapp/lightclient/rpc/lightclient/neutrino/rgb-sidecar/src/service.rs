@@ -444,11 +444,8 @@ impl RgbSidecar for RgbSidecarService {
                 req.amount
             )));
         }
-        if req.chain33_tx_hash.len() != 32 {
-            return Err(Status::invalid_argument(format!(
-                "chain33_tx_hash must be exactly 32 bytes, got {}",
-                req.chain33_tx_hash.len()
-            )));
+        if req.chain33_tx_hash.len() > 64 {
+            return Err(Status::invalid_argument("chain33_tx_hash too long"));
         }
         // The candidate outpoint/script/value are authoritative (BIP143 commits to the prevout
         // value). A malformed outpoint is a caller error, not an internal failure.

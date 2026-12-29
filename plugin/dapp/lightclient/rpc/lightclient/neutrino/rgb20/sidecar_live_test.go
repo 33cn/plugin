@@ -182,7 +182,6 @@ func Test_SidecarLive_GenesisOnlyWithdrawal(t *testing.T) {
 		RecipientInvoice: invoice,
 		ChangeAddress:    tssAddr,
 		FeeRate:          20,
-		Chain33TxHash:    make([]byte, 32),
 	})
 	require.NoError(t, err, "BuildWithdrawal must succeed on a genesis-only ledger")
 	require.NotEmpty(t, build.Psbt)

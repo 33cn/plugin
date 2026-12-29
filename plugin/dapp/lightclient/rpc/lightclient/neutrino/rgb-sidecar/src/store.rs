@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rgbstd::persistence::sqlite::SqliteStock;
 use rusqlite::backup::{Backup, StepResult};
@@ -229,13 +229,9 @@ impl StockSnapshot {
             ".stock-restore-{}-{seq}.sqlite",
             std::process::id()
         ));
-        let created_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let backup_base =
-            self.db_path
-                .with_file_name(backup_file_name(created_nanos, std::process::id(), seq));
+        let backup_base = self
+            .db_path
+            .with_file_name(format!(".stock-backup-{}-{seq}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&backup_base);
         for suffix in SIDECAR_SUFFIXES {
@@ -402,53 +398,21 @@ const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 const BACKUP_PREFIX: &str = ".stock-backup-";
 
-/// Restore-attempt backup name: `<created_nanos>-<pid>-<seq>`. The timestamp is taken when the
-/// backup set is created and must not rely on the file mtime — `rename` preserves the old live
-/// database's mtime, so a newer restore attempt can otherwise carry an older mtime than a
-/// leftover backup from a committed restore. Recovery parses the timestamp and orders numerically
-/// (not lexicographically).
-fn backup_file_name(created_nanos: u128, pid: u32, seq: u64) -> String {
-    format!(".stock-backup-{created_nanos}-{pid}-{seq}.sqlite")
-}
-
-/// Parse the creation timestamp out of a current-format backup file name. Legacy
-/// `.stock-backup-<pid>-<seq>.sqlite` names return `None` (callers fall back to mtime).
-fn backup_created_nanos(name: &str) -> Option<u128> {
-    let rest = name.strip_prefix(BACKUP_PREFIX)?.strip_suffix(".sqlite")?;
-    let mut parts = rest.split('-');
-    let ts = parts.next()?;
-    let pid = parts.next()?;
-    let seq = parts.next()?;
-    if parts.next().is_some() || pid.is_empty() || seq.is_empty() || ts.is_empty() {
-        return None;
-    }
-    if !ts.bytes().all(|b| b.is_ascii_digit())
-        || !pid.bytes().all(|b| b.is_ascii_digit())
-        || !seq.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    ts.parse().ok()
-}
-
 /// Recover the canonical stock database if a previous restore crashed after moving the live files
 /// aside and before putting the new snapshot in place.
 ///
 /// A crash during [`StockSnapshot::restore`] between the backup move and the final rename leaves
-/// no canonical `rgb-stock.sqlite` but a backup set (main file plus whichever sidecars were moved)
-/// named `.stock-backup-<created_nanos>-<pid>-<seq>.sqlite`. On the next start the newest such set
-/// (by the timestamp embedded in the name, falling back to mtime for legacy
-/// `.stock-backup-<pid>-<seq>.sqlite` names) is renamed back into place so the original database
-/// and its sidecars are restored instead of starting empty beside a ledger that still references
-/// the old state. If the canonical database exists the backup files are left alone (they belong
-/// to a restore that already committed).
+/// no canonical `rgb-stock.sqlite` but a `.stock-backup-<pid>-<seq>.sqlite` set (main file plus
+/// whichever sidecars were moved). On the next start the newest such set is renamed back into place
+/// so the original database and its sidecars are restored instead of starting empty beside a
+/// ledger that still references the old state. If the canonical database exists the backup files
+/// are left alone (they belong to a restore that already committed).
 fn recover_interrupted_restore(dir: &Path) -> Result<(), StoreError> {
     let db_path = stock_path(dir);
     if db_path.exists() {
         return Ok(());
     }
-    // (path, ordering timestamp in nanos, name for deterministic tie-break)
-    let mut candidates: Vec<(PathBuf, u128, String)> = Vec::new();
+    let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| StoreError::at(dir, format!("read the RGB stock directory: {e}")))?;
     for entry in entries {
@@ -463,21 +427,17 @@ fn recover_interrupted_restore(dir: &Path) -> Result<(), StoreError> {
         if !path.is_file() {
             continue;
         }
-        let created_nanos = backup_created_nanos(&name_str).unwrap_or_else(|| {
-            entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        });
-        candidates.push((path, created_nanos, name_str.into_owned()));
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((path, modified));
     }
-    let Some((backup, _, _)) = candidates.into_iter().max_by(|(pa, ta, na), (pb, tb, nb)| {
-        ta.cmp(tb).then_with(|| na.cmp(nb)).then_with(|| pa.cmp(pb))
-    }) else {
+    let Some((backup, _)) = candidates
+        .into_iter()
+        .max_by(|(pa, ma), (pb, mb)| ma.cmp(mb).then_with(|| pa.cmp(pb)))
+    else {
         return Ok(());
     };
 
@@ -1143,44 +1103,6 @@ mod test {
             names.iter().all(|n| !n.starts_with(".stock-backup-")),
             "recovered backup set must not leave residue: {names:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// New-format backups embed the restore-attempt creation timestamp in the filename, so the
-    /// newest attempt wins even when file mtimes are identical/stale (rename preserves the old
-    /// live database's mtime) and even when the timestamp's decimal form would sort the other way
-    /// lexicographically (`1000` > `900` numerically, but `"1000" < "900"`).
-    #[test]
-    fn open_stock_recovers_newest_backup_attempt_when_mtimes_tie() {
-        let dir = dir("recover-timestamp");
-        std::fs::create_dir_all(&dir).unwrap();
-        let older_name = backup_file_name(900, 99, 9);
-        let newer_name = backup_file_name(1000, 1, 1);
-        place_backup_set(&dir, &older_name, 4);
-        place_backup_set(&dir, &newer_name, 5);
-        let older = dir.join(&older_name);
-        let newer = dir.join(&newer_name);
-        let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
-        for base in [&older, &newer] {
-            std::fs::File::open(base)
-                .unwrap()
-                .set_modified(old_time)
-                .unwrap();
-            for suffix in SIDECAR_SUFFIXES {
-                if let Ok(file) = std::fs::File::open(sidecar_path(base, suffix)) {
-                    file.set_modified(old_time).unwrap();
-                }
-            }
-        }
-
-        let stock = open_stock(&dir).expect("newest restore attempt must be recovered");
-        drop(stock);
-        assert_eq!(
-            marker_value(&stock_path(&dir)),
-            5,
-            "the attempt with the newer embedded timestamp must win despite tied old mtimes"
-        );
-        assert!(older.exists(), "the older backup set is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

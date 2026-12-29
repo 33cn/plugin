@@ -75,7 +75,7 @@ fn finalize_withdrawal_rejects_unsigned_and_bad_signature_psbts() -> Result<()> 
         WITHDRAW as u64,
         None,
     )?;
-    let built = engine.build_withdrawal_with_commitment(
+    let built = engine.build_withdrawal(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -87,7 +87,6 @@ fn finalize_withdrawal_rejects_unsigned_and_bad_signature_psbts() -> Result<()> 
             value: 200_000,
             script_pubkey: tss_script.clone(),
         }],
-        &[0x99u8; 32],
     )?;
 
     // Unsigned PSBT must be rejected and leave the ledger untouched.
@@ -149,7 +148,7 @@ fn finalize_withdrawal_rejects_prevout_substitution() -> Result<()> {
         WITHDRAW as u64,
         None,
     )?;
-    let built = engine.build_withdrawal_with_commitment(
+    let built = engine.build_withdrawal(
         SYMBOL,
         WITHDRAW,
         &user_invoice,
@@ -161,7 +160,6 @@ fn finalize_withdrawal_rejects_prevout_substitution() -> Result<()> {
             value: 200_000,
             script_pubkey: tss_script.clone(),
         }],
-        &[0x99u8; 32],
     )?;
 
     // Substitute the seal input's prevout value, then sign over the substituted prevout so the

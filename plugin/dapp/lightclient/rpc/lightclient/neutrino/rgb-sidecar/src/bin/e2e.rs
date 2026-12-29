@@ -204,16 +204,7 @@ async fn main() -> Result<()> {
         50_000_000, // 0.5 USDT
         None,
     )?;
-    let w = engine.build_withdrawal_with_commitment(
-        "USDT",
-        50_000_000,
-        &user_invoice,
-        &tss_addr,
-        2,
-        &[],
-        &[],
-        &[0x99u8; 32],
-    )?;
+    let w = engine.build_withdrawal("USDT", 50_000_000, &user_invoice, &tss_addr, 2, &[], &[])?;
     println!(
         "E2E: build_withdrawal txid={} inputs={}",
         w.txid,
