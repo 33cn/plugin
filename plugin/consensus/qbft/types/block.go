@@ -343,7 +343,7 @@ func (commit *Commit) GetByIndex(index int) *Vote {
 
 // IsCommit returns true if there is at least one vote
 func (commit *Commit) IsCommit() bool {
-	return len(commit.Precommits) != 0 || len(commit.Precommits) != 0 || commit.AggVote != nil
+	return len(commit.Precommits) != 0 || commit.AggVote != nil
 }
 
 // GetAggVote ...

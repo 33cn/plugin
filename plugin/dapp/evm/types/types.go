@@ -57,6 +57,24 @@ const (
 	ForkEvmExecNonceV2 = "ForkEvmExecNonceV2"
 	// ForkEVMFixOverflow 修复 uint64→int64 金额溢出漏洞，在所有资产操作前增加溢出检查
 	ForkEVMFixOverflow = "ForkEVMFixOverflow"
+	// ForkEVMSuicidePayer SELFDESTRUCT pays from the executing account (Address()) instead of
+	// CodeAddr, so that reading the balance, debiting it and suiciding all use the same account
+	ForkEVMSuicidePayer = "ForkEVMSuicidePayer"
+	// ForkEVMTransferRevert makes value transfers revertible: transferChange restores the
+	// pre-transfer account KV, a failed CREATE rolls back its value, and Snapshot.revert
+	// unwinds entries in reverse order. Without it a reverted transfer stays in the account
+	// cache while its receipt KV is dropped, so a later call in the same tx can spend the
+	// phantom balance. Registered in InitFork at MaxHeight, so chains must opt in explicitly.
+	ForkEVMTransferRevert = "ForkEVMTransferRevert"
+	// ForkEVMCompat aligns the interpreter with Ethereum behind a single activation height:
+	//   - internal CREATE/CREATE2: address from the executing account and its nonce, nonce
+	//     increment persisted, address collision check, EIP-150 63/64 gas;
+	//   - opcodes PUSH0 and BASEFEE.
+	// An account that already holds code but has no stored nonce (a contract deployed before
+	// the fork) is treated as nonce 1, so its first post-fork internal CREATE matches Ethereum.
+	// Enable it at the same height as ForkEVMTransferRevert: the latter rolls back the value
+	// attached to a failed CREATE, which this fork alone does not do.
+	ForkEVMCompat = "ForkEVMCompat"
 )
 
 var (

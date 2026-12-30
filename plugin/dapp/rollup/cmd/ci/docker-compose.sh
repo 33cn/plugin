@@ -76,6 +76,26 @@ function wait_height() {
 
 }
 
+function tx_wait() {
+    cli="${1}"
+    txhash="${2}"
+    timeout=600
+    echo "wait tx ${txhash}"
+    while true; do
+        result=$(${cli} tx query -s "${txhash}" 2>/dev/null | jq -r ".tx.hash" 2>/dev/null || true)
+        if [ "${result}" = "${txhash}" ]; then
+            break
+        fi
+
+        timeout=$((timeout - 1))
+        if [ "${timeout}" -lt 0 ]; then
+            echo "wait tx timeout, hash=${txhash}, curr=${result}"
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+
 function set_main_config() {
     echo "====== ${FUNCNAME[0]} ======"
     conf="chain33.test.toml"
@@ -149,10 +169,10 @@ function node_group_config() {
     hash=$(${MAIN_CLI} send para nodegroup apply -a "${nodeAddrs}" -p "${blsPubs}" -c 10 --paraName=user.p.para. -k "${testKey1}")
 
     echo "apply hash =${hash}"
-    ${MAIN_CLI} tx query -s "${hash}"
+    tx_wait "${MAIN_CLI}" "${hash}"
     res=$(${MAIN_CLI} send para nodegroup approve -c 10 -i "${hash}" --paraName=user.p.para. -k "${testKey1}")
     echo "approve hash =${res}"
-    ${MAIN_CLI} tx query -s "${res}"
+    tx_wait "${MAIN_CLI}" "${res}"
 
     if [ "$(${MAIN_CLI} rollup validator -t user.p.para. | jq -r ".blsPubs|length == 2")" != "true" ]; then
         echo "fail to config parachain node group"

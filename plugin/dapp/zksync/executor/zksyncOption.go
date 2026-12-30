@@ -100,7 +100,7 @@ func (a *Action) Deposit(payload *zt.ZkDeposit) (*types.Receipt, error) {
 	//note:需要为string，不能为int64,因为db不支持ID=0的时候
 	lastPriorityId, ok := big.NewInt(0).SetString(lastPriority.GetID(), 10)
 	if !ok {
-		return nil, errors.Wrapf(types.ErrInvalidParam, fmt.Sprintf("lastPriorityID=%s", lastPriority.GetID()))
+		return nil, errors.Wrapf(types.ErrInvalidParam, "lastPriorityID=%s", lastPriority.GetID())
 	}
 	if lastPriorityId.Int64()+1 != payload.L1PriorityId {
 		return nil, errors.Wrapf(types.ErrNotAllow, "eth last priority queue id=%d,new=%d", lastPriorityId, payload.L1PriorityId)
@@ -2206,7 +2206,7 @@ func getDepositRollbackData(db dbm.KV, depositAcctIds []uint64, depositAccountMa
 		if len(systemGapStr) > 0 && knownBalanceGap != zt.ModeValYes {
 			gapStr := fmt.Sprintf("deposit rollback balance gap,sum: %s(%s)", systemGapStr, totalAccountGapStr)
 			zklog.Error("getDepositRollbackData", "system gap", gapStr)
-			return nil, errors.Wrapf(types.ErrNotAllow, gapStr)
+			return nil, errors.Wrap(types.ErrNotAllow, gapStr)
 		}
 		//收集SystemFeeAccountId回滚的数据
 		depositRollbackAcctData = append(depositRollbackAcctData, sysRollbackData...)

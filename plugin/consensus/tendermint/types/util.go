@@ -104,7 +104,7 @@ func Kill() error {
 
 // Exit ...
 func Exit(s string) {
-	fmt.Printf(s + "\n")
+	fmt.Println(s)
 	os.Exit(1)
 }
 

@@ -144,7 +144,7 @@ func callContractAndSignWrite(cmd *cobra.Command, para []byte, contractAddr, nam
 	var txs []*utils.Chain33OfflineTx
 	txs = append(txs, Tx)
 
-	fileName := fmt.Sprintf(Tx.OperationName + ".txt")
+	fileName := Tx.OperationName + ".txt"
 	fmt.Printf("Write all the txs to file:   %s \n", fileName)
 	utils.WriteToFileInJson(fileName, txs)
 }

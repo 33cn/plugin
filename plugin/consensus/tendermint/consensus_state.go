@@ -252,7 +252,7 @@ func (cs *ConsensusState) updateRoundStep(round int, step ttypes.RoundStepType) 
 
 // enterNewRound(height, 0) at cs.StartTime.
 func (cs *ConsensusState) scheduleRound0(rs *ttypes.RoundState) {
-	sleepDuration := rs.StartTime.Sub(time.Now()) // nolint: gotype, gosimple
+	sleepDuration := time.Until(rs.StartTime)
 	cs.scheduleTimeout(sleepDuration, rs.Height, 0, ttypes.RoundStepNewHeight)
 }
 

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -347,25 +348,43 @@ func (c Comm) Int32ToBytes(n int32) []byte {
 	return bytesBuffer.Bytes()
 }
 
-// GrpcConfig grpc config
-func (c Comm) GrpcConfig() grpc.ServiceConfig {
+// GrpcConfig returns the grpc service config in JSON format.
+func (c Comm) GrpcConfig() string {
+	const defaultTimeout = "20s"
 
-	var defaulttimeout = 20 * time.Second
-
-	var MethodConf = map[string]grpc.MethodConfig{
-		"/types.p2pgservice/Ping":            {Timeout: &defaulttimeout},
-		"/types.p2pgservice/Version2":        {Timeout: &defaulttimeout},
-		"/types.p2pgservice/BroadCastTx":     {Timeout: &defaulttimeout},
-		"/types.p2pgservice/GetMemPool":      {Timeout: &defaulttimeout},
-		"/types.p2pgservice/GetBlocks":       {Timeout: &defaulttimeout},
-		"/types.p2pgservice/GetPeerInfo":     {Timeout: &defaulttimeout},
-		"/types.p2pgservice/BroadCastBlock":  {Timeout: &defaulttimeout},
-		"/types.p2pgservice/GetAddr":         {Timeout: &defaulttimeout},
-		"/types.p2pgservice/GetHeaders":      {Timeout: &defaulttimeout},
-		"/types.p2pgservice/RemotePeerAddr":  {Timeout: &defaulttimeout},
-		"/types.p2pgservice/RemotePeerNatOk": {Timeout: &defaulttimeout},
+	methods := []string{
+		"Ping",
+		"Version2",
+		"BroadCastTx",
+		"GetMemPool",
+		"GetBlocks",
+		"GetPeerInfo",
+		"BroadCastBlock",
+		"GetAddr",
+		"GetHeaders",
+		"RemotePeerAddr",
+		"RemotePeerNatOk",
 	}
-
-	return grpc.ServiceConfig{Methods: MethodConf}
-
+	type methodName struct {
+		Service string `json:"service"`
+		Method  string `json:"method"`
+	}
+	type methodConfig struct {
+		Name    []methodName `json:"name"`
+		Timeout string       `json:"timeout"`
+	}
+	configs := make([]methodConfig, 0, len(methods))
+	for _, method := range methods {
+		configs = append(configs, methodConfig{
+			Name:    []methodName{{Service: "types.p2pgservice", Method: method}},
+			Timeout: defaultTimeout,
+		})
+	}
+	data, err := json.Marshal(struct {
+		MethodConfig []methodConfig `json:"methodConfig"`
+	}{MethodConfig: configs})
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
