@@ -2794,38 +2794,47 @@ governance_limits_rejection() {
     rl "limits enforcement: BTC withdraw of $amount sats rejected at CheckTx (maxPerTx=$GOV_TIGHT_MAX)"
 }
 
-governance_global_cleanup_and_cap() {
+governance_global_fee_cap() {
     local apply_id eff got
-    # First-time global record: bootstrap so it applies immediately. limitsEnabled=false is the
-    # master veto over per-asset limits, so the bridge is unlimited again without touching the
-    # asset record. The fee-rate cap is shared by the BTC and RGB20 payout channels and the bridge
-    # reads it from this global record.
-    apply_id="$(apply_bridge_config "" "limitsEnabled,withdrawMaxFeeRateSatPerVbyte" \
-        "global master off + fee cap" --limits-enabled=false \
+    # Creating the global record with only the fee-rate cap is a tightening (0/unlimited -> cap):
+    # it applies immediately and defaults limitsEnabled=true so existing asset limits stay on.
+    apply_id="$(apply_bridge_config "" "withdrawMaxFeeRateSatPerVbyte" \
+        "global fee cap" \
         --withdraw-max-fee-rate-sat-per-vbyte="$SIGNET_GOVERNANCE_FEE_RATE_CAP")"
-    approve_bridge_config "$apply_id" "global master off + fee cap"
+    approve_bridge_config "$apply_id" "global fee cap"
     eff="$(query_effective_config "")"
     got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
-    [ "$got" = "false" ] || fail "global limitsEnabled=$got (want false)"
+    [ "$got" = "true" ] || fail "global limitsEnabled=$got (want true for a masked first record)"
     got="$(echo "$eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')"
     [ "$got" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
         fail "global fee-rate cap=$got want=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
-    eff="$(query_effective_config "$SIGNET_GOVERNANCE_ASSET")"
-    got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
-    [ "$got" = "false" ] ||
-        fail "asset limits still enabled after the global master switch (limitsEnabled=$got)"
-    rl "limits cleanup: global limitsEnabled=false vetoes the asset limits; withdrawMaxFeeRateSatPerVbyte=$SIGNET_GOVERNANCE_FEE_RATE_CAP"
+    rl "global fee cap: withdrawMaxFeeRateSatPerVbyte=$SIGNET_GOVERNANCE_FEE_RATE_CAP (limitsEnabled=true)"
 }
 
-governance_limit_off_check() {
-    local amount=$((GOV_TIGHT_MAX + 1)) amt
-    [ "$amount" -ge 546 ] || amount=546
-    amt="$(awk -v a="$amount" 'BEGIN{printf "%.8f", a/100000000}')"
-    # The same amount that the limit rejected must now pass the limit check and stop at the
-    # (deliberately invalid) destination instead. No balance is spent.
-    expect_send_failure "post-cleanup BTC withdraw reaches the destination check" "invalid withdraw destination" \
-        main_cli send rgbx withdraw -a "$amt" -f 1 -d "$GOV_BAD_BTC_DEST" -s BTC -k "$USER_MAIN_KEY"
-    rl "limits cleanup verified: the same over-limit withdraw is no longer stopped by the limit"
+governance_global_master_timelock() {
+    local apply_id eff got pending h
+    # Disabling the global master switch is a loosening: it must be scheduled and the old
+    # protections (limitsEnabled=true and the effective fee-rate cap) stay in force.
+    apply_id="$(apply_bridge_config "" "limitsEnabled" "global master off (timelocked)" \
+        --limits-enabled=false)"
+    approve_bridge_config "$apply_id" "global master off (timelocked)"
+    eff="$(query_effective_config "")"
+    h="$(main_height)"
+    pending="$(echo "$eff" | jq -r '.pendingActivationHeight // 0')"
+    [ "${pending:-0}" -gt "$h" ] ||
+        fail "global master off was not scheduled: pending=$pending height=$h"
+    got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
+    [ "$got" = "true" ] ||
+        fail "global limitsEnabled=$got took effect before the timelock (want true)"
+    got="$(echo "$eff" | jq -r '.config.withdrawMaxFeeRateSatPerVbyte // 0')"
+    [ "$got" = "$SIGNET_GOVERNANCE_FEE_RATE_CAP" ] ||
+        fail "global fee-rate cap=$got changed before the timelock (want $SIGNET_GOVERNANCE_FEE_RATE_CAP)"
+    eff="$(query_effective_config "$SIGNET_GOVERNANCE_ASSET")"
+    got="$(echo "$eff" | jq -r '.config.limitsEnabled // false')"
+    [ "$got" = "true" ] ||
+        fail "asset limits disabled before the timelock (limitsEnabled=$got)"
+    rl "timelock (global master off): limitsEnabled stays true until height $pending; asset limits remain enforced"
+    governance_limits_rejection
 }
 
 governance_rgb20_fee() {
@@ -2856,7 +2865,8 @@ governance_pause() {
     [ "$got" = "true" ] || fail "pauseDeposit not effective after approval (got $got)"
     expect_send_failure "paused deposit" "bridge deposit paused" \
         main_cli send rgbx deposit -a 1000 -d "$USER_MAIN_ADDR" -s BTC \
-        --blockHeight 1 --txIndex 0 --blockHash 00 --txData 00 -k "$USER_MAIN_KEY"
+        --blockHeight 1 --txIndex 0 --blockHash 00 --txData 00 \
+        --coinbaseTxData 00 --coinbaseMerkleProof 00 -k "$USER_MAIN_KEY"
     rl "pause: $asset deposits paused (tightening applies immediately); deposit rejected at CheckTx"
 
     # Unpause is a loosening: it is scheduled, not applied. The paused value stays in force until
@@ -2951,9 +2961,9 @@ cmd_phase4() {
         governance_limits_rejection
     fi
 
-    # Global master off (limits cleanup) + the shared withdraw fee-rate cap.
-    governance_global_cleanup_and_cap
-    governance_limit_off_check
+    # Shared withdraw fee-rate cap (tightening -> immediate), then global master off (loosening -> timelocked).
+    governance_global_fee_cap
+    governance_global_master_timelock
 
     # RGB20 fixed withdrawal fee + effective query.
     governance_rgb20_fee
