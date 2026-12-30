@@ -14,6 +14,13 @@ const (
 	NameRegExp = "^[a-z0-9]+$"
 	//TODO: max size to define
 	MaxCodeSize = 1 << 20
+
+	// ForkWasmFixAddrNormalize 分叉后 execTransfer/execTransferFrozen 宿主函数在调用 account 层前
+	// 先将 eth 地址 from/to 归一化为小写, 使落库的 Account.Addr 及回执地址为规范形式。
+	// 造币问题(大小写变体绕过 from==to 检查)的根因已在 chain33 account 层修复
+	// (chain33 v1.72.0, chain33#1377/#1379), 本分叉为纵深防御。
+	// 依赖系统分叉 ForkEthAddressFormat: 该分叉未激活(-1/未来高度)时归一化不生效。
+	ForkWasmFixAddrNormalize = "ForkWasmFixAddrNormalize"
 )
 
 // action for executor
@@ -42,6 +49,7 @@ func init() {
 
 func InitFork(cfg *types.Chain33Config) {
 	cfg.RegisterDappFork(WasmX, "Enable", 0)
+	cfg.RegisterDappFork(WasmX, ForkWasmFixAddrNormalize, 0)
 }
 
 func InitExecutor(cfg *types.Chain33Config) {

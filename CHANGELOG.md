@@ -1,5 +1,12 @@
 changelog
 
+## [1.77.9](https://github.com/33cn/plugin/compare/v1.77.8...v1.77.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **jsvm,wasm:** normalize eth addresses in execTransfer bindings behind dapp forks ([537274f](https://github.com/33cn/plugin/commit/537274f7bb5a130d23563dbac595c5db7c734245)), closes [33cn/chain33#1377](https://github.com/33cn/chain33/issues/1377) [33cn/chain33#1379](https://github.com/33cn/chain33/issues/1379)
+
 ## [1.77.8](https://github.com/33cn/plugin/compare/v1.77.7...v1.77.8) (2026-12-29)
 
 

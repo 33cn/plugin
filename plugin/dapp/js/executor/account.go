@@ -4,6 +4,8 @@ import (
 	"github.com/33cn/chain33/account"
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/common"
+	ptypes "github.com/33cn/plugin/plugin/dapp/js/types"
 	"github.com/robertkrimen/otto"
 )
 
@@ -402,6 +404,17 @@ func (u *js) execTransferFunc(vm *otto.Otto) {
 		}
 		if err := address.CheckAddress(to, u.GetHeight()); err != nil {
 			return errReturn(vm, err)
+		}
+		// 分叉后对 from/to 做 eth 地址归一化(与存储 key 格式一致)。
+		// 说明: eth 地址大小写变体绕过 from==to 自我转账检查造成造币的根因已在 chain33 account 层
+		// 修复(chain33 v1.72.0, chain33#1377/#1379), 此处仅为纵深防御, 同时使落库的
+		// Account.Addr 及回执中的地址统一为规范(小写)形式。
+		// 依赖系统分叉 ForkEthAddressFormat: 该分叉未激活时 FmtEthAddressWithFork 不做任何处理,
+		// ForkJSFixAddrNormalize 随之不产生效果。
+		cfg := u.GetAPI().GetConfig()
+		if cfg.IsDappFork(u.GetHeight(), ptypes.JsX, ptypes.ForkJSFixAddrNormalize) {
+			from = common.FmtEthAddressWithFork(from, cfg, u.GetHeight())
+			to = common.FmtEthAddressWithFork(to, cfg, u.GetHeight())
 		}
 		amount, err := call.Argument(4).ToInteger()
 		if err != nil {

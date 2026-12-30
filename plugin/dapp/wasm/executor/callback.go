@@ -4,6 +4,7 @@ import (
 	"github.com/33cn/chain33/common"
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/types"
+	dappcommon "github.com/33cn/plugin/plugin/dapp/common"
 	types2 "github.com/33cn/plugin/plugin/dapp/wasm/types"
 )
 
@@ -112,6 +113,17 @@ func execActive(addr string, amount int64) error {
 }
 
 func execTransfer(from, to string, amount int64) error {
+	cfg := wasmCB.GetAPI().GetConfig()
+	// 分叉后对 from/to 做 eth 地址归一化(与存储 key 格式一致)。
+	// 说明: eth 地址大小写变体绕过 from==to 自我转账检查造成造币的根因已在 chain33 account 层
+	// 修复(chain33 v1.72.0, chain33#1377/#1379), 此处仅为纵深防御, 同时使落库的
+	// Account.Addr 及回执中的地址统一为规范(小写)形式。
+	// 依赖系统分叉 ForkEthAddressFormat: 该分叉未激活时 FmtEthAddressWithFork 不做任何处理,
+	// ForkWasmFixAddrNormalize 随之不产生效果。
+	if cfg.IsDappFork(wasmCB.GetHeight(), types2.WasmX, types2.ForkWasmFixAddrNormalize) {
+		from = dappcommon.FmtEthAddressWithFork(from, cfg, wasmCB.GetHeight())
+		to = dappcommon.FmtEthAddressWithFork(to, cfg, wasmCB.GetHeight())
+	}
 	receipt, err := wasmCB.GetCoinsAccount().ExecTransfer(from, to, wasmCB.execAddr, amount)
 	if err != nil {
 		return err
@@ -122,6 +134,12 @@ func execTransfer(from, to string, amount int64) error {
 }
 
 func execTransferFrozen(from, to string, amount int64) error {
+	cfg := wasmCB.GetAPI().GetConfig()
+	// 同 execTransfer, 分叉后对 from/to 做 eth 地址归一化
+	if cfg.IsDappFork(wasmCB.GetHeight(), types2.WasmX, types2.ForkWasmFixAddrNormalize) {
+		from = dappcommon.FmtEthAddressWithFork(from, cfg, wasmCB.GetHeight())
+		to = dappcommon.FmtEthAddressWithFork(to, cfg, wasmCB.GetHeight())
+	}
 	receipt, err := wasmCB.GetCoinsAccount().ExecTransferFrozen(from, to, wasmCB.execAddr, amount)
 	if err != nil {
 		return err
