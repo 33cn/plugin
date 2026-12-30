@@ -37,9 +37,11 @@ var JsX = "jsvm"
 
 // dapp 分叉
 const (
-	// ForkJSFixAddrNormalize 修复 exec_transfer 缺少地址归一化的问题:
-	// eth 地址大小写变体可绕过 account 层 from==to 自我转账检查(存储 key 已归一化为小写),
-	// 分叉后在调用 account 层前先将 from/to 归一化
+	// ForkJSFixAddrNormalize 分叉后 exec_transfer 在调用 account 层前先将 eth 地址 from/to 归一化为小写,
+	// 使落库的 Account.Addr 及回执地址为规范形式。
+	// 造币问题(大小写变体绕过 from==to 检查)的根因已在 chain33 account 层修复
+	// (chain33 v1.72.0, chain33#1377/#1379), 本分叉为纵深防御。
+	// 依赖系统分叉 ForkEthAddressFormat: 该分叉未激活(-1/未来高度)时归一化不生效。
 	ForkJSFixAddrNormalize = "ForkJSFixAddrNormalize"
 )
 
