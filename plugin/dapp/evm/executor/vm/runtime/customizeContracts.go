@@ -10,6 +10,9 @@ const TokenPrecompileAddr = "0x0000000000000000000000000000000000200001"
 // 其他复杂合约下的预编译地址
 const ComflixPrecompileAddr = "0x0000000000000000000000000000000000200002"
 
+// 跨链资产（rgbx）EVM 映射预编译地址
+const RgbxPrecompileAddr = "0x0000000000000000000000000000000000200003"
+
 //TODO 添加新的 GO 合约地址
 
 // CustomizePrecompiledContracts 存储自定义的预编译地址
@@ -23,7 +26,12 @@ type StatefulPrecompiledContract interface {
 }
 
 // RunStateFulPrecompiledContract 调用自定义的预编译的合约逻辑并返回结果
+// It charges sp.RequiredGas(input) before running, matching RunPrecompiledContract.
 func RunStateFulPrecompiledContract(evm *EVM, caller ContractRef, sp StatefulPrecompiledContract, input []byte, suppliedGas uint64) (ret []byte, remainingGas uint64, err error) {
-	ret, remainingGas, err = sp.Run(evm, caller, input, suppliedGas)
-	return
+	gasCost := sp.RequiredGas(input)
+	if suppliedGas < gasCost {
+		return nil, 0, ErrOutOfGas
+	}
+	suppliedGas -= gasCost
+	return sp.Run(evm, caller, input, suppliedGas)
 }

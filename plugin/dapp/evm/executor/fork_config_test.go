@@ -24,6 +24,35 @@ func TestForkEVMCompatForkRegisteredOffByDefault(t *testing.T) {
 	require.False(t, cfg.IsDappFork(1_000_000, evmtypes.ExecutorName, evmtypes.ForkEVMCompat))
 }
 
+// TestForkEVMRgbxMappingRegisteredOffByDefault pins the opt-in default of the rgbx
+// EVM mapping feature fork: a chain must schedule it explicitly.
+func TestForkEVMRgbxMappingRegisteredOffByDefault(t *testing.T) {
+	cfg := newTestConfig(t)
+	require.Equal(t, int64(ctypes.MaxHeight), cfg.GetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping))
+	require.False(t, cfg.IsDappFork(1_000_000, evmtypes.ExecutorName, evmtypes.ForkEVMRgbxMapping))
+}
+
+// TestForkEVMRgbxMappingDeclaredInConfigs asserts tracked chain configs declare the
+// fork in [fork.sub.evm]; initForkConfig panics when a registered fork key is missing.
+func TestForkEVMRgbxMappingDeclaredInConfigs(t *testing.T) {
+	repoRoot := filepath.Join("..", "..", "..", "..")
+	for _, rel := range []string{
+		"chain33.para.toml",
+		"chain33.fork.toml",
+		filepath.Join("plugin", "dapp", "evm", "cmd", "ci2", "chain33.proxyminer.toml"),
+	} {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			require.NoError(t, err)
+			raw, ok := sectionValue(string(data), "[fork.sub.evm]", evmtypes.ForkEVMRgbxMapping)
+			require.Truef(t, ok, "%s: [fork.sub.evm] is missing %s", rel, evmtypes.ForkEVMRgbxMapping)
+			val, parseErr := strconv.ParseInt(raw, 10, 64)
+			require.NoErrorf(t, parseErr, "%s: %s=%q is not an integer", rel, evmtypes.ForkEVMRgbxMapping, raw)
+			require.Equalf(t, int64(-1), val, "%s: %s must stay disabled in the repository config", rel, evmtypes.ForkEVMRgbxMapping)
+		})
+	}
+}
+
 // TestForkEVMCompatDeclaredInConfigs asserts that every tracked chain config carries
 // ForkEVMCompat inside its [fork.sub.evm] section. initForkConfig panics on a missing
 // key, so a config released without it cannot start a node.

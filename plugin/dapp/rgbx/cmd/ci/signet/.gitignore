@@ -1,0 +1,10 @@
+# Runtime artifacts of the signet harness. Everything below is generated locally.
+/bin/
+/data/
+/backups/
+/runtime.env
+/.env
+/chain33.test.toml
+/chain33.para*.toml
+/RUNLOG.md
+/*.log

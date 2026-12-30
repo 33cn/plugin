@@ -6,12 +6,10 @@ import (
 	"testing"
 
 	"github.com/33cn/chain33/client/mocks"
-	"github.com/33cn/chain33/common/merkle"
 	"github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
 	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
-	paratypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
@@ -93,6 +91,13 @@ func TestRgbx_Exec_Transfer(t *testing.T) {
 	}
 }
 
+// TestRgbx_Exec_Confirm Exec 侧的 mint/transfer 确认结算。
+//
+// 判据全部取自 **BtcTxProof.TxData** 这一份 merkle 认证过的交易（UtxoProof.SpendingTx 与
+// OpRetOutputPkScript 两个字段上游已删除）：Exec_Confirm 解析它拿 txid 作为归属 utxo id，
+// 并用"opRetOutIdx 处的输出 == NullDataScript(confirm.TxHash)"判定承诺成立。
+// merkle/区块头的校验在 CheckTx 侧（validateBtcTxProof，见 checktx_test.go 的 Test_checkConfirm），
+// Exec 层直接构造交易字节即可。
 func TestRgbx_Exec_Confirm(t *testing.T) {
 
 	r := newRgbx()
@@ -105,6 +110,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
 		script, _ := txscript.NullDataScript(data)
 		tx.AddTxOut(wire.NewTxOut(0, script))
+		tx.AddTxOut(wire.NewTxOut(1000, []byte("owner-out")))
 		buf := new(bytes.Buffer)
 		_ = tx.SerializeNoWitness(buf)
 		return buf.Bytes()
@@ -113,11 +119,11 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 	tcArr := []*testCase{
 		{
 			expectErr: nil,
-			action:    &rtypes.ConfirmTx{Timeout: true},
+			action:    &rtypes.ConfirmTx{Timeout: true, ActionType: rtypes.TyMintAction},
 		},
 		{
 			expectErr: nil,
-			action:    &rtypes.ConfirmTx{UtxoProof: &rtypes.UtxoSpendingProof{}},
+			action:    &rtypes.ConfirmTx{ActionType: rtypes.TyMintAction, UtxoProof: &rtypes.UtxoSpendingProof{}},
 		},
 		{
 			expectErr: nil,
@@ -140,6 +146,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		{
 			expectErr: nil,
 			action: &rtypes.ConfirmTx{
+				ActionType: rtypes.TyTransferAction,
 				TxHash:     []byte(normal1),
 				UtxoProof:  &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0},
 				BtcTxProof: &rtypes.BtcTxProof{TxData: buildTxWithOpReturn([]byte(normal1))},
@@ -148,6 +155,7 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 		{
 			expectErr: nil,
 			action: &rtypes.ConfirmTx{
+				ActionType: rtypes.TyTransferAction,
 				TxHash:     []byte(collect1),
 				UtxoProof:  &rtypes.UtxoSpendingProof{OpRetOutputIdx: 0},
 				BtcTxProof: &rtypes.BtcTxProof{TxData: buildTxWithOpReturn([]byte(collect1))},
@@ -163,16 +171,16 @@ func TestRgbx_Exec_Confirm(t *testing.T) {
 	api.On("GetConfig").Return(cfg)
 	r.SetStateDB(state)
 
-	require.Nil(t, state.Set(formatPayloadKey([]byte(normal)), types.Encode(&rtypes.MintAsset{Symbol: normal, TotalAmount: 1})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte(collect)), types.Encode(&rtypes.MintAsset{Symbol: collect, Type: 1, TotalAmount: 1})))
+	setTxStatePayloadForTest(t, state, []byte(normal), &rtypes.MintAsset{Symbol: normal, TotalAmount: 1})
+	setTxStatePayloadForTest(t, state, []byte(collect), &rtypes.MintAsset{Symbol: collect, Type: 1, TotalAmount: 1})
 
 	require.Nil(t, state.Set(formatAssetKey(normal1), types.Encode(&rtypes.RgbxAsset{})))
 	require.Nil(t, state.Set(formatAssetKey(collect1), types.Encode(&rtypes.RgbxAsset{Type: 1, Symbol: collect1})))
 
-	require.Nil(t, state.Set(formatPayloadKey([]byte(normal1)),
-		types.Encode(&rtypes.TransferAsset{Symbol: normal1, Amount: 1, FromUtxo: utxoAddr, To: addr})))
-	require.Nil(t, state.Set(formatPayloadKey([]byte(collect1)),
-		types.Encode(&rtypes.TransferAsset{Symbol: collect1, To: addr})))
+	setTxStatePayloadForTest(t, state, []byte(normal1),
+		&rtypes.TransferAsset{Symbol: normal1, Amount: 1, FromUtxo: utxoAddr, To: addr})
+	setTxStatePayloadForTest(t, state, []byte(collect1),
+		&rtypes.TransferAsset{Symbol: collect1, To: addr})
 
 	accDB, err := r.(*rgbx).newAccount(normal1)
 	require.Nil(t, err)
@@ -221,15 +229,30 @@ func TestRgbx_Exec_Deposit(t *testing.T) {
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
 	r.SetStateDB(state)
-	testExec(t, r, rtypes.NameDepositAssetAction, deposit, nil, 0)
+	// 执行器按**链上登记的类别**决定门禁分支，所以这条跨链资产必须先有记录（真实链上由
+	// CommitDKG 建；缺失一律 fail-closed）。
+	setCrossChainInfoForTest(t, state, "btc", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
+
+	// S2 起 Exec_Deposit 是 fail-closed 的：解析不出规范 txid（空/非规范证明）就整笔失败，
+	// 而不是"铸了资产但不写台账"（后者会让供应量少算，把合法的后续提现挡在退出闸门外）。
+	// 生产链上这条路径不可达（CheckTx 的 checkDepositDuplicate 已强制严格解析）。
+	testExec(t, r, rtypes.NameDepositAssetAction, deposit, ErrInvalidBtcTxProof, 0)
+
+	// 完整共识校验（proof/头链/登记脚本）通过 ⇒ 正常铸造（台账另由 operation_ledger_test.go 断言）
+	installValidDepositProof(t, r.(*rgbx), state, deposit, "exec-deposit", true)
+	receipt := testExec(t, r, rtypes.NameDepositAssetAction, deposit, nil, 0)
+	require.NotNil(t, receipt)
+	require.NotEmpty(t, receipt.GetKV())
 }
 
 func TestRgbx_Exec_Withdraw(t *testing.T) {
 	r := newRgbx()
+	destAddr, _ := newTestnetWitnessAddr(t)
 	withdraw := &rtypes.WithdrawAsset{
 		Amount:          600,
 		FeeRate:         10,
-		DestinationAddr: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+		DestinationAddr: destAddr,
 		AssetSymbol:     "BTC",
 	}
 	dir, state, _ := util.CreateTestDB()
@@ -238,10 +261,13 @@ func TestRgbx_Exec_Withdraw(t *testing.T) {
 	r.SetAPI(api)
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
+	api.On("Query", ltypes.LightclientX, "GetBtcNetName", mock.Anything).Return(&types.ReplyString{Data: "testnet3"}, nil)
 	r.SetStateDB(state)
+	setBtcNetNameForTest(t, state, "testnet3")
 	// withdraw 使用 newAccount 直接操作账户，symbol 为 "BTC"
 	// 但为了测试通过，需要设置 cross chain info 和账户余额
-	require.NoError(t, state.Set(formatCrossChainInfoKey("BTC"), types.Encode(&rtypes.CrossChainInfo{AssetSymbol: "BTC"})))
+	setCrossChainInfoForTest(t, state, "BTC", rtypes.CrossChainAssetBtc, rtypes.BTCChainPrecision,
+		newP2WSHDepositFixture(t, frozenVectorA).tssPub)
 	acc, err := r.(*rgbx).newAccount("xBTC")
 	require.Nil(t, err)
 	_, err = acc.Mint(testCommitAddr, 1000)
@@ -251,8 +277,8 @@ func TestRgbx_Exec_Withdraw(t *testing.T) {
 
 func TestRgbx_Exec_CommitDKG(t *testing.T) {
 	r := newRgbx()
-	dkgAddr, pkScript := newTestnetWitnessAddr(t)
-	commit := &rtypes.CommitDKG{AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: pkScript}
+	dkgAddr, pkScript, pubkey := newTestnetWitnessAddrAndPub(t)
+	commit := &rtypes.CommitDKG{AssetSymbol: "btc", DkgAddress: dkgAddr, PkScript: pkScript, Pubkey: pubkey}
 
 	dir, state, _ := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
@@ -260,9 +286,8 @@ func TestRgbx_Exec_CommitDKG(t *testing.T) {
 	r.SetAPI(api)
 	cfg := types.NewChain33Config(types.GetDefaultCfgstring())
 	api.On("GetConfig").Return(cfg)
-	api.On("Query", paratypes.ParaX, "GetNodeGroupStatus", mock.Anything).Return(
-		&paratypes.ParaNodeGroupStatus{TargetAddrs: testCommitAddr}, nil)
 	r.SetStateDB(state)
+	setGuardianStatusForTest(t, state, testCommitAddr)
 
 	recp := testExec(t, r, rtypes.NameCommitDKGAction, commit, nil, 0)
 	require.NotNil(t, recp)
@@ -297,14 +322,8 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 	txData := buf.Bytes()
 	txID := spendTx.TxHash()
 
-	// Build a 2-tx block merkle tree so the proof carries a real branch.
-	// Compute the branch before GetMerkleRoot, which mutates its leaf slice.
-	dummyID := chainhash.DoubleHashH(bytes.Repeat([]byte{0xaa}, 32))
-	leaves := [][]byte{txID.CloneBytes(), dummyID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
-	root := merkle.GetMerkleRoot(leaves)
-	rootHash, err := chainhash.NewHash(root)
-	require.NoError(t, err)
+	// Synthetic block [coinbase, spendTx] so the proof carries a real branch plus coinbase.
+	branch, coinbaseTxData, coinbaseBranch, root := singleTargetBlockFixture(t, &spendTx)
 
 	confirm := &rtypes.ConfirmTx{
 		ActionType:    rtypes.TyMintAction,
@@ -312,28 +331,36 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 		TxIndex:       0,
 		TxHash:        pendingHash,
 		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
-		BtcTxProof:    &rtypes.BtcTxProof{TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch},
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch,
+			CoinbaseTxData: coinbaseTxData, CoinbaseMerkleProof: coinbaseBranch,
+		},
 	}
 
 	dir, state, local := util.CreateTestDB()
 	defer util.CloseTestDB(dir, state)
 	api := &mocks.QueueProtocolAPI{}
 	api.On("GetConfig").Return(testCfg)
-	api.On("Query", ltypes.LightclientX, "GetBtcHeader", mock.Anything).Return(&ltypes.BtcHeader{
-		Hash:       "deadbeef",
-		Height:     100,
-		MerkleRoot: rootHash.String(),
-	}, nil)
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
+	setGuardianStatusForTest(t, state, testCommitAddr)
+	hdr := setBtcHeaderForTest(t, state, &ltypes.BtcHeader{
+		Hash:       "deadbeef",
+		Height:     100,
+		MerkleRoot: root,
+	})
+	confirm.BtcTxProof.BlockHash = hdr.GetHash()
+	setBtcLastHeaderForTest(t, state, &ltypes.BtcHeader{Hash: "tip", Height: testBtcConfirmedTipHeight()})
 
-	// Pending payload (MintAsset) in state, pending tx in local db.
-	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: pendingHash,
-	})))
+	// Single consensus tx-state record (pending + payload); localdb intentionally left empty.
+	setTxStateForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000}, &rtypes.PendingTx{
+		ActionType:    rtypes.TyMintAction,
+		TxBlockHeight: 10,
+		TxIndex:       0,
+		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:        pendingHash,
+	})
 
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv)
@@ -370,6 +397,10 @@ func TestRgbx_Exec_Confirm_WithMerkleProof(t *testing.T) {
 // DeserializeNoWitness accepts them). Deriving spendHash from the raw bytes
 // (old DoubleHashH) would have diverged from the certified txid; Exec_Confirm
 // now derives it from the parsed tx.
+//
+// 注：走生产路径时这类编码在 CheckTx 就被拒了（validateBtcTxProof 拒尾随字节，
+// 见 Test_checkConfirm 的 ErrInvalidBtcTxProof 用例）；本用例直接调 Exec_Confirm，
+// 证明 **spendHash 的推导本身** 与编码无关（不依赖上游那道门）。
 func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r := newRgbx().(*rgbx)
 	utxoAddr := "74503993e7c8d4280f6fbb99ae5aaa92231a1981a358e40f97e2b4f4dfbea13c:0"
@@ -394,9 +425,7 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	// attacker appends trailing garbage to the raw bytes
 	txData := append(append([]byte{}, cleanData...), 0xde, 0xad, 0xbe, 0xef)
 
-	dummyID := chainhash.DoubleHashH(bytes.Repeat([]byte{0xbb}, 32))
-	leaves := [][]byte{txID.CloneBytes(), dummyID.CloneBytes()}
-	_, branch := merkle.GetMerkleRootAndBranch(leaves, 0)
+	branch, coinbaseTxData, coinbaseBranch, _ := singleTargetBlockFixture(t, &spendTx)
 
 	confirm := &rtypes.ConfirmTx{
 		ActionType:    rtypes.TyMintAction,
@@ -404,7 +433,10 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 		TxIndex:       0,
 		TxHash:        pendingHash,
 		UtxoProof:     &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
-		BtcTxProof:    &rtypes.BtcTxProof{TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 0, MerkleProof: branch},
+		BtcTxProof: &rtypes.BtcTxProof{
+			TxData: txData, BlockHeight: 100, BlockHash: "deadbeef", TxIndex: 1, MerkleProof: branch,
+			CoinbaseTxData: coinbaseTxData, CoinbaseMerkleProof: coinbaseBranch,
+		},
 	}
 
 	dir, state, local := util.CreateTestDB()
@@ -414,11 +446,13 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	r.SetAPI(api)
 	r.SetStateDB(state)
 	r.SetLocalDB(local)
-	require.NoError(t, state.Set(formatPayloadKey(pendingHash), types.Encode(&rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000})))
-	require.NoError(t, local.Set(formatPendingTxKey(10, 0), types.Encode(&rtypes.PendingTx{
-		Utxo:   &rtypes.OutPoint{Hash: out.Hash.String()},
-		TxHash: pendingHash,
-	})))
+	setTxStateForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: symbol, TotalAmount: 1000}, &rtypes.PendingTx{
+		ActionType:    rtypes.TyMintAction,
+		TxBlockHeight: 10,
+		TxIndex:       0,
+		Utxo:          &rtypes.OutPoint{Hash: out.Hash.String()},
+		TxHash:        pendingHash,
+	})
 
 	tx := &types.Transaction{}
 	tx.Sign(types.SECP256K1, testPriv)
@@ -436,4 +470,39 @@ func TestRgbx_Exec_Confirm_TrailingBytes(t *testing.T) {
 	// spendHash must equal the clean txid, not DoubleHashH of the dirty bytes
 	require.Equal(t, txID.String(), asset.GenesisBtcTxHash)
 	require.NotEqual(t, chainhash.DoubleHashH(txData).String(), asset.GenesisBtcTxHash)
+}
+
+// TestRgbx_Exec_Confirm_rejectsMissingOwnerOutput: opRetOutIdx+1 is the default owner/change
+// output; if the certified BTC tx has no such output, Exec must fail with an explicit error
+// instead of minting/crediting an unspendable frozen utxo.
+func TestRgbx_Exec_Confirm_rejectsMissingOwnerOutput(t *testing.T) {
+	r := newRgbx().(*rgbx)
+	dir, state, _ := util.CreateTestDB()
+	defer util.CloseTestDB(dir, state)
+	api := &mocks.QueueProtocolAPI{}
+	api.On("GetConfig").Return(types.NewChain33Config(types.GetDefaultCfgstring()))
+	r.SetAPI(api)
+	r.SetStateDB(state)
+
+	pendingHash := []byte("missing-owner-out")
+	setTxStatePayloadForTest(t, state, pendingHash, &rtypes.MintAsset{Symbol: "noowner", TotalAmount: 1})
+	txData := func() []byte {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+		script, err := txscript.NullDataScript(pendingHash)
+		require.NoError(t, err)
+		tx.AddTxOut(wire.NewTxOut(0, script)) // only OP_RETURN; no opRetIdx+1 output
+		buf := new(bytes.Buffer)
+		require.NoError(t, tx.SerializeNoWitness(buf))
+		return buf.Bytes()
+	}()
+	tx := &types.Transaction{}
+	tx.Sign(types.SECP256K1, testPriv)
+	_, err := r.Exec_Confirm(&rtypes.ConfirmTx{
+		ActionType: rtypes.TyMintAction,
+		TxHash:     pendingHash,
+		UtxoProof:  &rtypes.UtxoSpendingProof{SpendingInputIdx: 0, OpRetOutputIdx: 0},
+		BtcTxProof: &rtypes.BtcTxProof{TxData: txData},
+	}, tx, 0)
+	require.ErrorIs(t, err, ErrConfirmOutputIndexOutOfRange)
 }

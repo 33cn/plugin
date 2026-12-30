@@ -53,6 +53,15 @@ func (r *rgbx) ExecLocal_Withdraw(_ *rtypes.WithdrawAsset, tx *types.Transaction
 	for _, log := range receiptData.Logs {
 		if log.Ty == rtypes.TyPendingTxLog {
 			r.addPendingTxKV(dbSet, log.Log, index)
+			// Index the record by tx hash as well: get-withdraw-status receives only the
+			// burn hash, and scanning all pending records to find it would be unbounded.
+			dbSet.KV = append(dbSet.KV, &types.KeyValue{
+				Key: formatPendingTxHashKey(tx.Hash()),
+				Value: types.Encode(&rtypes.TxBlockIndex{
+					BlockHeight: r.GetHeight(),
+					TxIndex:     int64(index),
+				}),
+			})
 
 			list := &rtypes.TxBlockIndexList{}
 			err := readDB(r.GetLocalDB(), formatPendingTxFromKey(from), list)
@@ -77,14 +86,44 @@ func (r *rgbx) ExecLocal_Deposit(_ *rtypes.DepositAsset, tx *types.Transaction, 
 	return dbSet, nil
 }
 
+// confirmReceiptSettled reports whether the consensus Exec_Confirm receipt shows a real
+// settlement. Exec_Confirm returns an empty ExecOk receipt for timeout confirms and for the
+// no-op cases where the certified BTC tx has no valid rgbx OP_RETURN commitment (opRet output
+// missing/out of range/not OP_RETURN): those do not change consensus state, so ExecLocal must
+// not drop the local pending record or advance the watermark. Every real settlement emits at
+// least one of these logs (asset record for collectibles, account mint/transfer/burn logs, and
+// the withdraw consignment log).
+func confirmReceiptSettled(receiptData *types.ReceiptData) bool {
+	if receiptData == nil {
+		return false
+	}
+	for _, log := range receiptData.Logs {
+		if log == nil {
+			continue
+		}
+		switch log.Ty {
+		case rtypes.TyAssetLog, types.TyLogMint, types.TyLogTransfer, types.TyLogBurn,
+			rtypes.TyWithdrawConsignmentLog:
+			return true
+		}
+	}
+	return false
+}
+
 func (r *rgbx) ExecLocal_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
 	dbSet := &types.LocalDBSet{}
-	// remove pending tx record
-	if !confirm.Timeout {
+	// remove pending tx record only when consensus actually settled
+	if !confirm.Timeout && confirmReceiptSettled(receiptData) {
 		pending := &rtypes.PendingTx{}
 		err := readDB(r.GetLocalDB(), formatPendingTxKey(confirm.TxBlockHeight, confirm.TxIndex), pending)
 		if err != nil && !errors.Is(err, types.ErrNotFound) {
 			return nil, err
+		}
+		// The pending record is terminal now; drop the hash index with it (both KVs roll
+		// back together via addAutoRollBack).
+		if err == nil && len(pending.GetTxHash()) > 0 {
+			dbSet.KV = append(dbSet.KV, &types.KeyValue{
+				Key: formatPendingTxHashKey(pending.GetTxHash()), Value: nil})
 		}
 		if err == nil && pending.GetFromAddress() != "" {
 			list := &rtypes.TxBlockIndexList{}
@@ -114,9 +153,12 @@ func (r *rgbx) ExecLocal_Confirm(confirm *rtypes.ConfirmTx, tx *types.Transactio
 		dbSet.KV = append(dbSet.KV,
 			&types.KeyValue{Key: formatPendingTxKey(confirm.TxBlockHeight, confirm.TxIndex),
 				Value: types.Encode(&rtypes.PendingTx{Confirmed: true})})
+		// The confirmed height watermark only advances on real confirmations. A timeout
+		// confirm is a no-op (Exec_Confirm returns an empty receipt) and must not rewind or
+		// pollute the local watermark used by the bridge to resume pending pulls.
+		dbSet.KV = append(dbSet.KV, &types.KeyValue{Key: []byte(confirmedHeightKey),
+			Value: types.Encode(&types.Int64{Data: confirm.ConfirmedBlockHeight})})
 	}
-	dbSet.KV = append(dbSet.KV, &types.KeyValue{Key: []byte(confirmedHeightKey),
-		Value: types.Encode(&types.Int64{Data: confirm.ConfirmedBlockHeight})})
 
 	//auto gen for localdb auto rollback
 	return r.addAutoRollBack(tx, dbSet.KV), nil

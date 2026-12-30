@@ -59,6 +59,10 @@ func InitFork(cfg *types.Chain33Config) {
 	// 与 ForkEVMTransferRevert 同理：默认关闭（MaxHeight），需要该修复的链在
 	// [fork.sub.evm] 里显式配置高度，避免对存量链追溯生效。
 	cfg.RegisterDappFork(ExecutorName, ForkEVMCompat, types.MaxHeight)
+	// rgbx cross-chain asset EVM mapping. Default off (MaxHeight) like the two
+	// forks above: the precompile, registry and rgbx transfer writes are consensus
+	// changes that each chain must schedule explicitly.
+	cfg.RegisterDappFork(ExecutorName, ForkEVMRgbxMapping, types.MaxHeight)
 }
 
 // InitExecutor ...

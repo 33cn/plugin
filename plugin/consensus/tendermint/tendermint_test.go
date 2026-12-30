@@ -39,10 +39,11 @@ import (
 )
 
 var (
-	r         *rand.Rand
-	loopCount = 3
-	conn      *grpc.ClientConn
-	c         types.Chain33Client
+	r            *rand.Rand
+	loopCount    = 3
+	conn         *grpc.ClientConn
+	c            types.Chain33Client
+	testGRPCAddr string
 )
 
 func init() {
@@ -111,13 +112,17 @@ func initEnvTendermint() (queue.Queue, *blockchain.BlockChain, queue.Module, que
 
 	rpc.InitCfg(cfg.RPC)
 	gapi := rpc.NewGRpcServer(q.Client(), nil)
-	go gapi.Listen()
+	port, err := gapi.Listen()
+	if err != nil {
+		panic(err)
+	}
+	testGRPCAddr = fmt.Sprintf("127.0.0.1:%d", port)
 	return q, chain, s, mem, exec, cs
 }
 
 func createConn() error {
 	var err error
-	url := "127.0.0.1:8802"
+	url := testGRPCAddr
 	fmt.Println("grpc url:", url)
 	conn, err = grpc.Dial(url, grpc.WithInsecure())
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/system/crypto/secp256k1"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/wire"
@@ -115,16 +116,16 @@ func TestWaitUntilDone(t *testing.T) {
 	n2.waitUntilDone("test3", neverDone, time.Millisecond*10)
 }
 
-func TestGetCommitKey(t *testing.T) {
-	n := &neutrinoClient{}
-	// Initially nil
-	assert.Nil(t, n.getCommitKey())
-
-	// Set commit key
+func TestCommitSignerKey(t *testing.T) {
 	testKey := "0xcc38546e9e659d15e6b4893f0ab32a06d103931a8230b0bde71459d2b27d6944"
-	_, n.commitKey, _ = getPrivKey(secp256k1.Name, testKey)
+	_, key, err := getPrivKey(secp256k1.Name, testKey)
+	require.NoError(t, err)
 
-	key := n.getCommitKey()
-	assert.NotNil(t, key)
-	assert.Equal(t, n.commitKey, key)
+	signer, err := newCommitSigner(address.PubKeyToAddr(-1, key.PubKey().Bytes()))
+	require.NoError(t, err)
+
+	// Initially nil; after setKey the signer exposes the same key.
+	assert.Nil(t, signer.getKey())
+	signer.setKey(key)
+	assert.Equal(t, key, signer.getKey())
 }

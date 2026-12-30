@@ -28,6 +28,13 @@ jobs:
           go install mvdan.cc/sh/v3/cmd/shfmt@v3.7.0
           go install mvdan.cc/sh/v3/cmd/gosh@v3.7.0
 
+      - name: Install ShellCheck
+        run: |
+          curl -fsSL -o shellcheck.tar.xz https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          tar -xJf shellcheck.tar.xz
+          sudo install shellcheck-v0.11.0/shellcheck /usr/local/bin/shellcheck
+          shellcheck --version
+
       - name: Lint
         run: |
           make largefile-check

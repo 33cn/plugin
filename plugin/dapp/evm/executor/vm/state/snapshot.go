@@ -165,6 +165,14 @@ type (
 		preState []kvPreState
 	}
 
+	// kvChange records arbitrary state writes (e.g. the rgbx wrapper registry) that
+	// must be returned as receipt KV and restored on revert.
+	kvChange struct {
+		baseChange
+		data     []*types.KeyValue
+		preState []kvPreState
+	}
+
 	// kvPreState is the raw value of one account key before a transfer wrote to it.
 	// existed=false means the key was absent and revert must remove it again.
 	kvPreState struct {
@@ -365,6 +373,28 @@ func (ch transferChange) getData(mdb *MemoryStateDB) []*types.KeyValue {
 }
 func (ch transferChange) getLog(mdb *MemoryStateDB) []*types.ReceiptLog {
 	return ch.logs
+}
+
+func (ch kvChange) getData(mdb *MemoryStateDB) []*types.KeyValue {
+	return ch.data
+}
+
+func (ch kvChange) getLog(mdb *MemoryStateDB) []*types.ReceiptLog {
+	return nil
+}
+
+func (ch kvChange) revert(mdb *MemoryStateDB) error {
+	for _, pre := range ch.preState {
+		var original []byte
+		if pre.existed {
+			original = pre.value
+		}
+		if err := mdb.revertAccountKey(pre.key, original); err != nil {
+			log15.Error("kvChange revert failed", "key", string(pre.key), "err", err)
+			return err
+		}
+	}
+	return nil
 }
 
 // revert restores the account KV captured before the transfer. Before ForkEVMTransferRevert

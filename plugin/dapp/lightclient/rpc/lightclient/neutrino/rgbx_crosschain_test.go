@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	lighttypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
+	ltypes "github.com/33cn/plugin/plugin/dapp/lightclient/lighttypes"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
@@ -30,10 +30,10 @@ func Test_pending2WithdrawRequest(t *testing.T) {
 		Amount:        100_000,
 		FeeRate:       10,
 		TargetAddress: "bcrt1qexample",
-		ActionType:    rtypes.TyWithDrawAsset,
+		ActionType:    rtypes.TyWithdrawAsset,
 	}
 	req := pending2WithdrawRequest(pending)
-	require.Equal(t, pending.GetTxHash(), req.chain33WithDrawHash)
+	require.Equal(t, pending.GetTxHash(), req.chain33WithdrawHash)
 	require.Equal(t, int64(100_000), int64(req.amount))
 	require.Equal(t, int64(10), int64(req.feeRate))
 	require.Equal(t, "bcrt1qexample", req.toAddress)
@@ -141,7 +141,7 @@ func Test_tssService_parseTxFromNotify(t *testing.T) {
 	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
 	buf := bytes.NewBuffer(nil)
 	require.NoError(t, tx.SerializeNoWitness(buf))
-	notify := &lighttypes.TssSignNotify{
+	notify := &ltypes.TssSignNotify{
 		BtcTxData:    buf.Bytes(),
 		InputAmounts: []int64{1000},
 	}

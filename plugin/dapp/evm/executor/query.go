@@ -327,6 +327,16 @@ func (evm *EVMExecutor) Query_Query(in *evmtypes.EvmQueryReq) (types.Message, er
 	return ret, nil
 }
 
+// Query_RgbxWrapper 返回某跨链资产登记的包装合约地址（未登记返回 ErrNotFound）。
+func (evm *EVMExecutor) Query_RgbxWrapper(in *types.ReqString) (types.Message, error) {
+	evm.CheckInit()
+	wrapper, err := evm.mStateDB.RgbxWrapperOf(in.GetData())
+	if err != nil {
+		return nil, err
+	}
+	return &types.ReplyString{Data: wrapper}, nil
+}
+
 // Query_GetNonce 获取普通账户的Nonce
 func (evm *EVMExecutor) Query_GetNonce(in *evmtypes.EvmGetNonceReq) (types.Message, error) {
 	evm.CheckInit()
