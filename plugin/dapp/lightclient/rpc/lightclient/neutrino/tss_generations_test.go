@@ -1772,3 +1772,68 @@ func Test_checkAbsentSymbolAnchor_nilTarget(t *testing.T) {
 	require.Equal(t, uint64(3), keyRefusal.Generation)
 	require.Equal(t, "target generation material is missing", keyRefusal.Reason)
 }
+
+// Test_recordedSignersOnlineForGeneration_F1Regression pins the F1 fix: the confirm round must
+// reuse exactly the signers recorded with the signed payout record. [A,B,C] is a valid Birkhoff
+// combination while current connected peers are [A,B,D] (C offline): it must fail naming C and
+// never silently substitute D.
+func Test_recordedSignersOnlineForGeneration_F1Regression(t *testing.T) {
+	bks := bksFromRanks(map[string]uint32{
+		"peer-a": 0,
+		"peer-b": 1,
+		"peer-c": 1,
+		"peer-d": 1,
+	})
+	recorded := []string{"peer-a", "peer-b", "peer-c"}
+
+	// C offline, D online: must error and name the missing recorded signer C.
+	got, err := recordedSignersOnlineForGeneration(recorded, []string{"peer-a", "peer-b", "peer-d"}, bks, 3)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "peer-c", "error must identify the missing recorded signer")
+	require.Nil(t, got, "must never substitute another online peer")
+
+	// All recorded signers online: exact recorded set in recorded order.
+	got, err = recordedSignersOnlineForGeneration(recorded, []string{"peer-d", "peer-c", "peer-b", "peer-a"}, bks, 3)
+	require.NoError(t, err)
+	require.Equal(t, recorded, got)
+
+	reordered := []string{"peer-c", "peer-a", "peer-b"}
+	got, err = recordedSignersOnlineForGeneration(reordered, []string{"peer-a", "peer-b", "peer-c"}, bks, 3)
+	require.NoError(t, err)
+	require.Equal(t, reordered, got, "recorded order must be preserved")
+
+	// Invalid recorded combination: [B,C,D] has no rank-0 signer.
+	got, err = recordedSignersOnlineForGeneration([]string{"peer-b", "peer-c", "peer-d"},
+		[]string{"peer-a", "peer-b", "peer-c", "peer-d"}, bks, 3)
+	require.ErrorContains(t, err, "recorded payout signers invalid for generation")
+	require.Nil(t, got)
+}
+
+// Test_waitForRecordedSignersForGeneration_validation checks the service method rejects an
+// invalid recorded combination up front and preserves nil/nil when no key material exists.
+func Test_waitForRecordedSignersForGeneration_validation(t *testing.T) {
+	svc := &tssService{
+		client: &neutrinoClient{ctx: context.Background()},
+		cfg:    tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+	}
+	got, err := svc.waitForRecordedSignersForGeneration(2,
+		[]string{"peer-b", "peer-c", "peer-d"})
+	require.ErrorContains(t, err, "recorded payout signers invalid for generation 2")
+	require.Nil(t, got)
+
+	// Unknown generation with no material keeps the legacy "no signers" path.
+	empty := &tssService{client: &neutrinoClient{ctx: context.Background()},
+		materialsByGen: map[uint64]*generationKeyMaterial{2: {}}}
+	got, err = empty.waitForRecordedSignersForGeneration(2, []string{"peer-a", "peer-b", "peer-c"})
+	require.NoError(t, err)
+	require.Nil(t, got)
+}

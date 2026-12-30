@@ -237,21 +237,28 @@ func (n *neutrinoClient) ensureWithdrawConfirmSigned(confirm *rtypes.ConfirmTx) 
 		return err
 	}
 	// The coordinator signs only the payout it validated and signed itself in the withdraw PSBT
-	// round; a confirm whose (burn, btcTxid, consignmentHash) has no local signed-payout record
-	// must not proceed (fail-closed).
-	recorded, err := n.hasSignedPayout(burnHash, btcTxid, consignmentHash)
+	// round, and must reuse exactly the signer set recorded with that payout: every selected
+	// signer persisted the same record and refuses to sign a confirm without it.
+	recordedSigners, found, err := n.signedPayoutSigners(burnHash, btcTxid, consignmentHash)
 	if err != nil {
 		return fmt.Errorf("withdraw confirm: read signed payout record: %w", err)
 	}
-	if !recorded {
+	if !found {
 		return fmt.Errorf("withdraw confirm: no matching signed payout record for burn %s",
 			hex.EncodeToString(burnHash))
+	}
+	if len(recordedSigners) == 0 {
+		return fmt.Errorf("withdraw confirm: signed payout record for burn %s is missing signer set (legacy record); "+
+			"refusing to sign", hex.EncodeToString(burnHash))
 	}
 	if !n.takeWithdrawConfirmSignSlot(burnHash) {
 		return errWithdrawConfirmSignCooldown
 	}
 	generation := pending.GetGeneration()
-	signers := n.tss.waitForSufficientSignersForGeneration(generation)
+	signers, err := n.tss.waitForRecordedSignersForGeneration(generation, recordedSigners)
+	if err != nil {
+		return fmt.Errorf("withdraw confirm: %w", err)
+	}
 	if len(signers) == 0 {
 		return fmt.Errorf("withdraw confirm: no tss signers available for generation %d", generation)
 	}

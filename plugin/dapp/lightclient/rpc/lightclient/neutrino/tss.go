@@ -1267,30 +1267,30 @@ type psbtSignFunc func(generation uint64, sigHash []byte, sessionName string) *s
 // 上下文（chain33 提现哈希 + 金额/费率/高度门槛/收款 invoice + consignment）是签名节点唯一
 // 的核对依据：不带上下文的签名通知一律被拒签（签名节点无从执行 ValidateWithdrawPsbt），
 // 测试用的无上下文签名走 signPsbtTestOnly 那条独立路径。
-func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
+func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, []string, error) {
 	if req == nil || len(req.Psbt) == 0 || len(req.Chain33TxHash) == 0 || len(req.Consignment) == 0 {
-		return nil, fmt.Errorf("invalid rgb20 withdraw sign request: psbt/hash/consignment required")
+		return nil, nil, fmt.Errorf("invalid rgb20 withdraw sign request: psbt/hash/consignment required")
 	}
 	// 本笔已收到确定性拒签回执 ⇒ 直接按不可恢复返回：不再发通知、不再等组签名超时，
 	// 也不再被协调者的重试循环每秒重复一遍（见 handleRgb20WithdrawReject）。
 	if err := t.takeSignRejection(req.Chain33TxHash); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p, err := psbt.NewFromRawBytes(bytes.NewReader(req.Psbt), false)
 	if err != nil {
-		return nil, fmt.Errorf("decode psbt: %w", err)
+		return nil, nil, fmt.Errorf("decode psbt: %w", err)
 	}
 	payload, err := json.Marshal(&req.WithdrawSignPayload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal withdraw sign payload: %w", err)
+		return nil, nil, fmt.Errorf("marshal withdraw sign payload: %w", err)
 	}
 	mats, err := t.psbtSigningMaterials(p)
 	if err != nil {
-		return nil, fmt.Errorf("resolve psbt input generations: %w", err)
+		return nil, nil, fmt.Errorf("resolve psbt input generations: %w", err)
 	}
 	signers, err := t.waitForSufficientSignersForMaterials(mats)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// 每轮签名换一个轮次标识：重试同一笔时不会与上一轮的会话名相撞（见 signSessionName）。
 	sessionNonce := nextSignSessionNonce()
@@ -1313,11 +1313,11 @@ func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error) {
 		// 组签名失败：若期间收到了确定性拒签回执，按拒签原因归类（不可恢复），而不是把
 		// "缺签名"当成可重试失败——否则协调者会每秒重试、无限刷屏。
 		if rerr := t.takeSignRejection(req.Chain33TxHash); rerr != nil {
-			return nil, rerr
+			return nil, nil, rerr
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return signed, nil
+	return signed, copySigners(signers), nil
 }
 
 // signPsbtTestOnly 仅 E2E 的 sign-psbt 测试端点：无提现上下文 ⇒ 签名节点无法做任何提现核对，
@@ -2669,7 +2669,7 @@ func (t *tssService) handleRgb20WithdrawSign(notify *ltypes.TssSignNotify) error
 	// reporting success; a failed write fails the handler (the signed PSBT is not released).
 	// This is what lets the node refuse a later Unlock for the same burn, and it binds any later
 	// confirm threshold signature to the payout this node actually validated and signed.
-	if err := t.signAndRecordPayoutOnParticipant(payload.Chain33TxHash, btcTxid, consignmentHash, func() error {
+	if err := t.signAndRecordPayoutOnParticipant(payload.Chain33TxHash, btcTxid, consignmentHash, notify.Signers, func() error {
 		_, err := t.signPsbtInternal(psbtBytes, notify.Signers, notify.SessionNonce)
 		return err
 	}); err != nil {

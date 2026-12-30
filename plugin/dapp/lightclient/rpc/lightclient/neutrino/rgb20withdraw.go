@@ -322,14 +322,14 @@ func (n *neutrinoClient) SignPsbt(req *rgb20.WithdrawSignRequest) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	signed, err := n.tss.signPsbt(req)
+	signed, signers, err := n.tss.signPsbt(req)
 	if err != nil {
 		return nil, err
 	}
-	// Signing succeeded: persist the signed-payment fact and the payout material (btc txid +
-	// consignment hash) before handing the signed PSBT back for finalize/broadcast. A failed
-	// write must not release the signature (fail-closed).
-	if err := n.recordSignedPaymentWithPayout(req.Chain33TxHash, btcTxid, consignmentHash); err != nil {
+	// Signing succeeded: persist the signed-payment fact, the payout material (btc txid +
+	// consignment hash) and the signer set used in this round before handing the signed PSBT
+	// back for finalize/broadcast. A failed write must not release the signature (fail-closed).
+	if err := n.recordSignedPaymentWithPayout(req.Chain33TxHash, btcTxid, consignmentHash, signers); err != nil {
 		log.Error("SignPsbt recordSignedPaymentWithPayout, refuse to release the signed PSBT",
 			"chain33Hash", hex.EncodeToString(req.Chain33TxHash), "err", err)
 		return nil, err

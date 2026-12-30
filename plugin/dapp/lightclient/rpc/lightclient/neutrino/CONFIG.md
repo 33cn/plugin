@@ -977,8 +977,10 @@ Ordering and failure semantics:
 - Upload runs asynchronously and never blocks broadcast or settlement. Failures retry with
   exponential backoff from 5 seconds up to a 5-minute cap; every failure is logged at WARN.
 - When the withdrawal `Confirm` is built, its `consignmentHash` is `sha256` of the bytes actually
-  stored locally. With no local record the bridge logs ERROR and submits the confirm with an empty
-  hash: the on-chain payout is never blocked by delivery, and nothing is registered.
+  stored locally. BTC-class withdrawals with no local record log ERROR and submit the confirm with
+  an empty hash. RGB20 withdrawals require the local consignment (or the unique recorded
+  signed-payout hash fallback) to match the signed payout record; otherwise the bridge refuses to
+  sign and submit the confirm and retries, so settlement is delayed rather than lost.
 - For RGB20 withdrawals the confirm also carries `thresholdSig`: a TSS group signature over
   `WithdrawConfirmSignDigest(burnTxHash, btcTxid, consignmentHash)` (domain `rgbx/withdraw/v1`,
   length-prefixed fields). The bridge runs the signing round before submission and fails closed

@@ -471,6 +471,71 @@ func (t *tssService) waitForSufficientSignersForGeneration(generation uint64) []
 	return signers
 }
 
+// waitForRecordedSignersForGeneration waits until every signer recorded with the signed payout
+// record is connected, and returns that exact recorded set. It never substitutes other online
+// peers: the payment-round signers persisted the matching payout record and other peers refuse
+// the confirm round, so a different set would stall signing.
+func (t *tssService) waitForRecordedSignersForGeneration(generation uint64, recorded []string) ([]string, error) {
+	mat := t.materialForGeneration(generation)
+	if mat == nil || mat.DKG == nil || len(mat.DKG.Bks) == 0 {
+		return nil, nil
+	}
+	if err := validateSignerCombination(recorded, mat.DKG.Bks, t.cfg.Threshold); err != nil {
+		return nil, fmt.Errorf("recorded payout signers invalid for generation %d: %w", generation, err)
+	}
+	var signers []string
+	var lastErr error
+	t.client.waitUntilDone("waitForRecordedSignersForGeneration", func() bool {
+		connected, err := tss.FetchConnectedPeers(t.client.qclient, 3*time.Second)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		names := make([]string, 0, len(connected))
+		for _, peer := range connected {
+			names = append(names, peer.Name)
+		}
+		picked, verr := recordedSignersOnlineForGeneration(recorded, names, mat.DKG.Bks, t.cfg.Threshold)
+		if verr != nil {
+			lastErr = verr
+			return false
+		}
+		signers = picked
+		return true
+	}, time.Second*3)
+	if len(signers) > 0 {
+		return signers, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("recorded payout signers not connected for generation %d", generation)
+}
+
+// recordedSignersOnlineForGeneration validates that recorded is a legal CGGMP signer combination
+// for this generation's Birkhoff table and that every recorded signer is currently connected.
+// It returns a copy of recorded in its original order, or an error naming the missing signers.
+func recordedSignersOnlineForGeneration(recorded []string, connected []string, bks map[string]*tss.BK,
+	threshold uint32) ([]string, error) {
+	if err := validateSignerCombination(recorded, bks, threshold); err != nil {
+		return nil, fmt.Errorf("recorded payout signers invalid for generation: %w", err)
+	}
+	online := make(map[string]bool, len(connected))
+	for _, peer := range connected {
+		online[peer] = true
+	}
+	missing := make([]string, 0, len(recorded))
+	for _, signer := range recorded {
+		if !online[signer] {
+			missing = append(missing, signer)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("recorded payout signer(s) not connected: %s", strings.Join(missing, ","))
+	}
+	return append([]string(nil), recorded...), nil
+}
+
 // activeMaterial returns the in-memory active key material. Services constructed directly in
 // tests (fields set, maps nil) get a synthetic single-generation material.
 func (t *tssService) activeMaterial() *generationKeyMaterial {

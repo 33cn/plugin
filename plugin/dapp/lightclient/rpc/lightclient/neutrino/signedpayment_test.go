@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func (m *memSignedPaymentStore) PutOnce(burnTxHash []byte) error {
 	return nil
 }
 
-func (m *memSignedPaymentStore) PutSignedPayout(burnTxHash, btcTxid, consignmentHash []byte) error {
+func (m *memSignedPaymentStore) PutSignedPayout(burnTxHash, btcTxid, consignmentHash []byte, signers []string) error {
 	if m.putPayoutErr != nil {
 		return m.putPayoutErr
 	}
@@ -61,6 +62,7 @@ func (m *memSignedPaymentStore) PutSignedPayout(burnTxHash, btcTxid, consignment
 	m.payouts[key] = append(m.payouts[key], signedPayoutRecord{
 		BtcTxid:         append([]byte(nil), btcTxid...),
 		ConsignmentHash: append([]byte(nil), consignmentHash...),
+		Signers:         copySigners(signers),
 	})
 	return nil
 }
@@ -75,6 +77,7 @@ func (m *memSignedPaymentStore) SignedPayouts(burnTxHash []byte) ([]signedPayout
 		out = append(out, signedPayoutRecord{
 			BtcTxid:         append([]byte(nil), rec.BtcTxid...),
 			ConsignmentHash: append([]byte(nil), rec.ConsignmentHash...),
+			Signers:         copySigners(rec.Signers),
 		})
 	}
 	return out, nil
@@ -166,10 +169,11 @@ func Test_signedPayout_recordsMultiplePairsAndExactMatch(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok, "legacy marker alone cannot authorize confirm signing")
 
-	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA))
-	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidB, consB))
+	signers := []string{"peer-a", "peer-b", "peer-c"}
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA, signers))
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidB, consB, signers))
 	// Idempotent re-record does not duplicate.
-	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA))
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA, signers))
 
 	for _, tc := range []struct {
 		name                    string
@@ -218,7 +222,8 @@ func Test_signedPayout_participantWriteFailureDoesNotReleaseSignature(t *testing
 	tss := &tssService{client: n}
 
 	signed := false
-	err := tss.signAndRecordPayoutOnParticipant(burn, txid, cons, func() error {
+	signers := []string{"peer-a", "peer-b", "peer-c"}
+	err := tss.signAndRecordPayoutOnParticipant(burn, txid, cons, signers, func() error {
 		signed = true
 		return nil
 	})
@@ -229,11 +234,20 @@ func Test_signedPayout_participantWriteFailureDoesNotReleaseSignature(t *testing
 	ok, rerr := n.hasSignedPayout(burn, txid, cons)
 	require.NoError(t, rerr)
 	require.True(t, ok)
+	gotSigners, found, serr := n.signedPayoutSigners(burn, txid, cons)
+	require.NoError(t, serr)
+	require.True(t, found)
+	require.Equal(t, signers, gotSigners, "in-memory fallback must keep the recorded signer set")
 	require.ErrorContains(t, tss.ensureNoPaymentSignature(burn), "already produced a payment signature")
 
 	// Length validation fails before writing.
 	clean := &neutrinoClient{signedPayments: &memSignedPaymentStore{}}
-	require.Error(t, clean.recordSignedPaymentWithPayout(burn, txid, cons[:31]))
+	require.Error(t, clean.recordSignedPaymentWithPayout(burn, txid, cons[:31], signers))
+	// Missing signer set is rejected before writing.
+	require.ErrorContains(t, clean.recordSignedPaymentWithPayout(burn, txid, cons, nil), "missing signer set")
+	_, found, serr = clean.signedPayoutSigners(burn, txid, cons)
+	require.NoError(t, serr)
+	require.False(t, found)
 }
 
 // Test_signedPayout_persistAndReload: payout records survive a walletdb reopen (restart).
@@ -247,8 +261,10 @@ func Test_signedPayout_persistAndReload(t *testing.T) {
 
 	n := &neutrinoClient{}
 	n.neutrinoCfg.Database = db
-	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA))
-	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidB, consB))
+	signersA := []string{"peer-a", "peer-b", "peer-c"}
+	signersB := []string{"peer-b", "peer-c", "peer-d"}
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, consA, signersA))
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidB, consB, signersB))
 	ok, err := n.hasSignedPayout(burn, txidB, consB)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -272,6 +288,20 @@ func Test_signedPayout_persistAndReload(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, ok)
 	}
+	// Recorded signer sets survive the walletdb reopen.
+	gotA, foundA, err := reloaded.signedPayoutSigners(burn, txidA, consA)
+	require.NoError(t, err)
+	require.True(t, foundA)
+	require.Equal(t, signersA, gotA)
+	gotB, foundB, err := reloaded.signedPayoutSigners(burn, txidB, consB)
+	require.NoError(t, err)
+	require.True(t, foundB)
+	require.Equal(t, signersB, gotB)
+	recs, err := reloaded.signedPaymentStore().SignedPayouts(burn)
+	require.NoError(t, err)
+	require.Len(t, recs, 2)
+	require.Equal(t, signersA, recs[0].Signers)
+	require.Equal(t, signersB, recs[1].Signers)
 	// Legacy marker persisted by PutOnce is still visible but matches no payout.
 	legacyBurn := bytes.Repeat([]byte{0x77}, 32)
 	require.NoError(t, reloaded.recordSignedPayment(legacyBurn))
@@ -279,4 +309,48 @@ func Test_signedPayout_persistAndReload(t *testing.T) {
 	ok, err = reloaded.hasSignedPayout(legacyBurn, txidA, consA)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+// Test_signedPayout_legacyPayoutValueReadable verifies legacy payout keys whose value is the
+// "signed" marker remain readable (found=true, empty signer set) and malformed signer JSON is a
+// read error.
+func Test_signedPayout_legacyPayoutValueReadable(t *testing.T) {
+	dir := t.TempDir()
+	_, db, err := openWalletDB(dir, "signed_payout_legacy.db")
+	if err != nil {
+		t.Skipf("walletdb/bdb unavailable: %v", err)
+	}
+	defer db.Close()
+	burn, txid, _, cons, _ := testPayoutBytes(t)
+
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(signedPaymentBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(signedPayoutKey(burn, txid, cons), []byte(signedPaymentMarker))
+	}))
+	n := &neutrinoClient{}
+	n.neutrinoCfg.Database = db
+
+	signers, found, err := n.signedPayoutSigners(burn, txid, cons)
+	require.NoError(t, err)
+	require.True(t, found, "legacy payout key still counts as a recorded triple")
+	require.Empty(t, signers)
+	ok, err := n.hasSignedPayout(burn, txid, cons)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	badBurn := bytes.Repeat([]byte{0x88}, 32)
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(signedPaymentBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(signedPayoutKey(badBurn, txid, cons), []byte("{not-json"))
+	}))
+	_, err = n.signedPaymentStore().SignedPayouts(badBurn)
+	require.ErrorContains(t, err, "decode signers")
+	_, _, err = n.signedPayoutSigners(badBurn, txid, cons)
+	require.ErrorContains(t, err, "decode signers")
 }

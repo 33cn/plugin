@@ -352,7 +352,7 @@ func (failingSignedPaymentStore) PutOnce([]byte) error {
 	return errors.New("storage write failed")
 }
 
-func (failingSignedPaymentStore) PutSignedPayout([]byte, []byte, []byte) error {
+func (failingSignedPaymentStore) PutSignedPayout([]byte, []byte, []byte, []string) error {
 	return errors.New("storage write failed")
 }
 

@@ -321,7 +321,7 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 	newClient := func(chain *typesmocks.Chain33Client, store *memSignedPaymentStore) *neutrinoClient {
 		if store == nil {
 			store = &memSignedPaymentStore{}
-			require.NoError(t, store.PutSignedPayout(burn, txid, consignment))
+			require.NoError(t, store.PutSignedPayout(burn, txid, consignment, []string{"peer-a", "peer-b", "peer-c"}))
 		}
 		return &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, signedPayments: store}
 	}
@@ -393,7 +393,7 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
 		fakeTxid := bytes.Repeat([]byte{0xee}, 32)
 		allowStore := &memSignedPaymentStore{}
-		require.NoError(t, allowStore.PutSignedPayout(burn, fakeTxid, consignment))
+		require.NoError(t, allowStore.PutSignedPayout(burn, fakeTxid, consignment, []string{"peer-a", "peer-b", "peer-c"}))
 		ts := &tssService{client: newClient(chain, allowStore)}
 		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
 		require.ErrorContains(t, err, "no matching signed payout record")
@@ -403,7 +403,7 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
 		fakeCons := bytes.Repeat([]byte{0xdd}, rtypes.ConsignmentHashLen)
 		store := &memSignedPaymentStore{}
-		require.NoError(t, store.PutSignedPayout(burn, txid, fakeCons))
+		require.NoError(t, store.PutSignedPayout(burn, txid, fakeCons, []string{"peer-a", "peer-b", "peer-c"}))
 		ts := &tssService{client: newClient(chain, store)}
 		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
 		require.ErrorContains(t, err, "no matching signed payout record")
@@ -479,7 +479,7 @@ func Test_ensureWithdrawConfirmSigned_rgb20FailsClosedWithoutSigners(t *testing.
 	require.NoError(t, err)
 	consignmentHash := bytes.Repeat([]byte{0x33}, rtypes.ConsignmentHashLen)
 	store := &memSignedPaymentStore{}
-	require.NoError(t, store.PutSignedPayout(burn, txid, consignmentHash))
+	require.NoError(t, store.PutSignedPayout(burn, txid, consignmentHash, []string{"peer-a", "peer-b", "peer-c"}))
 
 	n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, signedPayments: store}
 	n.tss = &tssService{
@@ -510,6 +510,8 @@ func Test_ensureWithdrawConfirmSigned_rgb20RefusesMissingConsignmentHash(t *test
 	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(),
 		testWithdrawConfirmRGB20Info(), "", nil)
 	burn := testWithdrawConfirmBurnHash()
+	txid, err := withdrawConfirmBtcTxid(&rtypes.ConfirmTx{TxHash: burn, BtcTxProof: proof})
+	require.NoError(t, err)
 	consignmentHash := bytes.Repeat([]byte{0x33}, rtypes.ConsignmentHashLen)
 
 	newTSS := func(n *neutrinoClient) {
@@ -537,7 +539,7 @@ func Test_ensureWithdrawConfirmSigned_rgb20RefusesMissingConsignmentHash(t *test
 
 	t.Run("wrong btc txid record refused", func(t *testing.T) {
 		store := &memSignedPaymentStore{}
-		require.NoError(t, store.PutSignedPayout(burn, bytes.Repeat([]byte{0xee}, 32), consignmentHash))
+		require.NoError(t, store.PutSignedPayout(burn, bytes.Repeat([]byte{0xee}, 32), consignmentHash, []string{"peer-a", "peer-b", "peer-c"}))
 		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, signedPayments: store}
 		newTSS(n)
 		confirm := &rtypes.ConfirmTx{ActionType: rtypes.TyWithdrawAsset, TxHash: burn, BtcTxProof: proof,
@@ -547,6 +549,56 @@ func Test_ensureWithdrawConfirmSigned_rgb20RefusesMissingConsignmentHash(t *test
 		require.Empty(t, confirm.GetThresholdSig())
 	})
 
+	t.Run("legacy record without signer set refused", func(t *testing.T) {
+		store := &memSignedPaymentStore{}
+		require.NoError(t, store.PutSignedPayout(burn, txid, consignmentHash, nil))
+		n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, signedPayments: store}
+		newTSS(n)
+		confirm := &rtypes.ConfirmTx{ActionType: rtypes.TyWithdrawAsset, TxHash: burn, BtcTxProof: proof,
+			ConsignmentHash: consignmentHash}
+		err := n.ensureWithdrawConfirmSigned(confirm)
+		require.ErrorContains(t, err, "missing signer set")
+		require.Empty(t, confirm.GetThresholdSig())
+	})
+}
+
+// Test_ensureWithdrawConfirmSigned_usesRecordedSigners proves the coordinator confirm round
+// reuses the signer set recorded with the signed payout record (F1) and rejects it when it is
+// not a legal combination for the withdrawal's generation.
+func Test_ensureWithdrawConfirmSigned_usesRecordedSigners(t *testing.T) {
+	_, proof := testWithdrawConfirmBtcTx(t)
+	chain := newWithdrawConfirmTestChain(t, testWithdrawConfirmPending(2), testWithdrawConfirmAsset(),
+		testWithdrawConfirmRGB20Info(), "", nil)
+	burn := testWithdrawConfirmBurnHash()
+	txid, err := withdrawConfirmBtcTxid(&rtypes.ConfirmTx{TxHash: burn, BtcTxProof: proof})
+	require.NoError(t, err)
+	consignmentHash := bytes.Repeat([]byte{0x33}, rtypes.ConsignmentHashLen)
+
+	store := &memSignedPaymentStore{}
+	require.NoError(t, store.PutSignedPayout(burn, txid, consignmentHash, []string{"peer-b", "peer-c", "peer-d"}))
+	n := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, signedPayments: store}
+	n.tss = &tssService{
+		client: n,
+		cfg:    tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+	}
+	confirm := &rtypes.ConfirmTx{
+		ActionType:      rtypes.TyWithdrawAsset,
+		TxHash:          burn,
+		BtcTxProof:      proof,
+		ConsignmentHash: consignmentHash,
+	}
+	err = n.ensureWithdrawConfirmSigned(confirm)
+	require.ErrorContains(t, err, "recorded payout signers invalid for generation 2")
+	require.Empty(t, confirm.GetThresholdSig())
 }
 
 // Test_ensureWithdrawConfirmSigned_refusesFinalBurn covers the coordinator-side terminal guard.

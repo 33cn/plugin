@@ -24,7 +24,7 @@ func testConsignmentPayoutStore(t *testing.T, burn []byte, txHash chainhash.Hash
 	consignmentHash []byte) *memSignedPaymentStore {
 	t.Helper()
 	store := &memSignedPaymentStore{}
-	require.NoError(t, store.PutSignedPayout(burn, txHash.CloneBytes(), consignmentHash))
+	require.NoError(t, store.PutSignedPayout(burn, txHash.CloneBytes(), consignmentHash, []string{"peer-a", "peer-b", "peer-c"}))
 	return store
 }
 
