@@ -705,7 +705,7 @@ func (action *Action) GameAbort(pbend *gty.GuessGameAbort) (*types.Receipt, erro
 		if game.AdminAddr != action.fromaddr {
 			logger.Error("GameAbort", "addr", action.fromaddr, "execaddr", action.execaddr, "Only admin can abort",
 				action.fromaddr, "status", game.Status)
-			return nil, err
+			return nil, gty.ErrNoPrivilege
 		}
 	}
 

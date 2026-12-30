@@ -727,7 +727,7 @@ func (action *Action) GameContinue(pbcontinue *pkt.PBGameContinue) (*types.Recei
 	if game.Status != pkt.PBGameActionContinue {
 		logger.Error("GameContinue", "GameID", pbcontinue.GetGameId(), "addr", action.fromaddr, "execaddr",
 			action.execaddr, "Status error")
-		return nil, err
+		return nil, types.ErrInvalidParam
 	}
 	logger.Info(fmt.Sprintf("Continue pokerbull game %s from %s", game.GameId, action.fromaddr))
 
