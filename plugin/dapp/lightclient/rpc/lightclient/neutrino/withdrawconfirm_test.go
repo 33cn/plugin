@@ -312,15 +312,6 @@ func newWithdrawConfirmNotifyWithSigners(t *testing.T, claim *withdrawConfirmSig
 	}
 }
 
-func Test_sameSignerSet(t *testing.T) {
-	require.True(t, sameSignerSet([]string{"a", "b", "c"}, []string{"c", "a", "b"}))
-	require.False(t, sameSignerSet([]string{"a", "b"}, []string{"a", "b", "c"}))
-	require.False(t, sameSignerSet([]string{"a", "b", "c"}, []string{"a", "b", "d"}))
-	require.False(t, sameSignerSet([]string{"a", "a", "b"}, []string{"a", "b", "c"}))
-	require.False(t, sameSignerSet([]string{"a", "b", "c"}, []string{"a", "a", "b"}))
-	require.False(t, sameSignerSet(nil, nil))
-}
-
 func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 	btcTx, proof := testWithdrawConfirmBtcTx(t)
 	_ = btcTx
@@ -432,29 +423,36 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 		require.ErrorContains(t, err, "read signed payout record: db down")
 	})
 
-	t.Run("mismatched signer subset rejected", func(t *testing.T) {
+	t.Run("recorded signer set differing from notify signers still passes payout gate", func(t *testing.T) {
+		// A payout retry may produce a different valid signer set than the local record; a
+		// participant holding an earlier exact-triple record must not refuse the confirm.
 		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
-		ts := &tssService{client: newClient(chain, nil)}
-		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 1, []string{"peer-a", "peer-b"})
+		store := &memSignedPaymentStore{}
+		require.NoError(t, store.PutSignedPayout(burn, txid, consignment, []string{"peer-x", "peer-y", "peer-z"}))
+		ts := &tssService{client: newClient(chain, store)}
+		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 0, []string{"peer-a", "peer-b", "peer-c"})
 		err := ts.handleWithdrawConfirmSign(notify)
-		require.ErrorContains(t, err, "signers do not match recorded payout signer set")
+		require.ErrorContains(t, err, "no session nonce")
+		require.NotContains(t, err.Error(), "no matching signed payout record")
+		require.NotContains(t, err.Error(), "signers do not match")
 	})
 
-	t.Run("mismatched signer member rejected", func(t *testing.T) {
+	t.Run("retry with different signer subset passes payout gate", func(t *testing.T) {
 		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
 		ts := &tssService{client: newClient(chain, nil)}
-		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 1, []string{"peer-a", "peer-b", "peer-d"})
+		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 0, []string{"peer-a", "peer-b"})
 		err := ts.handleWithdrawConfirmSign(notify)
-		require.ErrorContains(t, err, "signers do not match recorded payout signer set")
+		require.ErrorContains(t, err, "no session nonce")
+		require.NotContains(t, err.Error(), "no matching signed payout record")
 	})
 
-	t.Run("legacy record without signer set rejected", func(t *testing.T) {
+	t.Run("legacy record without signer set passes payout gate", func(t *testing.T) {
 		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
 		store := &memSignedPaymentStore{}
 		require.NoError(t, store.PutSignedPayout(burn, txid, consignment, nil))
 		ts := &tssService{client: newClient(chain, store)}
-		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
-		require.ErrorContains(t, err, "missing signer set")
+		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 0))
+		require.ErrorContains(t, err, "no session nonce")
 	})
 
 	t.Run("matching signer set in any order reaches generation validation", func(t *testing.T) {

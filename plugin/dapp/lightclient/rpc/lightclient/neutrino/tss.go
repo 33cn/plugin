@@ -1809,6 +1809,13 @@ func appendGenerationMaterial(mats []*generationKeyMaterial, mat *generationKeyM
 	return out
 }
 
+// psbtSignerWaitTimeout bounds how long waitForSufficientSignersForMaterials polls for a
+// connected signer combination that satisfies every involved generation's Birkhoff table.
+var psbtSignerWaitTimeout = 10 * time.Second
+
+// psbtSignerPollInterval is the polling interval while waiting for sufficient signers.
+const psbtSignerPollInterval = 500 * time.Millisecond
+
 // waitForSufficientSignersForMaterials selects signers valid for every generation touched by
 // the round. On a keyring-backed service all involved generations must share enough connected
 // peers to satisfy each Birkhoff table; otherwise it fails closed instead of falling back to
@@ -1861,27 +1868,39 @@ func (t *tssService) waitForSufficientSignersForMaterials(mats []*generationKeyM
 		return nil, fmt.Errorf("no signer combination satisfies all Birkhoff tables for generations %v",
 			gens)
 	}
-	var signers []string
-	t.client.waitUntilDone("waitForSufficientSignersForMaterials", func() bool {
-		connected, err := tss.FetchConnectedPeers(t.client.qclient, 3*time.Second)
+	pick := func() []string {
+		connected, err := t.fetchConnectedPeers(3 * time.Second)
 		if err != nil {
-			return false
+			return nil
 		}
 		names := make([]string, 0, len(connected))
 		for _, peer := range connected {
 			names = append(names, peer.Name)
 		}
-		picked := selectSignerCombinationForMaterials(names, bksList, t.cfg.Threshold)
-		if len(picked) == 0 {
-			return false
-		}
-		signers = picked
-		return true
-	}, time.Second*3)
-	if len(signers) == 0 {
-		return nil, fmt.Errorf("no signer combination satisfies generations %v", gens)
+		return selectSignerCombinationForMaterials(names, bksList, t.cfg.Threshold)
 	}
-	return signers, nil
+	signers := pick()
+	if len(signers) > 0 {
+		return signers, nil
+	}
+	timeout := time.NewTimer(psbtSignerWaitTimeout)
+	defer timeout.Stop()
+	ticker := time.NewTicker(psbtSignerPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.client.ctx.Done():
+			return nil, fmt.Errorf("wait for signers for generations %v: %w", gens, t.client.ctx.Err())
+		case <-timeout.C:
+			return nil, fmt.Errorf("timed out after %s waiting for a connected signer combination satisfying generations %v",
+				psbtSignerWaitTimeout, gens)
+		case <-ticker.C:
+			signers = pick()
+			if len(signers) > 0 {
+				return signers, nil
+			}
+		}
+	}
 }
 
 // signPsbtWithSigners 对 PSBT 逐输入签名并写 partial_sigs（signFn 可注入，便于单测）。

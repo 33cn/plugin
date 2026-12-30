@@ -160,28 +160,6 @@ func newWithdrawConfirmSignPayload(confirm *rtypes.ConfirmTx, pending *rtypes.Pe
 	return claim, burnHash, btcTxid, consignmentHash, nil
 }
 
-// sameSignerSet reports whether a and b contain the same distinct signer names in any order.
-// Duplicate names in either list make the comparison fail (a signer list must be a set).
-func sameSignerSet(a, b []string) bool {
-	if len(a) == 0 || len(a) != len(b) {
-		return false
-	}
-	set := make(map[string]struct{}, len(a))
-	for _, s := range a {
-		if _, dup := set[s]; dup {
-			return false
-		}
-		set[s] = struct{}{}
-	}
-	for _, s := range b {
-		if _, ok := set[s]; !ok {
-			return false
-		}
-		delete(set, s)
-	}
-	return len(set) == 0
-}
-
 // withdrawConfirmSessionName CGGMP 会话名：由被签摘要与轮次标识派生，协调者与签名节点算出的
 // 名字必须一致；重试换 nonce 就不与上一轮残留消息撞名。
 func withdrawConfirmSessionName(digest []byte, sessionNonce uint64) string {
@@ -340,23 +318,17 @@ func (t *tssService) handleWithdrawConfirmSign(notify *ltypes.TssSignNotify) err
 	if err := ensureUnlockNotFinal(t.client, burnHash); err != nil {
 		return fmt.Errorf("withdraw confirm sign refused: %w", err)
 	}
-	// Bind the confirm signature to the payout this node actually validated and signed in the
-	// withdraw PSBT round, and require the coordinator's signer set to match the recorded one.
-	// Legacy burn-only markers have no payout record and are refused here.
-	recordedSigners, found, err := t.client.signedPayoutSigners(burnHash, btcTxid, consignmentHash)
+	// Bind the confirm signature to the exact payout (burn, btc txid, consignment) this node
+	// validated and signed in the withdraw PSBT round. Legacy burn-only markers have no payout
+	// record and are refused here. The notify signer list need not equal the locally recorded
+	// signer set: a payout retry may legitimately sign with a different valid combination.
+	hasPayout, err := t.client.hasSignedPayout(burnHash, btcTxid, consignmentHash)
 	if err != nil {
 		return fmt.Errorf("withdraw confirm sign refused: read signed payout record: %w", err)
 	}
-	if !found {
+	if !hasPayout {
 		return fmt.Errorf("withdraw confirm sign refused: no matching signed payout record for burn %s txid %s",
 			claim.BurnTxHash, claim.BtcTxid)
-	}
-	if len(recordedSigners) == 0 {
-		return fmt.Errorf("withdraw confirm sign refused: signed payout record for burn %s txid %s is missing signer set (legacy record)",
-			claim.BurnTxHash, claim.BtcTxid)
-	}
-	if !sameSignerSet(notify.Signers, recordedSigners) {
-		return fmt.Errorf("withdraw confirm sign refused: signers do not match recorded payout signer set")
 	}
 	if err := validateSignSessionNonce(notify.SessionNonce); err != nil {
 		return err

@@ -1884,6 +1884,60 @@ func Test_waitForRecordedSignersForGeneration_offlineReturnsError(t *testing.T) 
 	require.Nil(t, got)
 }
 
+// Test_waitForSufficientSignersForMaterials_boundedWait proves the multi-generation signer
+// wait returns a clear timeout error instead of looping forever when no connected signer
+// combination satisfies every involved generation.
+func Test_waitForSufficientSignersForMaterials_boundedWait(t *testing.T) {
+	oldTimeout := psbtSignerWaitTimeout
+	psbtSignerWaitTimeout = 50 * time.Millisecond
+	defer func() { psbtSignerWaitTimeout = oldTimeout }()
+
+	fetchCalls := 0
+	svc := &tssService{
+		client: &neutrinoClient{ctx: context.Background()},
+		cfg:    tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+		fetchPeersFn: func(time.Duration) ([]*types.Peer, error) {
+			fetchCalls++
+			return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}}, nil
+		},
+	}
+	mat := svc.materialsByGen[2]
+	start := time.Now()
+	got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{mat})
+	require.ErrorContains(t, err, "timed out")
+	require.GreaterOrEqual(t, fetchCalls, 1)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Nil(t, got)
+
+	// A valid connected combination returns immediately.
+	svc.fetchPeersFn = func(time.Duration) ([]*types.Peer, error) {
+		return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}, {Name: "peer-c"}, {Name: "peer-d"}}, nil
+	}
+	got, err = svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{mat})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+}
+
+// Test_waitForSufficientSignersForMaterials_legacyBranch checks the single-generation
+// (no materialsByGen) branch keeps its existing "no tss signers available" error path.
+func Test_waitForSufficientSignersForMaterials_legacyBranch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	svc := &tssService{client: &neutrinoClient{ctx: ctx}}
+	got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{{Generation: 1}})
+	require.ErrorContains(t, err, "no tss signers available")
+	require.Nil(t, got)
+}
+
 // Test_appendGenerationMaterial checks dedupe by generation and sorted order.
 func Test_appendGenerationMaterial(t *testing.T) {
 	m0 := &generationKeyMaterial{Generation: 0}
