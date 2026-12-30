@@ -2796,10 +2796,10 @@ governance_limits_rejection() {
 
 governance_global_fee_cap() {
     local apply_id eff got
-    # Creating the global record with only the fee-rate cap is a tightening (0/unlimited -> cap):
-    # it applies immediately and defaults limitsEnabled=true so existing asset limits stay on.
-    apply_id="$(apply_bridge_config "" "withdrawMaxFeeRateSatPerVbyte" \
-        "global fee cap" \
+    # Setting the global fee-rate cap and limitsEnabled=true is a tightening (0/unlimited -> cap):
+    # it applies immediately and also repairs a rerun state where limitsEnabled is already false.
+    apply_id="$(apply_bridge_config "" "limitsEnabled,withdrawMaxFeeRateSatPerVbyte" \
+        "global fee cap" --limits-enabled=true \
         --withdraw-max-fee-rate-sat-per-vbyte="$SIGNET_GOVERNANCE_FEE_RATE_CAP")"
     approve_bridge_config "$apply_id" "global fee cap"
     eff="$(query_effective_config "")"
