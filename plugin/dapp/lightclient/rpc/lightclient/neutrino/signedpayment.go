@@ -134,10 +134,16 @@ func (w *walletSignedPaymentKV) PutSignedPayout(burnTxHash, btcTxid, consignment
 			}
 		}
 		key := signedPayoutKey(burnTxHash, btcTxid, consignmentHash)
-		if bucket.Get(key) != nil {
-			return nil
+		existing := bucket.Get(key)
+		if existing == nil {
+			return bucket.Put(key, encodedSigners)
 		}
-		return bucket.Put(key, encodedSigners)
+		// Upgrade a legacy value (empty or the burn-level "signed" marker) to the encoded
+		// signer set; any other existing record is kept as-is (idempotent).
+		if len(signers) > 0 && (len(existing) == 0 || string(existing) == signedPaymentMarker) {
+			return bucket.Put(key, encodedSigners)
+		}
+		return nil
 	})
 }
 
@@ -226,8 +232,12 @@ func (n *neutrinoClient) markSignedPayoutInMemory(burnTxHash, btcTxid, consignme
 		n.signedPayoutMem = make(map[string][]signedPayoutRecord)
 	}
 	key := string(burnTxHash)
-	for _, rec := range n.signedPayoutMem[key] {
+	for i := range n.signedPayoutMem[key] {
+		rec := &n.signedPayoutMem[key][i]
 		if bytes.Equal(rec.BtcTxid, btcTxid) && bytes.Equal(rec.ConsignmentHash, consignmentHash) {
+			if len(rec.Signers) == 0 && len(signers) > 0 {
+				rec.Signers = copySigners(signers)
+			}
 			return
 		}
 	}

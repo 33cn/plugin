@@ -1837,3 +1837,96 @@ func Test_waitForRecordedSignersForGeneration_validation(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got)
 }
+
+// Test_waitForRecordedSignersForGeneration_offlineReturnsError proves the confirm signer check
+// performs one bounded peer fetch and returns an error for an offline recorded signer instead of
+// looping forever.
+func Test_waitForRecordedSignersForGeneration_offlineReturnsError(t *testing.T) {
+	fetchCalls := 0
+	svc := &tssService{
+		client: &neutrinoClient{ctx: context.Background()},
+		cfg:    tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+		fetchPeersFn: func(time.Duration) ([]*types.Peer, error) {
+			fetchCalls++
+			return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}, {Name: "peer-d"}}, nil
+		},
+	}
+	recorded := []string{"peer-a", "peer-b", "peer-c"}
+	got, err := svc.waitForRecordedSignersForGeneration(2, recorded)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "peer-c")
+	require.Nil(t, got)
+	require.Equal(t, 1, fetchCalls, "must perform exactly one bounded peer fetch, not loop")
+
+	// All recorded signers online returns the exact recorded set.
+	svc.fetchPeersFn = func(time.Duration) ([]*types.Peer, error) {
+		return []*types.Peer{{Name: "peer-d"}, {Name: "peer-c"}, {Name: "peer-b"}, {Name: "peer-a"}}, nil
+	}
+	got, err = svc.waitForRecordedSignersForGeneration(2, recorded)
+	require.NoError(t, err)
+	require.Equal(t, recorded, got)
+
+	// Peer fetch error is propagated (bounded, no retry loop).
+	svc.fetchPeersFn = func(time.Duration) ([]*types.Peer, error) {
+		return nil, errors.New("p2p down")
+	}
+	got, err = svc.waitForRecordedSignersForGeneration(2, recorded)
+	require.ErrorContains(t, err, "p2p down")
+	require.Nil(t, got)
+}
+
+// Test_appendGenerationMaterial checks dedupe by generation and sorted order.
+func Test_appendGenerationMaterial(t *testing.T) {
+	m0 := &generationKeyMaterial{Generation: 0}
+	m1 := &generationKeyMaterial{Generation: 1}
+	m2 := &generationKeyMaterial{Generation: 2}
+	m1New := &generationKeyMaterial{Generation: 1}
+
+	got := appendGenerationMaterial([]*generationKeyMaterial{m2, m0}, m1)
+	require.Equal(t, []*generationKeyMaterial{m0, m1, m2}, got)
+
+	// Duplicate generation replaces the existing entry, no duplicate entry remains.
+	got = appendGenerationMaterial([]*generationKeyMaterial{m0, m1, m2}, m1New)
+	require.Equal(t, []*generationKeyMaterial{m0, m1New, m2}, got)
+
+	// Nil input material and nil entries are skipped safely.
+	require.Equal(t, []*generationKeyMaterial{m0}, appendGenerationMaterial([]*generationKeyMaterial{m0}, nil))
+	require.Equal(t, []*generationKeyMaterial{m0}, appendGenerationMaterial([]*generationKeyMaterial{m0, nil}, nil))
+}
+
+// Test_validateSignersForGeneration_rejectsInvalidLockSigners proves a signer set invalid for
+// the withdrawal's lock generation is rejected, and multigen missing material fails closed.
+func Test_validateSignersForGeneration_rejectsInvalidLockSigners(t *testing.T) {
+	svc := &tssService{
+		cfg: tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+	}
+	require.NoError(t, svc.validateSignersForGeneration([]string{"peer-a", "peer-b", "peer-c"}, 2))
+	err := svc.validateSignersForGeneration([]string{"peer-b", "peer-c", "peer-d"}, 2)
+	require.ErrorContains(t, err, "invalid signers for generation 2")
+	require.ErrorContains(t, err, "invalid birkhoff rank combination")
+	// Missing generation in keyring-backed mode fails closed.
+	require.ErrorContains(t, svc.validateSignersForGeneration([]string{"peer-a", "peer-b", "peer-c"}, 9),
+		"no tss key material for generation 9")
+
+	// Legacy single-generation mode with no material/Bks skips the check.
+	legacy := &tssService{}
+	require.NoError(t, legacy.validateSignersForGeneration([]string{"peer-a"}, 0))
+}

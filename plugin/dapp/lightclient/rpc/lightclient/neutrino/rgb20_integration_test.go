@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/33cn/chain33/system/crypto/tss/cggmp"
 	"github.com/33cn/chain33/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
@@ -373,6 +374,41 @@ func Test_handleRgb20WithdrawSign_RequiresWithdrawContext(t *testing.T) {
 	err = ts.handleRgb20WithdrawSign(&ltypes.TssSignNotify{Psbt: []byte{0x01}, Payload: payload})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "without consignment")
+}
+
+// Test_handleRgb20WithdrawSign_RejectsInvalidLockGenerationSigners proves the signer-side F1
+// gate: a signer set that is not a valid CGGMP combination for the withdrawal's lock
+// generation is rejected before any PSBT signing/validation work.
+func Test_handleRgb20WithdrawSign_RejectsInvalidLockGenerationSigners(t *testing.T) {
+	burn := testWithdrawConfirmBurnHash()
+	pending := testWithdrawConfirmPending(2)
+	pending.Confirmed = false
+	chain := newWithdrawConfirmTestChain(t, pending, testWithdrawConfirmAsset(),
+		testWithdrawConfirmRGB20Info(), "", nil)
+	client := &neutrinoClient{ctx: context.Background(), mainChainGrpc: chain, rgb20: newTestRgb20Adapter(t)}
+	ts := &tssService{
+		client: client,
+		cfg:    tssConfig{Threshold: 3},
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+	}
+	payload, err := json.Marshal(&rgb20.WithdrawSignPayload{Chain33TxHash: burn})
+	require.NoError(t, err)
+	err = ts.handleRgb20WithdrawSign(&ltypes.TssSignNotify{
+		Psbt:         []byte{0x01},
+		Payload:      payload,
+		Consignment:  []byte{0x02},
+		Signers:      []string{"peer-b", "peer-c", "peer-d"},
+		SessionNonce: 1,
+	})
+	require.ErrorContains(t, err, "withdraw sign refused: invalid signers for generation 2")
 }
 
 // Test_handleTestSignNotify_RequiresOptIn 无上下文的测试签名必须由本地配置显式打开

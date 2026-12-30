@@ -207,6 +207,8 @@ type signResult struct {
 type tssService struct {
 	client *neutrinoClient
 	cfg    tssConfig
+	// fetchPeersFn overrides tss.FetchConnectedPeers in tests (nil uses the real P2P query).
+	fetchPeersFn func(timeout time.Duration) ([]*types.Peer, error)
 
 	// TSS related
 	//
@@ -1288,9 +1290,35 @@ func (t *tssService) signPsbt(req *rgb20.WithdrawSignRequest) ([]byte, []string,
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve psbt input generations: %w", err)
 	}
+	// The payout must also be valid for the generation that locked the withdrawal (recorded on
+	// the chain33 pending tx): its locked UTXO / seal may use a generation that is not an input
+	// generation of this PSBT (e.g. fee inputs from the active pool).
+	if t.client == nil {
+		return nil, nil, fmt.Errorf("no chain33 bridge")
+	}
+	pending, err := t.client.getRgbxPendingTxByHash(req.Chain33TxHash)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read withdrawal pending tx: %w", err)
+	}
+	if pending == nil {
+		return nil, nil, fmt.Errorf("withdrawal pending tx not found for %x", req.Chain33TxHash)
+	}
+	lockGen := pending.GetGeneration()
+	lockMat := t.materialForGeneration(lockGen)
+	if lockMat == nil || (lockMat.DKG == nil && len(t.materialsByGen) > 0) {
+		return nil, nil, fmt.Errorf("no tss key material for withdrawal lock generation %d", lockGen)
+	}
+	mats = appendGenerationMaterial(mats, lockMat)
 	signers, err := t.waitForSufficientSignersForMaterials(mats)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Always enforce the lock generation explicitly, even when its material was added to mats
+	// after input-generation resolution (and even if the lock generation is not an input one).
+	if lockMat.DKG != nil && len(lockMat.DKG.Bks) > 0 {
+		if err := validateSignerCombination(signers, lockMat.DKG.Bks, t.cfg.Threshold); err != nil {
+			return nil, nil, fmt.Errorf("invalid signers for withdrawal lock generation %d: %w", lockGen, err)
+		}
 	}
 	// 每轮签名换一个轮次标识：重试同一笔时不会与上一轮的会话名相撞（见 signSessionName）。
 	sessionNonce := nextSignSessionNonce()
@@ -1754,6 +1782,31 @@ func (t *tssService) psbtSigningMaterials(p *psbt.Packet) ([]*generationKeyMater
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Generation < out[j].Generation })
 	return out, nil
+}
+
+// appendGenerationMaterial adds mat to a generation-sorted material list, replacing any existing
+// entry with the same generation (and skipping nil entries), so each generation appears once.
+func appendGenerationMaterial(mats []*generationKeyMaterial, mat *generationKeyMaterial) []*generationKeyMaterial {
+	out := make([]*generationKeyMaterial, 0, len(mats)+1)
+	replaced := false
+	for _, m := range mats {
+		if m == nil {
+			continue
+		}
+		if mat != nil && m.Generation == mat.Generation {
+			if !replaced {
+				out = append(out, mat)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, m)
+	}
+	if mat != nil && !replaced {
+		out = append(out, mat)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Generation < out[j].Generation })
+	return out
 }
 
 // waitForSufficientSignersForMaterials selects signers valid for every generation touched by
@@ -2652,6 +2705,10 @@ func (t *tssService) handleRgb20WithdrawSign(notify *ltypes.TssSignNotify) error
 	pendingTx, err := t.checkNonOfficialWithdrawSign(payload.Chain33TxHash)
 	if err != nil {
 		return err
+	}
+	// The coordinator's signer set must be valid for the generation that locked the withdrawal.
+	if err := t.validateSignersForGeneration(notify.Signers, pendingTx.GetGeneration()); err != nil {
+		return fmt.Errorf("withdraw sign refused: %w", err)
 	}
 	spentSeals, err := t.validateRgb20WithdrawSign(payload, psbtBytes, consignment, pendingTx)
 	if err != nil {

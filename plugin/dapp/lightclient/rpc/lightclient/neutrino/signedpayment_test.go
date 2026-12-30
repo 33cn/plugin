@@ -354,3 +354,61 @@ func Test_signedPayout_legacyPayoutValueReadable(t *testing.T) {
 	_, _, err = n.signedPayoutSigners(badBurn, txid, cons)
 	require.ErrorContains(t, err, "decode signers")
 }
+
+// Test_signedPayout_rerecordUpgradesLegacyValue proves re-recording an existing legacy payout
+// key (empty value or the "signed" marker) upgrades the durable value to the encoded signer set
+// without duplicating the record, while a non-legacy value stays idempotent.
+func Test_signedPayout_rerecordUpgradesLegacyValue(t *testing.T) {
+	dir := t.TempDir()
+	_, db, err := openWalletDB(dir, "signed_payout_upgrade.db")
+	if err != nil {
+		t.Skipf("walletdb/bdb unavailable: %v", err)
+	}
+	defer db.Close()
+	burn, txidA, txidB, cons, _ := testPayoutBytes(t)
+
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(signedPaymentBucket)
+		if err != nil {
+			return err
+		}
+		if err := bucket.Put(signedPayoutKey(burn, txidA, cons), []byte(signedPaymentMarker)); err != nil {
+			return err
+		}
+		return bucket.Put(signedPayoutKey(burn, txidB, cons), []byte{})
+	}))
+	n := &neutrinoClient{}
+	n.neutrinoCfg.Database = db
+
+	signers := []string{"peer-a", "peer-b", "peer-c"}
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, cons, signers))
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidB, cons, signers))
+	got, found, err := n.signedPayoutSigners(burn, txidA, cons)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, signers, got, "legacy marker value must be upgraded to the recorded signer set")
+	got, found, err = n.signedPayoutSigners(burn, txidB, cons)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, signers, got, "empty legacy value must be upgraded to the recorded signer set")
+	recs, err := n.signedPaymentStore().SignedPayouts(burn)
+	require.NoError(t, err)
+	require.Len(t, recs, 2, "re-recording legacy keys must not duplicate records")
+
+	// A non-legacy value is not overwritten by a later re-record.
+	other := []string{"peer-d", "peer-e", "peer-f"}
+	require.NoError(t, n.recordSignedPaymentWithPayout(burn, txidA, cons, other))
+	got, found, err = n.signedPayoutSigners(burn, txidA, cons)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, signers, got, "an existing encoded signer set must stay unchanged")
+
+	// In-memory fallback upgrades an existing empty-signer record as well.
+	mem := &neutrinoClient{signedPayments: &memSignedPaymentStore{}}
+	mem.markSignedPayoutInMemory(burn, txidA, cons, nil)
+	mem.markSignedPayoutInMemory(burn, txidA, cons, signers)
+	memSigners, ok := mem.signedPayoutSignersInMemory(burn, txidA, cons)
+	require.True(t, ok)
+	require.Equal(t, signers, memSigners)
+	require.Len(t, mem.signedPayoutMem[string(burn)], 1, "in-memory re-record must not duplicate records")
+}

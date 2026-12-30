@@ -296,14 +296,29 @@ func newWithdrawConfirmTestChain(t *testing.T, pending *rtypes.PendingTx, withdr
 
 func newWithdrawConfirmNotify(t *testing.T, claim *withdrawConfirmSignPayload, nonce uint64) *ltypes.TssSignNotify {
 	t.Helper()
+	return newWithdrawConfirmNotifyWithSigners(t, claim, nonce, []string{"peer-a", "peer-b", "peer-c"})
+}
+
+func newWithdrawConfirmNotifyWithSigners(t *testing.T, claim *withdrawConfirmSignPayload, nonce uint64,
+	signers []string) *ltypes.TssSignNotify {
+	t.Helper()
 	payload, err := json.Marshal(claim)
 	require.NoError(t, err)
 	return &ltypes.TssSignNotify{
 		TxType:       transactionTypeRgbxWithdrawConfirm,
 		Payload:      payload,
-		Signers:      []string{"signer-1"},
+		Signers:      signers,
 		SessionNonce: nonce,
 	}
+}
+
+func Test_sameSignerSet(t *testing.T) {
+	require.True(t, sameSignerSet([]string{"a", "b", "c"}, []string{"c", "a", "b"}))
+	require.False(t, sameSignerSet([]string{"a", "b"}, []string{"a", "b", "c"}))
+	require.False(t, sameSignerSet([]string{"a", "b", "c"}, []string{"a", "b", "d"}))
+	require.False(t, sameSignerSet([]string{"a", "a", "b"}, []string{"a", "b", "c"}))
+	require.False(t, sameSignerSet([]string{"a", "b", "c"}, []string{"a", "a", "b"}))
+	require.False(t, sameSignerSet(nil, nil))
 }
 
 func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
@@ -415,6 +430,50 @@ func Test_handleWithdrawConfirmSign_validationGates(t *testing.T) {
 		ts := &tssService{client: newClient(chain, store)}
 		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
 		require.ErrorContains(t, err, "read signed payout record: db down")
+	})
+
+	t.Run("mismatched signer subset rejected", func(t *testing.T) {
+		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
+		ts := &tssService{client: newClient(chain, nil)}
+		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 1, []string{"peer-a", "peer-b"})
+		err := ts.handleWithdrawConfirmSign(notify)
+		require.ErrorContains(t, err, "signers do not match recorded payout signer set")
+	})
+
+	t.Run("mismatched signer member rejected", func(t *testing.T) {
+		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
+		ts := &tssService{client: newClient(chain, nil)}
+		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 1, []string{"peer-a", "peer-b", "peer-d"})
+		err := ts.handleWithdrawConfirmSign(notify)
+		require.ErrorContains(t, err, "signers do not match recorded payout signer set")
+	})
+
+	t.Run("legacy record without signer set rejected", func(t *testing.T) {
+		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
+		store := &memSignedPaymentStore{}
+		require.NoError(t, store.PutSignedPayout(burn, txid, consignment, nil))
+		ts := &tssService{client: newClient(chain, store)}
+		err := ts.handleWithdrawConfirmSign(newWithdrawConfirmNotify(t, claim, 1))
+		require.ErrorContains(t, err, "missing signer set")
+	})
+
+	t.Run("matching signer set in any order reaches generation validation", func(t *testing.T) {
+		chain := newWithdrawConfirmTestChain(t, pending, withdraw, info, "", nil)
+		n := newClient(chain, nil)
+		ts := &tssService{
+			client: n,
+			cfg:    tssConfig{Threshold: 1},
+			materialsByGen: map[uint64]*generationKeyMaterial{
+				2: {
+					Generation: 2,
+					DKG:        &cggmp.DKGResult{Bks: map[string]*tss.BK{"other": {}}},
+					Refresh:    &cggmp.RefreshResult{Share: []byte{0x01}},
+				},
+			},
+		}
+		notify := newWithdrawConfirmNotifyWithSigners(t, claim, 1, []string{"peer-c", "peer-a", "peer-b"})
+		err := ts.handleWithdrawConfirmSign(notify)
+		require.ErrorContains(t, err, "invalid signers for generation 2")
 	})
 
 	t.Run("original payload generation 0 signs with pending generation", func(t *testing.T) {

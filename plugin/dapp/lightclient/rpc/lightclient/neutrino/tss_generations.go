@@ -322,6 +322,30 @@ func (t *tssService) validateSignersAnyGeneration(signers []string) error {
 	return lastErr
 }
 
+// validateSignersForGeneration checks that signers is a legal CGGMP combination for the
+// generation's Birkhoff table. A keyring-backed service fails closed when the generation
+// material (or its Birkhoff parameters) is missing; only the legacy single-generation path
+// (materialsByGen empty) skips the check when no Birkhoff table is available.
+func (t *tssService) validateSignersForGeneration(signers []string, generation uint64) error {
+	mat := t.materialForGeneration(generation)
+	if mat == nil {
+		if len(t.materialsByGen) == 0 {
+			return nil
+		}
+		return fmt.Errorf("no tss key material for generation %d", generation)
+	}
+	if mat.DKG == nil || len(mat.DKG.Bks) == 0 {
+		if len(t.materialsByGen) == 0 {
+			return nil
+		}
+		return fmt.Errorf("generation %d has no birkhoff parameters", generation)
+	}
+	if err := validateSignerCombination(signers, mat.DKG.Bks, t.cfg.Threshold); err != nil {
+		return fmt.Errorf("invalid signers for generation %d: %w", generation, err)
+	}
+	return nil
+}
+
 // pickSignersForGeneration selects exactly threshold signers from the given connected peers
 // using the target generation's Birkhoff table. A returning error means no valid combination
 // can be formed with this peer set.
@@ -471,10 +495,11 @@ func (t *tssService) waitForSufficientSignersForGeneration(generation uint64) []
 	return signers
 }
 
-// waitForRecordedSignersForGeneration waits until every signer recorded with the signed payout
-// record is connected, and returns that exact recorded set. It never substitutes other online
-// peers: the payment-round signers persisted the matching payout record and other peers refuse
-// the confirm round, so a different set would stall signing.
+// waitForRecordedSignersForGeneration validates the recorded signer combination and performs a
+// single bounded connected-peer check, returning that exact recorded set. It never substitutes
+// other online peers (the payment-round signers persisted the matching payout record and other
+// peers refuse the confirm round), and it never waits indefinitely for an offline recorded
+// signer: the error is returned so the caller can cool down and retry on a later tick.
 func (t *tssService) waitForRecordedSignersForGeneration(generation uint64, recorded []string) ([]string, error) {
 	mat := t.materialForGeneration(generation)
 	if mat == nil || mat.DKG == nil || len(mat.DKG.Bks) == 0 {
@@ -483,33 +508,23 @@ func (t *tssService) waitForRecordedSignersForGeneration(generation uint64, reco
 	if err := validateSignerCombination(recorded, mat.DKG.Bks, t.cfg.Threshold); err != nil {
 		return nil, fmt.Errorf("recorded payout signers invalid for generation %d: %w", generation, err)
 	}
-	var signers []string
-	var lastErr error
-	t.client.waitUntilDone("waitForRecordedSignersForGeneration", func() bool {
-		connected, err := tss.FetchConnectedPeers(t.client.qclient, 3*time.Second)
-		if err != nil {
-			lastErr = err
-			return false
-		}
-		names := make([]string, 0, len(connected))
-		for _, peer := range connected {
-			names = append(names, peer.Name)
-		}
-		picked, verr := recordedSignersOnlineForGeneration(recorded, names, mat.DKG.Bks, t.cfg.Threshold)
-		if verr != nil {
-			lastErr = verr
-			return false
-		}
-		signers = picked
-		return true
-	}, time.Second*3)
-	if len(signers) > 0 {
-		return signers, nil
+	connected, err := t.fetchConnectedPeers(3 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("fetch connected peers for generation %d: %w", generation, err)
 	}
-	if lastErr != nil {
-		return nil, lastErr
+	names := make([]string, 0, len(connected))
+	for _, peer := range connected {
+		names = append(names, peer.Name)
 	}
-	return nil, fmt.Errorf("recorded payout signers not connected for generation %d", generation)
+	return recordedSignersOnlineForGeneration(recorded, names, mat.DKG.Bks, t.cfg.Threshold)
+}
+
+// fetchConnectedPeers wraps tss.FetchConnectedPeers; tests may inject fetchPeersFn.
+func (t *tssService) fetchConnectedPeers(timeout time.Duration) ([]*types.Peer, error) {
+	if t.fetchPeersFn != nil {
+		return t.fetchPeersFn(timeout)
+	}
+	return tss.FetchConnectedPeers(t.client.qclient, timeout)
 }
 
 // recordedSignersOnlineForGeneration validates that recorded is a legal CGGMP signer combination
