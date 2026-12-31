@@ -28,9 +28,15 @@ func (policy *ticketPolicy) On_CloseTickets(req *ty.TicketClose) (types.Message,
 
 // On_WalletGetTickets get ticket
 func (policy *ticketPolicy) On_WalletGetTickets(req *types.ReqNil) (types.Message, error) {
-	tickets, privs, err := policy.getTicketsByStatus(1)
-	tks := &ty.ReplyWalletTickets{Tickets: tickets, Privkeys: privs}
-	return tks, err
+	accounts, err := policy.openTickets()
+	if err != nil {
+		return nil, err
+	}
+	reply := &ty.ReplyWalletTickets{}
+	for _, tickets := range accounts {
+		reply.Tickets = append(reply.Tickets, tickets...)
+	}
+	return reply, nil
 }
 
 // On_WalletAutoMiner auto mine

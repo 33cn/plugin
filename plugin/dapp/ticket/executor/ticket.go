@@ -77,6 +77,11 @@ func (t *Ticket) saveTicketBind(b *ty.ReceiptTicketBind) (kvs []*types.KeyValue)
 		kvs = append(kvs, kv)
 	}
 
+	// Revocation has no new miner. Remove both local directions, rather
+	// than indexing the owner under an empty miner address.
+	if b.NewMinerAddress == "" {
+		return append(kvs, &types.KeyValue{Key: calcBindReturnKey(b.ReturnAddress)})
+	}
 	kv := &types.KeyValue{Key: calcBindReturnKey(b.ReturnAddress), Value: []byte(b.NewMinerAddress)}
 	//tlog.Warn("tb:add", "key", string(kv.Key), "value", string(kv.Value))
 	kvs = append(kvs, kv)
@@ -90,12 +95,9 @@ func (t *Ticket) saveTicketBind(b *ty.ReceiptTicketBind) (kvs []*types.KeyValue)
 }
 
 func (t *Ticket) delTicketBind(b *ty.ReceiptTicketBind) (kvs []*types.KeyValue) {
-	//被取消了，刚好操作反
-	kv := &types.KeyValue{
-		Key:   calcBindMinerKey(b.NewMinerAddress, b.ReturnAddress),
-		Value: nil,
+	if b.NewMinerAddress != "" {
+		kvs = append(kvs, &types.KeyValue{Key: calcBindMinerKey(b.NewMinerAddress, b.ReturnAddress)})
 	}
-	kvs = append(kvs, kv)
 	if len(b.OldMinerAddress) > 0 {
 		//恢复旧的绑定
 		kv := &types.KeyValue{Key: calcBindReturnKey(b.ReturnAddress), Value: []byte(b.OldMinerAddress)}
