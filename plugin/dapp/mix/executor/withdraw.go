@@ -80,16 +80,30 @@ func (a *action) withdrawVerify(exec, symbol string, proof *mixTy.ZkProofInfo) (
 
 }
 
+func recordNullifier(seen map[string]struct{}, nullifier string, checkDup bool) error {
+	if !checkDup {
+		return nil
+	}
+	if _, ok := seen[nullifier]; ok {
+		return errors.Wrapf(mixTy.ErrNulliferHashExist, "duplicate nullifier in tx,nullifier=%s", nullifier)
+	}
+	seen[nullifier] = struct{}{}
+	return nil
+}
+
 /*
 1. verify(zk-proof, sum commit value)
 2. withdraw from mix contract
 3. set nullifier exist
 */
 func (a *action) Withdraw(withdraw *mixTy.MixWithdrawAction) (*types.Receipt, error) {
-	exec, symbol := mixTy.GetAssetExecSymbol(a.api.GetConfig(), withdraw.AssetExec, withdraw.AssetSymbol)
+	cfg := a.api.GetConfig()
+	exec, symbol := mixTy.GetAssetExecSymbol(cfg, withdraw.AssetExec, withdraw.AssetSymbol)
+	checkDupNullifier := cfg.IsDappFork(a.height, mixTy.MixX, mixTy.ForkMixDupNullifier)
 
 	var nulliferSet []string
 	var sumValue uint64
+	nullifierDup := make(map[string]struct{})
 	for _, k := range withdraw.Proofs {
 		input, err := a.withdrawVerify(exec, symbol, k)
 		if err != nil {
@@ -104,6 +118,10 @@ func (a *action) Withdraw(withdraw *mixTy.MixWithdrawAction) (*types.Receipt, er
 		if err != nil {
 			return nil, err
 		}
+		//分叉后校验交易内nullifier唯一：nullifier在交易结束才落库，同一交易内重复proof会双花
+		if err := recordNullifier(nullifierDup, nullHash.String(), checkDupNullifier); err != nil {
+			return nil, err
+		}
 		nulliferSet = append(nulliferSet, nullHash.String())
 	}
 
@@ -112,7 +130,6 @@ func (a *action) Withdraw(withdraw *mixTy.MixWithdrawAction) (*types.Receipt, er
 	}
 
 	//withdraw value
-	cfg := a.api.GetConfig()
 	accoutDb, err := createAccount(cfg, exec, symbol, a.db)
 	if err != nil {
 		return nil, err

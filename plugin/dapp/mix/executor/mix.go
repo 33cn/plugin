@@ -64,7 +64,9 @@ func (m *Mix) CheckTx(tx *types.Transaction, index int) error {
 		return m.DriverBase.CheckTx(tx, index)
 	}
 
-	_, _, err := MixTransferInfoVerify(m.GetAPI().GetConfig(), m.GetStateDB(), action.GetTransfer())
+	cfg := m.GetAPI().GetConfig()
+	checkDupNullifier := cfg.IsDappFork(m.GetHeight(), mixTy.MixX, mixTy.ForkMixDupNullifier)
+	_, _, err := MixTransferInfoVerify(cfg, m.GetStateDB(), action.GetTransfer(), checkDupNullifier)
 	if err != nil {
 		mlog.Error("checkTx", "err", err, "txhash", common.ToHex(tx.Hash()))
 		return err
