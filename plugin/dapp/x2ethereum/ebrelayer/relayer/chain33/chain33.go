@@ -214,6 +214,9 @@ func (chain33Relayer *Relayer4Chain33) handleBurnLockMsg(claimEvent events.Event
 	// Parse the witnessed event's data into a new Chain33Msg
 	chain33Msg := relayerTx.ParseBurnLockTxReceipt(claimEvent, receipt)
 	if nil == chain33Msg {
+		if receipt.GetTy() == chain33Types.ExecOk {
+			return fmt.Errorf("invalid or unsupported bridge event %x; reconcile before restart", chain33TxHash)
+		}
 		//收到执行失败的交易，直接跳过
 		relayerLog.Error("handleBurnLockMsg", "Received failed tx with hash", ethCommon.Bytes2Hex(chain33TxHash))
 		return nil

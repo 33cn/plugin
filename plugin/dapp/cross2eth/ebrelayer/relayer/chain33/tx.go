@@ -1,6 +1,7 @@
 package chain33
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ import (
 	ebrelayerTypes "github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/types"
 	evmAbi "github.com/33cn/plugin/plugin/dapp/evm/executor/abi"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/golang/protobuf/proto"
 )
@@ -65,16 +67,16 @@ func setChainID(chainID4Chain33 int32) {
 	chainID = chainID4Chain33
 }
 
-func createEvmTx(privateKey chain33Crypto.PrivKey, action proto.Message, execer, to string, fee int64) string {
+func createEvmTx(privateKey chain33Crypto.PrivKey, action proto.Message, execer, to string, fee int64, urls ...string) (string, error) {
 	tx := &types.Transaction{Execer: []byte(execer), Payload: types.Encode(action), Fee: fee, To: to, ChainID: chainID}
 
 	random := rand.New(rand.NewSource(time.Now().UnixNano()))
 	tx.Nonce = random.Int63()
 
-	tx.Sign(types.SECP256K1, privateKey)
-	txData := types.Encode(tx)
-	dataStr := common.ToHex(txData)
-	return dataStr
+	if err := chain33tx.SignLegacyEVM(tx, privateKey, urls...); err != nil {
+		return "", err
+	}
+	return common.ToHex(types.Encode(tx)), nil
 }
 
 func relayEvmTx2Chain33(privateKey chain33Crypto.PrivKey, claim *ebrelayerTypes.EthBridgeClaim, parameter, oracleAddr, chainName string, rpcURLs []string) (string, error) {
@@ -93,7 +95,10 @@ func relayEvmTx2Chain33(privateKey chain33Crypto.PrivKey, claim *ebrelayerTypes.
 	wholeEvm := getExecerName(chainName)
 	toAddr := address.ExecAddress(wholeEvm)
 	//name表示发给哪个执行器
-	data := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64)
+	data, err := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64, rpcURLs...)
+	if err != nil {
+		return "", err
+	}
 	params := rpctypes.RawParm{
 		Token: "BTY",
 		Data:  data,
@@ -218,6 +223,16 @@ func createSignedEvmTx(action proto.Message, execer, caller, rpcLaddr, to string
 
 	random := rand.New(rand.NewSource(time.Now().UnixNano()))
 	tx.Nonce = random.Int63()
+	if err := chain33tx.LegacyRecipient(caller); err != nil {
+		return "", err
+	}
+	fees, err := chain33tx.JSONFees(rpcLaddr)
+	if err != nil {
+		return "", err
+	}
+	if err = fees.Prepare(tx, types.SECP256K1); err != nil {
+		return "", err
+	}
 	txHex := types.Encode(tx)
 	rawTx := hex.EncodeToString(txHex)
 
@@ -240,6 +255,24 @@ func createSignedEvmTx(action proto.Message, execer, caller, rpcLaddr, to string
 		return "", err
 	}
 
+	raw, err := common.FromHex(res)
+	if err != nil {
+		return "", err
+	}
+	var signed types.Transaction
+	if err = types.Decode(raw, &signed); err != nil {
+		return "", err
+	}
+	if err = fees.Verify(&signed, chain33tx.Account{SignID: types.SECP256K1, Address: caller}); err != nil {
+		return "", err
+	}
+	if signed.Fee < tx.Fee {
+		return "", types.ErrTxFeeTooLow
+	}
+	tx.Expire, tx.Fee, tx.Signature = signed.Expire, signed.Fee, signed.Signature
+	if !bytes.Equal(types.Encode(tx), raw) {
+		return "", types.ErrSign
+	}
 	return res, nil
 }
 
@@ -333,7 +366,10 @@ func sendEvmTx(privateKey chain33Crypto.PrivKey, contractAddr, chainName, rpcURL
 	wholeEvm := getExecerName(chainName)
 	toAddr := address.ExecAddress(wholeEvm)
 	//name表示发给哪个执行器
-	data := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64)
+	data, err := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64, rpcURL)
+	if err != nil {
+		return "", err
+	}
 	params := rpctypes.RawParm{
 		Token: "",
 		Data:  data,
@@ -341,11 +377,14 @@ func sendEvmTx(privateKey chain33Crypto.PrivKey, contractAddr, chainName, rpcURL
 	var txhash string
 
 	ctx := jsonclient.NewRPCCtx(rpcURL, "Chain33.SendTransaction", params, &txhash)
-	_, err := ctx.RunResult()
+	_, err = ctx.RunResult()
 	return txhash, err
 }
 
 func burnAsync(ownerPrivateKeyStr, tokenAddrstr, ethereumReceiver string, amount int64, bridgeBankAddr string, chainName, rpcURL string) (string, error) {
+	if err := chain33tx.EthereumRecipient(ethereumReceiver); err != nil {
+		return "", err
+	}
 	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(ownerPrivateKeyStr)
 	if nil != err {
@@ -375,6 +414,9 @@ func burnAsync(ownerPrivateKeyStr, tokenAddrstr, ethereumReceiver string, amount
 }
 
 func lockAsync(ownerPrivateKeyStr, ethereumReceiver string, amount int64, bridgeBankAddr string, chainName, rpcURL string) (string, error) {
+	if err := chain33tx.EthereumRecipient(ethereumReceiver); err != nil {
+		return "", err
+	}
 	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(ownerPrivateKeyStr)
 	if nil != err {
@@ -508,7 +550,7 @@ func safeTransfer(ownerPrivateKeyStr, mulSign, chainName, rpcURL, receiver, toke
 	chain33txLog.Info("safeTransfer", "contentHash", common.ToHex(contentHash))
 	var sigs []byte
 	for i, privateKey := range privateKeys {
-		chain33txLog.Info("safeTransfer", "index", i, "privateKey", privateKey)
+		chain33txLog.Info("safeTransfer", "index", i)
 		var driver secp256k1.Driver
 		privateKeySli, err := chain33Common.FromHex(privateKey)
 		if nil != err {
@@ -661,6 +703,9 @@ func sendQuery(rpcAddr, funcName string, request types.Message, result proto.Mes
 }
 
 func withdrawAsync(ownerPrivateKeyStr, tokenAddrstr, ethereumReceiver string, amount int64, bridgeBankAddr string, chainName, rpcURL string) (string, error) {
+	if err := chain33tx.EthereumRecipient(ethereumReceiver); err != nil {
+		return "", err
+	}
 	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(ownerPrivateKeyStr)
 	if nil != err {
@@ -706,6 +751,9 @@ func withdrawViaProxy(privateKey chain33Crypto.PrivKey, contractAddr, ethereumRe
 }
 
 func burnWithIncreaseAsync(ownerPrivateKeyStr, tokenAddrstr, ethereumReceiver string, amount int64, bridgeBankAddr string, chainName, rpcURL string) (string, error) {
+	if err := chain33tx.EthereumRecipient(ethereumReceiver); err != nil {
+		return "", err
+	}
 	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(ownerPrivateKeyStr)
 	if nil != err {

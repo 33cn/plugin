@@ -10,6 +10,7 @@ package ethereum
 // -----------------------------------------------------
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +67,7 @@ type Relayer4Ethereum struct {
 	maturityDegree          int32
 	fetchHeightPeriodMs     int32
 	eventLogIndex           ebTypes.EventLogIndex
+	eventScanPaused         bool // cursor write failed after forwarding; reconcile before restart
 	clientSpec              ethinterface.EthClientSpec
 	clientUrlSelected       string
 	oracleInstance          *generated.Oracle
@@ -1187,6 +1190,9 @@ func (ethRelayer *Relayer4Ethereum) procNewHeight() {
 	currentHeight, _ := ethRelayer.getCurrentHeight()
 	ethRelayer.updateTxStatus()
 	ethRelayer.checkTxRelay2Chain33()
+	if ethRelayer.eventScanPaused {
+		return
+	}
 	relayerLog.Info("procNewHeight", "currentHeight", currentHeight, "ethRelayer.eventLogIndex.Height", ethRelayer.eventLogIndex.Height, "uint64(ethRelayer.maturityDegree)", uint64(ethRelayer.maturityDegree))
 
 	//一次最大只获取10个logEvent进行处理
@@ -1198,24 +1204,25 @@ func (ethRelayer *Relayer4Ethereum) procNewHeight() {
 			return
 		}
 
-		for i, vLog := range logs {
+		for _, vLog := range logs {
 			if vLog.BlockNumber+uint64(ethRelayer.maturityDegree)+1 > currentHeight {
-				logs = logs[:i]
-				break
+				return
 			}
-			ethRelayer.procBridgeBankLogs(*vLog)
+			if err := ethRelayer.procBridgeBankLogs(*vLog); err != nil {
+				relayerLog.Error("bridge cursor held", "tx", vLog.TxHash.Hex(), "index", vLog.Index, "err", err)
+				return
+			}
+			// A later unsupported recipient must not cause the rest of the batch
+			// to be skipped, or already forwarded events to be replayed on each tick.
+			if err := ethRelayer.setBridgeBankProcessedHeight(vLog.BlockNumber, uint32(vLog.TxIndex)); err != nil {
+				ethRelayer.eventScanPaused = true
+				relayerLog.Error("bridge cursor write failed; reconcile before restart", "tx", vLog.TxHash.Hex(), "err", err)
+				return
+			}
+			ethRelayer.eventLogIndex.Height = vLog.BlockNumber
+			ethRelayer.eventLogIndex.Index = uint32(vLog.TxIndex)
 		}
-
 		cnt := int32(len(logs))
-		if len(logs) > 0 {
-			//firstHeight := logs[0].BlockNumber
-			lastHeight := logs[cnt-1].BlockNumber
-			index := logs[cnt-1].TxIndex
-			//获取的数量小于批量获取数量，则认为直接
-			ethRelayer.setBridgeBankProcessedHeight(lastHeight, uint32(index))
-			ethRelayer.eventLogIndex.Height = lastHeight
-			ethRelayer.eventLogIndex.Index = uint32(index)
-		}
 
 		//当前需要处理的event数量已经少于10个，直接返回
 		if cnt < fetchCnt {
@@ -1256,25 +1263,21 @@ func (ethRelayer *Relayer4Ethereum) storeBridgeBankLogs(vLog types.Log, setBlock
 	}
 }
 
-func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
+func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) error {
 	txHashStr := vLog.TxHash.String()
 	if ethRelayer.checkTxProcessed(txHashStr) {
 		relayerLog.Info("procBridgeBankLogs", "Tx has been already Processed with hash:", txHashStr,
 			"height", vLog.BlockNumber, "index", vLog.Index)
-		return
+		return nil
 	}
 
 	//检查当前交易是否因为区块回退而导致交易丢失
 	receipt, err := ethRelayer.getTransactionReceipt(vLog.TxHash)
-	if nil != err {
-		relayerLog.Error("procBridgeBankLogs", "Failed to get tx receipt with hash", txHashStr)
-		return
+	if err != nil {
+		return err
 	}
-
-	//检查当前的交易是否成功执行
-	if receipt.Status != types.ReceiptStatusSuccessful {
-		relayerLog.Error("procBridgeBankLogs", "tx not successful with status", receipt.Status)
-		return
+	if err = ethRelayer.validateBridgeLog(vLog, receipt); err != nil {
+		return err
 	}
 
 	//lock,用于捕捉 (ETH/ERC20----->chain33) 跨链转移
@@ -1286,13 +1289,13 @@ func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
 		if err != nil {
 			errinfo := fmt.Sprintf("Failed to handleLogLockEvent due to:%s", err.Error())
 			relayerLog.Error("Relayer4Ethereum procBridgeBankLogs", "errinfo", errinfo)
-			panic(errinfo)
+			return err
 		}
 	} else if vLog.Topics[0].Hex() == ethRelayer.bridgeBankEventBurnSig {
 		//burn,用于捕捉 (chain33 token----->chain33) 实现chain33资产withdraw操作，之后在chain33上实现unlock操作
 		//代理提币节点不转发burn信息
 		if ethRelayer.processWithDraw {
-			return
+			return nil
 		}
 		eventName := events.LogBurnFromETH.String()
 		relayerLog.Info("Relayer4Ethereum proc", "Going to process", eventName,
@@ -1301,7 +1304,7 @@ func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
 		if err != nil {
 			errinfo := fmt.Sprintf("Failed to handleLogBurnEvent due to:%s", err.Error())
 			relayerLog.Error("Relayer4Ethereum procBridgeBankLogs", "errinfo", errinfo)
-			panic(errinfo)
+			return err
 		}
 	} else if vLog.Topics[0].Hex() == ethRelayer.oracleEventSig {
 		eventName := events.LogProphecyProcessed.String()
@@ -1309,7 +1312,7 @@ func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
 		if nil != err {
 			errinfo := fmt.Sprintf("Failed to LogProphecyProcessed due to:%s", err.Error())
 			relayerLog.Error("Relayer4Ethereum procBridgeBankLogs", "errinfo", errinfo)
-			panic(errinfo)
+			return err
 		}
 
 		//claimID := crypto.Keccak256Hash(event.ClaimID[:])
@@ -1323,9 +1326,36 @@ func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
 		}
 		err = ethRelayer.setClaimIDExecuteAlready(claimID, info)
 		if nil != err {
-			relayerLog.Info("Relayer4Ethereum setClaimIDExecuteAlready", "errinfo", err)
+			return err
 		}
 	}
+	return nil
+}
+
+// The old queue keys use TxIndex, not Log.Index. Multiple bridge events in
+// one source transaction cannot be represented safely; require reconciliation.
+func (r *Relayer4Ethereum) validateBridgeLog(l types.Log, receipt *types.Receipt) error {
+	if l.Removed || len(l.Topics) == 0 || receipt == nil || receipt.Status != types.ReceiptStatusSuccessful || receipt.TxHash != l.TxHash || receipt.BlockHash != l.BlockHash || receipt.TransactionIndex != l.TxIndex || receipt.BlockNumber == nil || receipt.BlockNumber.Uint64() != l.BlockNumber {
+		return errors.New("source receipt missing, failed or reorged; reconcile")
+	}
+	var found *types.Log
+	for _, v := range receipt.Logs {
+		if v == nil || len(v.Topics) == 0 {
+			continue
+		}
+		sig := v.Topics[0].Hex()
+		if !(v.Address == r.bridgeBankAddr && (sig == r.bridgeBankEventLockSig || sig == r.bridgeBankEventBurnSig) || v.Address == r.oracleAddr && sig == r.oracleEventSig) {
+			continue
+		}
+		if found != nil {
+			return errors.New("multiple bridge events in one transaction; reconcile by log index")
+		}
+		found = v
+	}
+	if found == nil || found.Removed || found.Address != l.Address || found.Index != l.Index || !slices.Equal(found.Topics, l.Topics) || !bytes.Equal(found.Data, l.Data) {
+		return errors.New("bridge log does not match source receipt")
+	}
+	return nil
 }
 
 func (ethRelayer *Relayer4Ethereum) getcurHeight() (int64, int64) {

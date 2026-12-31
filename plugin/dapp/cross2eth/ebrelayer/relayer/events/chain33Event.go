@@ -10,6 +10,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
+func validReceiver(raw []byte) bool {
+	return len(raw) == common.AddressLength && common.BytesToAddress(raw) != (common.Address{})
+}
+
 type Chain33EvmEvent int
 
 const (
@@ -81,6 +85,9 @@ func UnpackChain33LogLock(contractAbi abi.ABI, eventName string, eventData []byt
 		return nil, ebrelayerTypes.ErrUnpack
 	}
 
+	if !validReceiver(lockEvent.To) {
+		return nil, errors.New("bridge event requires a nonzero 20-byte Ethereum recipient; pause and reconcile")
+	}
 	eventsLog.Info("UnpackLogLock", "value", lockEvent.Value.String(),
 		"symbol", lockEvent.Symbol,
 		"token addr on chain33 evm", lockEvent.Token.ToAddress().String(),
@@ -100,6 +107,9 @@ func UnpackChain33LogBurn(contractAbi abi.ABI, eventName string, eventData []byt
 		return nil, ebrelayerTypes.ErrUnpack
 	}
 
+	if !validReceiver(burnEvent.EthereumReceiver) {
+		return nil, errors.New("bridge event requires a nonzero 20-byte Ethereum recipient; pause and reconcile")
+	}
 	eventsLog.Info("UnpackLogBurn", "token addr on chain33 evm", burnEvent.Token.ToAddress().String(),
 		"symbol", burnEvent.Symbol,
 		"Amount", burnEvent.Amount.String(),
@@ -117,6 +127,9 @@ func UnpackLogWithdraw(contractAbi abi.ABI, eventName string, eventData []byte) 
 		return nil, err
 	}
 
+	if !validReceiver(withdrawEvent.EthereumReceiver) {
+		return nil, errors.New("bridge event requires a nonzero 20-byte Ethereum recipient; pause and reconcile")
+	}
 	eventsLog.Info("UnpackLogWithdraw", "bridge token addr on chain33 evm", withdrawEvent.BridgeToken.ToAddress().String(),
 		"symbol", withdrawEvent.Symbol,
 		"Amount", withdrawEvent.Amount.String(),

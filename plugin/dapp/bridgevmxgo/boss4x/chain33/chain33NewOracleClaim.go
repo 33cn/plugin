@@ -20,6 +20,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/utils"
 	evmAbi "github.com/33cn/plugin/plugin/dapp/evm/executor/abi"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	btcec_secp256k1 "github.com/btcsuite/btcd/btcec/v2"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/golang/protobuf/proto"
@@ -30,13 +31,14 @@ func NewOracleClaimCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "burn_xgo",
 		Short: "burn xgo to chain33 evm",
-		Run:   NewOracleClaim,
+		RunE:  NewOracleClaim,
 	}
 	addNewOracleClaimFlags(cmd)
 	return cmd
 }
 
 func addNewOracleClaimFlags(cmd *cobra.Command) {
+	cmd.Flags().String("sign-type", secp256k1.Name, "deployed Oracle only supports secp256k1")
 	cmd.Flags().StringP("relayerkey", "k", "", "relayer key")
 	_ = cmd.MarkFlagRequired("relayerkey")
 	cmd.Flags().StringP("token", "t", "", "bridge token address")
@@ -55,7 +57,7 @@ func addNewOracleClaimFlags(cmd *cobra.Command) {
 	_ = cmd.MarkFlagRequired("nonce")
 }
 
-func NewOracleClaim(cmd *cobra.Command, args []string) {
+func NewOracleClaim(cmd *cobra.Command, args []string) error {
 	rpcLaddr, _ := cmd.Flags().GetString("rpc_laddr")
 	paraName, _ := cmd.Flags().GetString("paraName")
 	chainID, _ := cmd.Flags().GetInt32("chainID")
@@ -68,16 +70,23 @@ func NewOracleClaim(cmd *cobra.Command, args []string) {
 	oracleAddr, _ := cmd.Flags().GetString("oracleAddr")
 	privateKeyStr, _ := cmd.Flags().GetString("relayerkey")
 
+	scheme, _ := cmd.Flags().GetString("sign-type")
+	if scheme != secp256k1.Name {
+		return fmt.Errorf("deployed Oracle requires secp256k1; pause before switching signers")
+	}
+	for _, addr := range []string{receiver, fromAddr, oracleAddr, tokenAddr} {
+		if err := chain33tx.LegacyRecipient(addr); err != nil {
+			return err
+		}
+	}
 	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(privateKeyStr)
 	if nil != err {
-		fmt.Println("Failed to do chain33Common.FromHex")
-		return
+		return err
 	}
 	privateKey, err := driver.PrivKeyFromBytes(privateKeySli)
 	if nil != err {
-		fmt.Println("Failed to do PrivKeyFromBytes")
-		return
+		return err
 	}
 
 	temp, _ := btcec_secp256k1.PrivKeyFromBytes(privateKey.Bytes())
@@ -91,8 +100,7 @@ func NewOracleClaim(cmd *cobra.Command, args []string) {
 
 	signature, err := utils.SignClaim4Evm(claimID, privatekey4chain33Ecdsa)
 	if nil != err {
-		fmt.Println("SignClaim4Evm due to" + err.Error())
-		return
+		return err
 	}
 
 	parameter := fmt.Sprintf("newOracleClaim(%d, %s, %s, %s, %s, %s, %s, %s)",
@@ -109,8 +117,7 @@ func NewOracleClaim(cmd *cobra.Command, args []string) {
 		events.ClaimType(1).String(), receiver, fromAddr, symbol, amount)
 	_, packData, err := evmAbi.Pack(parameter, generated.OracleABI, false)
 	if nil != err {
-		fmt.Println("relayEvmTx2Chain33", "Failed to do abi.Pack due to:", err.Error())
-		return
+		return err
 	}
 
 	action := evmtypes.EVMContractAction{Amount: 0, GasLimit: 0, GasPrice: 0, Note: note, Para: packData, ContractAddr: oracleAddr}
@@ -119,7 +126,10 @@ func NewOracleClaim(cmd *cobra.Command, args []string) {
 	wholeEvm := getExecerName(paraName)
 	toAddr := address.ExecAddress(wholeEvm)
 	//name表示发给哪个执行器
-	data := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64, chainID)
+	data, err := createEvmTx(privateKey, &action, wholeEvm, toAddr, feeInt64, chainID, rpcLaddr)
+	if err != nil {
+		return err
+	}
 	params := rpctypes.RawParm{
 		Token: "BTY",
 		Data:  data,
@@ -127,7 +137,11 @@ func NewOracleClaim(cmd *cobra.Command, args []string) {
 	var txhash string
 	ctx := jsonclient.NewRPCCtx(rpcLaddr, "Chain33.SendTransaction", params, &txhash)
 	_, err = ctx.RunResult()
+	if err != nil {
+		return err
+	}
 	fmt.Println(txhash)
+	return nil
 }
 
 func getExecerName(name string) string {
@@ -142,14 +156,14 @@ func getExecerName(name string) string {
 	return ret
 }
 
-func createEvmTx(privateKey chain33Crypto.PrivKey, action proto.Message, execer, to string, fee int64, chainID int32) string {
+func createEvmTx(privateKey chain33Crypto.PrivKey, action proto.Message, execer, to string, fee int64, chainID int32, rpcURL string) (string, error) {
 	tx := &types.Transaction{Execer: []byte(execer), Payload: types.Encode(action), Fee: fee, To: to, ChainID: chainID}
 
 	random := rand.New(rand.NewSource(time.Now().UnixNano()))
 	tx.Nonce = random.Int63()
 
-	tx.Sign(types.SECP256K1, privateKey)
-	txData := types.Encode(tx)
-	dataStr := common.ToHex(txData)
-	return dataStr
+	if err := chain33tx.SignLegacyEVM(tx, privateKey, rpcURL); err != nil {
+		return "", err
+	}
+	return common.ToHex(types.Encode(tx)), nil
 }

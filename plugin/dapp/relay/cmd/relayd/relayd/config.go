@@ -51,6 +51,7 @@ type Btcd struct {
 
 // Auth auth key struct
 type Auth struct {
+	SignType   string `json:"signType"`
 	PrivateKey string `json:"privateKey"`
 	PublicKey  string `json:"publicKey"`
 	Address    string `json:"address"`

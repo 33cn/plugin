@@ -17,12 +17,12 @@ import (
 	"math/big"
 	"regexp"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	chain33Crypto "github.com/33cn/chain33/common/crypto"
 	dbm "github.com/33cn/chain33/common/db"
 	log "github.com/33cn/chain33/common/log/log15"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/ethcontract/generated"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/ethinterface"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/ethtxs"
@@ -44,9 +44,9 @@ type Relayer4Ethereum struct {
 	bridgeRegistryAddr     common.Address
 	db                     dbm.DB
 	rwLock                 sync.RWMutex
+	signer                 chain33tx.Account
 	privateKey4Chain33     chain33Crypto.PrivKey
 	ethValidator           common.Address
-	totalTx4Eth2Chain33    int64
 	rpcURL2Chain33         string
 	unlockchan             chan int
 	maturityDegree         int32
@@ -77,10 +77,16 @@ const (
 
 // StartEthereumRelayer ///
 func StartEthereumRelayer(rpcURL2Chain33 string, db dbm.DB, provider, registryAddress string, deploy *ebTypes.Deploy, degree, blockInterval int32) *Relayer4Ethereum {
+	signer, _ := chain33tx.NewAccount("", "")
+	return StartEthereumRelayerWithSigner(signer, rpcURL2Chain33, db, provider, registryAddress, deploy, degree, blockInterval)
+}
+
+func StartEthereumRelayerWithSigner(signer chain33tx.Account, rpcURL2Chain33 string, db dbm.DB, provider, registryAddress string, deploy *ebTypes.Deploy, degree, blockInterval int32) *Relayer4Ethereum {
 	if 0 == blockInterval {
 		blockInterval = DefaultBlockPeriod
 	}
 	ethRelayer := &Relayer4Ethereum{
+		signer:              signer,
 		provider:            provider,
 		db:                  db,
 		unlockchan:          make(chan int, 2),
@@ -419,7 +425,10 @@ func (ethRelayer *Relayer4Ethereum) procNewHeight(ctx context.Context, continueF
 				logs = logs[:i]
 				break
 			}
-			ethRelayer.procBridgeBankLogs(*vLog)
+			if err := ethRelayer.procBridgeBankLogs(*vLog); err != nil {
+				relayerLog.Error("BridgeBank cursor held", "tx", vLog.TxHash.Hex(), "logIndex", vLog.Index, "err", err)
+				return
+			}
 		}
 
 		cnt := int32(len(logs))
@@ -428,7 +437,10 @@ func (ethRelayer *Relayer4Ethereum) procNewHeight(ctx context.Context, continueF
 			lastHeight := logs[cnt-1].BlockNumber
 			index := logs[cnt-1].TxIndex
 			//获取的数量小于批量获取数量，则认为直接
-			ethRelayer.setBridgeBankProcessedHeight(lastHeight, uint32(index))
+			if err := ethRelayer.setBridgeBankProcessedHeight(lastHeight, uint32(index)); err != nil {
+				relayerLog.Error("persist BridgeBank cursor", "err", err)
+				return
+			}
 			ethRelayer.eventLogIndex.Height = lastHeight
 			ethRelayer.eventLogIndex.Index = uint32(index)
 		}
@@ -441,6 +453,9 @@ func (ethRelayer *Relayer4Ethereum) procNewHeight(ctx context.Context, continueF
 }
 
 func (ethRelayer *Relayer4Ethereum) storeBridgeBankLogs(vLog types.Log, setBlockNumber bool) {
+	if len(vLog.Topics) == 0 {
+		return
+	}
 	//lock,用于捕捉 (ETH/ERC20----->chain33) 跨链转移
 	//burn,用于捕捉 (chain33 token----->chain33) 实现chain33资产withdraw操作，之后在chain33上实现unlock操作
 	if vLog.Topics[0].Hex() == ethRelayer.bridgeBankEventLockSig {
@@ -462,57 +477,6 @@ func (ethRelayer *Relayer4Ethereum) storeBridgeBankLogs(vLog types.Log, setBlock
 	if setBlockNumber {
 		if err := ethRelayer.setHeight4BridgeBankLogAt(vLog.BlockNumber); nil != err {
 			panic(err.Error())
-		}
-	}
-}
-
-func (ethRelayer *Relayer4Ethereum) procBridgeBankLogs(vLog types.Log) {
-	if ethRelayer.checkTxProcessed(vLog.TxHash.Bytes()) {
-		relayerLog.Info("procBridgeBankLogs", "Tx has been already Processed with hash:", vLog.TxHash.Hex(),
-			"height", vLog.BlockNumber, "index", vLog.Index)
-		return
-	}
-
-	defer func() {
-		if err := ethRelayer.setTxProcessed(vLog.TxHash.Bytes()); nil != err {
-			panic(err.Error())
-		}
-	}()
-
-	//检查当前交易是否因为区块回退而导致交易丢失
-	receipt, err := ethRelayer.clientSpec.TransactionReceipt(context.Background(), vLog.TxHash)
-	if nil != err {
-		relayerLog.Error("procBridgeBankLogs", "Failed to get tx receipt with hash", vLog.TxHash.String())
-		return
-	}
-
-	//检查当前的交易是否成功执行
-	if receipt.Status != types.ReceiptStatusSuccessful {
-		relayerLog.Error("procBridgeBankLogs", "tx not successful with status", receipt.Status)
-		return
-	}
-
-	//lock,用于捕捉 (ETH/ERC20----->chain33) 跨链转移
-	if vLog.Topics[0].Hex() == ethRelayer.bridgeBankEventLockSig {
-		eventName := events.LogLock.String()
-		relayerLog.Info("Relayer4Ethereum proc", "Going to process", eventName,
-			"Block number:", vLog.BlockNumber, "Tx hash:", vLog.TxHash.Hex())
-		err := ethRelayer.handleLogLockEvent(ethRelayer.clientChainID, ethRelayer.bridgeBankAbi, eventName, vLog)
-		if err != nil {
-			errinfo := fmt.Sprintf("Failed to handleLogLockEvent due to:%s", err.Error())
-			relayerLog.Info("Relayer4Ethereum procBridgeBankLogs", "errinfo", errinfo)
-			panic(errinfo)
-		}
-	} else if vLog.Topics[0].Hex() == ethRelayer.bridgeBankEventBurnSig {
-		//burn,用于捕捉 (chain33 token----->chain33) 实现chain33资产withdraw操作，之后在chain33上实现unlock操作
-		eventName := events.LogChain33TokenBurn.String()
-		relayerLog.Info("Relayer4Ethereum proc", "Going to process", eventName,
-			"Block number:", vLog.BlockNumber, "Tx hash:", vLog.TxHash.Hex())
-		err := ethRelayer.handleLogBurnEvent(ethRelayer.clientChainID, ethRelayer.bridgeBankAbi, eventName, vLog)
-		if err != nil {
-			errinfo := fmt.Sprintf("Failed to handleLogBurnEvent due to:%s", err.Error())
-			relayerLog.Info("Relayer4Ethereum procBridgeBankLogs", "errinfo", errinfo)
-			panic(errinfo)
 		}
 	}
 }
@@ -583,6 +547,9 @@ func (ethRelayer *Relayer4Ethereum) filterLogEventsProc(logchan chan<- types.Log
 		relayerLog.Info(title, "received logs with number", len(logs),
 			"start height", query.FromBlock.String(), "stop height", query.ToBlock.String())
 		for _, logv := range logs {
+			if len(logv.Topics) == 0 {
+				continue
+			}
 			relayerLog.Info(title, "received log with topics", logv.Topics[0].Hex(), "BlockNumber", logv.BlockNumber)
 			if _, exist := eventSig[logv.Topics[0].Hex()]; !exist {
 				continue
@@ -669,8 +636,6 @@ func (ethRelayer *Relayer4Ethereum) QueryTxhashRelay2Chain33() ebTypes.Txhashes 
 
 // handleLogLockEvent : unpacks a LogLock event, converts it to a ProphecyClaim, and relays a tx to chain33
 func (ethRelayer *Relayer4Ethereum) handleLogLockEvent(clientChainID *big.Int, contractABI abi.ABI, eventName string, log types.Log) error {
-	rpcURL := ethRelayer.rpcURL2Chain33
-
 	// Unpack the LogLock event using its unique event signature from the contract's ABI
 	event, err := events.UnpackLogLock(contractABI, eventName, log.Data)
 	if nil != err {
@@ -702,36 +667,11 @@ func (ethRelayer *Relayer4Ethereum) handleLogLockEvent(clientChainID *big.Int, c
 		return err
 	}
 
-	// Initiate the relay
-	ethRelayer.rwLock.RLock()
-	privateKey4Chain33 := ethRelayer.privateKey4Chain33
-	ethRelayer.rwLock.RUnlock()
-	txhash, err := ethtxs.RelayLockToChain33(privateKey4Chain33, prophecyClaim, rpcURL)
-	if err != nil {
-		relayerLog.Error("handleLogLockEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-	relayerLog.Info("handleLogLockEvent", "RelayLockToChain33 with hash", txhash)
-
-	//保存交易hash，方便查询
-	atomic.AddInt64(&ethRelayer.totalTx4Eth2Chain33, 1)
-	txIndex := atomic.LoadInt64(&ethRelayer.totalTx4Eth2Chain33)
-	if err = ethRelayer.updateTotalTxAmount2chain33(txIndex); nil != err {
-		relayerLog.Error("handleLogLockEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-	if err = ethRelayer.setLastestRelay2Chain33Txhash(txhash, txIndex); nil != err {
-		relayerLog.Error("handleLogLockEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-
-	return nil
+	return ethRelayer.relayClaim(log, prophecyClaim, x2ethTypes.NameEth2Chain33Action)
 }
 
 // handleLogBurnEvent : unpacks a burn event, converts it to a ProphecyClaim, and relays a tx to chain33
 func (ethRelayer *Relayer4Ethereum) handleLogBurnEvent(clientChainID *big.Int, contractABI abi.ABI, eventName string, log types.Log) error {
-	rpcURL := ethRelayer.rpcURL2Chain33
-
 	event, err := events.UnpackLogBurn(contractABI, eventName, log.Data)
 	if nil != err {
 		return err
@@ -760,28 +700,5 @@ func (ethRelayer *Relayer4Ethereum) handleLogBurnEvent(clientChainID *big.Int, c
 		return err
 	}
 
-	// Initiate the relay
-	ethRelayer.rwLock.RLock()
-	privateKey4Chain33 := ethRelayer.privateKey4Chain33
-	ethRelayer.rwLock.RUnlock()
-	txhash, err := ethtxs.RelayBurnToChain33(privateKey4Chain33, prophecyClaim, rpcURL)
-	if err != nil {
-		relayerLog.Error("handleLogLockEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-	relayerLog.Info("handleLogLockEvent", "RelayBurnToChain33 with hash", txhash)
-
-	//保存交易hash，方便查询
-	atomic.AddInt64(&ethRelayer.totalTx4Eth2Chain33, 1)
-	txIndex := atomic.LoadInt64(&ethRelayer.totalTx4Eth2Chain33)
-	if err = ethRelayer.updateTotalTxAmount2chain33(txIndex); nil != err {
-		relayerLog.Error("handleLogBurnEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-	if err = ethRelayer.setLastestRelay2Chain33Txhash(txhash, txIndex); nil != err {
-		relayerLog.Error("handleLogBurnEvent", "Failed to RelayLockToChain33 due to:", err.Error())
-		return err
-	}
-
-	return nil
+	return ethRelayer.relayClaim(log, prophecyClaim, x2ethTypes.NameWithdrawEthAction)
 }

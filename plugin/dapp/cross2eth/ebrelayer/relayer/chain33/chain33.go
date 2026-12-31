@@ -27,6 +27,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/relayer/events"
 	ebTypes "github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/types"
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/utils"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/crypto"
 )
@@ -42,6 +43,7 @@ type Relayer4Chain33 struct {
 	chainID             int32
 	fetchHeightPeriodMs int64
 	db                  dbm.DB
+	eventScanPaused     bool  // the same block may already contain forwarded events; operator reconciliation required
 	lastHeight4Tx       int64 //等待被处理的具有相应的交易回执的高度
 	matDegree           int32 //成熟度         heightSync2App    matDegress   height
 
@@ -217,6 +219,9 @@ func (chain33Relayer *Relayer4Chain33) onNewHeightProc(currentHeight int64) {
 	//检查已经提交的交易结果
 	chain33Relayer.updateTxStatus()
 	chain33Relayer.checkTxRelay2Ethereum()
+	if chain33Relayer.eventScanPaused {
+		return
+	}
 
 	//未达到足够的成熟度，不进行处理
 	//  +++++++++||++++++++++++||++++++++++||
@@ -280,7 +285,9 @@ func (chain33Relayer *Relayer4Chain33) onNewHeightProc(currentHeight int64) {
 				}
 
 				if err := chain33Relayer.handleBurnLockWithdrawEvent(evmEventType, evmlog.Data, tx.Hash()); nil != err {
-					relayerLog.Error("onNewHeightProc", "Failed to handleBurnLockWithdrawEvent due to:%s", err.Error())
+					chain33Relayer.eventScanPaused = true
+					relayerLog.Error("event scan paused; reconcile block before restart", "height", txLogs.Height, "tx", common.ToHex(tx.Hash()), "err", err)
+					return
 				}
 
 			}
@@ -458,6 +465,10 @@ func (chain33Relayer *Relayer4Chain33) checkIsResendEthClaim(claim *ebTypes.EthB
 
 func (chain33Relayer *Relayer4Chain33) relayLockBurnToChain33(claim *ebTypes.EthBridgeClaim) {
 	relayerLog.Debug("relayLockBurnToChain33", "new EthBridgeClaim received", claim)
+	if err := chain33tx.LegacyRecipient(claim.Chain33Receiver); err != nil {
+		relayerLog.Error("relayLockBurnToChain33: unsupported recipient, withholding ack", "source", claim.EthTxHash, "err", err)
+		return
+	}
 	if chain33Relayer.checkIsResendEthClaim(claim) {
 		return
 	}

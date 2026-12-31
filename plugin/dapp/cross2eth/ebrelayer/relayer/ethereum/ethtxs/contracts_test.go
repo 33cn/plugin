@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/contracts/contracts4eth/generated"
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/relayer/ethereum/ethinterface"
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/relayer/events"
@@ -72,7 +73,9 @@ func (c *suiteContracts) Test_IsProphecyPending() {
 }
 
 func (c *suiteContracts) Test_LogLockToEthBridgeClaim() {
-	to := common.FromHex(chain33Addr)
+	recipient, err := address.NewBtcAddress(chain33Addr)
+	require.NoError(c.T(), err)
+	to := recipient.Hash160[:]
 	event := &events.LockEvent{
 		From:   c.para.InitValidators[0],
 		To:     to,
@@ -101,7 +104,9 @@ func (c *suiteContracts) Test_LogLockToEthBridgeClaim() {
 }
 
 func (c *suiteContracts) Test_LogBurnToEthBridgeClaim() {
-	to := common.FromHex(chain33Addr)
+	recipient, err := address.NewBtcAddress(chain33Addr)
+	require.NoError(c.T(), err)
+	to := recipient.Hash160[:]
 	event := &events.BurnEvent{
 		OwnerFrom:       c.para.InitValidators[0],
 		Chain33Receiver: to,
