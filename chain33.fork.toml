@@ -1,4 +1,8 @@
 [fork.system]
+# CIP-002: 默认关闭，pq.Enable 由 ForkQuantumV1 同步
+ForkQuantumV1=-1
+ForkQuantumEnrollClose=-1
+ForkQuantumSunset=-1
 ForkChainParamV1=110000
 ForkChainParamV2=1692674
 ForkCheckTxDup=75260
@@ -43,6 +47,9 @@ ForkEthSignEnvelopeV2=-1
 # 执行失败的 eth 信封交易也推进 EVM nonce；需同时开启 V2；只能配置为未来高度；-1 表示关闭
 ForkEthSignEnvelopeV3=-1
 
+[fork.sub.pq]
+Enable=-1
+
 [fork.sub.none]
 ForkUseTimeDelay=0
 
@@ -82,6 +89,7 @@ Enable=0
 Enable=0
 
 [fork.sub.evm]
+ForkEvmExecNonceV2=-1
 Enable=500000
 # EVM合约中的数据分散存储，支持大数据量
 ForkEVMState=650000
@@ -194,6 +202,7 @@ Enable=0
 Enable=0
 
 [fork.sub.paracross]
+ForkParaCheckTx=-1
 Enable=1600000
 ForkParaTitleExecMatch=48000000
 ForkParacrossWithdrawFromParachain=1298600
@@ -288,3 +297,12 @@ Enable=0
 
 [fork.sub.store-kvmvccmavl]
 ForkKvmvccmavl=1870000
+
+[fork.sub.lightclient]
+Enable=-1
+
+[fork.sub.rgbx]
+Enable=-1
+
+[fork.sub.zksync]
+Enable=-1
