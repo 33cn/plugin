@@ -271,12 +271,12 @@ func (ethRelayer *Relayer4Ethereum) getNextValidEthTxEventLogs(height uint64, in
 	return logs, nil
 }
 
-func (ethRelayer *Relayer4Ethereum) setBridgeBankProcessedHeight(height uint64, index uint32) {
+func (ethRelayer *Relayer4Ethereum) setBridgeBankProcessedHeight(height uint64, index uint32) error {
 	bytes := chain33Types.Encode(&ebTypes.EventLogIndex{
 		Height: height,
 		Index:  index})
 	key := []byte(fmt.Sprintf("%s-%s", ethRelayer.name, lastBridgeBankHeightProcPrefix))
-	_ = ethRelayer.db.SetSync(key, bytes)
+	return ethRelayer.db.SetSync(key, bytes)
 }
 
 func (ethRelayer *Relayer4Ethereum) getLastBridgeBankProcessedHeight() ebTypes.EventLogIndex {

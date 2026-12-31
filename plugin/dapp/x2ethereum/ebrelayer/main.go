@@ -19,6 +19,7 @@ import (
 	logf "github.com/33cn/chain33/common/log"
 	"github.com/33cn/chain33/common/log/log15"
 	chain33Types "github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/relayer"
 	chain33Relayer "github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/relayer/chain33"
 	ethRelayer "github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/relayer/ethereum"
@@ -28,8 +29,10 @@ import (
 )
 
 var (
-	configPath = flag.String("f", "", "configfile")
-	versionCmd = flag.Bool("s", false, "version")
+	chain33SignType  = flag.String("chain33-sign-type", "secp256k1", "Chain33 validator only: secp256k1 or leansphincs")
+	chain33Validator = flag.String("chain33-validator", "", "expected Chain33 validator address (required for leansphincs)")
+	configPath       = flag.String("f", "", "configfile")
+	versionCmd       = flag.Bool("s", false, "version")
 	//IPWhiteListMap ...
 	IPWhiteListMap = make(map[string]bool)
 	mainlog        = log15.New("relayer manager", "main")
@@ -58,6 +61,10 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	signer, err := chain33tx.NewAccount(*chain33SignType, *chain33Validator)
+	if err != nil {
+		panic(err)
+	}
 	cfg := initCfg(*configPath)
 	mainlog.Info("Starting FUZAMEI Chain33-X-Ethereum relayer software:", "\n     Name: ", cfg.Title)
 	logf.SetFileLog(convertLogCfg(cfg.Log))
@@ -70,7 +77,7 @@ func main() {
 	db := dbm.NewDB("relayer_db_service", cfg.SyncTxConfig.Dbdriver, cfg.SyncTxConfig.DbPath, cfg.SyncTxConfig.DbCache)
 
 	chain33RelayerService := chain33Relayer.StartChain33Relayer(ctx, cfg.SyncTxConfig, cfg.BridgeRegistry, cfg.EthProvider, db)
-	ethRelayerService := ethRelayer.StartEthereumRelayer(cfg.SyncTxConfig.Chain33Host, db, cfg.EthProvider, cfg.BridgeRegistry, cfg.Deploy, cfg.EthMaturityDegree, cfg.EthBlockFetchPeriod)
+	ethRelayerService := ethRelayer.StartEthereumRelayerWithSigner(signer, cfg.SyncTxConfig.Chain33Host, db, cfg.EthProvider, cfg.BridgeRegistry, cfg.Deploy, cfg.EthMaturityDegree, cfg.EthBlockFetchPeriod)
 
 	relayerManager := relayer.NewRelayerManager(chain33RelayerService, ethRelayerService, db)
 

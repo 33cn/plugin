@@ -10,6 +10,8 @@ package ethtxs
 // --------------------------------------------------------
 
 import (
+	"fmt"
+
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/relayer/events"
 	ebrelayerTypes "github.com/33cn/plugin/plugin/dapp/cross2eth/ebrelayer/types"
@@ -22,6 +24,9 @@ func LogLockToEthBridgeClaim(event *events.LockEvent, ethereumChainID int64, bri
 		return nil, ebrelayerTypes.ErrEmptyAddress
 	}
 
+	if len(recipient) != 20 {
+		return nil, fmt.Errorf("legacy bridge needs exactly 20 recipient bytes, got %d; pause for reconciliation", len(recipient))
+	}
 	chain33Receiver := new(address.Address)
 	chain33Receiver.SetBytes(recipient)
 
@@ -50,6 +55,9 @@ func LogBurnToEthBridgeClaim(event *events.BurnEvent, ethereumChainID int64, bri
 		return nil, ebrelayerTypes.ErrEmptyAddress
 	}
 
+	if len(recipient) != 20 {
+		return nil, fmt.Errorf("legacy bridge needs exactly 20 recipient bytes, got %d; pause for reconciliation", len(recipient))
+	}
 	chain33Receiver := new(address.Address)
 	chain33Receiver.SetBytes(recipient)
 

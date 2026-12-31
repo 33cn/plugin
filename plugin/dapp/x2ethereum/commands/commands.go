@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
+
 	"github.com/33cn/chain33/rpc/jsonclient"
 	types2 "github.com/33cn/chain33/rpc/types"
 	"github.com/33cn/chain33/types"
@@ -78,6 +80,10 @@ func burn(cmd *cobra.Command, args []string) {
 	contract, _ := cmd.Flags().GetString("contract")
 	csymbol, _ := cmd.Flags().GetString("symbol")
 	receiver, _ := cmd.Flags().GetString("receiver")
+	if err := chain33tx.EthereumRecipient(receiver); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
 	amount, _ := cmd.Flags().GetFloat64("amount")
 	nodeAddr, _ := cmd.Flags().GetString("node_addr")
 
@@ -121,6 +127,10 @@ func lock(cmd *cobra.Command, args []string) {
 	contract, _ := cmd.Flags().GetString("contract")
 	csymbol, _ := cmd.Flags().GetString("symbol")
 	receiver, _ := cmd.Flags().GetString("receiver")
+	if err := chain33tx.EthereumRecipient(receiver); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
 	amount, _ := cmd.Flags().GetFloat64("amount")
 	nodeAddr, _ := cmd.Flags().GetString("node_addr")
 

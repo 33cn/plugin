@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	chain33Types "github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/events"
 	ebrelayerTypes "github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/types"
 	"github.com/33cn/plugin/plugin/dapp/x2ethereum/types"
@@ -96,6 +97,10 @@ func ParseBurnLockTxReceipt(claimType events.Event, receipt *chain33Types.Receip
 				return nil
 			}
 			chain33Sender = []byte(chain33ToEth.Chain33Sender)
+			if err := chain33tx.EthereumRecipient(chain33ToEth.EthereumReceiver); err != nil {
+				txslog.Error("ParseBurnLockTxReceipt", "recipient", err)
+				return nil
+			}
 			ethereumReceiver = common.HexToAddress(chain33ToEth.EthereumReceiver)
 			tokenContractAddress = common.HexToAddress(chain33ToEth.TokenContract)
 			symbol = chain33ToEth.IssuerDotSymbol

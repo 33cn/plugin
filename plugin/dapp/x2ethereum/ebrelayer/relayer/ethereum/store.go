@@ -3,7 +3,6 @@ package ethereum
 import (
 	"encoding/json"
 	"fmt"
-	"sync/atomic"
 
 	dbm "github.com/33cn/chain33/common/db"
 	chain33Types "github.com/33cn/chain33/types"
@@ -42,19 +41,6 @@ func (ethRelayer *Relayer4Ethereum) getBridgeRegistryAddr() (string, error) {
 	return string(addr), nil
 }
 
-func (ethRelayer *Relayer4Ethereum) updateTotalTxAmount2chain33(total int64) error {
-	totalTx := &chain33Types.Int64{
-		Data: atomic.LoadInt64(&ethRelayer.totalTx4Eth2Chain33),
-	}
-	//更新成功见证的交易数
-	return ethRelayer.db.Set(eth2chain33TxTotalAmount, chain33Types.Encode(totalTx))
-}
-
-func (ethRelayer *Relayer4Ethereum) setLastestRelay2Chain33Txhash(txhash string, txIndex int64) error {
-	key := calcRelay2Chain33Txhash(txIndex)
-	return ethRelayer.db.Set(key, []byte(txhash))
-}
-
 func (ethRelayer *Relayer4Ethereum) queryTxhashes(prefix []byte) []string {
 	return utils.QueryTxhashes(prefix, ethRelayer.db)
 }
@@ -87,24 +73,13 @@ func (ethRelayer *Relayer4Ethereum) getLogProcHeight(key []byte) uint64 {
 	return height.Data
 }
 
-// 保存处理过的交易
-func (ethRelayer *Relayer4Ethereum) setTxProcessed(txhash []byte) error {
-	return ethRelayer.db.Set(txhash, []byte("1"))
-}
-
-// 判断是否已经被处理，如果能够在数据库中找到该笔交易，则认为已经被处理
-func (ethRelayer *Relayer4Ethereum) checkTxProcessed(txhash []byte) bool {
-	_, err := ethRelayer.db.Get(txhash)
-	return nil == err
-}
-
 func (ethRelayer *Relayer4Ethereum) setEthTxEvent(vLog types.Log) error {
 	key := ethTxEventKey4Height(vLog.BlockNumber, uint32(vLog.TxIndex))
 	value, err := json.Marshal(vLog)
 	if nil != err {
 		return err
 	}
-	return ethRelayer.db.Set(key, value)
+	return ethRelayer.db.SetSync(key, value)
 }
 
 func (ethRelayer *Relayer4Ethereum) getEthTxEvent(blockNumber uint64, txIndex uint32) (*types.Log, error) {
@@ -141,11 +116,11 @@ func (ethRelayer *Relayer4Ethereum) getNextValidEthTxEventLogs(height uint64, in
 	return logs, nil
 }
 
-func (ethRelayer *Relayer4Ethereum) setBridgeBankProcessedHeight(height uint64, index uint32) {
+func (ethRelayer *Relayer4Ethereum) setBridgeBankProcessedHeight(height uint64, index uint32) error {
 	bytes := chain33Types.Encode(&ebTypes.EventLogIndex{
 		Height: height,
 		Index:  index})
-	_ = ethRelayer.db.Set(lastBridgeBankHeightProcPrefix, bytes)
+	return ethRelayer.db.SetSync(lastBridgeBankHeightProcPrefix, bytes)
 }
 
 func (ethRelayer *Relayer4Ethereum) getLastBridgeBankProcessedHeight() ebTypes.EventLogIndex {

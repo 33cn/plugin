@@ -9,8 +9,10 @@ import (
 	"io"
 
 	chain33Common "github.com/33cn/chain33/common"
+	"github.com/33cn/chain33/common/address"
+	chain33Crypto "github.com/33cn/chain33/common/crypto"
 	dbm "github.com/33cn/chain33/common/db"
-	"github.com/33cn/chain33/system/crypto/secp256k1"
+	"github.com/33cn/chain33/system/crypto/leansphincs"
 	chain33Types "github.com/33cn/chain33/types"
 	wcom "github.com/33cn/chain33/wallet/common"
 	x2ethTypes "github.com/33cn/plugin/plugin/dapp/x2ethereum/ebrelayer/types"
@@ -48,7 +50,7 @@ func (ethRelayer *Relayer4Ethereum) NewAccount(passphrase string) (privateKeystr
 
 // GetAccount ...
 func (ethRelayer *Relayer4Ethereum) GetAccount(passphrase string) (privateKey, addr string, err error) {
-	accountInfo, err := ethRelayer.db.Get(chain33AccountKey)
+	accountInfo, err := ethRelayer.db.Get(ethRelayer.accountKey())
 	if nil != err {
 		return "", "", err
 	}
@@ -65,7 +67,7 @@ func (ethRelayer *Relayer4Ethereum) GetAccount(passphrase string) (privateKey, a
 // GetValidatorAddr ...
 func (ethRelayer *Relayer4Ethereum) GetValidatorAddr() (validators x2ethTypes.ValidatorAddr4EthRelayer, err error) {
 	var chain33AccountAddr string
-	accountInfo, err := ethRelayer.db.Get(chain33AccountKey)
+	accountInfo, err := ethRelayer.db.Get(ethRelayer.accountKey())
 	if nil == err {
 		ethAccount := &x2ethTypes.Account4Relayer{}
 		if err := chain33Types.Decode(accountInfo, ethAccount); nil == err {
@@ -83,38 +85,50 @@ func (ethRelayer *Relayer4Ethereum) GetValidatorAddr() (validators x2ethTypes.Va
 	return
 }
 
-// RestorePrivateKeys ...
-func (ethRelayer *Relayer4Ethereum) RestorePrivateKeys(passPhase string) (err error) {
-	accountInfo, err := ethRelayer.db.Get(chain33AccountKey)
-	if nil == err {
-		Chain33Account := &x2ethTypes.Account4Relayer{}
-		if err := chain33Types.Decode(accountInfo, Chain33Account); nil == err {
-			decryptered := wcom.CBCDecrypterPrivkey([]byte(passPhase), Chain33Account.Privkey)
-			var driver secp256k1.Driver
-			priKey, err := driver.PrivKeyFromBytes(decryptered)
-			if nil != err {
-				errInfo := fmt.Sprintf("Failed to PrivKeyFromBytes due to:%s", err.Error())
-				relayerLog.Info("RestorePrivateKeys", "Failed to PrivKeyFromBytes:", err.Error())
-				return errors.New(errInfo)
-			}
-			ethRelayer.rwLock.Lock()
-			ethRelayer.privateKey4Chain33 = priKey
-			ethRelayer.rwLock.Unlock()
-		}
+// Separate PQ accounts from untagged legacy key material, also during rotation.
+func (r *Relayer4Ethereum) accountKey() []byte {
+	if chain33Types.ExtractCryptoID(r.signer.SignID) == leansphincs.ID {
+		return []byte("Chain33Account4EthRelayer:pq:" + r.signer.Address)
 	}
+	return chain33AccountKey
+}
 
-	ethRelayer.rwLock.RLock()
-	if nil != ethRelayer.privateKey4Chain33 {
-		ethRelayer.unlockchan <- start
+func (r *Relayer4Ethereum) activateKey(key chain33Crypto.PrivKey) {
+	r.rwLock.Lock()
+	r.privateKey4Chain33 = key
+	r.rwLock.Unlock()
+	select {
+	case r.unlockchan <- start:
+	default:
 	}
-	ethRelayer.rwLock.RUnlock()
+}
 
+func (r *Relayer4Ethereum) RestorePrivateKeys(passPhase string) error {
+	data, err := r.db.Get(r.accountKey())
+	if errors.Is(err, dbm.ErrNotFoundInDb) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var stored x2ethTypes.Account4Relayer
+	if err = chain33Types.Decode(data, &stored); err != nil {
+		return err
+	}
+	key, err := r.signer.LoadKey(wcom.CBCDecrypterPrivkey([]byte(passPhase), stored.Privkey))
+	if err != nil {
+		return err
+	}
+	if stored.Addr != address.PubKeyToAddr(chain33Types.ExtractAddressID(r.signer.SignID), key.PubKey().Bytes()) {
+		return fmt.Errorf("stored Chain33 account does not match key")
+	}
+	r.activateKey(key)
 	return nil
 }
 
 // StoreAccountWithNewPassphase ...
 func (ethRelayer *Relayer4Ethereum) StoreAccountWithNewPassphase(newPassphrase, oldPassphrase string) error {
-	accountInfo, err := ethRelayer.db.Get(chain33AccountKey)
+	accountInfo, err := ethRelayer.db.Get(ethRelayer.accountKey())
 	if nil != err {
 		relayerLog.Info("StoreAccountWithNewPassphase", "pls check account is created already, err", err)
 		return err
@@ -127,37 +141,31 @@ func (ethRelayer *Relayer4Ethereum) StoreAccountWithNewPassphase(newPassphrase, 
 	encryptered := wcom.CBCEncrypterPrivkey([]byte(newPassphrase), decryptered)
 	Chain33Account.Privkey = encryptered
 	encodedInfo := chain33Types.Encode(Chain33Account)
-	return ethRelayer.db.SetSync(chain33AccountKey, encodedInfo)
+	return ethRelayer.db.SetSync(ethRelayer.accountKey(), encodedInfo)
 }
 
 // ImportChain33PrivateKey ...
 func (ethRelayer *Relayer4Ethereum) ImportChain33PrivateKey(passphrase, privateKeyStr string) error {
-	var driver secp256k1.Driver
 	privateKeySli, err := chain33Common.FromHex(privateKeyStr)
-	if nil != err {
+	if err != nil {
 		return err
 	}
-	priKey, err := driver.PrivKeyFromBytes(privateKeySli)
-	if nil != err {
+	priKey, err := ethRelayer.signer.LoadKey(privateKeySli)
+	if err != nil {
 		return err
 	}
-
-	ethRelayer.rwLock.Lock()
-	ethRelayer.privateKey4Chain33 = priKey
-	ethRelayer.rwLock.Unlock()
-	ethRelayer.unlockchan <- start
-	addr, err := pubKeyToAddress4Bty(priKey.PubKey().Bytes())
-	if nil != err {
-		return err
-	}
-
+	addr := address.PubKeyToAddr(chain33Types.ExtractAddressID(ethRelayer.signer.SignID), priKey.PubKey().Bytes())
 	encryptered := wcom.CBCEncrypterPrivkey([]byte(passphrase), privateKeySli)
 	account := &x2ethTypes.Account4Relayer{
 		Privkey: encryptered,
 		Addr:    addr,
 	}
 	encodedInfo := chain33Types.Encode(account)
-	return ethRelayer.db.SetSync(chain33AccountKey, encodedInfo)
+	if err = ethRelayer.db.SetSync(ethRelayer.accountKey(), encodedInfo); err != nil {
+		return err
+	}
+	ethRelayer.activateKey(priKey)
+	return nil
 }
 
 // checksum: first four bytes of double-SHA256.

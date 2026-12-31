@@ -6,13 +6,16 @@ package relayd
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 	"math/rand"
 	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/33cn/chain33/common"
+	"github.com/33cn/chain33/system/crypto/leansphincs"
+	"github.com/33cn/plugin/plugin/dapp/relay/chain33tx"
 
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/common/crypto"
@@ -34,6 +37,7 @@ type Relayd struct {
 	client33          *Client33
 	ctx               context.Context
 	cancel            context.CancelFunc
+	signer            chain33tx.Account
 	privateKey        crypto.PrivKey
 	publicKey         crypto.PubKey
 	isPersisting      int32
@@ -94,37 +98,33 @@ func NewRelayd(config *Config) *Relayd {
 		panic(err)
 	}
 
-	var pk []byte
-	private, err := db.Get(privateKey[:])
-	if err != nil && private == nil && config.Auth.PrivateKey == "" {
+	signer, err := chain33tx.NewAccount(config.Auth.SignType, config.Auth.Address)
+	if err != nil {
 		panic(err)
 	}
-
-	if private != nil && config.Auth.PrivateKey == "" {
-		pk = private
+	// The historical DB slot has no type tag and can only contain secp256k1.
+	var pk []byte
+	if config.Auth.PrivateKey == "" {
+		if config.Auth.SignType == leansphincs.Name {
+			panic("relayd: PQ needs its own configured key; cannot reuse legacy DB")
+		}
+		pk, err = db.Get(privateKey[:])
 	} else {
-		pk, err = hex.DecodeString(config.Auth.PrivateKey)
-		if err != nil && pk == nil && private == nil {
+		pk, err = common.FromHex(config.Auth.PrivateKey)
+	}
+	if err != nil {
+		panic(err)
+	}
+	priKey, err := signer.LoadKey(pk)
+	if err != nil {
+		panic(err)
+	}
+	if config.Auth.SignType != leansphincs.Name && config.Auth.PrivateKey != "" {
+		if err = db.Set(privateKey[:], pk); err != nil {
 			panic(err)
 		}
 	}
-	db.Set(privateKey[:], pk)
-
-	secp, err := crypto.Load(types.GetSignName("", types.SECP256K1), -1)
-	if err != nil {
-		panic(err)
-	}
-
-	priKey, err := secp.PrivKeyFromBytes(pk)
-	if err != nil {
-		panic(err)
-	}
-
 	pubkey := priKey.PubKey()
-	fmt.Println(pubkey.KeyString())
-	address := address.PubKeyToAddr(address.DefaultID, pubkey.Bytes())
-	fmt.Println(address)
-
 	return &Relayd{
 		config:            config,
 		db:                db,
@@ -134,6 +134,7 @@ func NewRelayd(config *Config) *Relayd {
 		knownBtcHeight:    uint64(height),
 		firstHeaderHeight: uint64(firstHeight),
 		btcClient:         btc,
+		signer:            signer,
 		privateKey:        priKey,
 		publicKey:         pubkey,
 		isPersisting:      0,
@@ -228,10 +229,12 @@ func (r *Relayd) queryChain33WithBtcHeight() (*ty.ReplayRelayQryBTCHeadHeight, e
 		return nil, err
 	}
 	if !ret.GetIsOk() {
-		log.Info("GetBTCHeaderCurHeight", "error", ret.GetMsg())
+		return nil, fmt.Errorf("GetBTCHeaderCurHeight rejected: %s", ret.GetMsg())
 	}
 	var result ty.ReplayRelayQryBTCHeadHeight
-	types.Decode(ret.Msg, &result)
+	if err := types.Decode(ret.Msg, &result); err != nil {
+		return nil, err
+	}
 	return &result, nil
 }
 
@@ -294,8 +297,7 @@ func (r *Relayd) syncBlockHeaders() {
 					break out
 				}
 
-				header.IsReset = r.isResetBtcHeight
-				r.isResetBtcHeight = false
+				header.IsReset = r.isResetBtcHeight && len(headers) == 0
 				headers = append(headers, header)
 			}
 			initIterHeight = breakHeight
@@ -306,40 +308,64 @@ func (r *Relayd) syncBlockHeaders() {
 				Value: relayHeaders,
 				Ty:    ty.RelayActionRcvBTCHeaders,
 			}
-			tx := r.transaction(types.Encode(action))
+			tx, err := r.transaction(types.Encode(action))
+			if err != nil {
+				log.Error("syncBlockHeaders signing", "err", err)
+				return
+			}
 			ret, err := r.client33.SendTransaction(r.ctx, tx)
 			if err != nil {
 				log.Error("syncBlockHeaders", "SendTransaction error", err)
 				break out
 			}
-			log.Info("syncBlockHeaders end SendTransaction", "IsOk: ", ret.GetIsOk(), "msg: ", string(ret.GetMsg()))
+			if !ret.GetIsOk() {
+				log.Error("relayd submit rejected", "msg", string(ret.GetMsg()))
+				return
+			}
+			r.isResetBtcHeight = false
 		}
 	}
 }
 
-func (r *Relayd) transaction(payload []byte) *types.Transaction {
-	var chainID int32
-	minFee := types.DefaultMinFee
-
-	//chain33的配置中获取chainID和minFee
-	if r.config.Chain33Cfg != nil {
-		chainID = r.config.Chain33Cfg.GetChainID()
-		minFee = r.config.Chain33Cfg.GetMinTxFeeRate()
+func (r *Relayd) transaction(payload []byte) (*types.Transaction, error) {
+	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+	defer cancel()
+	c := r.client33.Chain33Client
+	fork := types.ForkQuantumSunset
+	pq := types.ExtractCryptoID(r.signer.SignID) == leansphincs.ID
+	if pq {
+		fork = types.ForkQuantumV1
 	}
-
-	tx := &types.Transaction{
-		Execer:  []byte(ty.RelayX),
-		Payload: payload,
-		Nonce:   rand.Int63(),
-		To:      address.ExecAddress(ty.RelayX),
-		ChainID: chainID,
+	f, err := c.GetFork(ctx, &types.ReqKey{Key: []byte(fork)})
+	if err != nil {
+		return nil, err
 	}
-
-	fee, _ := tx.GetRealFee(minFee)
-	tx.Fee = fee
-	tx.Sign(types.SECP256K1, r.privateKey)
-	log.Info("transaction", "fee : ", fee)
-	return tx
+	h, err := c.GetLastHeader(ctx, &types.ReqNil{})
+	if err != nil {
+		return nil, err
+	}
+	if f == nil || h == nil {
+		return nil, fmt.Errorf("relayd: missing fork or height")
+	}
+	active := f.Data >= 0 && f.Data != types.MaxHeight && h.Height >= f.Data
+	if pq && !active {
+		return nil, fmt.Errorf("relayd: waiting for %s", fork)
+	}
+	if !pq && active {
+		return nil, types.ErrQuantumSunset
+	}
+	fees, err := chain33tx.GRPCFees(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	if cfg := r.config.Chain33Cfg; cfg != nil && cfg.GetChainID() != fees.ChainID {
+		return nil, types.ErrTxChainID
+	}
+	tx := &types.Transaction{Execer: []byte(ty.RelayX), Payload: payload, Nonce: rand.Int63(), To: address.ExecAddress(ty.RelayX), ChainID: fees.ChainID}
+	if err = fees.Sign(tx, r.signer, r.privateKey); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
 func (r *Relayd) dealOrder() {
@@ -372,13 +398,20 @@ func (r *Relayd) dealOrder() {
 			Value: rr,
 			Ty:    ty.RelayActionVerifyTx,
 		}
-		t := r.transaction(types.Encode(action))
+		t, err := r.transaction(types.Encode(action))
+		if err != nil {
+			log.Error("dealOrder signing", "err", err)
+			return
+		}
 		ret, err := r.client33.SendTransaction(r.ctx, t)
 		if err != nil {
 			log.Error("syncBlockHeaders", "SendTransaction error", err)
 			break
 		}
-		log.Info("syncBlockHeaders end SendTransaction", "IsOk: ", ret.GetIsOk(), "msg: ", string(ret.GetMsg()))
+		if !ret.GetIsOk() {
+			log.Error("dealOrder rejected", "msg", string(ret.GetMsg()))
+			return
+		}
 	}
 }
 
@@ -399,7 +432,9 @@ func (r *Relayd) requestRelayOrders(status ty.RelayOrderStatus) (*ty.QueryRelayO
 		log.Info("requestRelayOrders", "error")
 	}
 	var result ty.QueryRelayOrderResult
-	types.Decode(ret.Msg, &result)
+	if err := types.Decode(ret.Msg, &result); err != nil {
+		return nil, err
+	}
 	return &result, nil
 }
 
