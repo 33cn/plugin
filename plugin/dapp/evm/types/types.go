@@ -80,6 +80,8 @@ const (
 	// Registered at MaxHeight so a chain opts in explicitly. Transfers additionally
 	// require ForkEVMTransferRevert to be active (fail closed).
 	ForkEVMRgbxMapping = "ForkEVMRgbxMapping"
+	// ForkEVMPQVerify enables only the contract-level digest verifier, not native PQ callers.
+	ForkEVMPQVerify = "ForkEVMPQVerify"
 )
 
 var (

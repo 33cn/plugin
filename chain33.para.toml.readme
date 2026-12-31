@@ -338,6 +338,7 @@ ForkParaAutonomySuperGroup=0
 ForkParaFreeRegister=0
 
 [fork.sub.evm]
+ForkEVMPQVerify=-1
 Enable=0
 ForkEVMState=0
 ForkEVMABI=0

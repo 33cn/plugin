@@ -591,6 +591,7 @@ Enable=0
 Enable=0
 
 [fork.sub.evm]
+ForkEVMPQVerify=-1
 Enable=0
 # EVM合约中的数据分散存储，支持大数据量
 ForkEVMState=650000

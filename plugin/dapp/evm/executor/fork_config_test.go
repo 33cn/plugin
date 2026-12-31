@@ -82,6 +82,18 @@ func TestForkEVMCompatDeclaredInConfigs(t *testing.T) {
 	}
 }
 
+// Only an explicit chain decision should reserve the new precompile address.
+func TestPQVerifyDisabledInConfigs(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "..")
+	for _, rel := range []string{"chain33.para.toml", "chain33.fork.toml", "plugin/dapp/evm/cmd/ci2/chain33.proxyminer.toml"} {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		require.NoError(t, err)
+		raw, ok := sectionValue(string(data), "[fork.sub.evm]", evmtypes.ForkEVMPQVerify)
+		require.True(t, ok, rel)
+		require.Equal(t, "-1", raw, rel)
+	}
+}
+
 // sectionValue returns the raw value of key inside [section], ignoring the same key in
 // other sections and commented-out entries.
 func sectionValue(text, section, key string) (string, bool) {
