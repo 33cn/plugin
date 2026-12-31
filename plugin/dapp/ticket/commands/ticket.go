@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"os"
 	"strings"
 	"time"
@@ -111,12 +110,12 @@ func bindMiner(cmd *cobra.Command, args []string) {
 	}
 	bindAddr, _ := cmd.Flags().GetString("bind_addr")
 	originAddr, _ := cmd.Flags().GetString("origin_addr")
-	//c, _ := crypto.Load(types.GetSignName(wallet.SignType))
-	//a, _ := common.FromHex(key)
-	//privKey, _ := c.PrivKeyFromBytes(a)
-	//originAddr := account.PubKeyToAddress(privKey.PubKey().Bytes()).String()
-	if common.IsHex(originAddr) {
-		originAddr = strings.ToLower(originAddr)
+	originAddr, bindAddr = normalized(originAddr), normalized(bindAddr)
+	if bindAddr != "" {
+		if _, err := ty.TicketSignID(bindAddr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
+		}
 	}
 	ta := &ty.TicketAction{}
 	tBind := &ty.TicketBind{
@@ -127,7 +126,7 @@ func bindMiner(cmd *cobra.Command, args []string) {
 	ta.Ty = ty.TicketActionBind
 
 	rawTx := &types.Transaction{Payload: types.Encode(ta)}
-	tx, err := types.FormatTxExt(cfg.ChainID, len(paraName) > 0, cfg.MinTxFeeRate, ty.TicketX, rawTx)
+	tx, err := formatUnsigned(cfg, paraName, originAddr, rawTx)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return
@@ -350,7 +349,7 @@ func coldAddressOfMiner(cmd *cobra.Command, args []string) {
 	ctx.Run()
 }
 
-// CreateCloseTicketCmd create close all tickets in status (2,3)
+// CreateCloseTicketCmd creates an unsigned close transaction.
 func CreateCloseTicketCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "create_close",
@@ -364,7 +363,8 @@ func CreateCloseTicketCmd() *cobra.Command {
 func addCreateCloseTicket(cmd *cobra.Command) {
 	cmd.Flags().StringP("miner_addr", "m", "", "miner address")
 	cmd.MarkFlagRequired("miner_addr")
-	cmd.Flags().StringP("return_addr", "r", "", "return address (optional)")
+	cmd.Flags().StringP("return_addr", "r", "", "return address filter (optional)")
+	cmd.Flags().String("sign_addr", "", "fee quote for this authorized signer (default miner_addr)")
 	cmd.Flags().Int32P("status", "s", 1, "ticket status (default 1:opened tickets 2: mined tickets)")
 	cmd.Flags().Int64P("withdraw_time", "w", 172800, "ticketWithdrawTime")
 	cmd.Flags().Int64P("miner_wait_time", "i", 7200, "ticketMinerWaitTime")
@@ -379,6 +379,24 @@ func createCloseTicket(cmd *cobra.Command, args []string) {
 	minerWaitTime, _ := cmd.Flags().GetInt64("miner_wait_time")
 	status, _ := cmd.Flags().GetInt32("status")
 
+	paraName, _ := cmd.Flags().GetString("paraName")
+	signer, _ := cmd.Flags().GetString("sign_addr")
+	minerAddr, returnAddr, signer = normalized(minerAddr), normalized(returnAddr), normalized(signer)
+	if signer == "" {
+		signer = minerAddr
+	}
+	if withdrawTime < 0 || minerWaitTime < 0 {
+		fmt.Fprintln(os.Stderr, types.ErrInvalidParam)
+		return
+	}
+	cfg, err := cmdtypes.GetChainConfig(rpcLaddr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
+	if cfg.IsPara && paraName == "" {
+		paraName = cfg.Title
+	}
 	now := time.Now().Unix()
 
 	if status != ty.TicketOpened && status != ty.TicketMined {
@@ -388,7 +406,7 @@ func createCloseTicket(cmd *cobra.Command, args []string) {
 
 	var params rpctypes.Query4Jrpc
 
-	params.Execer = ty.TicketX
+	params.Execer = paraName + ty.TicketX
 	params.FuncName = "TicketList"
 	req := ty.TicketList{Addr: minerAddr, Status: status}
 	params.Payload = types.MustPBToJSON(&req)
@@ -405,51 +423,52 @@ func createCloseTicket(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	signList := make([]string, 0)
+	var ids []string
 	for _, v := range res.Tickets {
-		if len(signList) == 200 {
-			break
-		}
-		if returnAddr != "" && returnAddr != v.ReturnAddress {
+		if v.GetMinerAddress() != minerAddr || v.Status != status || (returnAddr != "" && returnAddr != v.ReturnAddress) {
 			continue
 		}
-		if v.Status == ty.TicketOpened {
-			if v.CreateTime+withdrawTime < now {
-				signList = append(signList, v.TicketId)
-			}
-		} else if v.Status == ty.TicketMined {
-			if v.CreateTime+withdrawTime < now && v.MinerTime+minerWaitTime < now {
-				signList = append(signList, v.TicketId)
-			}
+		if signer != v.MinerAddress && signer != v.ReturnAddress {
+			fmt.Fprintln(os.Stderr, "sign_addr must be the miner or return address for every selected ticket; use --return_addr to filter")
+			return
+		}
+		if v.CreateTime+withdrawTime < now && (v.Status == ty.TicketOpened || v.MinerTime+minerWaitTime < now) {
+			ids = append(ids, v.TicketId)
+		}
+		if len(ids) == 200 {
+			break
 		}
 	}
-	if len(signList) == 0 {
-		fmt.Println("no tickerIds to close")
+	if len(ids) == 0 {
+		fmt.Fprintln(os.Stderr, "no mature tickets to close")
 		return
 	}
-	tx := createTicketCloseTx(signList)
-	fee, err := tx.GetRealFee(100000)
+	action := &ty.TicketAction{Ty: ty.TicketActionClose, Value: &ty.TicketAction_Tclose{Tclose: &ty.TicketClose{TicketId: ids}}}
+	tx, err := formatUnsigned(cfg, paraName, signer, &types.Transaction{Payload: types.Encode(action), Expire: now + 300})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return
 	}
-	tx.Fee = fee
 	fmt.Println(hex.EncodeToString(types.Encode(tx)))
 }
 
-func createTicketCloseTx(ids []string) *types.Transaction {
-	var transaction types.Transaction
-	nonce := rand.Int63()
-	tclose := &ty.TicketClose{TicketId: ids}
-	action := &ty.TicketAction{
-		Ty:    ty.TicketActionClose,
-		Value: &ty.TicketAction_Tclose{Tclose: tclose},
+func normalized(addr string) string {
+	if common.IsHex(addr) {
+		return strings.ToLower(addr)
 	}
-	transaction.Payload = types.Encode(action)
-	transaction.Execer = []byte("ticket")
-	transaction.Fee = 0
-	transaction.Nonce = nonce
-	transaction.Expire = time.Now().Unix() + 300
-	transaction.To = "16htvcBNSEA7fZhAdLJphDwQRQJaHpyHTp"
-	return &transaction
+	return addr
+}
+
+func formatUnsigned(cfg *rpctypes.ChainConfigInfo, paraName, signer string, raw *types.Transaction) (*types.Transaction, error) {
+	if cfg.IsPara && paraName == "" {
+		paraName = cfg.Title
+	}
+	tx, err := types.FormatTxExt(cfg.ChainID, cfg.IsPara || paraName != "", cfg.MinTxFeeRate, paraName+ty.TicketX, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err = ty.QuoteTicketFee(tx, signer, cfg.MinTxFeeRate, cfg.MaxTxFee); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }

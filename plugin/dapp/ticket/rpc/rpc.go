@@ -15,7 +15,7 @@ import (
 	"golang.org/x/net/context"
 )
 
-func bindMiner(cfg *types.Chain33Config, param *ty.ReqBindMiner) (*ty.ReplyBindMiner, error) {
+func bindMiner(cfg *types.Chain33Config, height int64, param *ty.ReqBindMiner) (*ty.ReplyBindMiner, error) {
 	tBind := &ty.TicketBind{
 		MinerAddress:  param.BindAddr,
 		ReturnAddress: param.OriginAddr,
@@ -24,8 +24,14 @@ func bindMiner(cfg *types.Chain33Config, param *ty.ReqBindMiner) (*ty.ReplyBindM
 	if err != nil {
 		return nil, err
 	}
-	hex := common.ToHex(data)
-	return &ty.ReplyBindMiner{TxHex: hex}, nil
+	var tx types.Transaction
+	if err = types.Decode(data, &tx); err != nil {
+		return nil, err
+	}
+	if err = ty.QuoteTicketFee(&tx, param.OriginAddr, cfg.GetMinTxFeeRate(), cfg.GetMaxTxFee(height)); err != nil {
+		return nil, err
+	}
+	return &ty.ReplyBindMiner{TxHex: common.ToHex(types.Encode(&tx))}, nil
 }
 
 // CreateBindMiner 创建绑定挖矿
@@ -35,6 +41,9 @@ func (g *channelClient) CreateBindMiner(ctx context.Context, in *ty.ReqBindMiner
 		in.OriginAddr = strings.ToLower(in.OriginAddr)
 	}
 
+	if common.IsHex(in.BindAddr) {
+		in.BindAddr = strings.ToLower(in.BindAddr)
+	}
 	if in.BindAddr != "" {
 		err := address.CheckAddress(in.BindAddr, -1)
 		if err != nil {
@@ -47,11 +56,11 @@ func (g *channelClient) CreateBindMiner(ctx context.Context, in *ty.ReqBindMiner
 	}
 
 	cfg := g.GetConfig()
+	header, err := g.GetLastHeader()
+	if err != nil {
+		return nil, err
+	}
 	if in.CheckBalance {
-		header, err := g.GetLastHeader()
-		if err != nil {
-			return nil, err
-		}
 		price := ty.GetTicketMinerParam(cfg, header.Height).TicketPrice
 		if price == 0 {
 			return nil, types.ErrInvalidParam
@@ -72,7 +81,7 @@ func (g *channelClient) CreateBindMiner(ctx context.Context, in *ty.ReqBindMiner
 			return nil, types.ErrNoBalance
 		}
 	}
-	return bindMiner(cfg, in)
+	return bindMiner(cfg, header.Height+1, in)
 }
 
 // SetAutoMining set auto mining

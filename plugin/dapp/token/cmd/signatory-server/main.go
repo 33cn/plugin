@@ -6,7 +6,6 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"strings"
 
 	l "github.com/33cn/chain33/common/log/log15"
+	"github.com/33cn/chain33/types"
 	tml "github.com/BurntSushi/toml"
 	"github.com/rs/cors"
 
@@ -65,22 +65,26 @@ func main() {
 	log.Debug("current dir:", "dir", d)
 	flag.Parse()
 	cfg := InitCfg(*configPath)
-	log.Debug("load config", "cfgPath", *configPath, "wl", cfg.Whitelist, "addr", cfg.JrpcBindAddr, "key", cfg.Privkey)
+	log.Debug("load config", "cfgPath", *configPath, "wl", cfg.Whitelist, "addr", cfg.JrpcBindAddr, "signID", cfg.SignID, "chainID", cfg.ChainID)
 	whitelist := InitWhiteList(cfg)
 
-	listen, err := net.Listen("tcp", cfg.JrpcBindAddr)
-	if err != nil {
-		panic(err)
+	approver := signatory.Signatory{Privkey: cfg.Privkey, SignID: cfg.SignID, ChainID: cfg.ChainID,
+		MinFeeRate: cfg.MinFeeRate, MaxTxFee: cfg.MaxTxFee}
+	if err := approver.Validate(); err != nil {
+		log.Error("invalid signatory settings", "err", err)
+		os.Exit(1)
 	}
-
-	approver := signatory.Signatory{Privkey: cfg.Privkey}
 	server := rpc.NewServer()
-	server.Register(&approver)
+	if err := server.Register(&approver); err != nil {
+		log.Error("cannot register signatory", "err", err)
+		os.Exit(1)
+	}
+	if cfg.SignID == types.EncodeSignID(types.PQCryptoID, types.PQAddressID) {
+		log.Warn("offline PQ signing is not counted by the wallet; track usage externally and rotate if the count is unknown")
+	}
 
 	var handler http.Handler = http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
-			//fmt.Println(r.URL, r.Header, r.Body)
-
 			if !checkWhitlist(strings.Split(r.RemoteAddr, ":")[0], whitelist) {
 				log.Error("HandlerFunc", "peer not whitelist", r.RemoteAddr)
 				w.Write([]byte(`{"errcode":"-1","result":null,"msg":"reject"}`))
@@ -107,20 +111,25 @@ func main() {
 	co := cors.New(cors.Options{})
 	handler = co.Handler(handler)
 
-	http.Serve(listen, handler)
+	listen, err := net.Listen("tcp", cfg.JrpcBindAddr)
+	if err != nil {
+		panic(err)
+	}
 
-	fmt.Println(handler)
-
+	if err := http.Serve(listen, handler); err != nil {
+		log.Error("signatory stopped", "err", err)
+		os.Exit(1)
+	}
 }
 
 // InitCfg 初始化配置
 func InitCfg(path string) *signatory.Config {
 	var cfg signatory.Config
-	if _, err := tml.DecodeFile(path, &cfg); err != nil {
-		fmt.Println(err)
-		os.Exit(0)
+	// Do not log parse errors containing the key or silently ignore a typo in signID.
+	if meta, err := tml.DecodeFile(path, &cfg); err != nil || len(meta.Undecoded()) != 0 {
+		log.Error("invalid signatory config", "path", path)
+		os.Exit(1)
 	}
-	fmt.Println(cfg)
 	return &cfg
 }
 

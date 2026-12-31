@@ -63,9 +63,9 @@ func (c *Jrpc) CalcNewContractAddr(parm *evm.EvmCalcNewContractAddrReq, result *
 	if parm == nil {
 		return types.ErrInvalidParam
 	}
-	callerAddr := common.StringToAddress(parm.Caller)
-	if callerAddr == nil {
-		return errors.New("InvalidCallerAddress")
+	callerAddr, err := common.ParseCaller(parm.Caller)
+	if err != nil {
+		return err
 	}
 	hashByte, err := chain33Comm.FromHex(parm.Txhash)
 	if err != nil {

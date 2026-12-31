@@ -6,23 +6,26 @@ package signatory
 
 import (
 	"encoding/hex"
-	"math/rand"
-	"time"
+	"math"
 
 	"github.com/33cn/chain33/common"
 	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/common/crypto"
-	l "github.com/33cn/chain33/common/log/log15"
+	_ "github.com/33cn/chain33/system/address"
+	_ "github.com/33cn/chain33/system/crypto/leansphincs"
+	_ "github.com/33cn/chain33/system/crypto/secp256k1"
 	cty "github.com/33cn/chain33/system/dapp/coins/types"
 	"github.com/33cn/chain33/types"
 	tokenty "github.com/33cn/plugin/plugin/dapp/token/types"
 )
 
-var log = l.New("module", "signatory")
-
 // Signatory 签名密钥
 type Signatory struct {
-	Privkey string
+	Privkey    string
+	SignID     int32
+	ChainID    int32
+	MinFeeRate int64
+	MaxTxFee   int64
 }
 
 const coinExec = "coins"
@@ -41,7 +44,6 @@ func (*Signatory) Echo(in *string, out *interface{}) error {
 type TokenFinish struct {
 	OwnerAddr string `json:"ownerAddr"`
 	Symbol    string `json:"symbol"`
-	//	Fee       int64  `json:"fee"`
 }
 
 // SignApprove 完成签名
@@ -49,8 +51,11 @@ func (signatory *Signatory) SignApprove(in *TokenFinish, out *interface{}) error
 	if in == nil {
 		return types.ErrInvalidParam
 	}
-	if len(in.OwnerAddr) == 0 || len(in.Symbol) == 0 {
+	if len(in.OwnerAddr) == 0 || len(in.Symbol) == 0 || len(in.Symbol) > tokenty.TokenSymbolLenLimit {
 		return types.ErrInvalidParam
+	}
+	if err := address.CheckAddress(in.OwnerAddr, -1); err != nil {
+		return err
 	}
 	v := &tokenty.TokenFinishCreate{Symbol: in.Symbol, Owner: in.OwnerAddr}
 	finish := &tokenty.TokenAction{
@@ -58,86 +63,98 @@ func (signatory *Signatory) SignApprove(in *TokenFinish, out *interface{}) error
 		Value: &tokenty.TokenAction_TokenFinishCreate{TokenFinishCreate: v},
 	}
 
-	tx := &types.Transaction{
-		Execer:  []byte("token"),
-		Payload: types.Encode(finish),
-		Nonce:   rand.New(rand.NewSource(time.Now().UnixNano())).Int63(),
-		To:      address.ExecAddress("token"),
-	}
-
-	var err error
-	tx.Fee, err = tx.GetRealFee(types.DefaultMinFee)
-	if err != nil {
-		log.Error("SignApprove", "calc fee failed", err)
-		return err
-	}
-	err = signTx(tx, signatory.Privkey)
-	if err != nil {
-		return err
-	}
-	txHex := types.Encode(tx)
-	*out = hex.EncodeToString(txHex)
-	return nil
+	return signatory.sign(&types.Transaction{
+		Execer: []byte(tokenty.TokenX), Payload: types.Encode(finish), To: address.ExecAddress(tokenty.TokenX),
+	}, out)
 }
 
-// SignTransfer 签名交易，in 输入要数据 签名out 签名之后数据
-func (signatory *Signatory) SignTransfer(in *string, out *interface{}) error {
-	if in == nil {
+// SignTransfer signs the original one-BTY fee subsidy, not an arbitrary raw tx.
+func (s *Signatory) SignTransfer(in *string, out *interface{}) error {
+	if in == nil || *in == "" {
 		return types.ErrInvalidParam
 	}
-	if len(*in) == 0 {
-		return types.ErrInvalidParam
-	}
-
-	amount := 1 * coinPrecision
-	v := &types.AssetsTransfer{
-		Amount: amount,
-		Note:   []byte("transfer 1 bty by signatory-server"),
+	if err := address.CheckAddress(*in, -1); err != nil {
+		return err
 	}
 	transfer := &cty.CoinsAction{
-		Ty:    cty.CoinsActionTransfer,
-		Value: &cty.CoinsAction_Transfer{Transfer: v},
+		Ty: cty.CoinsActionTransfer,
+		Value: &cty.CoinsAction_Transfer{Transfer: &types.AssetsTransfer{
+			Amount: coinPrecision, To: *in, Note: []byte("transfer 1 bty by signatory-server"),
+		}},
 	}
-
-	tx := &types.Transaction{
-		Execer:  []byte(coinExec),
-		Payload: types.Encode(transfer),
-		To:      *in,
-		Nonce:   rand.New(rand.NewSource(time.Now().UnixNano())).Int63(),
-	}
-
-	var err error
-	tx.Fee, err = tx.GetRealFee(types.DefaultMinFee)
-	if err != nil {
-		log.Error("SignTranfer", "calc fee failed", err)
-		return err
-	}
-	err = signTx(tx, signatory.Privkey)
-	if err != nil {
-		log.Error("SignTranfer", "signTx failed", err)
-		return err
-	}
-	txHex := types.Encode(tx)
-	*out = hex.EncodeToString(txHex)
-	return nil
-
+	return s.sign(&types.Transaction{
+		Execer: []byte(coinExec), Payload: types.Encode(transfer), To: *in,
+	}, out)
 }
 
-func signTx(tx *types.Transaction, hexPrivKey string) error {
-	c, _ := crypto.Load(types.GetSignName("", types.SECP256K1), -1)
+// Validate checks the server-controlled signing policy before accepting requests.
+func (s *Signatory) Validate() error {
+	_, _, err := s.signingKey()
+	return err
+}
 
-	bytes, err := common.FromHex(hexPrivKey)
+func (s *Signatory) signingKey() (int32, crypto.PrivKey, error) {
+	id := s.SignID
+	if id == 0 {
+		id = types.SECP256K1 // legacy configuration, not a fallback for unknown types
+	}
+	if id != types.SECP256K1 && id != types.EncodeSignID(types.PQCryptoID, types.PQAddressID) {
+		return 0, nil, types.ErrNotSupport
+	}
+	if s.MinFeeRate < 0 || s.MinFeeRate > math.MaxInt64/(types.MaxTxSize/1000+1) || s.MaxTxFee < 0 {
+		return 0, nil, types.ErrInvalidParam
+	}
+	driver, err := crypto.Load(types.GetSignName("", int(id)), -1)
 	if err != nil {
-		log.Error("signTx", "err", err)
+		return 0, nil, err
+	}
+	seed, err := common.FromHex(s.Privkey)
+	if err != nil {
+		return 0, nil, types.ErrInvalidParam
+	}
+	key, err := driver.PrivKeyFromBytes(seed)
+	return id, key, err
+}
+
+func (s *Signatory) sign(tx *types.Transaction, out *interface{}) error {
+	if out == nil {
+		return types.ErrInvalidParam
+	}
+	if tx.GroupCount != 0 || len(tx.Header) != 0 || len(tx.Next) != 0 {
+		return types.ErrNotSupport
+	}
+	id, key, err := s.signingKey()
+	if err != nil {
 		return err
 	}
-
-	privKey, err := c.PrivKeyFromBytes(bytes)
+	rate := s.MinFeeRate
+	if rate == 0 {
+		rate = types.DefaultMinFee
+	}
+	tx.ChainID, tx.Nonce = s.ChainID, crypto.CRandInt63()
+	tx.Signature = &types.Signature{Ty: id}
+	tx.Fee, err = tx.GetRealFee(rate)
 	if err != nil {
-		log.Error("signTx", "err", err)
 		return err
 	}
-
-	tx.Sign(int32(types.SECP256K1), privKey)
+	if s.MaxTxFee > 0 && tx.Fee > s.MaxTxFee {
+		return types.ErrTxFeeTooHigh
+	}
+	if err := tx.SignTx(id, key); err != nil {
+		return err
+	}
+	// The driver hint includes headroom. Never mutate a signed transaction or
+	// spend a second PQ signature to trim that allowance.
+	need, err := tx.GetRealFee(rate)
+	if err != nil {
+		return err
+	}
+	if tx.Fee < need {
+		return types.ErrTxFeeTooLow
+	}
+	if !tx.CheckSign(-1) {
+		return types.ErrSign
+	}
+	*out = hex.EncodeToString(types.Encode(tx))
 	return nil
 }

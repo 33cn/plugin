@@ -105,9 +105,9 @@ func transferAddress(cmd *cobra.Command, args []string) {
 			fmt.Printf("Local Contract Name: %v\n", local)
 			fmt.Printf("Local Address: %v\n", addr.String())
 		} else {
-			addrP := evmCommon.StringToAddress(local)
-			if addrP == nil {
-				fmt.Println(fmt.Errorf("Local address is invalid: %v", local))
+			addrP, err := evmCommon.ParseCaller(local)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
 				return
 			}
 			addr = *addrP
@@ -245,6 +245,7 @@ func createContractCmd() *cobra.Command {
 }
 
 func addCreateContractFlags(cmd *cobra.Command) {
+	cmd.Flags().Int32("signID", 0, "encoded signer type for the network fee quote (0: wallet must reprice)")
 	cmd.Flags().StringP("code", "c", "", "contract binary code")
 	_ = cmd.MarkFlagRequired("code")
 
@@ -262,6 +263,15 @@ func addCreateContractFlags(cmd *cobra.Command) {
 
 }
 
+// Use the node's chain ID in the encoded fee quote unless explicitly overridden.
+func evmChainID(cmd *cobra.Command, cfg *rpctypes.ChainConfigInfo) int32 {
+	if cmd.Flags().Changed("chainID") {
+		id, _ := cmd.Flags().GetInt32("chainID")
+		return id
+	}
+	return cfg.ChainID
+}
+
 func createContract(cmd *cobra.Command, args []string) {
 	rpcLaddr, _ := cmd.Flags().GetString("rpc_laddr")
 	code, _ := cmd.Flags().GetString("code")
@@ -271,13 +281,13 @@ func createContract(cmd *cobra.Command, args []string) {
 	paraName, _ := cmd.Flags().GetString("paraName")
 	abi, _ := cmd.Flags().GetString("abi")
 	constructorPara, _ := cmd.Flags().GetString("parameter")
-	chainID, _ := cmd.Flags().GetInt32("chainID")
 
 	cfg, err := cmdtypes.GetChainConfig(rpcLaddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Wrapf(err, "GetChainConfig"))
 		return
 	}
+	chainID := evmChainID(cmd, cfg)
 	feeInt64, err := types.FormatFloatDisplay2Value(fee, cfg.CoinPrecision)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Wrapf(err, "FormatFloatDisplay2Value.fee"))
@@ -304,13 +314,12 @@ func createContract(cmd *cobra.Command, args []string) {
 	}
 
 	tx := &types.Transaction{Execer: []byte(exector), Payload: types.Encode(&action), Fee: 0, To: action.ContractAddr, ChainID: chainID}
-	tx.Fee, _ = tx.GetRealFee(cfg.MinTxFeeRate)
-	if tx.Fee < feeInt64 {
-		tx.Fee += feeInt64
+	signID, _ := cmd.Flags().GetInt32("signID")
+	tx.Nonce = rand.New(rand.NewSource(time.Now().UnixNano())).Int63()
+	if err = evmtypes.SetUnsignedFee(tx, signID, cfg.MinTxFeeRate, cfg.MaxTxFee, feeInt64); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
 	}
-
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
 	txHex := types.Encode(tx)
 	rawTx := hex.EncodeToString(txHex)
 	fmt.Println(rawTx)
@@ -319,14 +328,14 @@ func createContract(cmd *cobra.Command, args []string) {
 func createEvmTx(cfg *rpctypes.ChainConfigInfo, action proto.Message, execer, caller, toAddr, expire, rpcLaddr string, fee int64, chainID int32) (string, error) {
 	tx := &types.Transaction{Execer: []byte(execer), Payload: types.Encode(action), Fee: 0, To: toAddr, ChainID: chainID}
 
-	tx.Fee, _ = tx.GetRealFee(cfg.MinTxFeeRate)
-	if tx.Fee < fee {
-		tx.Fee += fee
+	if _, err := evmCommon.ParseCaller(caller); err != nil {
+		return "", err
 	}
-
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
-	//tx.ChainID = cfg.GetChainID()
+	tx.Nonce = rand.New(rand.NewSource(time.Now().UnixNano())).Int63()
+	// The address alone does not identify the wallet's signing algorithm.
+	if err := evmtypes.SetUnsignedFee(tx, 0, cfg.MinTxFeeRate, cfg.MaxTxFee, fee); err != nil {
+		return "", err
+	}
 	txHex := types.Encode(tx)
 	rawTx := hex.EncodeToString(txHex)
 
@@ -349,7 +358,43 @@ func createEvmTx(cfg *rpctypes.ChainConfigInfo, action proto.Message, execer, ca
 		return "", err
 	}
 
+	if err := checkSignedTx(res, cfg); err != nil {
+		return "", err
+	}
 	return res, nil
+}
+
+// checkSignedTx checks the actual encoded fee before SendTransaction. Never
+// adjust a signed fee: doing so would invalidate the wallet's signature.
+func checkSignedTx(raw string, cfg *rpctypes.ChainConfigInfo) error {
+	data, err := common.FromHex(raw)
+	if err != nil {
+		return err
+	}
+	var tx types.Transaction
+	if err := types.Decode(data, &tx); err != nil {
+		return err
+	}
+	if err := evmtypes.CheckCallerSignID(tx.GetSignature().GetTy()); err != nil {
+		return err
+	}
+	if tx.GroupCount != 0 || len(tx.Header) != 0 || len(tx.Next) != 0 {
+		return types.ErrNotSupport
+	}
+	if len(tx.GetSignature().GetSignature()) == 0 || !tx.CheckSign(-1) {
+		return types.ErrSign
+	}
+	minimum, err := evmtypes.NetworkFee(&tx, cfg.MinTxFeeRate)
+	if err != nil {
+		return err
+	}
+	if tx.Fee < minimum {
+		return types.ErrTxFeeTooLow
+	}
+	if cfg.MaxTxFee > 0 && tx.Fee > cfg.MaxTxFee {
+		return types.ErrTxFeeTooHigh
+	}
+	return nil
 }
 
 // 调用EVM合约
@@ -371,7 +416,6 @@ func callContract(cmd *cobra.Command, args []string) {
 	parameter, _ := cmd.Flags().GetString("parameter")
 	path, _ := cmd.Flags().GetString("path")
 	paraName, _ := cmd.Flags().GetString("paraName")
-	chainID, _ := cmd.Flags().GetInt32("chainID")
 
 	rpcLaddr, _ := cmd.Flags().GetString("rpc_laddr")
 	cfg, err := cmdtypes.GetChainConfig(rpcLaddr)
@@ -379,6 +423,7 @@ func callContract(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, errors.Wrapf(err, "GetChainConfig"))
 		return
 	}
+	chainID := evmChainID(cmd, cfg)
 
 	amountInt64, err := types.FormatFloatDisplay2Value(amount, cfg.CoinPrecision)
 	if err != nil {
@@ -410,20 +455,19 @@ func callContract(cmd *cobra.Command, args []string) {
 	toAddr := address.ExecAddress(exector)
 
 	tx := &types.Transaction{Execer: []byte(exector), Payload: types.Encode(&action), Fee: 0, To: toAddr, ChainID: chainID}
-	tx.Fee, _ = tx.GetRealFee(cfg.MinTxFeeRate)
-	if tx.Fee < feeInt64 {
-		tx.Fee += feeInt64
+	signID, _ := cmd.Flags().GetInt32("signID")
+	tx.Nonce = rand.New(rand.NewSource(time.Now().UnixNano())).Int63()
+	if err = evmtypes.SetUnsignedFee(tx, signID, cfg.MinTxFeeRate, cfg.MaxTxFee, feeInt64); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
 	}
-
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
-	//tx.ChainID = cfg.GetChainID()
 	txHex := types.Encode(tx)
 	rawTx := hex.EncodeToString(txHex)
 	fmt.Println(rawTx)
 }
 
 func addCallContractFlags(cmd *cobra.Command) {
+	cmd.Flags().Int32("signID", 0, "encoded signer type for the network fee quote (0: wallet must reprice)")
 	cmd.Flags().StringP("note", "n", "", "transaction note info (optional)")
 
 	cmd.Flags().Float64P("fee", "f", 0, "contract gas fee (optional)")
@@ -649,6 +693,7 @@ func evmTransferCmd() *cobra.Command {
 }
 
 func addEvmTransferFlags(cmd *cobra.Command) {
+	cmd.Flags().Float64P("fee", "f", 0, "EVM gas budget (optional)")
 	cmd.Flags().StringP("receiver", "r", "", "receiver address")
 	cmd.MarkFlagRequired("receiver")
 
@@ -668,13 +713,13 @@ func evmTransfer(cmd *cobra.Command, args []string) {
 	amount, _ := cmd.Flags().GetFloat64("amount")
 	receiver, _ := cmd.Flags().GetString("receiver")
 	expire, _ := cmd.Flags().GetString("expire")
-	chainID, _ := cmd.Flags().GetInt32("chainID")
 
 	cfg, err := cmdtypes.GetChainConfig(rpcLaddr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Wrapf(err, "GetChainConfig"))
 		return
 	}
+	chainID := evmChainID(cmd, cfg)
 
 	amountInt64, err := types.FormatFloatDisplay2Value(amount, cfg.CoinPrecision)
 	if err != nil {
@@ -700,7 +745,13 @@ func evmTransfer(cmd *cobra.Command, args []string) {
 		Note:         fmt.Sprintf("transfer from:"+caller+" to:"+receiver+" for amount: %s", amount),
 		ContractAddr: toAddr,
 	}
-	data, err := createEvmTx(cfg, action, exector, caller, toAddr, expire, rpcLaddr, 0, chainID)
+	fee, _ := cmd.Flags().GetFloat64("fee")
+	budget, err := types.FormatFloatDisplay2Value(fee, cfg.CoinPrecision)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
+	data, err := createEvmTx(cfg, action, exector, caller, toAddr, expire, rpcLaddr, budget, chainID)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "create transfer tx error:", err)
 		return

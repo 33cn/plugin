@@ -49,25 +49,12 @@ func (c *channelClient) CreateDeployTx(ctx context.Context, in evmtypes.EvmContr
 		ContractAddr: toAddr,
 	}
 
-	cfg := c.GetConfig()
-	tx := &types.Transaction{Execer: []byte(exec), Payload: types.Encode(&action), Fee: 0, To: toAddr}
-
-	tx.Fee, _ = tx.GetRealFee(cfg.GetMinTxFeeRate())
-	if tx.Fee < in.Fee {
-		tx.Fee += in.Fee
-	}
-
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
-	tx.ChainID = cfg.GetChainID()
-	txHex := types.Encode(tx)
-
-	return &types.UnsignTx{Data: txHex}, nil
+	tx := &types.Transaction{Execer: []byte(exec), Payload: types.Encode(&action), To: toAddr}
+	return c.unsignedTx(tx, in.SignID, in.Fee)
 }
 
 func (c *channelClient) CreateCallTx(ctx context.Context, in evmtypes.EvmContractCallReq) (*types.UnsignTx, error) {
 	amountInt64 := in.Amount
-	feeInt64 := in.Fee
 	exec := in.ParaName + evmtypes.ExecutorName
 	toAddr := address.ExecAddress(exec)
 
@@ -89,18 +76,7 @@ func (c *channelClient) CreateCallTx(ctx context.Context, in evmtypes.EvmContrac
 
 	tx := &types.Transaction{Execer: []byte(exec), Payload: types.Encode(&action), Fee: 0, To: toAddr}
 
-	cfg := c.GetConfig()
-	tx.Fee, _ = tx.GetRealFee(cfg.GetMinTxFeeRate())
-	if tx.Fee < feeInt64 {
-		tx.Fee += feeInt64
-	}
-
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
-	tx.ChainID = cfg.GetChainID()
-	txHex := types.Encode(tx)
-
-	return &types.UnsignTx{Data: txHex}, nil
+	return c.unsignedTx(tx, in.SignID, in.Fee)
 }
 
 func (c *channelClient) CreateTransferOnlyTx(ctx context.Context, in evmtypes.EvmTransferOnlyReq) (*types.UnsignTx, error) {
@@ -124,12 +100,21 @@ func (c *channelClient) CreateTransferOnlyTx(ctx context.Context, in evmtypes.Ev
 	}
 	tx := &types.Transaction{Execer: []byte(exec), Payload: types.Encode(&action), Fee: 0, To: toAddr}
 
-	cfg := c.GetConfig()
-	tx.Fee, _ = tx.GetRealFee(cfg.GetMinTxFeeRate())
-	random := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tx.Nonce = random.Int63()
-	tx.ChainID = cfg.GetChainID()
-	txHex := types.Encode(tx)
+	return c.unsignedTx(tx, in.SignID, in.Fee)
+}
 
-	return &types.UnsignTx{Data: txHex}, nil
+// unsignedTx returns a quote, not a signed transaction. Use the same height
+// for the fee cap as Chain33.GetChainConfig does for CLI clients.
+func (c *channelClient) unsignedTx(tx *types.Transaction, signID int32, budget int64) (*types.UnsignTx, error) {
+	cfg := c.GetConfig()
+	tx.Nonce = rand.New(rand.NewSource(time.Now().UnixNano())).Int63()
+	tx.ChainID = cfg.GetChainID()
+	height := int64(0)
+	if header, err := c.GetLastHeader(); err == nil {
+		height = header.GetHeight()
+	}
+	if err := evmtypes.SetUnsignedFee(tx, signID, cfg.GetMinTxFeeRate(), cfg.GetMaxTxFee(height), budget); err != nil {
+		return nil, err
+	}
+	return &types.UnsignTx{Data: types.Encode(tx)}, nil
 }
