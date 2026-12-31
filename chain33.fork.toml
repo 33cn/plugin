@@ -253,6 +253,7 @@ ForkTicketCloseDup=0
 ForkMinerExecerCheck=0
 
 [fork.sub.token]
+ForkTokenBatchTransfer=-1
 Enable=100899
 ForkTokenBlackList=190000
 ForkBadTokenSymbol=184000

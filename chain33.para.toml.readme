@@ -302,6 +302,7 @@ ForkManageExec=0
 ForkManageAutonomyEnable=0
 
 [fork.sub.token]
+ForkTokenBatchTransfer=-1
 Enable=0
 ForkTokenBlackList= 0
 ForkBadTokenSymbol= 0

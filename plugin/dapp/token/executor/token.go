@@ -81,6 +81,11 @@ func (t *token) GetDriverName() string {
 
 // CheckTx ...
 func (t *token) CheckTx(tx *types.Transaction, index int) error {
+	// Do not tighten admission rules for historical actions.
+	var action tokenty.TokenAction
+	if types.Decode(tx.GetPayload(), &action) == nil && action.Ty == tokenty.TokenActionBatchTransfer {
+		return t.checkBatch(action.GetBatchTransfer(), tx)
+	}
 	return nil
 }
 

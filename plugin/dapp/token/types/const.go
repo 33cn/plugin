@@ -23,6 +23,14 @@ const (
 	TokenActionMint = 12
 	// TokenActionBurn for token burn
 	TokenActionBurn = 13
+	// TokenActionBatchTransfer transfers a single asset to multiple accounts.
+	TokenActionBatchTransfer = 14
+	// ForkTokenBatchTransfer gates the new action independently of PQ activation.
+	ForkTokenBatchTransfer = "ForkTokenBatchTransfer"
+	// MaxBatchOutputs bounds account updates and receipt/local index growth.
+	MaxBatchOutputs = 100
+	// MaxBatchPayloadSize bounds the wire-encoded TokenAction, including unknown fields.
+	MaxBatchPayloadSize = 8 * 1024
 )
 
 // token status
@@ -86,6 +94,8 @@ const (
 	TyLogTokenMint = 323
 	// TyLogTokenBurn log for token burn
 	TyLogTokenBurn = 324
+	// TyLogTokenBatchOutput identifies one output by transaction hash and ordinal.
+	TyLogTokenBatchOutput = 325
 )
 
 const (

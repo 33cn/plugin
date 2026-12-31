@@ -31,6 +31,7 @@ func InitFork(cfg *types.Chain33Config) {
 	cfg.RegisterDappFork(TokenX, ForkTokenCheckX, 0)
 	cfg.RegisterDappFork(TokenX, ForkTokenEvm, 0)
 	cfg.RegisterDappFork(TokenX, ForkTokenFinishCheckX, 0)
+	cfg.RegisterDappFork(TokenX, ForkTokenBatchTransfer, types.MaxHeight)
 }
 
 // InitExecutor ...
@@ -73,6 +74,7 @@ func (t *TokenType) GetTypeMap() map[string]int32 {
 		"TransferToExec":    TokenActionTransferToExec,
 		"TokenMint":         TokenActionMint,
 		"TokenBurn":         TokenActionBurn,
+		"BatchTransfer":     TokenActionBatchTransfer,
 	}
 }
 
@@ -93,6 +95,7 @@ func (t *TokenType) GetLogMap() map[int64]*types.LogInfo {
 		TyLogRevokeCreateToken:    {Ty: reflect.TypeOf(ReceiptToken{}), Name: "LogRevokeCreateToken"},
 		TyLogTokenMint:            {Ty: reflect.TypeOf(ReceiptTokenAmount{}), Name: "LogMintToken"},
 		TyLogTokenBurn:            {Ty: reflect.TypeOf(ReceiptTokenAmount{}), Name: "LogBurnToken"},
+		TyLogTokenBatchOutput:     {Ty: reflect.TypeOf(ReceiptTokenBatchOutput{}), Name: "LogTokenBatchOutput"},
 	}
 }
 

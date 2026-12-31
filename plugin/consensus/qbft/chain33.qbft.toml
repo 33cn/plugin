@@ -388,6 +388,7 @@ ForkTicketVrf=0
 [fork.sub.token]
 Enable=0
 ForkBadTokenSymbol=0
+ForkTokenBatchTransfer=-1
 ForkTokenBlackList=0
 ForkTokenCheck=0
 ForkTokenEvm=0
