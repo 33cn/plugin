@@ -14,75 +14,35 @@ import (
 )
 
 func (t *token) ExecLocal_Transfer(payload *types.AssetsTransfer, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecLocalTransWithdraw(tx, receiptData, index)
-	if err != nil {
-		return nil, err
-	}
-	// 添加个人资产列表
-	//tokenlog.Info("ExecLocalTransWithdraw", "addr", tx.GetRealToAddr(), "asset", transfer.Cointoken)
-	kv := AddTokenToAssets(tx.GetRealToAddr(), t.GetLocalDB(), payload.Cointoken)
-	if kv != nil {
-		set.KV = append(set.KV, kv...)
-	}
-	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.ActionTransfer,
-			Value: &tokenty.TokenAction_Transfer{
-				Transfer: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, false)
-		if err != nil {
-			return nil, err
-		}
-		set.KV = append(set.KV, kvs...)
-	}
-	return set, nil
+	return t.indexTransfer(tx, receiptData, index, payload.Cointoken, tx.GetRealToAddr())
 }
 
 func (t *token) ExecLocal_Withdraw(payload *types.AssetsWithdraw, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecLocalTransWithdraw(tx, receiptData, index)
-	if err != nil {
-		return nil, err
-	}
-	// 添加个人资产列表
-	kv := AddTokenToAssets(tx.From(), t.GetLocalDB(), payload.Cointoken)
-	if kv != nil {
-		set.KV = append(set.KV, kv...)
-	}
-	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.ActionWithdraw,
-			Value: &tokenty.TokenAction_Withdraw{
-				Withdraw: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, false)
-		if err != nil {
-			return nil, err
-		}
-		set.KV = append(set.KV, kvs...)
-	}
-	return set, nil
+	return t.indexTransfer(tx, receiptData, index, payload.Cointoken, tx.From())
 }
 
 func (t *token) ExecLocal_TransferToExec(payload *types.AssetsTransferToExec, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecLocalTransWithdraw(tx, receiptData, index)
-	if err != nil {
-		return nil, err
+	return t.indexTransfer(tx, receiptData, index, payload.Cointoken, "")
+}
+
+func (t *token) indexTransfer(tx *types.Transaction, rd *types.ReceiptData, index int, symbol, assetAddr string) (*types.LocalDBSet, error) {
+	set, err := t.ExecLocalTransWithdraw(tx, rd, index)
+	if err != nil || rd.GetTy() != types.ExecOk {
+		return set, err
+	}
+	if assetAddr != "" {
+		set.KV = append(set.KV, AddTokenToAssets(assetAddr, t.GetLocalDB(), symbol)...)
 	}
 	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.TokenActionTransferToExec,
-			Value: &tokenty.TokenAction_TransferToExec{
-				TransferToExec: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, false)
+		kvs, err := tokenTxKvs(tx, symbol, t.GetHeight(), int64(index), false)
 		if err != nil {
 			return nil, err
 		}
 		set.KV = append(set.KV, kvs...)
+	}
+	// Snapshot local state from P1, including first ownership of a symbol.
+	if t.GetAPI().GetConfig().IsFork(t.GetHeight(), types.ForkQuantumV1) {
+		set.KV = t.AddRollbackKV(tx, tx.Execer, set.KV)
 	}
 	return set, nil
 }

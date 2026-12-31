@@ -298,23 +298,6 @@ func (t *token) deleteLogs(receipt *tokenty.ReceiptToken) []*types.KeyValue {
 	return kv
 }
 
-func (t *token) makeTokenTxKvs(tx *types.Transaction, action *tokenty.TokenAction, receipt *types.ReceiptData, index int, isDel bool) ([]*types.KeyValue, error) {
-	var kvs []*types.KeyValue
-	var symbol string
-	if action.Ty == tokenty.ActionTransfer {
-		symbol = action.GetTransfer().Cointoken
-	} else if action.Ty == tokenty.ActionWithdraw {
-		symbol = action.GetWithdraw().Cointoken
-	} else if action.Ty == tokenty.TokenActionTransferToExec {
-		symbol = action.GetTransferToExec().Cointoken
-	} else {
-		return kvs, nil
-	}
-
-	kvs, err := tokenTxKvs(tx, symbol, t.GetHeight(), int64(index), isDel)
-	return kvs, err
-}
-
 func findTokenTxListUtil(req *tokenty.ReqTokenTx) ([]byte, []byte) {
 	var key, prefix []byte
 	if len(req.Addr) > 0 {

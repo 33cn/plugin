@@ -158,11 +158,6 @@ func getAddrReciver(db dbm.KVDB, token string, addr string) (int64, error) {
 	return reciver.Data, nil
 }
 
-func setAddrReciver(db dbm.KVDB, token string, addr string, reciverAmount int64) error {
-	kv := getAddrReciverKV(addr, token, reciverAmount)
-	return db.Set(kv.Key, kv.Value)
-}
-
 func updateAddrReciver(cachedb dbm.KVDB, token string, addr string, amount int64, isadd bool) (*types.KeyValue, error) {
 	recv, err := getAddrReciver(cachedb, token, addr)
 	if err != nil && err != types.ErrNotFound {
@@ -173,10 +168,7 @@ func updateAddrReciver(cachedb dbm.KVDB, token string, addr string, amount int64
 	} else {
 		recv -= amount
 	}
-	err = setAddrReciver(cachedb, token, addr, recv)
-	if err != nil {
-		return nil, err
-	}
-	//keyvalue
+	// Return the KV without mutating local DB first: the rollback journal needs
+	// the previous value. The old cache write also transposed token and addr.
 	return getAddrReciverKV(token, addr, recv), nil
 }
