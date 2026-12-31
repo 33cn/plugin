@@ -69,8 +69,7 @@ func testBlsSign(t *testing.T, cryptCli crypto.Crypto) {
 	PriKS := "6da92a632ab7deb67d38c0f6560bcfed28167998f6496db64c258d5e8393a81b"
 
 	commit := &pt.ParacrossCommitAction{Status: status}
-	client := &blsClient{cryptoCli: cryptCli}
-	client.peersBlsPubKey = make(map[string]crypto.PubKey)
+	client := &blsClient{cryptoCli: cryptCli, selfID: KS}
 
 	p, err := common.FromHex(PriKS)
 	assert.NoError(t, err)
@@ -85,7 +84,6 @@ func testBlsSign(t *testing.T, cryptCli crypto.Crypto) {
 	assert.NoError(t, err)
 	pub, err := cryptCli.PubKeyFromBytes(p)
 	assert.NoError(t, err)
-	client.peersBlsPubKey[KS] = pub
 
 	sign, err := cryptCli.SignatureFromBytes(commit.Bls.Sign)
 	assert.NoError(t, err)
@@ -94,21 +92,18 @@ func testBlsSign(t *testing.T, cryptCli crypto.Crypto) {
 	ret := pub.VerifyBytes(msg, sign)
 	assert.Equal(t, ret, true)
 
-	err = client.verifyBlsSign(KS, commit)
+	err = client.verifyBlsSign(pub, commit)
 	assert.Equal(t, err, nil)
 }
 
 func testVerifyBlsSign(t *testing.T, cryptCli crypto.Crypto) {
 	client := &blsClient{cryptoCli: cryptCli}
-	client.peersBlsPubKey = make(map[string]crypto.PubKey)
-	KS := "1KSBd17H7ZK8iT37aJztFB22XGwsPTdwE4"
 	PubKS := "a3d97d4186c80268fe6d3689dd574599e25df2dffdcff03f7d8ef64a3bd483241b7d0985958990de2d373d5604caf805"
 
 	p, err := common.FromHex(PubKS)
 	assert.NoError(t, err)
 	pub, err := cryptCli.PubKeyFromBytes(p)
 	assert.NoError(t, err)
-	client.peersBlsPubKey[KS] = pub
 
 	commit := &pt.ParacrossCommitAction{}
 	blsInfo := &pt.ParacrossCommitBlsInfo{}
@@ -128,6 +123,6 @@ func testVerifyBlsSign(t *testing.T, cryptCli crypto.Crypto) {
 	_ = types.Decode(msg, status)
 	commit.Status = status
 	commit.Bls = blsInfo
-	err = client.verifyBlsSign(KS, commit)
+	err = client.verifyBlsSign(pub, commit)
 	assert.Equal(t, err, nil)
 }

@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/types"
 	"github.com/33cn/chain33/util"
+	"github.com/33cn/plugin/plugin/crypto/bls"
 	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	"github.com/pkg/errors"
 )
@@ -32,11 +34,12 @@ const (
 )
 
 type blsConfig struct {
-	BlsSign                    bool  `json:"blsSign,omitempty"`
-	LeaderHeardTickInt         int32 `json:"leaderHeardTickInt,omitempty"`
-	WatchLeaderSyncInt         int32 `json:"watchLeaderSyncInt,omitempty"`
-	LeaderSwitchInt            int32 `json:"leaderSwitchIntval,omitempty"`
-	ConsensHeightDiffThreshold int32 `json:"consensHeightDiffThreshold,omitempty"`
+	ProofVersion               string `json:"proofVersion,omitempty"`
+	BlsSign                    bool   `json:"blsSign,omitempty"`
+	LeaderHeardTickInt         int32  `json:"leaderHeardTickInt,omitempty"`
+	WatchLeaderSyncInt         int32  `json:"watchLeaderSyncInt,omitempty"`
+	LeaderSwitchInt            int32  `json:"leaderSwitchIntval,omitempty"`
+	ConsensHeightDiffThreshold int32  `json:"consensHeightDiffThreshold,omitempty"`
 	//支持只配置部分nodegroup地址即可聚合，另一部分地址不聚合直接发送交易
 	PartNodeGroup int32 `json:"partNodeGroup,omitempty"`
 }
@@ -47,7 +50,7 @@ type blsClient struct {
 	cryptoCli                  crypto.Crypto
 	blsPriKey                  crypto.PrivKey
 	blsPubKey                  crypto.PubKey
-	peersBlsPubKey             map[string]crypto.PubKey
+	poolMu                     sync.Mutex
 	commitsPool                map[int64]*pt.ParaBlsSignSumDetails
 	rcvCommitTxCh              chan []*pt.ParacrossCommitAction
 	blsSignOn                  bool
@@ -59,7 +62,6 @@ type blsClient struct {
 	partNodeGroup              int32
 	feedDog                    uint32
 	quit                       chan struct{}
-	typeNode                   uint32
 }
 
 func newBlsClient(para *client, cfg *subConfig) *blsClient {
@@ -70,7 +72,9 @@ func newBlsClient(para *client, cfg *subConfig) *blsClient {
 		panic("new bls crypto fail")
 	}
 	b.cryptoCli = cli
-	b.peersBlsPubKey = make(map[string]crypto.PubKey)
+	if err := checkProofConfig(cfg, cli); err != nil {
+		panic(err)
+	}
 	b.commitsPool = make(map[int64]*pt.ParaBlsSignSumDetails)
 	b.rcvCommitTxCh = make(chan []*pt.ParacrossCommitAction, maxRcvTxCount)
 	b.quit = make(chan struct{})
@@ -97,8 +101,6 @@ func newBlsClient(para *client, cfg *subConfig) *blsClient {
 			b.partNodeGroup = cfg.Bls.PartNodeGroup
 		}
 	}
-
-	b.typeNode = pt.ParaCommitNode
 
 	return b
 }
@@ -178,6 +180,9 @@ out:
 
 // 处理leader sync tx, 需接受同步的数据，两个节点基本的共识高度相同, 两个共同leader需相同
 func (b *blsClient) rcvLeaderSyncTx(sync *pt.LeaderSyncInfo) error {
+	if sync == nil || sync.Offset < 0 {
+		return types.ErrInvalidParam
+	}
 	nodes, _, base, off, isLeader, _ := b.getLeaderInfo()
 	if len(nodes) <= 0 {
 		return errors.Wrapf(pt.ErrParaNodeGroupNotSet, "id=%s", b.selfID)
@@ -185,7 +190,7 @@ func (b *blsClient) rcvLeaderSyncTx(sync *pt.LeaderSyncInfo) error {
 	plog.Info("bls.event.rcvLeaderSync", "from.leader", sync.ID, "self", b.selfID,
 		"fromBase", sync.BaseIdx, "selfBase", base, "from.Off", sync.Offset, "selfOff", off, "count", sync.Count)
 	//接受同步数据需要两个节点基本的共识高度相同, 两个共同leader需相同
-	if sync.BaseIdx != base {
+	if sync.BaseIdx != base || int(sync.Offset) >= len(nodes) || nodes[(int(base)+int(sync.Offset))%len(nodes)] != sync.ID {
 		return errors.Wrapf(types.ErrNotSync, "leaderSync.base diff,peer=%s, base=%d,self.Base=%d,self=%s", sync.ID, sync.BaseIdx, base, b.selfID)
 	}
 	//如果leader节点冲突，取大者
@@ -193,7 +198,9 @@ func (b *blsClient) rcvLeaderSyncTx(sync *pt.LeaderSyncInfo) error {
 		return errors.Wrapf(types.ErrNotSync, "self is leader, off=%d bigger than peer sync=%d", off, sync.Offset)
 	}
 	//更新同步过来的最新offset 高度
-	atomic.CompareAndSwapInt32(&b.leaderOffset, b.leaderOffset, sync.Offset)
+	if !atomic.CompareAndSwapInt32(&b.leaderOffset, off, sync.Offset) {
+		return types.ErrNotSync
+	}
 
 	//两节点不同步则不喂狗，以防止非同步或作恶节点喂狗
 	atomic.StoreUint32(&b.feedDog, 1)
@@ -211,66 +218,31 @@ func (b *blsClient) getLeaderInfo() ([]string, string, int32, int32, bool, int64
 	}
 	consensHeight := b.paraClient.commitMsgClient.getConsensusHeight()
 	//间隔的除数再根据nodes取余数，平均覆盖所有节点
-	baseIdx := int32((consensHeight / int64(b.leaderSwitchInt)) % int64(len(nodes)))
+	baseIdx := int32((max(consensHeight, 0) / int64(b.leaderSwitchInt)) % int64(len(nodes)))
 	offIdx := atomic.LoadInt32(&b.leaderOffset)
-	leaderIdx := (baseIdx + offIdx) % int32(len(nodes))
+	leaderIdx := (int64(baseIdx) + int64(offIdx)) % int64(len(nodes))
 	return nodes, nodes[leaderIdx], baseIdx, offIdx, nodes[leaderIdx] == b.selfID, consensHeight
 }
 
-func (b *blsClient) getSuperGroupNodes() ([]string, string) {
-	// 获取授权节点
-	nodeStr, err := b.paraClient.commitMsgClient.getNodeGroupAddrs()
-	if err != nil {
-		return nil, ""
-	}
-
-	if strings.Contains(nodeStr, b.selfID) {
-		b.typeNode = pt.ParaCommitSuperNode
-		return strings.Split(nodeStr, ","), nodeStr
-	} else {
-		b.typeNode = pt.ParaCommitNode
-	}
-
-	return nil, ""
-}
-
-func (b *blsClient) getSupervisionGroupNodes() ([]string, string) {
-	// 获取监督节点
-	nodeStr, err := b.paraClient.commitMsgClient.getSupervisionNodeGroupAddrs()
-	if err != nil {
-		return nil, ""
-	}
-
-	if strings.Contains(nodeStr, b.selfID) {
-		b.typeNode = pt.ParaCommitSupervisionNode
-		return strings.Split(nodeStr, ","), nodeStr
-	} else {
-		b.typeNode = pt.ParaCommitNode
-	}
-
-	return nil, ""
-}
-
+// Re-read membership after every change or rollback, including role changes.
 func (b *blsClient) getSuperNodes() ([]string, string) {
-	if b.typeNode == pt.ParaCommitNode {
-		// 获取授权节点
-		nodes, nodeStr := b.getSuperGroupNodes()
-		if len(nodes) > 0 {
-			return nodes, nodeStr
+	c := b.paraClient.commitMsgClient
+	for _, query := range []func() (string, error){c.getNodeGroupAddrs, c.getSupervisionNodeGroupAddrs} {
+		list, err := query()
+		if err == nil && hasNode(list, b.selfID) {
+			nodes := strings.Split(list, ",")
+			if distinctNodes(nodes) {
+				return nodes, list
+			}
+			return nil, ""
 		}
-		return b.getSupervisionGroupNodes()
-	} else if b.typeNode == pt.ParaCommitSuperNode {
-		return b.getSuperGroupNodes()
-	} else if b.typeNode == pt.ParaCommitSupervisionNode {
-		return b.getSupervisionGroupNodes()
 	}
-
 	return nil, ""
 }
 
 func (b *blsClient) isValidNodes(id string) bool {
 	_, nodes := b.getSuperNodes()
-	return strings.Contains(nodes, id)
+	return hasNode(nodes, id)
 }
 
 func (b *blsClient) clearDonePool(consensHeight int64) {
@@ -292,23 +264,18 @@ out:
 	for {
 		select {
 		case commits := <-b.rcvCommitTxCh:
-			integrateCommits(b.commitsPool, commits)
-
 			nodes, leader, _, _, isLeader, consensHeight := b.getLeaderInfo()
-			//清空已共识过的高度
-			b.clearDonePool(consensHeight)
-
-			//支持可配的只部分nodegroup地址参与聚合，另一部分直接发送
-			doneNodes := len(nodes)
-			if b.partNodeGroup > 0 && int(b.partNodeGroup) < doneNodes {
-				doneNodes = int(b.partNodeGroup)
-			}
-			//commitsPool里面任一高度满足共识，则认为done
-			if !isMostCommitDone(doneNodes, b.commitsPool, isLeader, leader) {
+			if len(nodes) == 0 {
 				continue
 			}
-			//自己是Leader,或共识高度超过阈值则聚合并发送交易
-			if isLeader || int32(math.Abs(float64(b.paraClient.commitMsgClient.chainHeight-consensHeight))) > b.consensHeightDiffThreshold {
+			doneNodes := b.batchSize(len(nodes))
+			b.poolMu.Lock()
+			integrateCommits(b.commitsPool, commits)
+			b.clearDonePool(consensHeight)
+			ready := isMostCommitDone(doneNodes, b.commitsPool, isLeader, leader)
+			b.poolMu.Unlock()
+			height := atomic.LoadInt64(&b.paraClient.commitMsgClient.chainHeight)
+			if ready && (isLeader || math.Abs(float64(height-consensHeight)) > float64(b.consensHeightDiffThreshold)) {
 				_ = b.sendAggregateTx(nodes, doneNodes)
 			}
 
@@ -319,12 +286,21 @@ out:
 }
 
 func (b *blsClient) sendAggregateTx(nodes []string, doneNodes int) error {
+	b.poolMu.Lock()
 	dones := filterDoneCommits(doneNodes, b.commitsPool)
+	b.poolMu.Unlock()
 	if len(dones) <= 0 {
 		return nil
 	}
+	dones = dones[:min(len(dones), int(types.MaxTxGroupSize))]
 	acts, err := b.aggregateCommit2Action(nodes, dones)
 	if err != nil {
+		// Do not let stale votes block a fresh round after key rotation.
+		b.poolMu.Lock()
+		for _, d := range dones {
+			delete(b.commitsPool, d.Height)
+		}
+		b.poolMu.Unlock()
 		plog.Error("sendAggregateTx AggregateCommit2Action", "err", err)
 		return err
 	}
@@ -333,63 +309,76 @@ func (b *blsClient) sendAggregateTx(nodes []string, doneNodes int) error {
 }
 
 func (b *blsClient) rcvCommitTx(tx *types.Transaction) error {
-	if !b.isValidNodes(tx.From()) {
-		plog.Error("rcvCommitTx is not valid node", "addr", tx.From(), "typeNode", b.typeNode)
-		return pt.ErrParaNodeAddrNotExisted
+	if tx == nil || !b.blsSignOn || b.selfID == "" {
+		return types.ErrInvalidParam
 	}
-
 	txs := []*types.Transaction{tx}
-	if count := tx.GetGroupCount(); count > 0 {
-		group, err := tx.GetTxGroup()
-		if err != nil {
-			plog.Error("rcvCommitTx GetTxGroup ", "err", err)
-			return errors.Wrap(err, "GetTxGroup")
+	group, err := tx.GetTxGroup()
+	if err != nil {
+		return err
+	}
+	if group != nil {
+		if err := group.CheckWithFork(nil, true, true, 0, 0, 0); err != nil {
+			return err
+		}
+		if !bytes.Equal(types.Encode(group.Tx()), types.Encode(tx)) {
+			return types.ErrTxGroupHeader
 		}
 		txs = group.Txs
 	}
-
 	commits, err := b.checkCommitTx(txs)
 	if err != nil {
-		plog.Error("rcvCommitTx checkCommitTx ", "err", err)
-		return errors.Wrap(err, "checkCommitTx")
+		return err
 	}
-
-	if len(commits) > 0 {
-		plog.Debug("bls.event.rcvCommitTx tx", "addr", tx.From(), "height", commits[0].Status.Height, "end", commits[len(commits)-1].Status.Height)
+	select {
+	case b.rcvCommitTxCh <- commits:
+		return nil
+	case <-b.quit:
+		return types.ErrNotSync
 	}
-
-	b.rcvCommitTxCh <- commits
-	return nil
 }
 
 func (b *blsClient) checkCommitTx(txs []*types.Transaction) ([]*pt.ParacrossCommitAction, error) {
+	if len(txs) == 0 {
+		return nil, types.ErrInvalidParam
+	}
 	var commits []*pt.ParacrossCommitAction
-	for _, tx := range txs {
-		//验签
-		if !tx.CheckSign(b.paraClient.GetCurrentHeight()) {
-			return nil, errors.Wrapf(types.ErrSign, "hash=%s", common.ToHex(tx.Hash()))
+	var sender string
+	var pub crypto.PubKey
+	height := atomic.LoadInt64(&b.paraClient.commitMsgClient.chainHeight)
+	title := b.paraClient.GetAPI().GetConfig().GetTitle()
+	for i, tx := range txs {
+		if tx == nil || types.ExtractCryptoID(tx.GetSignature().GetTy()) != types.SECP256K1 || !tx.CheckSign(height) {
+			return nil, types.ErrSign
+		}
+		if i == 0 {
+			sender = tx.From()
+			if !b.isValidNodes(sender) {
+				return nil, pt.ErrParaNodeAddrNotExisted
+			}
+			var err error
+			pub, err = b.getBlsPubKey(sender)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if tx.From() != sender {
+			return nil, types.ErrFromAddr
 		}
 		var act pt.ParacrossAction
-		err := types.Decode(tx.Payload, &act)
-		if err != nil {
-			return nil, errors.Wrap(err, "decode act")
+		if err := types.Decode(tx.Payload, &act); err != nil {
+			return nil, err
 		}
-		if act.Ty != pt.ParacrossActionCommit {
-			return nil, errors.Wrapf(types.ErrInvalidParam, "act ty=%d", act.Ty)
-		}
-		//交易签名和bls签名用户一致
 		commit := act.GetCommit()
-		if tx.From() != commit.Bls.Addrs[0] {
-			return nil, errors.Wrapf(types.ErrFromAddr, "from=%s,bls addr=%s", tx.From(), commit.Bls.Addrs[0])
+		if act.Ty != pt.ParacrossActionCommit || commit.GetStatus() == nil || commit.Status.Title != title || commit.Status.Height < 0 ||
+			!validLegacyProof(commit.Bls, sender) || len(commit.Bls.AddrsMap) != 0 {
+			return nil, types.ErrInvalidParam
 		}
-		//验证bls 签名
-		err = b.verifyBlsSign(tx.From(), commit)
-		if err != nil {
-			return nil, errors.Wrapf(err, "from=%s", tx.From())
+		if err := b.verifyBlsSign(pub, commit); err != nil {
+			return nil, err
 		}
 		commits = append(commits, commit)
 	}
-
 	return commits, nil
 }
 
@@ -485,10 +474,21 @@ func filterDoneCommits(nodes int, pool map[int64]*pt.ParaBlsSignSumDetails) []*p
 func (b *blsClient) aggregateCommit2Action(nodes []string, commits []*pt.ParaBlsSignSumDetails) ([]*pt.ParacrossCommitAction, error) {
 	var notify []*pt.ParacrossCommitAction
 	for _, v := range commits {
-		a := &pt.ParacrossCommitAction{Bls: &pt.ParacrossCommitBlsInfo{}}
-		s := &pt.ParacrossNodeStatus{}
-		_ = types.Decode(v.Msgs[0], s)
-		a.Status = s
+		if v == nil || !distinctNodes(v.Addrs) || len(v.Msgs) != len(v.Addrs) || len(v.Signs) != len(v.Addrs) {
+			return nil, types.ErrInvalidParam
+		}
+		for i, msg := range v.Msgs {
+			if !bytes.Equal(v.Msgs[0], msg) || len(v.Signs[i]) != bls.BLSSignatureLength {
+				return nil, types.ErrInvalidParam
+			}
+		}
+		a := &pt.ParacrossCommitAction{Bls: &pt.ParacrossCommitBlsInfo{}, Status: &pt.ParacrossNodeStatus{}}
+		if err := types.Decode(v.Msgs[0], a.Status); err != nil {
+			return nil, err
+		}
+		if a.Status.Height != v.Height {
+			return nil, types.ErrInvalidParam
+		}
 
 		sign, err := b.aggregateSigns(v.Signs)
 		if err != nil {
@@ -497,10 +497,13 @@ func (b *blsClient) aggregateCommit2Action(nodes []string, commits []*pt.ParaBls
 		a.Bls.Sign = sign.Bytes()
 		bits, remains := util.SetAddrsBitMap(nodes, v.Addrs)
 		if len(remains) > 0 {
-			plog.Info("bls.signDoneCommits", "remains", remains)
+			return nil, pt.ErrParaNodeAddrNotExisted
 		}
 		a.Bls.AddrsMap = bits
 		notify = append(notify, a)
+	}
+	if err := b.verifyAggregates(nodes, notify, b.getBlsPubKey); err != nil {
+		return nil, err
 	}
 	return notify, nil
 }
@@ -535,7 +538,6 @@ func (b *blsClient) getBlsPriKey(key []byte) crypto.PrivKey {
 	for {
 		pri, err := b.cryptoCli.PrivKeyFromBytes(newKey[:])
 		if nil != err {
-			plog.Debug("para commit getBlsPriKey try", "key", common.ToHex(newKey[:]))
 			copy(newKey[:], common.Sha256(newKey[:]))
 			continue
 		}
@@ -563,7 +565,7 @@ func (b *blsClient) blsSign(commits []*pt.ParacrossCommitAction) error {
 		cmt.Bls = &pt.ParacrossCommitBlsInfo{Addrs: []string{b.selfID}}
 		sig := b.blsPriKey.Sign(data)
 		sign := sig.Bytes()
-		if len(sign) <= 0 {
+		if len(sign) != bls.BLSSignatureLength {
 			return errors.Wrapf(types.ErrInvalidParam, "addr=%s,height=%d", b.selfID, cmt.Status.Height)
 		}
 		cmt.Bls.Sign = sign
@@ -573,12 +575,6 @@ func (b *blsClient) blsSign(commits []*pt.ParacrossCommitAction) error {
 }
 
 func (b *blsClient) getBlsPubKey(addr string) (crypto.PubKey, error) {
-	//先从缓存中获取
-	if v, ok := b.peersBlsPubKey[addr]; ok {
-		return v, nil
-	}
-
-	//缓存没有，则从statedb获取
 	cfg := b.paraClient.GetAPI().GetConfig()
 	ret, err := b.paraClient.GetAPI().QueryChain(&types.ChainExecutor{
 		Driver:   "paracross",
@@ -590,33 +586,13 @@ func (b *blsClient) getBlsPubKey(addr string) (crypto.PubKey, error) {
 		return nil, err
 	}
 	resp, ok := ret.(*pt.ParaNodeAddrIdStatus)
-	if !ok {
-		plog.Error("commitmsg.getNodeGroupAddrs rsp nok")
-		return nil, err
+	if !ok || resp == nil {
+		return nil, types.ErrInvalidParam
 	}
-
-	s, err := common.FromHex(resp.BlsPubKey)
-	if err != nil {
-		plog.Error("commitmsg.getNode pubkey nok", "pubkey", resp.BlsPubKey)
-		return nil, err
-	}
-	pubKey, err := b.cryptoCli.PubKeyFromBytes(s)
-	if err != nil {
-		plog.Error("verifyBlsSign.DeserializePublicKey", "key", addr)
-		return nil, err
-	}
-	plog.Info("getBlsPubKey", "addr", addr, "pub", resp.BlsPubKey, "serial", common.ToHex(pubKey.Bytes()))
-	b.peersBlsPubKey[addr] = pubKey
-
-	return pubKey, nil
+	return b.parseBlsKey(resp.BlsPubKey)
 }
 
-func (b *blsClient) verifyBlsSign(addr string, commit *pt.ParacrossCommitAction) error {
-	//1. 获取对应公钥
-	pubKey, err := b.getBlsPubKey(addr)
-	if err != nil {
-		return errors.Wrapf(err, "pub key not exist to addr=%s", addr)
-	}
+func (b *blsClient) verifyBlsSign(pubKey crypto.PubKey, commit *pt.ParacrossCommitAction) error {
 	//2.　获取bls签名
 	sig, err := b.cryptoCli.SignatureFromBytes(commit.Bls.Sign)
 	if err != nil {
@@ -629,7 +605,7 @@ func (b *blsClient) verifyBlsSign(addr string, commit *pt.ParacrossCommitAction)
 	//4. 验证bls 签名
 	if !pubKey.VerifyBytes(msg, sig) {
 		plog.Error("paracross.Commit bls sign verify", "title", commit.Status.Title, "height", commit.Status.Height,
-			"addrsMap", common.ToHex(commit.Bls.AddrsMap), "sign", common.ToHex(commit.Bls.Sign), "addr", addr)
+			"addrsMap", common.ToHex(commit.Bls.AddrsMap), "sign", common.ToHex(commit.Bls.Sign))
 		plog.Error("paracross.commit bls sign verify", "data", common.ToHex(msg), "height", commit.Status.Height,
 			"pub", common.ToHex(pubKey.Bytes()))
 		return pt.ErrBlsSignVerify
@@ -644,7 +620,9 @@ func (b *blsClient) showTxBuffInfo() *pt.ParaBlsSignSumInfo {
 	if err != nil {
 		plog.Error("fetch p2p topic", "err", err)
 	}
-	ret.Topics = append(ret.Topics, reply.Topics...)
+	ret.Topics = append(ret.Topics, reply.GetTopics()...)
+	b.poolMu.Lock()
+	defer b.poolMu.Unlock()
 
 	var seq []int64
 	for k := range b.commitsPool {

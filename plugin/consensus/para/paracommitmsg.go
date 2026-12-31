@@ -5,29 +5,23 @@
 package para
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
-	"time"
-
-	"github.com/33cn/chain33/common/address"
-
+	"strconv"
 	"strings"
-
+	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
-	"sync"
-
-	"strconv"
-
-	"bytes"
-
 	"github.com/33cn/chain33/common"
+	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/types"
-	paracross "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	"github.com/pkg/errors"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -50,6 +44,7 @@ type commitMsgClient struct {
 	resetCh              chan interface{}
 	sendMsgCh            chan *types.Transaction
 	currentTx            unsafe.Pointer
+	currentIsVote        bool // protected by mutex; a P2P vote is not a main-chain submission
 	chainHeight          int64
 	sendingHeight        int64
 	consensHeight        int64
@@ -58,12 +53,12 @@ type commitMsgClient struct {
 	minerSwitch          int32
 	selfConsensError     int32 //自共识比主链共识更高的异常场景，需要等待自共识<=主链共识再发送
 	authAccount          string
-	authAccountIn        bool
+	authAccountIn        atomic.Bool
 	isRollBack           int32
 	checkTxCommitTimes   int32
 	selfConsEnableList   []*paraSelfConsEnable //适配在自共识合约配置前有自共识的平行链项目，fork之后，采用合约配置
 	privateKey           crypto.PrivKey
-	addressId            int32
+	keyMu                sync.Mutex
 	quit                 chan struct{}
 	mutex                sync.Mutex
 }
@@ -159,7 +154,10 @@ func (client *commitMsgClient) setInitChainHeight(height int64) {
 
 // reset notify 提供重设发送参数，发送tx的入口
 func (client *commitMsgClient) resetNotify() {
-	client.resetCh <- 1
+	select {
+	case client.resetCh <- 1:
+	default: // one pending rebuild is enough
+	}
 }
 
 // 新的区块产生，检查是否有commitTx正在发送入口
@@ -191,6 +189,9 @@ func (client *commitMsgClient) getConsensusHeight() int64 {
 }
 
 func (client *commitMsgClient) createCommitTx() {
+	// Keep selecting a range and publishing its pending hash atomic w.r.t. rollback.
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
 	tx := client.getCommitTx()
 	if tx == nil {
 		return
@@ -206,8 +207,6 @@ func (client *commitMsgClient) createCommitTx() {
 // 四个触发：1,新增区块 2,10s tick例行检查 3,发送交易成功上链 4,异常重发
 // 1&2　只要共识高度追赶上了sendingHeight，就可以继续发送，即便当前节点发送交易仍未上链也直接取消发送新交易
 func (client *commitMsgClient) getCommitTx() *types.Transaction {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
 
 	consensHeight := client.getConsensusHeight()
 	//只有从未共识过，才可以设置从初始起始高度跳跃
@@ -248,18 +247,19 @@ func (client *commitMsgClient) getCommitTx() *types.Transaction {
 // client.checkTxCommitTimes和client.sendingHeight锁的场景可以区分
 // 发送commitTx，可能跟checkCommitTxSuccess获取全局变量冲突，加锁，　如果有仍未成功上链的交易，直接覆盖重置
 func (client *commitMsgClient) pushCommitTx(signTx *types.Transaction) {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
+	client.currentIsVote = false
 
 	client.checkTxCommitTimes = 0
 	client.setCurrentTx(signTx)
-	client.sendMsgCh <- signTx
+	select {
+	case client.sendMsgCh <- signTx:
+	case <-client.quit:
+	}
 }
 
 // 仍旧setCurrentTx， 这样在几个块之后仍旧会触发重发，重发只是广播，不然发送p2p之后，如果共识没增加，也没有其他触发的条件了
 func (client *commitMsgClient) pushCommitTx2P2P(signTx *types.Transaction) {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
+	client.currentIsVote = true
 
 	client.checkTxCommitTimes = 0
 	client.setCurrentTx(signTx)
@@ -271,9 +271,15 @@ func (client *commitMsgClient) pushCommitTx2P2P(signTx *types.Transaction) {
 
 // 根据收集的commit action，签名发送, 比如BLS签名后的commit msg
 func (client *commitMsgClient) sendCommitActions(acts []*pt.ParacrossCommitAction) {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+	// A leader may already have published its own vote for this batch.
+	if !client.isSync() {
+		return
+	}
 	//如果当前正在发送交易，则取消此次发送，待发送被确认或取消后再触发. 考虑到已经聚合共识成功，又收到某节点消息场景，会多发送交易
 	curTx := client.getCurrentTx()
-	if curTx != nil {
+	if curTx != nil && !client.currentIsVote {
 		plog.Info("bls.event.paracommitmsg isSendingCommitMsg, cancel this operation", "sending.tx", common.ToHex(curTx.Hash()))
 		return
 	}
@@ -294,8 +300,8 @@ func (client *commitMsgClient) sendCommitActions(acts []*pt.ParacrossCommitActio
 func (client *commitMsgClient) checkTxIn(block *types.ParaTxDetail, tx *types.Transaction) bool {
 	//committx是平行链交易
 	if types.IsParaExecName(string(tx.Execer)) {
-		for _, tx := range block.TxDetails {
-			if bytes.HasSuffix(tx.Tx.Execer, []byte(pt.ParaX)) && tx.Receipt.Ty == types.ExecOk {
+		for _, detail := range block.TxDetails {
+			if detail.GetTx() != nil && bytes.Equal(detail.Tx.Hash(), tx.Hash()) && detail.GetReceipt().GetTy() == types.ExecOk {
 				return true
 			}
 		}
@@ -304,10 +310,7 @@ func (client *commitMsgClient) checkTxIn(block *types.ParaTxDetail, tx *types.Tr
 
 	//主链交易，向主链查询,平行链获取到的只是过滤了的平行链交易
 	receipt, _ := client.paraClient.QueryTxOnMainByHash(tx.Hash())
-	if receipt != nil && receipt.Receipt.Ty == types.ExecOk {
-		return true
-	}
-	return false
+	return receipt.GetReceipt().GetTy() == types.ExecOk
 }
 
 func (client *commitMsgClient) checkCommitTxSuccess(block *types.ParaTxDetail) bool {
@@ -364,20 +367,12 @@ func (client *commitMsgClient) checkConsensusStop(checks *commitCheckParams) {
 func (client *commitMsgClient) checkAuthAccountIn() {
 	nodeStr, err := client.getNodeGroupAddrs()
 	nodeSupervisionStr, errSupervision := client.getSupervisionNodeGroupAddrs() // 判断是否是监督节点
-	if err != nil && errSupervision != nil {
-		return
-	}
-
-	authExist1 := strings.Contains(nodeStr, client.authAccount)
-	authExist2 := strings.Contains(nodeSupervisionStr, client.authAccount)
-	authExist := authExist1 || authExist2
-
-	//如果授权节点重新加入，需要从当前共识高度重新发送
-	if !client.authAccountIn && authExist {
+	exists := (err == nil && hasNode(nodeStr, client.authAccount)) ||
+		(errSupervision == nil && hasNode(nodeSupervisionStr, client.authAccount))
+	if client.authAccountIn.Swap(exists) != exists {
 		client.resetSend()
 	}
 
-	client.authAccountIn = authExist
 }
 
 func (client *commitMsgClient) procChecks(checks *commitCheckParams) {
@@ -403,8 +398,8 @@ func (client *commitMsgClient) isSync() bool {
 		return false
 	}
 
-	if !client.authAccountIn {
-		plog.Info("para is not Sync", "authAccountIn", client.authAccountIn)
+	if !client.authAccountIn.Load() {
+		plog.Info("para is not Sync", "authAccountIn", false)
 		return false
 	}
 
@@ -460,6 +455,7 @@ func (client *commitMsgClient) getSendingTx(startHeight, endHeight int64) (*type
 
 	signTx, count, err := client.createCommitMsgTxs(commits)
 	if err != nil || signTx == nil {
+		plog.Error("para commit signing failed", "err", err)
 		return nil, 0
 	}
 
@@ -474,96 +470,21 @@ func (client *commitMsgClient) getSendingTx(startHeight, endHeight int64) (*type
 	return signTx, count
 }
 
-func (client *commitMsgClient) createCommitMsgTxs(notifications []*pt.ParacrossCommitAction) (*types.Transaction, int64, error) {
-	txs, count, err := client.batchCalcTxGroup(notifications, atomic.LoadInt64(&client.txFeeRate))
-	if err != nil {
-		txs, err = client.singleCalcTx((notifications)[0], atomic.LoadInt64(&client.txFeeRate))
-		if err != nil {
-			plog.Error("single calc tx", "height", notifications[0].Status.Height)
-
-			return nil, 0, err
-		}
-		return txs, 1, nil
-	}
-	return txs, int64(count), nil
-}
-
-func (client *commitMsgClient) getTxsGroup(txsArr *types.Transactions) (*types.Transaction, error) {
-	if len(txsArr.Txs) < 2 {
-		tx := txsArr.Txs[0]
-		tx.Sign(types.EncodeSignID(types.SECP256K1, client.addressId), client.privateKey)
-		return tx, nil
-	}
-	cfg := client.paraClient.GetAPI().GetConfig()
-	group, err := types.CreateTxGroup(txsArr.Txs, cfg.GetMinTxFeeRate())
-	if err != nil {
-		plog.Error("para CreateTxGroup", "err", err.Error())
-		return nil, err
-	}
-	err = group.Check(cfg, 0, cfg.GetMinTxFeeRate(), cfg.GetMaxTxFee(client.chainHeight))
-	if err != nil {
-		plog.Error("para CheckTxGroup", "err", err.Error())
-		return nil, err
-	}
-	for i := range group.Txs {
-		group.SignN(i, types.EncodeSignID(types.SECP256K1, client.addressId), client.privateKey)
-	}
-
-	newtx := group.Tx()
-	return newtx, nil
-}
-
 func (client *commitMsgClient) getExecName(commitHeight int64) string {
 	cfg := client.paraClient.GetAPI().GetConfig()
 	if cfg.IsDappFork(commitHeight, pt.ParaX, pt.ForkParaFullMinerHeight) {
-		return paracross.GetExecName(cfg)
+		return pt.GetExecName(cfg)
 	}
 
 	if cfg.IsDappFork(commitHeight, pt.ParaX, pt.ForkParaSelfConsStages) {
-		return paracross.GetExecName(cfg)
+		return pt.GetExecName(cfg)
 	}
 
 	execName := pt.ParaX
 	if client.isSelfConsEnable(commitHeight) {
-		execName = paracross.GetExecName(cfg)
+		execName = pt.GetExecName(cfg)
 	}
 	return execName
-
-}
-
-func (client *commitMsgClient) batchCalcTxGroup(notifications []*pt.ParacrossCommitAction, feeRate int64) (*types.Transaction, int, error) {
-	var rawTxs types.Transactions
-	cfg := client.paraClient.GetAPI().GetConfig()
-	for i, notify := range notifications {
-		if i >= int(types.MaxTxGroupSize) {
-			break
-		}
-		execName := client.getExecName(notify.Status.Height)
-		tx, err := paracross.CreateRawCommitTx4MainChain(cfg, notify, execName, feeRate)
-		if err != nil {
-			plog.Error("para get commit tx", "block height", notify.Status.Height)
-			return nil, 0, err
-		}
-		rawTxs.Txs = append(rawTxs.Txs, tx)
-	}
-
-	txs, err := client.getTxsGroup(&rawTxs)
-	if err != nil {
-		return nil, 0, err
-	}
-	return txs, len(notifications), nil
-}
-
-func (client *commitMsgClient) singleCalcTx(notify *pt.ParacrossCommitAction, feeRate int64) (*types.Transaction, error) {
-	cfg := client.paraClient.GetAPI().GetConfig()
-	execName := client.getExecName(notify.Status.Height)
-	tx, err := paracross.CreateRawCommitTx4MainChain(cfg, notify, execName, feeRate)
-	if err != nil {
-		plog.Error("para get commit tx", "block height", notify.Status.Height)
-		return nil, err
-	}
-	tx.Sign(types.EncodeSignID(types.SECP256K1, client.addressId), client.privateKey)
-	return tx, nil
 
 }
 
@@ -592,60 +513,94 @@ func (client *commitMsgClient) sendCommitTxOut(tx *types.Transaction) error {
 	if tx == nil {
 		return nil
 	}
-	resp, err := client.paraClient.grpcClient.SendTransaction(context.Background(), tx)
-	if err != nil {
-		plog.Error("sendCommitTxOut send tx", "tx", common.ToHex(tx.Hash()), "err", err.Error())
-		return err
+	ctx, cancel := context.WithTimeout(context.Background(), commitRPCTimeout)
+	defer cancel()
+	resp, err := client.paraClient.grpcClient.SendTransaction(ctx, tx)
+	if err == nil && resp.GetIsOk() {
+		return nil
 	}
-
-	if !resp.GetIsOk() {
-		plog.Error("sendCommitTxOut send tx Nok", "tx", common.ToHex(tx.Hash()), "err", string(resp.GetMsg()))
-		return errors.New(string(resp.GetMsg()))
+	if err == nil {
+		err = errors.New(string(resp.GetMsg()))
 	}
-
-	return nil
-
-}
-
-func needResentErr(err error) bool {
-	switch err {
-	case nil, types.ErrBalanceLessThanTenTimesFee, types.ErrNoBalance, types.ErrDupTx, types.ErrTxExist, types.ErrTxExpire:
-		return false
-	default:
-		return true
+	// Both a negative Reply and a gRPC status lose the Go sentinel identity.
+	msg := status.Convert(err).Message()
+	for _, known := range []error{types.ErrTxFeeTooLow, types.ErrTxFeeTooHigh, types.ErrTxExpire, types.ErrQuantumSunset,
+		types.ErrBalanceLessThanTenTimesFee, types.ErrNoBalance, types.ErrDupTx, types.ErrTxExist} {
+		if msg == known.Error() {
+			return known
+		}
 	}
+	return err
 }
 
 func (client *commitMsgClient) sendCommitMsg() {
-	var err error
+	defer client.paraClient.wg.Done()
 	var tx *types.Transaction
-	var resendTimer <-chan time.Time
-
-out:
+	var retry <-chan time.Time
 	for {
+		retried := false
 		select {
 		case tx = <-client.sendMsgCh:
-			err = client.sendCommitTxOut(tx)
-			if err != nil && err == types.ErrTxFeeTooLow {
-				err := client.GetProperFeeRate()
-				if err == nil {
+			retry = nil // a superseded timer must never transmit a new transaction
+		case <-retry:
+			retried = true
+			retry = nil
+			if tx != client.getCurrentTx() {
+				continue
+			}
+		case <-client.quit:
+			return
+		}
+		if tx == nil || tx != client.getCurrentTx() {
+			continue
+		}
+		// A transport error may have happened after acceptance. Retry the
+		// same hash only while still admissible. Aggregates also need the
+		// latest main-chain registry on their first transmission.
+		bls := client.paraClient.blsSignCli
+		withProof := bls != nil && bls.blsSignOn
+		if retried || withProof {
+			policy, err := client.mainCommitPolicy()
+			if err == nil {
+				err = policy.checkSigned(tx, nil, client.authAccount)
+			}
+			if err == nil && withProof {
+				err = bls.checkMainProof(policy.nodes, tx)
+			}
+			if err != nil {
+				plog.Error("para commit preflight", "err", err)
+				if tx == client.getCurrentTx() {
 					client.resetNotify()
 				}
 				continue
 			}
-			if needResentErr(err) {
-				resendTimer = time.After(time.Second * 2)
+		}
+		if tx != client.getCurrentTx() {
+			continue
+		}
+		if atomic.LoadInt32(&client.minerSwitch) != 1 || !client.authAccountIn.Load() || atomic.LoadInt32(&client.isRollBack) != 0 || tx.Expire <= types.Now().Unix() {
+			client.resetNotify()
+			continue
+		}
+		err := client.sendCommitTxOut(tx)
+		if err != nil {
+			plog.Error("para send commit", "hash", common.ToHex(tx.Hash()), "err", err)
+		}
+		switch err {
+		case nil, types.ErrBalanceLessThanTenTimesFee, types.ErrNoBalance, types.ErrDupTx, types.ErrTxExist:
+		case types.ErrTxFeeTooLow:
+			old := atomic.LoadInt64(&client.txFeeRate)
+			if client.GetProperFeeRate() == nil && atomic.LoadInt64(&client.txFeeRate) > old && tx == client.getCurrentTx() {
+				client.resetNotify()
+			} // unchanged rate: use the normal block timeout, not a signing loop
+		case types.ErrTxExpire, types.ErrQuantumSunset, types.ErrTxFeeTooHigh:
+			// Let the normal timeout rebuild; do not rebroadcast stale bytes.
+		default:
+			if !retried {
+				retry = time.After(2 * time.Second)
 			}
-		case <-resendTimer:
-			if err != nil && tx != nil {
-				client.sendCommitTxOut(tx)
-			}
-		case <-client.quit:
-			break out
 		}
 	}
-
-	client.paraClient.wg.Done()
 }
 
 // 当前未考虑获取key非常多失败的场景， 如果获取height非常多，block模块会比较大，但是使用完了就释放了
@@ -670,7 +625,7 @@ func (client *commitMsgClient) getNodeStatus(start, end int64) ([]*pt.ParacrossN
 	keys := &types.LocalDBGet{}
 	cfg := client.paraClient.GetAPI().GetConfig()
 	for i := 0; i < int(count); i++ {
-		key := paracross.CalcMinerHeightKey(cfg.GetTitle(), req.Start+int64(i))
+		key := pt.CalcMinerHeightKey(cfg.GetTitle(), req.Start+int64(i))
 		keys.Keys = append(keys.Keys, key)
 	}
 
@@ -717,7 +672,7 @@ func (client *commitMsgClient) getNodeStatus(start, end int64) ([]*pt.ParacrossN
 			return nil, errors.New("paracommitmsg wrong block result")
 		}
 		nodeList[block.Block.Height].BlockHash = block.Block.Hash(cfg)
-		if !paracross.IsParaForkHeight(cfg, nodeList[block.Block.Height].MainBlockHeight, paracross.ForkLoopCheckCommitTxDone) {
+		if !pt.IsParaForkHeight(cfg, nodeList[block.Block.Height].MainBlockHeight, pt.ForkLoopCheckCommitTxDone) {
 			nodeList[block.Block.Height].StateHash = block.Block.StateHash
 		}
 	}
@@ -823,12 +778,7 @@ out:
 				atomic.StoreInt32(&client.selfConsensError, 0)
 			}
 
-			preHeight := atomic.LoadInt64(&client.consensHeight)
-			atomic.StoreInt64(&client.consensHeight, mainStatus.Height)
-			//如果主链的共识高度产生了回滚，本地链也需要重新检查共识高度,不然可能会一直等待共识追赶上来
-			if mainStatus.Height < preHeight {
-				client.resetNotify()
-			}
+			client.updateMainConsensusHeight(mainStatus.Height)
 
 			plog.Info("para consensusHeight", "mainHeight", mainStatus.Height, "selfHeight", selfHeight)
 		}
@@ -837,13 +787,23 @@ out:
 	client.paraClient.wg.Done()
 }
 
+// A main reorg invalidates the pending hash, even if para height did not move.
+func (client *commitMsgClient) updateMainConsensusHeight(height int64) {
+	if height < atomic.SwapInt64(&client.consensHeight, height) {
+		client.resetSend()
+		client.resetNotify()
+	}
+}
+
 func (client *commitMsgClient) GetProperFeeRate() error {
-	feeRate, err := client.paraClient.grpcClient.GetProperFee(context.Background(), &types.ReqProperFee{})
+	ctx, cancel := context.WithTimeout(context.Background(), commitRPCTimeout)
+	defer cancel()
+	feeRate, err := client.paraClient.grpcClient.GetProperFee(ctx, &types.ReqProperFee{})
 	if err != nil {
 		plog.Error("para commit.GetProperFee", "err", err.Error())
 		return err
 	}
-	if feeRate == nil {
+	if feeRate == nil || feeRate.ProperFee < 0 {
 		plog.Error("para commit.GetProperFee return nil")
 		return types.ErrInvalidParam
 	}
@@ -950,9 +910,8 @@ func (client *commitMsgClient) getNodeGroupAddrs() (string, error) {
 		return "", err
 	}
 	resp, ok := ret.(*types.ReplyConfig)
-	if !ok {
-		plog.Error("commitmsg.getNodeGroupAddrs rsp nok")
-		return "", err
+	if !ok || resp == nil {
+		return "", types.ErrInvalidParam
 	}
 
 	return resp.Value, nil
@@ -971,9 +930,8 @@ func (client *commitMsgClient) getSupervisionNodeGroupAddrs() (string, error) {
 		return "", err
 	}
 	resp, ok := ret.(*types.ReplyConfig)
-	if !ok {
-		plog.Error("commitmsg.getSupervisionNodeGroupAddrs rsp nok")
-		return "", err
+	if !ok || resp == nil {
+		return "", types.ErrInvalidParam
 	}
 
 	return resp.Value, nil
@@ -984,84 +942,78 @@ func (client *commitMsgClient) onWalletStatus(status *types.WalletStatus) {
 		plog.Info("para onWalletStatus", "status", status == nil, "auth", client.authAccount == "")
 		return
 	}
-	if !status.IsWalletLock && client.privateKey == nil {
-		plog.Info("para commit fetchPriKey try")
-		client.fetchPriKey()
-		plog.Info("para commit fetchPriKey ok")
-	}
-
-	if client.privateKey == nil {
-		plog.Info("para commit wallet status prikey null", "status", status.IsWalletLock)
-		return
-	}
-
 	if status.IsWalletLock {
 		atomic.StoreInt32(&client.minerSwitch, 0)
-	} else {
-		atomic.StoreInt32(&client.minerSwitch, 1)
+		client.resetNotify()
+		return
 	}
-
+	client.enableCommitSigner()
 }
 
 func (client *commitMsgClient) onWalletAccount(acc *types.Account) {
-	if acc == nil || client.authAccount == "" || client.authAccount != acc.Addr || client.privateKey != nil {
-		return
+	if acc != nil && client.authAccount != "" && client.authAccount == acc.Addr {
+		client.enableCommitSigner()
 	}
-	plog.Error("para onWalletAccount try fetch prikey")
-	err := client.fetchPriKey()
+}
+
+func (client *commitMsgClient) enableCommitSigner() {
+	client.keyMu.Lock()
+	defer client.keyMu.Unlock()
+	signID, err := commitSignID(client.authAccount)
+	if err == nil && types.ExtractCryptoID(signID) == types.SECP256K1 && client.privateKey == nil {
+		err = client.fetchPriKey()
+	}
 	if err != nil {
-		plog.Error("para onWalletAccount", "err", err.Error())
+		plog.Error("para commit signer unavailable", "err", err)
 		return
 	}
-
 	atomic.StoreInt32(&client.minerSwitch, 1)
-
 }
 
 func getSecpPriKey(key string) (crypto.PrivKey, error) {
 	pk, err := common.FromHex(key)
-	if err != nil && pk == nil {
-		return nil, errors.Wrapf(err, "fromhex=%s", key)
+	if err != nil {
+		return nil, errors.Wrap(err, "decode secp key")
 	}
 
 	secp, err := crypto.Load(types.GetSignName("", types.SECP256K1), -1)
 	if err != nil {
-		return nil, errors.Wrapf(err, "crypto=%s", key)
+		return nil, errors.Wrap(err, "load secp driver")
 	}
 
 	priKey, err := secp.PrivKeyFromBytes(pk)
 	if err != nil {
-		return nil, errors.Wrapf(err, "fromBytes=%s", key)
+		return nil, errors.Wrap(err, "parse secp key")
 	}
 
 	return priKey, nil
 }
 
 func (client *commitMsgClient) fetchPriKey() error {
+	signID, err := commitSignID(client.authAccount)
+	if err != nil || types.ExtractCryptoID(signID) != types.SECP256K1 {
+		return types.ErrNotSupport
+	}
 	req := &types.ReqString{Data: client.authAccount}
-
 	resp, err := client.paraClient.GetAPI().ExecWalletFunc("wallet", "DumpPrivkey", req)
 	if err != nil {
-		plog.Error("para fetchPriKey dump priKey", "err", err)
 		return err
 	}
-	str := resp.(*types.ReplyString).Data
-	priKey, err := getSecpPriKey(str)
+	key, ok := resp.(*types.ReplyString)
+	if !ok || key.GetData() == "" {
+		return types.ErrInvalidParam
+	}
+	priKey, err := getSecpPriKey(key.Data)
 	if err != nil {
-		plog.Error("para fetchPriKey get priKey", "err", err)
 		return err
 	}
-
+	if address.PubKeyToAddr(types.ExtractAddressID(signID), priKey.PubKey().Bytes()) != client.authAccount {
+		return types.ErrFromAddr
+	}
+	if bls := client.paraClient.blsSignCli; bls != nil { // preserve Query_BlsPubKey for legacy enrollment
+		bls.setBlsPriKey(priKey.Bytes())
+	}
 	client.privateKey = priKey
-	client.paraClient.blsSignCli.setBlsPriKey(priKey.Bytes())
-
-	addressId, err := address.GetAddressType(client.authAccount)
-	if err != nil {
-		client.addressId = address.GetDefaultAddressID()
-	} else {
-		client.addressId = addressId
-	}
-
 	return nil
 }
 

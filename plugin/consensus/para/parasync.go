@@ -380,42 +380,24 @@ func (client *blockSyncClient) clearLocalOldBlocks() error {
 	return nil
 }
 
-// miner tx need all para node create, but not all node has auth account, here just not sign to keep align
+// The miner is a deterministic system transaction, independent of authAccount.
 func (client *blockSyncClient) addMinerTx(preStateHash []byte, block *types.Block, localBlock *pt.ParaLocalDbBlock) error {
 	cfg := client.paraClient.GetAPI().GetConfig()
-	status := &pt.ParacrossNodeStatus{
-		Title:           cfg.GetTitle(),
-		Height:          block.Height,
-		MainBlockHash:   localBlock.MainHash,
-		MainBlockHeight: localBlock.MainHeight,
-	}
-
-	maxHeight := pt.GetDappForkHeight(cfg, pt.ForkLoopCheckCommitTxDone)
-	if maxHeight < client.paraClient.subCfg.RmCommitParamMainHeight {
-		maxHeight = client.paraClient.subCfg.RmCommitParamMainHeight
-	}
-	if status.MainBlockHeight < maxHeight {
-		status.PreBlockHash = block.ParentHash
-		status.PreStateHash = preStateHash
-	}
-
-	//selfConsensEnablePreContract 是ForkParaSelfConsStages之前对是否开启共识的设置，fork之后采用合约控制，两个高度不能重叠
-	tx, err := pt.CreateRawMinerTx(cfg, &pt.ParacrossMinerAction{
-		Status:          status,
-		IsSelfConsensus: client.paraClient.commitMsgClient.isSelfConsEnable(status.Height),
-	})
+	tx, err := client.paraClient.rawMinerTx(preStateHash, block, localBlock.MainHash, localBlock.MainHeight)
 	if err != nil {
 		return err
 	}
 
-	tx.Sign(types.SECP256K1, client.paraClient.minerPrivateKey)
+	if err := client.paraClient.signMinerTx(cfg, block.Height, tx); err != nil {
+		return err
+	}
 	block.Txs = append([]*types.Transaction{tx}, block.Txs...)
 
 	return nil
 }
 
 // 添加一个区块
-func (client *blockSyncClient) addBlock(lastBlock *types.Block, localBlock *pt.ParaLocalDbBlock) error {
+func (client *blockSyncClient) buildBlock(lastBlock *types.Block, localBlock *pt.ParaLocalDbBlock) (*types.Block, error) {
 	cfg := client.paraClient.GetAPI().GetConfig()
 	var newBlock types.Block
 	newBlock.ParentHash = lastBlock.Hash(cfg)
@@ -436,7 +418,7 @@ func (client *blockSyncClient) addBlock(lastBlock *types.Block, localBlock *pt.P
 	}
 	err := client.addMinerTx(lastBlock.StateHash, &newBlock, localBlock)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	//在之前版本中CalcMerkleRoot的height是未初始化的MainHeight，等于0，在这个平行链的分叉ForkParaRootHash高度后统一采用新高度
 	if cfg.IsDappFork(newBlock.Height, pt.ParaX, pt.ForkParaRootHash) {
@@ -445,7 +427,15 @@ func (client *blockSyncClient) addBlock(lastBlock *types.Block, localBlock *pt.P
 		newBlock.TxHash = merkle.CalcMerkleRoot(cfg, 0, newBlock.Txs)
 	}
 
-	err = client.writeBlock(lastBlock.StateHash, &newBlock)
+	return &newBlock, nil
+}
+
+func (client *blockSyncClient) addBlock(lastBlock *types.Block, localBlock *pt.ParaLocalDbBlock) error {
+	newBlock, err := client.buildBlock(lastBlock, localBlock)
+	if err != nil {
+		return err
+	}
+	err = client.writeBlock(lastBlock.StateHash, newBlock)
 
 	client.printDebugInfo("Para sync - create new Block",
 		"newblock.ParentHash", common.ToHex(newBlock.ParentHash),

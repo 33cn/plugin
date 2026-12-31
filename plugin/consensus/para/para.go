@@ -172,10 +172,16 @@ func New(cfg *types.Consensus, sub []byte) queue.Module {
 	return para
 }
 
-// para 不检查任何的交易
+// CheckBlock preserves historical miner checks before the local sunset.
 func (client *client) CheckBlock(parent *types.Block, current *types.BlockDetail) error {
-	err := checkMinerTx(current)
-	return err
+	if err := checkMinerTx(current); err != nil {
+		return err
+	}
+	cfg := client.GetAPI().GetConfig()
+	if cfg.IsFork(current.Block.Height, types.ForkQuantumSunset) {
+		return client.checkMinerEnvelope(parent, current.Block)
+	}
+	return nil
 }
 
 func (client *client) Close() {
@@ -371,7 +377,7 @@ func (client *client) isCaughtUp() bool {
 
 func checkMinerTx(current *types.BlockDetail) error {
 	//检查第一个笔交易的execs, 以及执行状态
-	if len(current.Block.Txs) == 0 {
+	if len(current.GetBlock().GetTxs()) == 0 || len(current.Receipts) == 0 {
 		return types.ErrEmptyTx
 	}
 	baseTx := current.Block.Txs[0]
@@ -390,8 +396,8 @@ func checkMinerTx(current *types.BlockDetail) error {
 	}
 
 	//判断exec 是否成功
-	if current.Receipts[0].Ty != types.ExecOk {
-		plog.Error("checkMinerTx", "receiptTy", current.Receipts[0].Ty)
+	if current.Receipts[0].GetTy() != types.ExecOk {
+		plog.Error("checkMinerTx", "receiptTy", current.Receipts[0].GetTy())
 		return paracross.ErrParaMinerExecErr
 	}
 	return nil
