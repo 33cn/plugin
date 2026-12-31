@@ -48,3 +48,24 @@ func TestTicketCLIQuote(t *testing.T) {
 	require.ErrorIs(t, ty.QuoteTicketFee(group, signer, 12345, 0), types.ErrInvalidParam)
 	require.Equal(t, before, types.Encode(group))
 }
+
+func TestTicketQuoteRejectsInvalidInputs(t *testing.T) {
+	const signer = "12qyocayNF7Lv6C9qW4avxs2E7U41fKSfv"
+	for _, tc := range []struct {
+		name string
+		tx   *types.Transaction
+		rate int64
+		want error
+	}{
+		{"header", &types.Transaction{Header: []byte{1}}, 12345, types.ErrInvalidParam},
+		{"next", &types.Transaction{Next: []byte{1}}, 12345, types.ErrInvalidParam},
+		// Eight fee units at this rate wrap to zero in int64.
+		{"overflow", &types.Transaction{Payload: make([]byte, 7100)}, 1 << 61, types.ErrTxFeeTooHigh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := types.Encode(tc.tx)
+			require.ErrorIs(t, ty.QuoteTicketFee(tc.tx, signer, tc.rate, 0), tc.want)
+			require.Equal(t, before, types.Encode(tc.tx))
+		})
+	}
+}
