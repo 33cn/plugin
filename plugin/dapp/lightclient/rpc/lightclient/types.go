@@ -22,11 +22,12 @@ type Lighter interface {
 
 // Config light client config
 type Config struct {
-	EnableClients []string    `json:"clients,omitempty"`
-	CommitAddr    string      `json:"commitAddr,omitempty"`
-	CommitKey     string      `json:"commitKey,omitempty"`
-	Neutrino      interface{} `json:"neutrino,omitempty"`
-	Btc           interface{} `json:"btc,omitempty"`
+	EnableClients  []string    `json:"clients,omitempty"`
+	CommitAddr     string      `json:"commitAddr,omitempty"`
+	CommitSignType string      `json:"commitSignType,omitempty"`
+	CommitKey      string      `json:"commitKey,omitempty"`
+	Neutrino       interface{} `json:"neutrino,omitempty"`
+	Btc            interface{} `json:"btc,omitempty"`
 }
 
 // Register register light client

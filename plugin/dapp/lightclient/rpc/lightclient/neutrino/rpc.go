@@ -64,18 +64,6 @@ func (n *neutrinoClient) createTx(exec, action string, payload []byte) (*types.T
 	return tx, err
 }
 
-func (n *neutrinoClient) getProperFeeRate() int64 {
-
-	reply, err := n.mainChainGrpc.GetProperFee(n.ctx, &types.ReqProperFee{})
-	if err != nil {
-		log.Error("getProperFeeRate", "err", err)
-	} else {
-		n.chain33FeeRate = reply.GetProperFee()
-	}
-
-	return n.chain33FeeRate
-}
-
 func (n *neutrinoClient) sendTx2MainChain(tx *types.Transaction) error {
 	// Defense in depth: every production caller goes through submitMainChainTx, which gates
 	// before building/signing. Guard again at broadcast for any future direct caller.
@@ -228,16 +216,10 @@ func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload t
 		log.Error("submitMainChainTx", "createTx err", err)
 		return "", err
 	}
+	if err = n.signCommitTx(tx); err != nil {
+		return "", fmt.Errorf("sign commit transaction: %w", err)
+	}
 	txHash := hex.EncodeToString(tx.Hash())
-	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
-	if err != nil {
-		log.Error("submitMainChainTx", "txHash", txHash, "EstimateFee err", err)
-		return "", err
-	}
-	if err = n.commitSigner.Sign(tx); err != nil {
-		log.Error("submitMainChainTx", "txHash", txHash, "sign err", err)
-		return "", err
-	}
 	err = n.sendTx2MainChain(tx)
 	if err != nil {
 		log.Error("submitMainChainTx", "txHash", txHash, "sendTx2MainChain err", err)

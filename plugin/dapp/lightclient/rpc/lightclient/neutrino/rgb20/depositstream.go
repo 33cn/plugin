@@ -32,13 +32,14 @@ const (
 
 // depositRequestEvent is the JSON payload the gateway sends in one SSE event.
 type depositRequestEvent struct {
-	RequestID   string `json:"request_id"`
-	Chain33Addr string `json:"chain33_addr"`
-	AssetSymbol string `json:"asset_symbol"`
-	Amount      int64  `json:"amount"`
-	Timestamp   int64  `json:"timestamp"`
-	PublicKey   string `json:"pubkey"`
-	Signature   string `json:"signature"`
+	Scheme      depositrequest.WireScheme `json:"scheme,omitempty"`
+	RequestID   string                    `json:"request_id"`
+	Chain33Addr string                    `json:"chain33_addr"`
+	AssetSymbol string                    `json:"asset_symbol"`
+	Amount      int64                     `json:"amount"`
+	Timestamp   int64                     `json:"timestamp"`
+	PublicKey   string                    `json:"pubkey"`
+	Signature   string                    `json:"signature"`
 }
 
 // gatewayBaseURL returns scheme://host from the configured transport gateway URL. The /bridge/*
@@ -141,6 +142,10 @@ func (a *Adapter) handleDepositRequestEvent(ctx context.Context, client *http.Cl
 	invoiceURL string, event *depositRequestEvent) error {
 
 	if event == nil || event.RequestID == "" {
+		return nil
+	}
+	if err := depositrequest.CheckV1Recipient(event.Chain33Addr); err != nil {
+		log.Error("rgb20 deposit request rejected", "requestId", event.RequestID, "err", err)
 		return nil
 	}
 	if rec, err := a.receives.GetByRequestID(event.RequestID); err == nil {

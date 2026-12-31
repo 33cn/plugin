@@ -723,15 +723,15 @@ EOF
     #   - top-level DisableForkCheck=true so chain33 does not panic on the unlisted registered
     #     forks (only checks are skipped; the listed values still apply);
     #   - a complete [fork.system] with the setLocalFork() equivalent values (all registered
-    #     system forks from chain33.system.fork.toml = 0, ForkBlockHash=1, ForkRootHash=1),
+    #     system forks = 0 except ForkQuantum*=-1, ForkBlockHash=1, ForkRootHash=1),
     #     keeping system-fork behavior identical to the default local-title config (e.g.
     #     ForkStateDBSet=0) instead of falling back to mainnet/registered defaults; the two
     #     blacklist forks enabled at 0 require empty [mver.blacklist.*] sections or chain33
     #     panics on load;
-    #   - the 7 [fork.sub.*] tables below: they are also chain33's AllowUserExec allow-list, so
+    #   - the 8 [fork.sub.*] tables below: they are also chain33's AllowUserExec allow-list, so
     #     they must list every dapp the signet main chain uses (coins, manage, autonomy,
     #     paracross, ticket, rgbx, lightclient; all register the "Enable" fork key). rgbx and
-    #     lightclient activate at H; the rest are active from height 0. paracross additionally
+    #     lightclient activate at H; pq stays disabled, the rest are active from height 0. paracross additionally
     #     sets ForkParaSelfConsStages/ForkParaFullMinerHeight/ForkParaRootHash=0 because they
     #     register MaxHeight by default while local-title setLocalFork() forces all to 0 (signet
     #     main uses paracross). Other unlisted dapps (trade, evm, ...) keep their registered
@@ -743,8 +743,7 @@ EOF
         [ -f "$system_fork_toml" ] ||
             fail "chain33.system.fork.toml not found in the chain33 module: $system_fork_toml"
         local system_fork_keys
-        system_fork_keys="$(grep -E '^[A-Za-z][A-Za-z0-9_]*=' "$system_fork_toml" |
-            cut -d= -f1 | sort -u)"
+        system_fork_keys="$(awk -F '[[:space:]]*=' '/^\[/ {sys = ($0 == "[fork.system]")} sys && /^[A-Za-z][A-Za-z0-9_]*[[:space:]]*=/ {print $1}' "$system_fork_toml" | sort -u)"
         [ -n "$system_fork_keys" ] || fail "chain33.system.fork.toml has no system fork keys"
         cat >>"$main_cfg" <<EOF
 
@@ -757,6 +756,7 @@ EOF
             while IFS= read -r fork_key; do
                 [ -n "$fork_key" ] || continue
                 case "$fork_key" in
+                ForkQuantum*) echo "${fork_key}=-1" ;;
                 ForkBlockHash | ForkRootHash) echo "${fork_key}=1" ;;
                 *) echo "${fork_key}=0" ;;
                 esac
@@ -772,6 +772,8 @@ accountBlacklist=[]
 [mver.blacklist.ForkAccountBlacklistV2]
 accountBlacklist=[]
 
+[fork.sub.pq]
+Enable=-1
 [fork.sub.coins]
 Enable=0
 [fork.sub.manage]
@@ -792,10 +794,13 @@ Enable=${fork_height}
 EOF
         local fork_tables
         fork_tables="$(grep -c '^\[fork\.sub\.' "$main_cfg")"
-        [ "$fork_tables" -eq 7 ] ||
-            fail "chain33.test.toml: expected 7 [fork.sub.*] tables, got ${fork_tables}"
+        [ "$fork_tables" -eq 8 ] ||
+            fail "chain33.test.toml: expected 8 [fork.sub.*] tables, got ${fork_tables}"
         grep -q '^\[fork\.system\]$' "$main_cfg" ||
             fail "chain33.test.toml: [fork.system] block missing after render"
+        for fork_key in ForkQuantumV1 ForkQuantumEnrollClose ForkQuantumSunset; do
+            grep -q "^${fork_key}=-1$" "$main_cfg" || fail "chain33.test.toml: ${fork_key} must stay disabled"
+        done
         grep -q '^ForkBlockHash=1$' "$main_cfg" && grep -q '^ForkRootHash=1$' "$main_cfg" &&
             grep -q '^ForkStateDBSet=0$' "$main_cfg" ||
             fail "chain33.test.toml: [fork.system] does not match the local-fork values (ForkBlockHash/ForkRootHash/ForkStateDBSet)"

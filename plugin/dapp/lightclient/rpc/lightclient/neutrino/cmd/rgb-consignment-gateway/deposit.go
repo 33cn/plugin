@@ -315,13 +315,14 @@ var (
 // ---------------------------------------------------------------------------
 
 type depositRequestBody struct {
-	RequestID   string `json:"request_id"`
-	Chain33Addr string `json:"chain33_addr"`
-	AssetSymbol string `json:"asset_symbol"`
-	Amount      int64  `json:"amount"`
-	Timestamp   int64  `json:"timestamp"`
-	PublicKey   string `json:"pubkey"`
-	Signature   string `json:"signature"`
+	Scheme      depositrequest.WireScheme `json:"scheme,omitempty"`
+	RequestID   string                    `json:"request_id"`
+	Chain33Addr string                    `json:"chain33_addr"`
+	AssetSymbol string                    `json:"asset_symbol"`
+	Amount      int64                     `json:"amount"`
+	Timestamp   int64                     `json:"timestamp"`
+	PublicKey   string                    `json:"pubkey"`
+	Signature   string                    `json:"signature"`
 }
 
 // handleDepositRequestPost accepts a signed deposit request (public endpoint).
@@ -361,6 +362,10 @@ func (g *gateway) handleDepositRequestPost(w http.ResponseWriter, r *http.Reques
 		AssetSymbol: body.AssetSymbol,
 		Amount:      body.Amount,
 		Timestamp:   body.Timestamp,
+	}
+	if err := depositrequest.CheckV1Recipient(body.Chain33Addr); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	if err := depositrequest.VerifyWithScheme(depositrequest.SchemeSecp256k1DER, g.cfg.chainTitle, req, pub, sig); err != nil {
 		g.logger.Printf("deposit request rejected: %v", err)
