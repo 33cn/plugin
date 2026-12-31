@@ -63,6 +63,7 @@ func InitFork(cfg *types.Chain33Config) {
 	// forks above: the precompile, registry and rgbx transfer writes are consensus
 	// changes that each chain must schedule explicitly.
 	cfg.RegisterDappFork(ExecutorName, ForkEVMRgbxMapping, types.MaxHeight)
+	cfg.RegisterDappFork(ExecutorName, ForkEVMPQVerify, types.MaxHeight)
 }
 
 // InitExecutor ...

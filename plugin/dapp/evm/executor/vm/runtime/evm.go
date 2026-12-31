@@ -480,8 +480,8 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 	var p PrecompiledContract
 	var sp StatefulPrecompiledContract
 
-	//precompiles := PrecompiledContractsByzantium
-	if !evm.StateDB.Exist(addr.String()) {
+	// After activation PQVERIFY takes precedence over existing code, just as in Call.
+	if !evm.StateDB.Exist(addr.String()) || evm.IsPQVerify(addr) {
 		//预编译分叉处理： chain33中目前只存在拜占庭和最新的黄皮书v1版本（兼容伊斯坦布尔版本）
 
 		// 是否是黄皮书v1分叉
@@ -668,6 +668,9 @@ func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, StatefulPr
 	p, ok := PrecompiledContractsBerlin[addr.ToHash160()]
 	if ok {
 		return p, nil, ok
+	}
+	if evm.IsPQVerify(addr) {
+		return pqVerify{}, nil, true
 	}
 	// The rgbx mapping precompile only exists after ForkEVMRgbxMapping. Treating the
 	// address as an ordinary account before the fork preserves historical behaviour

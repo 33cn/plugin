@@ -3,6 +3,8 @@ package executor
 import (
 	"bytes"
 	"encoding/hex"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/33cn/chain33/common/address"
@@ -11,6 +13,7 @@ import (
 	"github.com/33cn/chain33/system/crypto/secp256k1eth"
 	ctypes "github.com/33cn/chain33/types"
 	vcomm "github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
+	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/runtime"
 	evmtypes "github.com/33cn/plugin/plugin/dapp/evm/types"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +110,7 @@ func TestPQCallerHistoricalContract(t *testing.T) {
 	restoreBtcAddressDriver(t)
 	cfg := newTestConfig(t)
 	cfg.SetFork(ctypes.ForkQuantumV1, 100)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMPQVerify, 100)
 	exec := newTestExecutor(t, cfg, 98)
 	resetEvmExecAddress(cfg)
 	contract := deployCode(t, cfg, exec, vcomm.FromHex("3360005260206000f3")) // return CALLER
@@ -134,6 +138,71 @@ func TestPQCallerHistoricalContract(t *testing.T) {
 				before = ctypes.Encode(receipt)
 			}
 			require.Equal(t, before, ctypes.Encode(receipt))
+		}
+	}
+}
+
+func TestPQVerifyExecutorGas(t *testing.T) {
+	restoreBtcAddressDriver(t)
+	cfg := newTestConfig(t)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMPQVerify, 100)
+	exec := newTestExecutor(t, cfg, 99)
+	raw, err := os.ReadFile("vm/runtime/testdata/pqverify.hex")
+	require.NoError(t, err)
+	input := vcomm.FromHex(strings.TrimSpace(string(raw)))
+	tx := makeCallTx(cfg, roleDeployer, runtime.PQVerifyPrecompileAddr, input, 0)
+	msg, err := exec.GetMessage(tx, 0, nil)
+	require.NoError(t, err)
+	base, err := intrinsicGas(msg, false, true)
+	require.NoError(t, err)
+	want := base + runtime.PQVerifyGas
+	tx.Fee = int64(want)
+	require.NoError(t, tx.SignTx(ctypes.SECP256K1, privKey(roleDeployer)))
+	for _, h := range []int64{99, 100, 101} {
+		exec.SetEnv(h, 0, 0)
+		r, err := exec.Exec(tx, 0)
+		require.NoError(t, err)
+		if h == 99 {
+			require.Nil(t, r)
+			continue
+		}
+		log := getCallReceipt(r.GetLogs())
+		require.Equal(t, want, log.GetUsedGas())
+		require.Equal(t, vcomm.LeftPadBytes([]byte{1}, 32), log.GetRet())
+		query, err := exec.Query_Query(&evmtypes.EvmQueryReq{Caller: tx.From(), Address: runtime.PQVerifyPrecompileAddr, Input: hex.EncodeToString(input)})
+		require.NoError(t, err)
+		require.Equal(t, "0x"+hex.EncodeToString(log.GetRet()), query.(*evmtypes.EvmQueryResp).RawData)
+		estimate, err := exec.Query_EstimateGas(&evmtypes.EstimateEVMGasReq{Tx: hex.EncodeToString(ctypes.Encode(tx))})
+		require.NoError(t, err)
+		require.Equal(t, quickEstimateGasValue(want, nil), estimate.(*evmtypes.EstimateEVMGasResp).Gas)
+	}
+	t.Logf("intrinsic=%d total=%d", base, want)
+	tx.Fee--
+	require.NoError(t, tx.SignTx(ctypes.SECP256K1, privKey(roleDeployer)))
+	_, err = exec.Exec(tx, 0)
+	require.ErrorContains(t, err, "out of gas")
+}
+
+// An input with value normally takes the transfer-with-note shortcut when
+// the destination has no code. From H, PQVERIFY must actually run instead.
+func TestPQVerifyWithValue(t *testing.T) {
+	restoreBtcAddressDriver(t)
+	cfg := newTestConfig(t)
+	cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMPQVerify, 100)
+	tx := makeCallTx(cfg, roleLegitUser, runtime.PQVerifyPrecompileAddr, []byte{1}, 1)
+	require.NoError(t, tx.SignTx(ctypes.SECP256K1, privKey(roleLegitUser)))
+	for _, h := range []int64{99, 100, 101} {
+		exec := newTestExecutor(t, cfg, h)
+		fundAddr(t, exec, tx.From(), 1000)
+		r, err := exec.Exec(tx, 0)
+		require.NoError(t, err)
+		require.Equal(t, int32(ctypes.ExecOk), r.GetTy())
+		call := getCallReceipt(r.GetLogs())
+		if h < 100 {
+			require.Nil(t, call)
+		} else {
+			require.Equal(t, make([]byte, 32), call.GetRet())
+			require.Equal(t, uint64(21016)+runtime.PQVerifyGas, call.GetUsedGas())
 		}
 	}
 }

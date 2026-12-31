@@ -243,6 +243,7 @@ ForkEVMFixOverflow=0
 ForkEVMFrozen=0
 ForkEVMKVHash=0
 ForkEVMMixAddress=0
+ForkEVMPQVerify=-1
 ForkEVMRgbxMapping=0
 ForkEVMState=0
 ForkEVMSuicidePayer=0
