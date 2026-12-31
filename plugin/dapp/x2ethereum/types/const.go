@@ -63,6 +63,14 @@ const (
 // DefaultConsensusNeeded ...
 const DefaultConsensusNeeded = int64(70)
 
+// dapp fork
+const (
+	// ForkX2EthFixReplayCollisionNormalize 修复两个安全问题:
+	// 1. prophecy达到Success/Failed后未进入终态, 后续validator投票会重复触发铸币/解锁
+	// 2. prophecy ID由chainID+nonce+sender+token无分隔符拼接, 不同(chainID, nonce)组合产生碰撞
+	ForkX2EthFixReplayCollisionNormalize = "ForkX2EthFixReplayCollisionNormalize"
+)
+
 // direct ...
 const (
 	DirEth2Chain33  = "eth2chain33"
