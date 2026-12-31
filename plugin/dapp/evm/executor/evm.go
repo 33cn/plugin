@@ -211,12 +211,24 @@ func (evm *EVMExecutor) createEvmContractAddress(b common.Address, nonce uint64)
 
 // CheckTx 校验交易
 func (evm *EVMExecutor) CheckTx(tx *types.Transaction, index int) error {
-	if evm.GetAPI().GetConfig().IsPara() {
-		return nil
-	}
-
 	if tx == nil {
 		return fmt.Errorf("tx empty")
+	}
+	// The new PQ sign/address IDs must be isolated from their first usable
+	// height (including early driver activation), also on parallel chains.
+	cfg := evm.GetAPI().GetConfig()
+	if index < 0 || cfg.IsFork(evm.GetHeight(), types.ForkQuantumV1) {
+		if _, err := getCaller(tx); err != nil {
+			return err
+		}
+	} else if err := evmtypes.CheckCallerSignID(tx.GetSignature().GetTy()); err != nil {
+		return err
+	}
+	if cfg.IsPara() {
+		return nil
+	}
+	if !canDeriveCaller(tx.GetSignature()) {
+		return types.ErrSign
 	}
 
 	// 账户黑名单入口检查（fork 门控）。

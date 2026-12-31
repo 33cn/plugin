@@ -62,37 +62,49 @@ func (evm *EVMExecutor) Query_CheckAddrExists(in *evmtypes.CheckEVMAddrReq) (typ
 	return ret, nil
 }
 
-func (evm *EVMExecutor) quick_estimateGas(req *evmtypes.EstimateEVMGasReq) (types.Message, error) {
-	evm.CheckInit()
-	txBytes, err := hex.DecodeString(req.Tx)
-	if nil != err {
-		return nil, err
+// Both estimators must reject invalid explicit callers rather than silently
+// falling back to tx.From(). GetMessage also checks the original sign ID.
+func (evm *EVMExecutor) estimateMessage(req *evmtypes.EstimateEVMGasReq) (*types.Transaction, *evmCommon.Message, error) {
+	raw, err := hex.DecodeString(req.Tx)
+	if err != nil {
+		return nil, nil, err
 	}
 	var tx types.Transaction
-	err = types.Decode(txBytes, &tx)
-	if nil != err {
-		return nil, err
+	if err := types.Decode(raw, &tx); err != nil {
+		return nil, nil, err
 	}
+	var from *evmCommon.Address
+	if req.From != "" {
+		from, err = evmCommon.ParseCaller(req.From)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	msg, err := evm.GetMessage(&tx, 0, from)
+	if err != nil {
+		return nil, nil, err
+	}
+	evm.CheckInit()
+	return &tx, msg, nil
+}
 
-	index := 0
-	from := evmCommon.StringToAddress(req.From)
-	msg, err := evm.GetMessage(&tx, index, from)
+func (evm *EVMExecutor) quick_estimateGas(req *evmtypes.EstimateEVMGasReq) (types.Message, error) {
+	tx, msg, err := evm.estimateMessage(req)
 	if err != nil {
 		return nil, err
 	}
-
 	msg.SetGasLimit(evmtypes.MaxGasLimit)
 	var addressID = address.GetDefaultAddressID()
 	if req.GetEthquery() {
 		addressID = eth.ID
 	}
 	sigType := types.EncodeSignID(types.SECP256K1ETH, addressID)
-	receipt, err := evm.innerExec(msg, tx.Hash(), sigType, index, evmtypes.MaxGasLimit, true)
+	receipt, err := evm.innerExec(msg, tx.Hash(), sigType, 0, evmtypes.MaxGasLimit, true)
 	if err != nil {
 		return nil, err
 	}
 
-	if receipt.Ty != types.ExecOk {
+	if receipt.GetTy() != types.ExecOk {
 		return nil, errors.New("contract call error")
 	}
 	callData := getCallReceipt(receipt.GetLogs())
@@ -104,7 +116,7 @@ func (evm *EVMExecutor) quick_estimateGas(req *evmtypes.EstimateEVMGasReq) (type
 	conf := types.ConfSub(evm.GetAPI().GetConfig(), evmtypes.ExecutorName)
 	gasmultiple, _ := conf.G("gasmultiple")
 	result.Gas = quickEstimateGasValue(callData.UsedGas, gasmultiple)
-	log.Info("quick_estimateGas", "from:", from, "gasused:", callData.UsedGas, "return Gas:", result.Gas, "gasmultiple:", gasmultiple)
+	log.Info("quick_estimateGas", "from:", msg.From(), "gasused:", callData.UsedGas, "return Gas:", result.Gas, "gasmultiple:", gasmultiple)
 	return result, nil
 }
 
@@ -129,20 +141,7 @@ func (evm *EVMExecutor) Query_EstimateGas(req *evmtypes.EstimateEVMGasReq) (type
 		return evm.quick_estimateGas(req)
 	}
 
-	evm.CheckInit()
-
-	txBytes, err := hex.DecodeString(req.Tx)
-	if nil != err {
-		return nil, err
-	}
-	var tx types.Transaction
-	err = types.Decode(txBytes, &tx)
-	if nil != err {
-		return nil, err
-	}
-	var index int
-	from := evmCommon.StringToAddress(req.From)
-	msg, err := evm.GetMessage(&tx, index, from)
+	tx, msg, err := evm.estimateMessage(req)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +184,7 @@ func (evm *EVMExecutor) Query_EstimateGas(req *evmtypes.EstimateEVMGasReq) (type
 
 		}
 		if receipt == nil || len(receipt.GetLogs()) == 0 {
-			log.Error("executable,contract call error", err.Error())
+			log.Error("executable,contract call error", "err", err)
 			return false, nil, errors.New("contract call error")
 		}
 
@@ -207,7 +206,7 @@ func (evm *EVMExecutor) Query_EstimateGas(req *evmtypes.EstimateEVMGasReq) (type
 		log.Info("Query_EstimateGas", "[executable  count]:", count, "the last low gas:", lo, "the last high gas:", hi, "the mid gas:", mid)
 		// ok 设置的gas可以执行
 		snapID := evm.mStateDB.Snapshot()
-		ok, _, err := executable(evm, &tx, msg, mid)
+		ok, _, err := executable(evm, tx, msg, mid)
 		evm.mStateDB.RevertToSnapshot(snapID)
 		ldb := evm.mStateDB.LocalDB.(*executor.LocalDB)
 		ldb.ResetCache()
@@ -226,7 +225,7 @@ func (evm *EVMExecutor) Query_EstimateGas(req *evmtypes.EstimateEVMGasReq) (type
 	log.Info("Query_EstimateGas", "[complete,executable count]:", count, "the last low gas:", lo, "the last high gas:", hi)
 
 	if hi == cap {
-		ok, result, err := executable(evm, &tx, msg, hi)
+		ok, result, err := executable(evm, tx, msg, hi)
 		if err != nil || !ok {
 			return nil, err
 		}
@@ -275,8 +274,6 @@ func (evm *EVMExecutor) Query_EvmDebug(in *evmtypes.EvmDebugReq) (types.Message,
 
 // Query_Query 此方法用来调用合约的只读接口，不修改原有执行器的状态数据
 func (evm *EVMExecutor) Query_Query(in *evmtypes.EvmQueryReq) (types.Message, error) {
-	evm.CheckInit()
-
 	ret := &evmtypes.EvmQueryResp{}
 	ret.Address = in.Address
 	ret.Input = in.Input
@@ -295,15 +292,17 @@ func (evm *EVMExecutor) Query_Query(in *evmtypes.EvmQueryReq) (types.Message, er
 	// 如果未指定调用地址，则直接使用一个虚拟的地址发起调用
 	cfg := evm.GetAPI().GetConfig()
 	if len(in.Caller) > 0 {
-		callAddr := evmCommon.StringToAddress(in.Caller)
-		if callAddr != nil {
-			caller = *callAddr
+		callAddr, err := evmCommon.ParseCaller(in.Caller)
+		if err != nil {
+			return nil, err
 		}
+		caller = *callAddr
 	} else {
 		caller = evmCommon.ExecAddress(cfg.ExecName(evmtypes.ExecutorName))
 	}
+	evm.CheckInit()
 	log.Info("Query_Query", "caller", caller, "to:", in.Address, "isEthQuery:", in.GetEthquery())
-	msg := evmCommon.NewMessage(caller, evmCommon.StringToAddress(in.Address), 0, 0, evmtypes.MaxGasLimit, 1, nil, evmCommon.FromHex(in.Input), "")
+	msg := evmCommon.NewMessage(caller, to, 0, 0, evmtypes.MaxGasLimit, 1, nil, evmCommon.FromHex(in.Input), "")
 	txHash := evmCommon.BigToHash(big.NewInt(evmtypes.MaxGasLimit)).Bytes()
 	var sigType int32 = 0
 	if in.GetEthquery() { // eth rpc 接口过来的请求
@@ -314,7 +313,7 @@ func (evm *EVMExecutor) Query_Query(in *evmtypes.EvmQueryReq) (types.Message, er
 		ret.JsonData = fmt.Sprintf("%v", err)
 		return ret, nil
 	}
-	if receipt.Ty == types.ExecOk {
+	if receipt.GetTy() == types.ExecOk {
 		callData := getCallReceipt(receipt.GetLogs())
 
 		if callData != nil {
@@ -339,6 +338,9 @@ func (evm *EVMExecutor) Query_RgbxWrapper(in *types.ReqString) (types.Message, e
 
 // Query_GetNonce 获取普通账户的Nonce
 func (evm *EVMExecutor) Query_GetNonce(in *evmtypes.EvmGetNonceReq) (types.Message, error) {
+	if _, err := evmCommon.ParseCaller(in.Address); err != nil {
+		return nil, err
+	}
 	evm.CheckInit()
 	nonce := evm.mStateDB.GetAccountNonce(in.Address)
 	return &evmtypes.EvmGetNonceRespose{Nonce: int64(nonce)}, nil
@@ -386,6 +388,9 @@ func (evm *EVMExecutor) Query_GetCode(in *evmtypes.CheckEVMAddrReq) (types.Messa
 	}
 
 	addr := evmCommon.StringToAddress(in.GetAddr())
+	if addr == nil {
+		return nil, types.ErrInvalidAddress
+	}
 	log.Debug("Query_GetCode", "addr", in.GetAddr(), "addrstring", addr.String())
 	codeData := evm.mStateDB.GetCode(addr.String())
 	abiData := evm.mStateDB.GetAbi(addr.String())
