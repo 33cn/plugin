@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/33cn/chain33/common/address"
@@ -113,4 +114,45 @@ func TestPQTokenSunsetAndLegacyRollback(t *testing.T) {
 	recv, err = getAddrReciver(e.exec.GetLocalDB(), batchSymbol, e.b)
 	require.NoError(t, err)
 	require.Zero(t, recv)
+}
+
+func TestBatchPQCost(t *testing.T) {
+	const n, rate = 10, types.DefaultMinFee
+	e := newBatchEnv(t)
+	var outputs []*pty.TokenBatchOutput
+	var members []*types.Transaction
+	var plainSize, groupSize int
+	var plainFee, plainMin int64
+	for i := 0; i < n; i++ {
+		to := address.PubKeyToAddr(types.PQAddressID, bytes.Repeat([]byte{byte(i)}, 32))
+		outputs = append(outputs, &pty.TokenBatchOutput{To: to, Amount: 10000})
+		msg := &types.AssetsTransfer{Cointoken: batchSymbol, To: to, Amount: 10000}
+		plain := e.sign(t, e.raw(t, "Transfer", msg, to, int64(i+1)))
+		plainSize += len(types.Encode(plain))
+		plainFee += plain.Fee
+		fee, err := plain.GetRealFee(rate)
+		require.NoError(t, err)
+		plainMin += fee
+		members = append(members, e.raw(t, "Transfer", msg, to, int64(i+1)))
+	}
+	group, err := types.CreateTxGroup(members, rate)
+	require.NoError(t, err)
+	for i, tx := range group.Txs {
+		require.NoError(t, group.SignN(i, batchPQID, e.key))
+		groupSize += len(types.Encode(tx))
+	}
+	require.True(t, group.CheckSign(100))
+	require.NoError(t, group.Check(e.cfg, 100, rate, 0))
+	groupMin, err := group.GetRealFee(rate)
+	require.NoError(t, err)
+	batch := e.sign(t, e.batch(t, outputs...))
+	batchMin, err := batch.GetRealFee(rate)
+	require.NoError(t, err)
+	require.Less(t, types.Size(batch), plainSize)
+	require.Less(t, batch.Fee, plainFee)
+	require.Less(t, batch.Fee, group.Txs[0].Fee)
+	t.Logf("signatures, signed member bytes, paid fee, required fee (rate %d)", rate)
+	t.Logf("ordinary: %d %d %d %d", n, plainSize, plainFee, plainMin)
+	t.Logf("group:    %d %d %d %d", n, groupSize, group.Txs[0].Fee, groupMin)
+	t.Logf("batch:    1 %d %d %d", len(types.Encode(batch)), batch.Fee, batchMin)
 }

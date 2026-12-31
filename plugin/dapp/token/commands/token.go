@@ -35,6 +35,8 @@ func TokenCmd() *cobra.Command {
 
 	cmd.AddCommand(
 		CreateTokenTransferCmd(),
+		CreateTokenBatchTransferCmd(),
+		QueryBatchOutputCmd(),
 		CreateTokenWithdrawCmd(),
 		GetTokensPreCreatedCmd(),
 		GetTokensCreatedCmd(),

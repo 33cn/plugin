@@ -149,3 +149,25 @@ func (c *Jrpc) CreateRawTokenBurnTx(param *tokenty.TokenBurn, result *interface{
 	*result = hex.EncodeToString(data)
 	return nil
 }
+
+// CreateRawTokenBatchTransferTx creates an unsigned transaction. The final
+// signer must recalculate the fee for its own signature type before signing.
+func (c *Jrpc) CreateRawTokenBatchTransferTx(param *tokenty.TokenBatchTransfer, result *interface{}) error {
+	cfg := c.cli.GetConfig()
+	if err := param.Validate(cfg, -1); err != nil {
+		return err
+	}
+	tx, err := types.CallCreateTransaction(cfg.ExecName(tokenty.TokenX), "BatchTransfer", param)
+	if err != nil {
+		return err
+	}
+	if len(tx.Payload) > tokenty.MaxBatchPayloadSize {
+		return types.ErrTxMsgSizeTooBig
+	}
+	data, err := types.FormatTxEncode(cfg, cfg.ExecName(tokenty.TokenX), tx)
+	if err != nil {
+		return err
+	}
+	*result = hex.EncodeToString(data)
+	return nil
+}

@@ -18,6 +18,7 @@ message TokenAction {
         AssetsTransferToExec transferToExec    = 8;
         TokenMint            tokenMint         = 9;
         TokenBurn            tokenBurn         = 10;
+        TokenBatchTransfer   batchTransfer     = 11;
     }
     int32 Ty = 7;
 }
@@ -169,6 +170,32 @@ message ReqTokenTx {
 
 message ReplyTokenLogs {
     repeated LocalLogs logs = 1;
+}
+
+// One sender (tx.From), one token. Amounts are integer base units.
+message TokenBatchTransfer {
+    string                     symbol  = 1;
+    repeated TokenBatchOutput outputs = 2;
+}
+
+message TokenBatchOutput {
+    string to     = 1;
+    int64  amount = 2;
+}
+
+// Output indices start at zero and follow the signed payload order.
+message ReceiptTokenBatchOutput {
+    bytes  txHash = 1;
+    uint32 index  = 2;
+    string symbol = 3;
+    string from   = 4;
+    string to     = 5;
+    int64  amount = 6;
+}
+
+message ReqTokenBatchOutput {
+    bytes  txHash = 1;
+    uint32 index  = 2;
 }
 
 service token {

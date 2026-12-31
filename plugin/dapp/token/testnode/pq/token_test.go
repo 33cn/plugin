@@ -22,6 +22,7 @@ import (
 	"github.com/33cn/chain33/util/testnode"
 	_ "github.com/33cn/plugin/plugin/dapp/token"
 	"github.com/33cn/plugin/plugin/dapp/token/cmd/signatory-server/signatory"
+	"github.com/33cn/plugin/plugin/dapp/token/commands"
 	pty "github.com/33cn/plugin/plugin/dapp/token/types"
 	_ "github.com/33cn/plugin/plugin/dapp/trade"
 	tradeTy "github.com/33cn/plugin/plugin/dapp/trade/types"
@@ -61,6 +62,7 @@ func TestTokenPQ(t *testing.T) {
 	cfg := types.NewChain33Config(strings.Replace(types.GetDefaultCfgstring(), `Title="local"`, `Title="chain33"`, 1))
 	cfg.SetFork(types.ForkQuantumV1, 0)
 	cfg.SetDappFork(pqty.PQX, "Enable", 0)
+	cfg.SetDappFork(pty.TokenX, pty.ForkTokenBatchTransfer, 0)
 	cfg.SetFork("ForkTransferExec", 0)
 	cfg.SetFork("ForkWithdraw", 0)
 	module := cfg.GetModuleConfig()
@@ -197,6 +199,33 @@ func TestTokenPQ(t *testing.T) {
 	sign(create("token", "Withdraw", &types.AssetsWithdraw{Cointoken: symbol, To: trade, ExecName: "trade", Amount: 56789}, trade), pqID, key)
 	balance("trade", a, 0)
 	balance("token", a, 122956788)
+
+	cli := func(args ...string) string {
+		t.Helper()
+		cmd := commands.TokenCmd()
+		cmd.PersistentFlags().String("rpc_laddr", "http://"+module.RPC.JrpcBindAddr, "")
+		cmd.PersistentFlags().String("paraName", "", "")
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(args)
+		require.NoError(t, cmd.Execute())
+		return strings.TrimSpace(buf.String())
+	}
+	tx := decode(t, cli("batch_transfer", "-s", symbol, "-o", b+":3", "-o", owner+":5", "-o", b+":7"))
+	require.Nil(t, tx.Signature)
+	detail := sign(tx, pqID, key)
+	require.Equal(t, int64(15), detail.Amount)
+	balance("token", a, 122956773)
+	balance("token", b, 500010)
+	balance("token", owner, total-123456783)
+	var record pty.ReceiptTokenBatchOutput
+	require.NoError(t, types.JSONToPB([]byte(cli("query_batch_output", "-t", common.ToHex(tx.Hash()), "-i", "2")), &record))
+	require.Equal(t, tx.Hash(), record.TxHash)
+	require.Equal(t, uint32(2), record.Index)
+	require.Equal(t, b, record.To)
+	require.Equal(t, a, record.From)
+	require.Equal(t, int64(7), record.Amount)
+	require.Equal(t, before, metadata(detail.Height))
 
 	// A PQ finisher needs an explicit grant. It is unrelated to the owner's Enroll/Migrate.
 	send(t, node, util.CreateManageTx(cfg, node.GetHotKey(), "token-finisher", "add", a))
