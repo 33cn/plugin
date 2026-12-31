@@ -117,7 +117,8 @@ func Test_handleSubMsg(t *testing.T) {
 	val, _, _ := newTestVal()
 	r.cache = newCommitCache(0)
 	r.val = val
-	r.ctx = context.Background()
+	r.ctx, r.cancel = context.WithCancel(context.Background())
+	defer r.cancel()
 	go r.handleSubMsg()
 
 	signMsg := &rtypes.ValidatorSignMsg{CommitRound: 1}
@@ -125,7 +126,7 @@ func Test_handleSubMsg(t *testing.T) {
 	r.subChan <- &types.TopicData{Data: types.Encode(signMsg)}
 	driver := bls.Driver{}
 	priv, _ := driver.GenKey()
-	signMsg.MsgHash = []byte("test-msg")
+	signMsg.MsgHash = make([]byte, 32)
 	signMsg.PubKey = priv.PubKey().Bytes()
 	signMsg.Signature = priv.Sign(signMsg.MsgHash).Bytes()
 	r.val.validators[hex.EncodeToString(priv.PubKey().Bytes())] = 0
@@ -135,7 +136,7 @@ func Test_handleSubMsg(t *testing.T) {
 	for signCount == 0 {
 		select {
 		case <-timeout.C:
-			t.Error("handle sub msg timeout")
+			t.Fatal("handle sub msg timeout")
 		default:
 		}
 		r.cache.lock.RLock()

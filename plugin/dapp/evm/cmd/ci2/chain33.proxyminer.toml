@@ -627,6 +627,7 @@ Enable=0
 [fork.sub.zksync]
 Enable=0
 [fork.sub.rollup]
+ForkRollupNativeTx=-1
 Enable=-1
 [fork.sub.exchange]
 Enable=0

@@ -24,6 +24,8 @@ message BlockBatch {
     bytes          txAddrIDList     = 6;
     bytes          crossTxCheckHash = 7;
     bytes          crossTxResults   = 8;
+    // 0: historical headers/BLS aggregate; 1: complete signed native transactions.
+    uint32         txVersion        = 9;
 }
 
 message ValidatorSignMsg {
@@ -55,6 +57,8 @@ message RollupStatus {
     string commitAddr      = 6;
     // main chain block height
     int64 crossTxSyncedHeight = 7;
+    // Version of the unfinished block, cleared on block boundaries.
+    uint32 fragmentTxVersion = 8;
 }
 
 message CommitRoundInfo {

@@ -18,6 +18,11 @@ const (
 
 	// RollupCommitTimeout rollup提交超时秒数, 超过该值未提交下一个round数据, 即为超时
 	RollupCommitTimeout = 600
+
+	// ForkRollupNativeTx enables signed native transactions inside BlockBatch.
+	ForkRollupNativeTx = "ForkRollupNativeTx"
+	// NativeTxVersion preserves the complete transaction signing domain.
+	NativeTxVersion uint32 = 1
 )
 
 // action类型id和name，这些常量可以自定义修改
@@ -72,6 +77,7 @@ func init() {
 func InitFork(cfg *types.Chain33Config) {
 	cfg.RegisterDappFork(RollupX, "Enable", 0)
 	cfg.RegisterDappFork(RollupX, ForkSecurityHardening, 0)
+	cfg.RegisterDappFork(RollupX, ForkRollupNativeTx, types.MaxHeight)
 }
 
 // InitExecutor defines register executor

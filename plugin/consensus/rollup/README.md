@@ -20,8 +20,8 @@ rollup 涉及功能介绍
 
 #### 全量提交
 - 验证者节点对本地的区块及交易数据共识, 并提交至主链rollup合约存证
-- 默认至少收集128笔交易触发一次提交, 该种模式下交易必须采用bls算法签名
-- 建议crypto配置中限制签名算法, 避免误发送非bls签名的交易
+- 默认收集128笔交易触发提交。`fullDataVersion=0` 仅支持 BLS；版本 1 支持已签名的 BLS、secp256k1 和 leanSPHINCS 原生交易。
+- 切换前请查看 [CIP-002：提交账户、全量版本、分片与验证记录](CIP-002.md)。两个版本的验证人证明仍为 BLS。
 
 #### 超时提交
 - 本地一直不生成新区块, 且存在未提交区块数据时, 触发超时提交
@@ -97,7 +97,7 @@ authKey=""
 # 即从钱包中获取对应的私钥, 节点需要创建钱包并解锁导入对应的私钥
 authAccount=""
 
-# 全量数据即提交所有交易源数据, 此时交易签名必须为bls类型
+# 全量模式默认版本 0 仅支持 BLS；版本 1 需先在主链激活，见 CIP-002.md
 # 默认关闭, 即仅提交区块header数据
 fullDataCommit=false
 # 最大状态提交间隔时长
@@ -112,8 +112,15 @@ crossTxSyncedHeight=0
 reservedMainHeight=12
 
 [fork.system]
+# CIP-002: 默认关闭，pq.Enable 由 ForkQuantumV1 同步
+ForkQuantumV1=-1
+ForkQuantumEnrollClose=-1
+ForkQuantumSunset=-1
 ForkBlockHash= 0
 ForkRootHash=0
+
+[fork.sub.pq]
+Enable=-1
 ```
 
 

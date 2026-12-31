@@ -1,297 +1,138 @@
 package rollup
 
 import (
-	"encoding/hex"
-	"math/big"
+	"fmt"
 	"time"
 
-	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
-
-	"github.com/33cn/chain33/system/crypto/secp256k1"
-	"github.com/pkg/errors"
-
-	"github.com/33cn/chain33/common/crypto"
+	"github.com/33cn/chain33/common"
 	"github.com/33cn/chain33/types"
+	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rollup/types"
 )
 
-const (
-	maxCommitDataSize = types.MaxTxSize * 3 / 4
-)
-
-func (r *RollUp) buildCommitData(details []*types.BlockDetail, commitRound int64,
-	fragIndex *int32) ([]*rtypes.BlockBatch, []*pt.RollupCrossTx) {
-
-	// 全量提交, 打包交易数据
-	if r.cfg.FullDataCommit {
-		return r.buildFullData(details, commitRound, fragIndex)
+func (r *RollUp) makeCommit(part batchPart, round int64) *commitInfo {
+	// Resolve in slice order. The sync point may not include the next slice.
+	title := r.chainCfg.GetTitle()
+	indices := r.cross.removePackedCrossTx(part.hashes)
+	return &commitInfo{
+		startIndex: part.startIndex,
+		cp: &rtypes.CheckPoint{ChainTitle: title, CommitRound: round, Batch: part.batch,
+			CrossTxSyncedHeight: r.cross.refreshSyncedHeight()},
+		crossTx: &pt.RollupCrossTx{ChainTitle: title, CommitRound: round, TxIndices: indices},
 	}
-
-	// 精简提交
-	batch := &rtypes.BlockBatch{}
-	batch.BlockHeaders = make([]*types.Header, 0, len(details))
-	crossInfo := &pt.RollupCrossTx{}
-	crossTxHashes := make([][]byte, 0, 8)
-	crossTxRst := big.NewInt(0)
-
-	for _, detail := range details {
-
-		header := detail.Block.GetHeader(r.chainCfg)
-		header.Hash = nil
-		batch.BlockHeaders = append(batch.BlockHeaders, header)
-		for i, tx := range detail.Block.Txs {
-
-			// 过滤跨链交易
-			if isCrossChainTx(tx) {
-				txHash := tx.Hash()
-				rlog.Debug("buildCommitData cross tx", "txHash", hex.EncodeToString(txHash))
-				if detail.Receipts[i].Ty == types.ExecOk {
-					crossTxRst.SetBit(crossTxRst, len(crossTxHashes), 1)
-				}
-				crossTxHashes = append(crossTxHashes, txHash)
-			}
-		}
-	}
-
-	if len(crossTxHashes) > 0 {
-		batch.CrossTxResults = crossTxRst.Bytes()
-		batch.CrossTxCheckHash = calcCrossTxCheckHash(crossTxHashes)
-	}
-	crossInfo.TxIndices = r.cross.removePackedCrossTx(crossTxHashes)
-
-	return []*rtypes.BlockBatch{batch}, []*pt.RollupCrossTx{crossInfo}
-}
-
-func newCommitData(header *types.Header) (*rtypes.BlockBatch, *pt.RollupCrossTx) {
-
-	batch := &rtypes.BlockBatch{}
-	batch.BlockHeaders = make([]*types.Header, 0, 8)
-	batch.TxList = make([][]byte, 0, 128)
-	batch.PubKeyList = make([][]byte, 0, 128)
-	batch.TxAddrIDList = make([]byte, 0, 128)
-
-	if header != nil {
-		batch.BlockHeaders = append(batch.BlockHeaders, header)
-	}
-
-	crossInfo := &pt.RollupCrossTx{}
-	return batch, crossInfo
-}
-
-// 构造提交数据, 包括区块交易数据, 跨链交易信息数据
-func (r *RollUp) buildFullData(details []*types.BlockDetail, commitRound int64,
-	fragIndex *int32) ([]*rtypes.BlockBatch, []*pt.RollupCrossTx) {
-
-	batchList := make([]*rtypes.BlockBatch, 0, 1)
-	crossList := make([]*pt.RollupCrossTx, 0, 1)
-	batch, crossInfo := newCommitData(nil)
-
-	signs := make([]crypto.Signature, 0, 128)
-	blsDriver := r.val.blsDriver
-	crossTxHashes := make([][]byte, 0, 8)
-	crossTxRst := big.NewInt(0)
-	commitSize := 0
-	aggreDriver := blsDriver.(crypto.AggregateCrypto)
-
-	// 提交数据封装
-	sealBlockBatch := func(fragIndex int) error {
-
-		batch.BlockFragIndex = int32(fragIndex)
-		aggreSign, err := aggreDriver.Aggregate(signs)
-		if err != nil {
-			rlog.Error("buildFullData", "round", commitRound, "aggregate sign err", err)
-			return err
-		}
-		batch.AggregateTxSign = aggreSign.Bytes()
-		if len(crossTxHashes) > 0 {
-			batch.CrossTxResults = crossTxRst.Bytes()
-			batch.CrossTxCheckHash = calcCrossTxCheckHash(crossTxHashes)
-		}
-		crossInfo.TxIndices = r.cross.removePackedCrossTx(crossTxHashes)
-		batchList = append(batchList, batch)
-		crossList = append(crossList, crossInfo)
-		return nil
-	}
-	// 区块分割后接续, 从下标位置读取交易, 只有首次启动构建存在断点拼接情况
-	if *fragIndex > 0 {
-		details[0].Block.Txs = details[0].Block.Txs[*fragIndex:]
-		*fragIndex = 0
-	}
-
-	for _, detail := range details {
-
-		header := detail.Block.GetHeader(r.chainCfg)
-		header.Hash = nil
-		batch.BlockHeaders = append(batch.BlockHeaders, header)
-		for i, tx := range detail.Block.Txs {
-
-			ctx := types.CloneTx(tx)
-			ctx.Signature = nil
-			txData := types.Encode(ctx)
-
-			// 超过最大容量, 区块分割
-			if commitSize+len(txData) > maxCommitDataSize {
-
-				if sealBlockBatch(i) != nil {
-					return nil, nil
-				}
-				batch, crossInfo = newCommitData(header)
-				crossTxHashes = crossTxHashes[:0]
-				crossTxRst = big.NewInt(0)
-				commitSize = 0
-			}
-
-			commitSize += len(txData)
-
-			// 过滤跨链交易
-			if isCrossChainTx(tx) {
-				txHash := tx.Hash()
-				rlog.Debug("buildFullData cross tx", "txHash", hex.EncodeToString(txHash))
-				if detail.Receipts[i].Ty == types.ExecOk {
-					crossTxRst.SetBit(crossTxRst, len(crossTxHashes), 1)
-				}
-				crossTxHashes = append(crossTxHashes, tx.Hash())
-			}
-
-			batch.PubKeyList = append(batch.PubKeyList, tx.Signature.Pubkey)
-			// 本地已执行区块, 签名信息合法, 无需错误处理
-			sign, _ := blsDriver.SignatureFromBytes(tx.Signature.GetSignature())
-			signs = append(signs, sign)
-			batch.TxAddrIDList = append(batch.TxAddrIDList, byte(types.ExtractAddressID(ctx.Signature.Ty)))
-			batch.TxList = append(batch.TxList, txData)
-		}
-	}
-
-	if sealBlockBatch(0) != nil {
-		return nil, nil
-	}
-	return batchList, crossList
 }
 
 func (r *RollUp) handleBuildBatch() {
-
 	fragIndex := r.initFragIndex
-	for {
-
-		select {
-		case <-r.ctx.Done():
-			return
-		default:
-		}
-		blockDetails, prepared := r.getNextBatchBlocks(r.nextBuildHeight)
-		// 区块内未达到最低批量数量, 需要继续等待
-		if !prepared || len(blockDetails) == 0 {
-			rlog.Debug("handleBuildBatch", "height", r.nextBuildHeight,
-				"round", r.nextBuildRound, "msg", "wait more local block")
-			time.Sleep(time.Second * 3)
+	for r.ctx.Err() == nil {
+		details, prepared := r.getNextBatchBlocks(r.nextBuildHeight, fragIndex)
+		if len(details) == 0 || (!prepared && fragIndex == 0) {
+			time.Sleep(3 * time.Second)
 			continue
 		}
-
-		rlog.Debug("handleBuildBatch commit height", "nextBuildRound", r.nextBuildRound,
-			"start", blockDetails[0].GetBlock().GetHeight(),
-			"end", blockDetails[len(blockDetails)-1].GetBlock().GetHeight())
-
-		batchList, crossList := r.buildCommitData(blockDetails, r.nextBuildRound, &fragIndex)
-
-		for i, blkBatch := range batchList {
-			crossInfo := crossList[i]
-
-			cp := &rtypes.CheckPoint{
-				ChainTitle:          r.chainCfg.GetTitle(),
-				CommitRound:         r.nextBuildRound,
-				Batch:               blkBatch,
-				CrossTxSyncedHeight: r.cross.refreshSyncedHeight(),
+		parts, err := r.buildCommitData(details, fragIndex)
+		if err == nil {
+			cross := false
+			for _, part := range parts {
+				cross = cross || len(part.hashes) > 0
 			}
-			crossInfo.ChainTitle = r.chainCfg.GetTitle()
-			crossInfo.CommitRound = r.nextBuildRound
-			commit := &commitInfo{
-				cp:      cp,
-				crossTx: crossInfo,
-			}
-
-			r.nextBuildRound++
-			sign := r.val.sign(cp.GetCommitRound(), cp.GetBatch())
-
+			_, _, err = r.mainRules(parts[0].batch, cross)
+		}
+		if err != nil {
+			rlog.Error("rollup build paused", "height", r.nextBuildHeight, "index", fragIndex, "err", err)
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		for _, part := range parts {
+			commit := r.makeCommit(part, r.nextBuildRound)
+			sign := r.val.sign(r.nextBuildRound, part.batch)
 			r.cache.addCommitInfo(commit)
 			r.cache.addValidatorSign(true, sign)
 			r.tryPubMsg(psValidatorSignTopic, types.Encode(sign), sign.CommitRound)
-
+			r.nextBuildRound++
 		}
-
-		r.nextBuildHeight += int64(len(blockDetails))
-
+		fragIndex = 0
+		headers := parts[len(parts)-1].batch.BlockHeaders
+		r.nextBuildHeight = headers[len(headers)-1].Height + 1
 	}
 }
 
-// 提交共识
+const retryInterval = 30 * time.Second
+
+type commitAttempt struct {
+	round int64
+	at    time.Time
+}
+
+func (a commitAttempt) ready(round int64, now time.Time) bool {
+	return round != a.round || now.Sub(a.at) >= retryInterval
+}
+
+// An accepted RPC is not a confirmation. Only the on-chain status advances
+// the round; a rollback can make a retained earlier round eligible again.
 func (r *RollUp) handleCommit() {
-
-	var alreadyCommitRound int64
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var attempt, broadcast commitAttempt
 	for {
-
 		select {
 		case <-r.ctx.Done():
 			return
-		default:
+		case now := <-ticker.C:
+			r.val.lock.RLock()
+			round := r.val.status.CommitRound + 1
+			r.val.lock.RUnlock()
+			if sign := r.cache.localSign(round); sign != nil && broadcast.ready(round, now) {
+				r.tryPubMsg(psValidatorSignTopic, types.Encode(sign), round)
+				broadcast = commitAttempt{round, now}
+			}
+			next, ok := r.val.isMyCommitTurn(r.cfg.MaxCommitInterval)
+			if !ok || !attempt.ready(next, now) {
+				continue
+			}
+			commit := r.cache.getPreparedCommit(next, r.val.aggregateSign)
+			if commit == nil {
+				continue
+			}
+			attempt = commitAttempt{next, now}
+			if err := r.commit2MainChain(commit); err != nil {
+				rlog.Error("rollup submit", "round", next, "err", err)
+			}
 		}
-
-		nextCommitRound, ok := r.val.isMyCommitTurn(r.cfg.MaxCommitInterval)
-		if !ok || nextCommitRound <= alreadyCommitRound {
-			rlog.Debug("handleCommit not ok", "round", nextCommitRound, "alreadyCommit", alreadyCommitRound)
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		commit := r.cache.getPreparedCommit(nextCommitRound, r.val.aggregateSign)
-		// cache中不存在或 验证者签名数量未达到要求, 需要继续等待
-		if commit == nil {
-			rlog.Debug("handleCommit not ready", "round", nextCommitRound)
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		// commit
-		commitRound := commit.cp.GetCommitRound()
-		if err := r.commit2MainChain(commit); err != nil {
-			rlog.Error("handleCommit", "round", commitRound,
-				"crossTx", len(commit.crossTx.TxIndices), "err", err)
-			time.Sleep(time.Second * 2)
-			continue
-		}
-
-		alreadyCommitRound = commitRound
 	}
 }
 
+// A rollback can change the boundary or parent without changing the round.
+// A stale fragment must not be signed or charged to the new branch.
+func (info *commitInfo) follows(status *rtypes.RollupStatus) bool {
+	if status == nil || status.CommitRound+1 != info.cp.CommitRound || status.BlockFragIndex != info.startIndex || len(info.cp.Batch.BlockHeaders) == 0 {
+		return false
+	}
+	h := info.cp.Batch.BlockHeaders[0]
+	if info.startIndex > 0 {
+		return status.FragmentTxVersion == info.cp.Batch.TxVersion && h.Height == status.CommitBlockHeight && status.CommitBlockHash == common.ToHex(common.Sha256(types.Encode(h)))
+	}
+	return h.Height == status.CommitBlockHeight+1 && (status.CommitBlockHash == "" || status.CommitBlockHash == common.ToHex(h.ParentHash))
+}
+
 func (r *RollUp) commit2MainChain(info *commitInfo) error {
-
-	tx, err := r.createTx(rtypes.RollupX, rtypes.NameCommitAction, types.Encode(info.cp))
+	status := r.getRollupStatus()
+	if !info.follows(status) {
+		return fmt.Errorf("rollup: main-chain progress changed; sync or restart to rebuild from confirmed status")
+	}
+	cfg, height, err := r.mainRules(info.cp.Batch, len(info.crossTx.GetTxIndices()) != 0)
 	if err != nil {
-		return errors.Wrapf(err, "createCommitCheckPointTx")
+		return err
 	}
-	tx.Fee, _ = tx.GetRealFee(r.getProperFeeRate())
-	tx.Sign(types.EncodeSignID(secp256k1.ID, r.cfg.AddressID), r.val.signTxKey)
-	// 提交跨链交易, 构建交易组
-	if len(info.crossTx.TxIndices) > 0 {
-		tx2, err := r.createTx(pt.ParaX, pt.NameRollupCrossTxAction, types.Encode(info.crossTx))
-		if err != nil {
-			return errors.New("ErrCreateCommitCrossTx")
-		}
-		gtx, err := types.CreateTxGroup([]*types.Transaction{tx, tx2}, r.getProperFeeRate())
-		if err != nil {
-			return errors.Wrapf(err, "createGroupTx")
-		}
-
-		for index := range gtx.GetTxs() {
-			gtx.SignN(index, types.EncodeSignID(secp256k1.ID, r.cfg.AddressID), r.val.signTxKey)
-		}
-		tx = gtx.Tx()
-	}
-	rlog.Debug("commit2MainChain", "round", info.cp.GetCommitRound(),
-		"crossLen", len(info.crossTx.GetTxIndices()), "txHash", hex.EncodeToString(tx.Hash()))
-	err = r.sendTx2MainChain(tx)
+	rate, err := r.getProperFeeRate()
 	if err != nil {
-		return errors.Wrap(err, "sendTx2MainChain")
+		return err
 	}
-
-	return nil
+	tx, err := r.val.submitter.signCommit(info, cfg, height, rate)
+	if err != nil {
+		return err
+	}
+	rlog.Info("rollup submit", "round", info.cp.CommitRound, "bytes", types.Size(tx), "fee", tx.Fee,
+		"proofBytes", len(info.cp.AggregateValidatorSign), "signers", len(info.cp.ValidatorPubs), "pqUsed", r.val.pqUsed)
+	return r.sendTx2MainChain(tx)
 }

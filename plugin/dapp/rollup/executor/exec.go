@@ -37,7 +37,10 @@ func (r *rollup) Exec_Commit(cp *rolluptypes.CheckPoint, tx *types.Transaction, 
 
 	blkHashes := make([][]byte, len(headers))
 	for i, h := range headers {
-		roundInfo.CommitTxCount += int32(h.TxCount)
+		// Historical records keep the original count. V1 counts only this slice.
+		if cp.Batch.TxVersion == 0 {
+			roundInfo.CommitTxCount += int32(h.TxCount)
+		}
 		blkHashes[i] = sha256Hash(h)
 	}
 	roundInfo.BlockRootHash = common.ToHex(merkle.GetMerkleRoot(blkHashes))
@@ -62,6 +65,10 @@ func (r *rollup) Exec_Commit(cp *rolluptypes.CheckPoint, tx *types.Transaction, 
 	// 分叉后记录区块分段索引, 校验侧据此识别续接批(见 checkCommit 的 fragment 分支)
 	if r.isSecurityHardeningForkActive() {
 		status.BlockFragIndex = cp.GetBatch().GetBlockFragIndex()
+		status.FragmentTxVersion = 0
+		if status.BlockFragIndex > 0 {
+			status.FragmentTxVersion = cp.Batch.TxVersion
+		}
 	}
 	encodeVal = types.Encode(status)
 	receipt.KV = append(receipt.KV, &types.KeyValue{

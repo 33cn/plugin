@@ -237,6 +237,7 @@ ForkRetriveAsset=3150000
 ForkRetrivePerformRelay=0
 
 [fork.sub.rollup]
+ForkRollupNativeTx=-1
 Enable=25770000
 ForkSecurityHardening=-1
 

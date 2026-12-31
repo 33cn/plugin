@@ -5,14 +5,14 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/33cn/chain33/common/address"
-
-	"github.com/33cn/chain33/queue"
-
+	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/log"
+	"github.com/33cn/chain33/queue"
 	"github.com/33cn/chain33/rpc/grpcclient"
 	"github.com/33cn/chain33/system/consensus"
+	"github.com/33cn/chain33/system/crypto/leansphincs"
 	"github.com/33cn/chain33/types"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rollup/types"
 )
 
 const (
@@ -49,7 +49,6 @@ type RollUp struct {
 	val                  *validator
 	cache                *commitCache
 	cross                *crossTxHandler
-	lastFeeRate          int64
 }
 
 // Init init
@@ -75,11 +74,18 @@ func (r *RollUp) Init(base *consensus.BaseClient, subCfg []byte) {
 		panic("rollup must config authAccount")
 	}
 
+	if r.cfg.FullDataVersion > rtypes.NativeTxVersion || (!r.cfg.FullDataCommit && r.cfg.FullDataVersion != 0) {
+		panic("rollup: fullDataVersion=1 requires fullDataCommit; unsupported version")
+	}
+	if r.cfg.FullDataCommit && r.cfg.FullDataVersion == 0 {
+		if _, err := crypto.Load(leansphincs.Name, types.MaxHeight-1); err == nil {
+			panic("rollup: legacy full data is BLS-only; use headers or activate fullDataVersion=1 before enabling PQ")
+		}
+	}
 	r.chainCfg = chainCfg
 	r.ctx, r.cancel = context.WithCancel(base.Context)
 	r.initDone = make(chan struct{})
 	r.subChan = make(chan *types.TopicData, 32)
-	r.lastFeeRate = 100000
 	r.cross = &crossTxHandler{}
 	r.base = base
 	r.client = base.GetQueueClient()
@@ -128,15 +134,12 @@ func (r *RollUp) getKeyFromWallet(addr string) string {
 func (r *RollUp) initJob() {
 
 	// 等待获取钱包私钥
-	authKey := r.cfg.AuthKey
-
-	if authKey == "" {
-		var err error
-		r.cfg.AddressID, err = address.GetAddressType(r.cfg.AuthAccount)
-		if err != nil {
-			panic("invalid address type for authAccount config, " + r.cfg.AuthAccount)
-		}
-		authKey = r.getKeyFromWallet(r.cfg.AuthAccount)
+	keys := r.cfg
+	if keys.AuthKey == "" {
+		keys.AuthKey = r.getKeyFromWallet(keys.AuthAccount)
+	}
+	if keys.SubmitKey == "" && keys.SubmitAccount != "" {
+		keys.SubmitKey = r.getKeyFromWallet(keys.SubmitAccount)
 	}
 	valPubs := r.getValidatorPubKeys()
 	status := r.getRollupStatus()
@@ -153,7 +156,12 @@ func (r *RollUp) initJob() {
 	}
 
 	rlog.Info("Init rollup validator start...")
-	r.val.init(authKey, valPubs, status)
+	if err := r.val.init(keys, valPubs, status); err != nil {
+		panic(err)
+	}
+	if status.BlockFragIndex > 0 && (!r.cfg.FullDataCommit || status.FragmentTxVersion != r.cfg.FullDataVersion) {
+		panic("rollup: resume the unfinished block with its original fullDataVersion")
+	}
 	rlog.Info("Init rollup validator stop...")
 	r.nextBuildRound = status.CommitRound + 1
 	r.initFragIndex = status.BlockFragIndex
@@ -217,7 +225,7 @@ func (r *RollUp) syncRollupState() {
 			valPubs := r.getValidatorPubKeys()
 			status := r.getRollupStatus()
 
-			if len(valPubs.GetBlsPubs()) > 0 {
+			if valPubs != nil {
 				r.val.updateValidators(valPubs)
 			}
 
