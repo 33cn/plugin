@@ -349,7 +349,7 @@ func coldAddressOfMiner(cmd *cobra.Command, args []string) {
 	ctx.Run()
 }
 
-// CreateCloseTicketCmd creates an unsigned close transaction.
+// CreateCloseTicketCmd creates an unsigned close or lists migration deadlines.
 func CreateCloseTicketCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "create_close",
@@ -365,6 +365,7 @@ func addCreateCloseTicket(cmd *cobra.Command) {
 	cmd.MarkFlagRequired("miner_addr")
 	cmd.Flags().StringP("return_addr", "r", "", "return address filter (optional)")
 	cmd.Flags().String("sign_addr", "", "fee quote for this authorized signer (default miner_addr)")
+	cmd.Flags().Bool("plan", false, "list all matching tickets and earliest close times instead of creating a transaction")
 	cmd.Flags().Int32P("status", "s", 1, "ticket status (default 1:opened tickets 2: mined tickets)")
 	cmd.Flags().Int64P("withdraw_time", "w", 172800, "ticketWithdrawTime")
 	cmd.Flags().Int64P("miner_wait_time", "i", 7200, "ticketMinerWaitTime")
@@ -381,6 +382,7 @@ func createCloseTicket(cmd *cobra.Command, args []string) {
 
 	paraName, _ := cmd.Flags().GetString("paraName")
 	signer, _ := cmd.Flags().GetString("sign_addr")
+	plan, _ := cmd.Flags().GetBool("plan")
 	minerAddr, returnAddr, signer = normalized(minerAddr), normalized(returnAddr), normalized(signer)
 	if signer == "" {
 		signer = minerAddr
@@ -423,21 +425,33 @@ func createCloseTicket(cmd *cobra.Command, args []string) {
 		return
 	}
 
+	p := &ty.TicketMinerParam{TicketWithdrawTime: withdrawTime, TicketMinerWaitTime: minerWaitTime}
 	var ids []string
 	for _, v := range res.Tickets {
 		if v.GetMinerAddress() != minerAddr || v.Status != status || (returnAddr != "" && returnAddr != v.ReturnAddress) {
+			continue
+		}
+		at, ok := ty.CloseTime(v, p)
+		if !ok {
+			continue
+		}
+		if plan {
+			fmt.Printf("id=%s miner=%s return=%s status=%d price=%d reward=%d earliestCloseUnix=%d mature=%t\n", v.TicketId, v.MinerAddress, v.ReturnAddress, v.Status, v.Price, v.MinerValue, at, now >= at)
 			continue
 		}
 		if signer != v.MinerAddress && signer != v.ReturnAddress {
 			fmt.Fprintln(os.Stderr, "sign_addr must be the miner or return address for every selected ticket; use --return_addr to filter")
 			return
 		}
-		if v.CreateTime+withdrawTime < now && (v.Status == ty.TicketOpened || v.MinerTime+minerWaitTime < now) {
+		if now >= at {
 			ids = append(ids, v.TicketId)
 		}
 		if len(ids) == 200 {
 			break
 		}
+	}
+	if plan {
+		return
 	}
 	if len(ids) == 0 {
 		fmt.Fprintln(os.Stderr, "no mature tickets to close")

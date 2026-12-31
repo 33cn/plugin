@@ -6,13 +6,11 @@ package wallet
 
 import (
 	"encoding/hex"
-	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/33cn/chain33/system/address/eth"
 
 	"github.com/pkg/errors"
 
@@ -22,6 +20,8 @@ import (
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/common/log/log15"
+	"github.com/33cn/chain33/system/address/pq"
+	"github.com/33cn/chain33/system/crypto/leansphincs"
 	"github.com/33cn/chain33/types"
 	wcom "github.com/33cn/chain33/wallet/common"
 	ty "github.com/33cn/plugin/plugin/dapp/ticket/types"
@@ -54,10 +54,11 @@ type ticketPolicy struct {
 }
 
 type subConfig struct {
-	MinerWaitTime  string   `json:"minerWaitTime"`
-	ForceMining    bool     `json:"forceMining"`
-	Minerdisable   bool     `json:"minerdisable"`
-	Minerwhitelist []string `json:"minerwhitelist"`
+	LegacyRenewalStopHeight int64    `json:"legacyRenewalStopHeight"`
+	MinerWaitTime           string   `json:"minerWaitTime"`
+	ForceMining             bool     `json:"forceMining"`
+	Minerdisable            bool     `json:"minerdisable"`
+	Minerwhitelist          []string `json:"minerwhitelist"`
 }
 
 func (policy *ticketPolicy) initMingTicketTicker(wait time.Duration) {
@@ -136,6 +137,7 @@ func (policy *ticketPolicy) Init(walletBiz wcom.WalletOperate, sub []byte) {
 
 // OnClose close
 func (policy *ticketPolicy) OnClose() {
+	policy.stopTimeout()
 	policy.getMingTicketTicker().Stop()
 }
 
@@ -179,7 +181,7 @@ func (policy *ticketPolicy) OnAddBlockTx(block *types.BlockDetail, tx *types.Tra
 		}
 	}
 
-	if policy.checkNeedFlushTicket(tx, receipt) {
+	if index != 0 && policy.checkNeedFlushTicket(tx, receipt) {
 		policy.needFlush = true
 	}
 	return wtxdetail
@@ -228,31 +230,43 @@ func (policy *ticketPolicy) SignTransaction(key crypto.PrivKey, req *types.ReqSi
 // OnWalletLocked process lock event
 func (policy *ticketPolicy) OnWalletLocked() {
 	// 钱包锁住时，不允许挖矿
-	atomic.CompareAndSwapInt32(&policy.isTicketLocked, 0, 1)
+	policy.stopTimeout()
 	FlushTicket(policy.getAPI())
 }
 
-// 解锁超时处理，需要区分整个钱包的解锁或者只挖矿的解锁
-func (policy *ticketPolicy) resetTimeout(Timeout int64) {
-	if policy.minertimeout == nil {
-		policy.minertimeout = time.AfterFunc(time.Second*time.Duration(Timeout), func() {
-			//wallet.isTicketLocked = true
-			atomic.CompareAndSwapInt32(&policy.isTicketLocked, 0, 1)
-		})
-	} else {
-		policy.minertimeout.Reset(time.Second * time.Duration(Timeout))
+func (policy *ticketPolicy) stopTimeout() {
+	policy.mtx.Lock()
+	defer policy.mtx.Unlock()
+	if policy.minertimeout != nil {
+		policy.minertimeout.Stop()
+		policy.minertimeout = nil
 	}
+	atomic.StoreInt32(&policy.isTicketLocked, 1)
 }
 
-// OnWalletUnlocked process unlock event
+// OnWalletUnlocked also invalidates a stale ticket-only unlock timer.
 func (policy *ticketPolicy) OnWalletUnlocked(param *types.WalletUnLock) {
+	policy.stopTimeout()
 	if param.WalletOrTicket {
-		atomic.CompareAndSwapInt32(&policy.isTicketLocked, 1, 0)
+		policy.mtx.Lock()
+		atomic.StoreInt32(&policy.isTicketLocked, 0)
 		if param.Timeout != 0 {
-			policy.resetTimeout(param.Timeout)
+			var timer *time.Timer
+			timer = time.AfterFunc(time.Second*time.Duration(param.Timeout), func() {
+				policy.mtx.Lock()
+				if policy.minertimeout != timer {
+					policy.mtx.Unlock()
+					return
+				}
+				policy.minertimeout = nil
+				atomic.StoreInt32(&policy.isTicketLocked, 1)
+				policy.mtx.Unlock()
+				FlushTicket(policy.getAPI())
+			})
+			policy.minertimeout = timer
 		}
+		policy.mtx.Unlock()
 	}
-	// 钱包解锁时，需要刷新，通知挖矿
 	FlushTicket(policy.getAPI())
 }
 
@@ -267,19 +281,31 @@ func (policy *ticketPolicy) OnImportPrivateKey(acc *types.Account) {
 
 // OnAddBlockFinish process finish block
 func (policy *ticketPolicy) OnAddBlockFinish(block *types.BlockDetail) {
-	if policy.needFlush {
-		// 新增区块，由于ticket具有锁定期，所以这里不需要刷新
-		//policy.flushTicket()
+	if policy.needFlush || policy.signerHeightChanged(block) {
+		FlushTicket(policy.getAPI())
 	}
 	policy.needFlush = false
 }
 
 // OnDeleteBlockFinish process finish block
 func (policy *ticketPolicy) OnDeleteBlockFinish(block *types.BlockDetail) {
-	if policy.needFlush {
+	if policy.needFlush || policy.signerHeightChanged(block) {
 		FlushTicket(policy.getAPI())
 	}
 	policy.needFlush = false
+}
+
+// Refresh the next-block snapshot on either side of an activation or reorg.
+func (policy *ticketPolicy) signerHeightChanged(block *types.BlockDetail) bool {
+	if block.GetBlock() == nil {
+		return false
+	}
+	height := block.Block.Height + 1
+	cfg := policy.getAPI().GetConfig()
+	m := cfg.GetModuleConfig()
+	return height == cfg.GetFork(types.ForkQuantumSunset) ||
+		(m.Address != nil && height == m.Address.EnableHeight[pq.Name]) ||
+		(m.Crypto != nil && height == m.Crypto.EnableHeight[leansphincs.Name])
 }
 
 // FlushTicket flush ticket
@@ -293,6 +319,16 @@ func FlushTicket(api client.QueueProtocolAPI) {
 }
 
 func (policy *ticketPolicy) needFlushTicket(tx *types.Transaction, receipt *types.ReceiptData) bool {
+	// An owner can close a delegated ticket without the miner signing.
+	for _, log := range receipt.Logs {
+		switch log.Ty {
+		case ty.TyLogNewTicket, ty.TyLogCloseTicket, ty.TyLogMinerTicket:
+			var event ty.ReceiptTicket
+			if types.Decode(log.Log, &event) == nil && policy.walletOperate.AddrInWallet(event.Addr) {
+				return true
+			}
+		}
+	}
 	return policy.store.checkAddrIsInWallet(tx.From())
 }
 
@@ -328,14 +364,10 @@ func (policy *ticketPolicy) forceCloseTicketByReturnAddr(height int64, minerAddr
 	}
 	var hashes types.ReplyHashes
 	for _, acc := range acclist {
-		key, err := operater.GetPrivKeyByAddr(acc.GetAddr())
+		key, addressID, err := policy.signingKey(acc.GetAddr(), height)
 		if err != nil {
 			bizlog.Error("forceCloseTicketByAddr", "GetPrivKeyByAddr error", err, "addr", acc.GetAddr(), "minerAddr", minerAddr)
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 		returnAddr := address.PubKeyToAddr(addressID, key.PubKey().Bytes())
 		if len(tListMap[returnAddr]) == 0 {
@@ -367,14 +399,10 @@ func (policy *ticketPolicy) forceCloseAllTicket(height int64) (*types.ReplyHashe
 
 	var hashes types.ReplyHashes
 	for _, acc := range acclist {
-		key, err := operater.GetPrivKeyByAddr(acc.GetAddr())
+		key, addressID, err := policy.signingKey(acc.GetAddr(), height)
 		if err != nil {
 			bizlog.Error("forceCloseTicketByAddr", "GetPrivKeyByAddr error", err, "addr", acc.GetAddr())
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 
 		addr := address.PubKeyToAddr(addressID, key.PubKey().Bytes())
@@ -428,28 +456,12 @@ func (policy *ticketPolicy) getForceCloseTickets(addr string) ([]*ty.Ticket, err
 
 func (policy *ticketPolicy) forceCloseTicketList(height int64, priv crypto.PrivKey, addressID int32, tlist []*ty.Ticket) ([]byte, error) {
 	var ids []string
-	var tl []*ty.Ticket
 	now := types.Now().Unix()
-	chain33Cfg := policy.walletOperate.GetAPI().GetConfig()
-	cfg := ty.GetTicketMinerParam(chain33Cfg, height)
-
+	cfg := ty.GetTicketMinerParam(policy.getAPI().GetConfig(), height)
 	for _, t := range tlist {
-		if !t.IsGenesis {
-
-			if t.Status == ty.TicketOpened && now-t.GetCreateTime() < cfg.TicketWithdrawTime {
-				continue
-			}
-			if t.Status == ty.TicketMined && now-t.GetCreateTime() < cfg.TicketWithdrawTime {
-				continue
-			}
-			if t.Status == ty.TicketMined && now-t.GetMinerTime() < cfg.TicketMinerWaitTime {
-				continue
-			}
+		if at, ok := ty.CloseTime(t, cfg); ok && now >= at {
+			ids = append(ids, t.TicketId)
 		}
-		tl = append(tl, t)
-	}
-	for i := 0; i < len(tl); i++ {
-		ids = append(ids, tl[i].TicketId)
 	}
 	if len(ids) > 0 {
 		return policy.closeTickets(priv, addressID, ids)
@@ -472,43 +484,6 @@ func (policy *ticketPolicy) closeTickets(priv crypto.PrivKey, addressID int32, i
 	return policy.getWalletOperate().SendTransaction(ta, []byte(ty.TicketX), priv, addressID, "")
 }
 
-func (policy *ticketPolicy) getTicketsByStatus(status int32) ([]*ty.Ticket, [][]byte, error) {
-	operater := policy.getWalletOperate()
-	accounts, err := operater.GetWalletAccounts()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	ok, err := operater.CheckWalletStatus()
-	if !ok && err != types.ErrOnlyTicketUnLocked {
-		return nil, nil, err
-	}
-	//循环遍历所有的账户-->保证钱包已经解锁
-	var tickets []*ty.Ticket
-	var privs [][]byte
-	for _, acc := range accounts {
-		t, err := policy.getTickets(acc.Addr, status)
-		if err == types.ErrNotFound {
-			continue
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if t != nil {
-			priv, err := operater.GetPrivKeyByAddr(acc.Addr)
-			if err != nil {
-				return nil, nil, err
-			}
-			privs = append(privs, priv.Bytes())
-			tickets = append(tickets, t...)
-		}
-	}
-	if len(tickets) == 0 {
-		return nil, nil, ty.ErrNoTicket
-	}
-	return tickets, privs, nil
-}
-
 func (policy *ticketPolicy) setAutoMining(flag int32) {
 	atomic.StoreInt32(&policy.autoMinerFlag, flag)
 }
@@ -524,23 +499,12 @@ func (policy *ticketPolicy) closeTicketsByAddr(height int64, priv crypto.PrivKey
 		return nil, err
 	}
 	var ids []string
-	var tl []*ty.Ticket
 	now := types.Now().Unix()
-	chain33Cfg := policy.walletOperate.GetAPI().GetConfig()
-	cfg := ty.GetTicketMinerParam(chain33Cfg, height)
+	cfg := ty.GetTicketMinerParam(policy.getAPI().GetConfig(), height)
 	for _, t := range tlist {
-		if !t.IsGenesis {
-			if now-t.GetCreateTime() < cfg.TicketWithdrawTime {
-				continue
-			}
-			if now-t.GetMinerTime() < cfg.TicketMinerWaitTime {
-				continue
-			}
+		if at, ok := ty.CloseTime(t, cfg); ok && t.Status == ty.TicketMined && now >= at {
+			ids = append(ids, t.TicketId)
 		}
-		tl = append(tl, t)
-	}
-	for i := 0; i < len(tl); i++ {
-		ids = append(ids, tl[i].TicketId)
 	}
 	if len(ids) > 0 {
 		return policy.closeTickets(priv, addressID, ids)
@@ -556,13 +520,9 @@ func (policy *ticketPolicy) closeAllTickets(height int64) (int, error) {
 	}
 	var hashes [][]byte
 	for _, acc := range acclist {
-		key, err := operater.GetPrivKeyByAddr(acc.GetAddr())
+		key, addressID, err := policy.signingKey(acc.GetAddr(), height)
 		if err != nil {
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 		hash, err := policy.closeTicketsByAddr(height, key, addressID)
 		if err != nil {
@@ -617,14 +577,9 @@ func (policy *ticketPolicy) processFees() error {
 	}
 
 	for _, acc := range acclist {
-		var key crypto.PrivKey
-		key, err = policy.getWalletOperate().GetPrivKeyByAddr(acc.GetAddr())
-		if err != nil {
+		key, addressID, keyErr := policy.signingKey(acc.GetAddr(), policy.getWalletOperate().GetBlockHeight()+1)
+		if keyErr != nil {
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 		e := policy.processFee(key, addressID)
 		if e != nil {
@@ -653,6 +608,12 @@ func (policy *ticketPolicy) withdrawFromTicketOne(priv crypto.PrivKey, addressID
 
 func (policy *ticketPolicy) openticket(mineraddr, returnaddr string, priv crypto.PrivKey, addressID, count int32) ([]byte, error) {
 	bizlog.Info("openticket", "mineraddr", mineraddr, "returnaddr", returnaddr, "count", count)
+	if count <= 0 || address.PubKeyToAddr(addressID, priv.PubKey().Bytes()) != mineraddr {
+		return nil, ty.ErrTicketIdentity
+	}
+	if err := policy.checkRenewal(policy.walletOperate.GetBlockHeight()+1, mineraddr, returnaddr); err != nil {
+		return nil, err
+	}
 	if count > ty.TicketCountOpenOnce {
 		count = ty.TicketCountOpenOnce
 		bizlog.Info("openticket", "Update count", "wait for another open")
@@ -662,7 +623,7 @@ func (policy *ticketPolicy) openticket(mineraddr, returnaddr string, priv crypto
 	topen := &ty.TicketOpen{MinerAddress: mineraddr, ReturnAddress: returnaddr, Count: count, RandSeed: types.Now().UnixNano()}
 	hashList := make([][]byte, int(count))
 	for i := 0; i < int(count); i++ {
-		privHash := common.Sha256([]byte(fmt.Sprintf("%x:%d:%d", priv.Bytes(), i, topen.RandSeed)))
+		privHash := ty.TicketPrivHash(priv, i, strconv.FormatInt(topen.RandSeed, 10))
 		pubHash := common.Sha256(privHash)
 		hashList[i] = pubHash
 	}
@@ -676,6 +637,9 @@ func (policy *ticketPolicy) buyTicketOne(height int64, priv crypto.PrivKey, addr
 	//ticket balance and coins balance
 	addr := address.PubKeyToAddr(addressID, priv.PubKey().Bytes())
 	operater := policy.getWalletOperate()
+	if err := policy.checkRenewal(height, addr, addr); err != nil {
+		return nil, 0, err
+	}
 	acc1, err := operater.GetBalance(addr, policy.getWalletOperate().GetAPI().GetConfig().GetCoinExec())
 	if err != nil {
 		return nil, 0, err
@@ -732,13 +696,9 @@ func (policy *ticketPolicy) buyTicket(height int64) ([][]byte, int, error) {
 	var hashes [][]byte
 	bizlog.Debug("ticketPolicy buyTicket begin")
 	for _, acc := range acclist {
-		priv, err := policy.getWalletOperate().GetPrivKeyByAddr(acc.GetAddr())
+		priv, addressID, err := policy.signingKey(acc.GetAddr(), height)
 		if err != nil {
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 		hash, n, err := policy.buyTicketOne(height, priv, addressID)
 		if err != nil {
@@ -810,6 +770,10 @@ func (policy *ticketPolicy) buyMinerAddrTicketOne(height int64, priv crypto.Priv
 			bizlog.Info("buyMinerAddrTicketOne Cold Addr not in MinerWhiteList", "addr", addrs[i])
 			continue
 		}
+		if err := policy.checkRenewal(height, addr, addrs[i]); err != nil {
+			bizlog.Warn("delegated renewal stopped", "miner", addr, "return", addrs[i], "err", err)
+			continue
+		}
 		acc, err := policy.getWalletOperate().GetBalance(addrs[i], ty.TicketX)
 		if err != nil {
 			return nil, 0, err
@@ -840,13 +804,9 @@ func (policy *ticketPolicy) buyMinerAddrTicket(height int64) ([][]byte, int, err
 	var hashes [][]byte
 	bizlog.Debug("ticketPolicy buyMinerAddrTicket begin")
 	for _, acc := range acclist {
-		priv, err := policy.getWalletOperate().GetPrivKeyByAddr(acc.GetAddr())
+		priv, addressID, err := policy.signingKey(acc.GetAddr(), height)
 		if err != nil {
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 		hashlist, n, err := policy.buyMinerAddrTicketOne(height, priv, addressID)
 		if err != nil {
@@ -872,13 +832,9 @@ func (policy *ticketPolicy) withdrawFromTicket() (hashes [][]byte, err error) {
 		return nil, err
 	}
 	for _, acc := range acclist {
-		priv, err := policy.getWalletOperate().GetPrivKeyByAddr(acc.GetAddr())
+		priv, addressID, err := policy.signingKey(acc.GetAddr(), policy.getWalletOperate().GetBlockHeight()+1)
 		if err != nil {
 			continue
-		}
-		var addressID int32 = address.DefaultID
-		if common.IsHex(acc.GetAddr()) {
-			addressID = eth.ID
 		}
 
 		hash, err := policy.withdrawFromTicketOne(priv, addressID)

@@ -15,9 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/33cn/chain33/common/address"
-	"github.com/33cn/chain33/system/address/eth"
-
 	"github.com/33cn/chain33/common"
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/difficulty"
@@ -25,12 +22,12 @@ import (
 	vrf "github.com/33cn/chain33/common/vrf/secp256k1"
 	"github.com/33cn/chain33/queue"
 	drivers "github.com/33cn/chain33/system/consensus"
+	"github.com/33cn/chain33/system/crypto/leansphincs"
 	driver "github.com/33cn/chain33/system/dapp"
 	cty "github.com/33cn/chain33/system/dapp/coins/types"
 	"github.com/33cn/chain33/types"
 	ty "github.com/33cn/plugin/plugin/dapp/ticket/types"
 	secp256k1 "github.com/btcsuite/btcd/btcec/v2"
-	"github.com/golang/protobuf/proto"
 )
 
 var (
@@ -51,8 +48,8 @@ func init() {
 type Client struct {
 	*drivers.BaseClient
 	//ticket map for miner
-	ticketsMap map[string]*ty.Ticket
-	privmap    map[string]crypto.PrivKey
+	ticketsMap map[string]*candidate
+	refreshMu  sync.Mutex
 	ticketmu   sync.Mutex
 	done       chan struct{}
 	subcfg     *subConfig
@@ -65,8 +62,9 @@ type genesisTicket struct {
 }
 
 type subConfig struct {
-	GenesisBlockTime int64            `json:"genesisBlockTime"`
-	Genesis          []*genesisTicket `json:"genesis"`
+	LegacyMiningStopHeight int64            `json:"legacyMiningStopHeight"`
+	GenesisBlockTime       int64            `json:"genesisBlockTime"`
+	Genesis                []*genesisTicket `json:"genesis"`
 	// FlushTicketInterval flush ticket status backend interval
 	FlushTicketInterval int64 `json:"flushTicketInterval"`
 }
@@ -86,8 +84,7 @@ func New(cfg *types.Consensus, sub []byte) queue.Module {
 	}
 	t := &Client{
 		BaseClient: c,
-		ticketsMap: make(map[string]*ty.Ticket),
-		privmap:    nil,
+		ticketsMap: make(map[string]*candidate),
 		ticketmu:   sync.Mutex{},
 		done:       make(chan struct{}),
 		subcfg:     &subcfg}
@@ -182,95 +179,10 @@ func (client *Client) ProcEvent(msg *queue.Message) bool {
 	return true
 }
 
-func (client *Client) privFromBytes(privkey []byte) (crypto.PrivKey, error) {
-	cr, err := crypto.Load(types.GetSignName("", types.SECP256K1), -1)
-	if err != nil {
-		return nil, err
-	}
-	return cr.PrivKeyFromBytes(privkey)
-}
-
-func (client *Client) getTickets() ([]*ty.Ticket, []crypto.PrivKey, error) {
-	resp, err := client.GetAPI().ExecWalletFunc("ticket", "WalletGetTickets", &types.ReqNil{})
-	if err != nil {
-		return nil, nil, err
-	}
-	reply := resp.(*ty.ReplyWalletTickets)
-	var keys []crypto.PrivKey
-	for i := 0; i < len(reply.Privkeys); i++ {
-		priv, err := client.privFromBytes(reply.Privkeys[i])
-		if err != nil {
-			return nil, nil, err
-		}
-		keys = append(keys, priv)
-	}
-	tlog.Info("getTickets", "ticket n", len(reply.Tickets), "nkey", len(keys))
-	return reply.Tickets, keys, nil
-}
-
 func (client *Client) getTicketCount() int64 {
 	client.ticketmu.Lock()
 	defer client.ticketmu.Unlock()
 	return int64(len(client.ticketsMap))
-}
-
-func (client *Client) setTicket(tlist *ty.ReplyTicketList, privmap map[string]crypto.PrivKey) {
-	client.ticketmu.Lock()
-	defer client.ticketmu.Unlock()
-	client.ticketsMap = make(map[string]*ty.Ticket)
-	if tlist == nil || privmap == nil {
-		client.ticketsMap = nil
-		client.privmap = nil
-		return
-	}
-	for _, ticket := range tlist.Tickets {
-		client.ticketsMap[ticket.GetTicketId()] = ticket
-	}
-	//client.tlist = tlist
-	client.privmap = privmap
-	tlog.Debug("setTicket", "n", len(tlist.GetTickets()))
-}
-
-func (client *Client) flushTicket() error {
-	//list accounts
-	tickets, privs, err := client.getTickets()
-	if err == types.ErrWalletIsLocked || err == ty.ErrNoTicket {
-		tlog.Error("flushTicket error", "err", err.Error())
-		client.setTicket(nil, nil)
-		return nil
-	}
-	if err != nil {
-		tlog.Error("flushTicket error", "err", err)
-		return err
-	}
-	client.setTicket(&ty.ReplyTicketList{Tickets: tickets}, getPrivMap(privs, tickets))
-	return nil
-}
-
-func getPrivMap(privs []crypto.PrivKey, tickets []*ty.Ticket) map[string]crypto.PrivKey {
-	list := make(map[string]crypto.PrivKey)
-	tempMinerList := make(map[string]string)
-	for _, ts := range tickets {
-		addr := strings.Split(ts.GetTicketId(), ":")[0]
-		tempMinerList[addr] = ts.GetTicketId()
-	}
-
-	for addr := range tempMinerList {
-		var addressID int32 = address.DefaultID
-		if common.IsHex(addr) {
-			addressID = eth.ID
-		}
-
-		for _, pk := range privs {
-			newAddr := address.PubKeyToAddr(addressID, pk.PubKey().Bytes())
-			if newAddr == addr {
-				list[addr] = pk
-			}
-
-		}
-	}
-
-	return list
 }
 
 // checkMinerExecer 分叉后挖矿交易必须由 ticket 执行器执行。
@@ -369,7 +281,7 @@ func (client *Client) CheckBlock(parent *types.Block, current *types.BlockDetail
 		return types.ErrBlockHeight
 	}
 	//判断exec 是否成功
-	if current.Receipts[0].Ty != types.ExecOk {
+	if len(current.Receipts) == 0 || current.Receipts[0].GetTy() != types.ExecOk {
 		return types.ErrCoinBaseExecErr
 	}
 	//check reward 的值是否正确
@@ -430,7 +342,10 @@ func (client *Client) CheckBlock(parent *types.Block, current *types.BlockDetail
 			input = miner.PrivHash
 		}
 		minerTx := current.Block.Txs[0]
-		if err = vrfVerify(minerTx.Signature.Pubkey, input, miner.VrfProof, miner.VrfHash); err != nil {
+		if types.ExtractCryptoID(minerTx.GetSignature().GetTy()) == leansphincs.ID {
+			return ty.ErrPQTicketVRF
+		}
+		if err = vrfVerify(minerTx.GetSignature().GetPubkey(), input, miner.VrfProof, miner.VrfHash); err != nil {
 			return err
 		}
 	} else {
@@ -578,48 +493,30 @@ func printBInt(data *big.Int) string {
 	return strings.Repeat("0", 64-len(txt)) + txt
 }
 
-func (client *Client) searchTargetTicket(parent, block *types.Block) (*ty.Ticket, crypto.PrivKey, *big.Int, []byte, string, error) {
+func (client *Client) searchTargetTicket(parent, block *types.Block) (*candidate, *big.Int, []byte, error) {
 	cfg := client.GetAPI().GetConfig()
-	bits := parent.Difficulty
-	diff, modify, err := client.getNextTarget(parent, bits)
+	diff, modify, err := client.getNextTarget(parent, parent.Difficulty)
 	if err != nil {
-		return nil, nil, nil, nil, "", err
+		return nil, nil, nil, err
 	}
+	frozen := ty.GetTicketMinerParam(cfg, block.Height).TicketFrozenTime
 	client.ticketmu.Lock()
 	defer client.ticketmu.Unlock()
-	for ticketID, ticket := range client.ticketsMap {
+	for _, c := range client.ticketsMap {
 		if client.IsClosed() {
-			return nil, nil, nil, nil, "", nil
+			break
 		}
-		if ticket == nil {
-			tlog.Warn("Client searchTargetTicket ticket is nil", "ticketID", ticketID)
+		if !c.IsGenesis && block.BlockTime-c.CreateTime <= frozen {
 			continue
 		}
-		//已经到成熟期
-		if !ticket.GetIsGenesis() && (block.BlockTime-ticket.GetCreateTime() <= ty.GetTicketMinerParam(cfg, block.Height).TicketFrozenTime) {
+		if err := client.eligible(c, cfg, block.Height); err != nil {
 			continue
 		}
-		// 查找私钥
-		priv, ok := client.privmap[ticket.MinerAddress]
-		if !ok {
-			tlog.Error("Client searchTargetTicket can't find private key", "MinerAddress", ticket.MinerAddress)
-			continue
+		if client.getCurrentTarget(block.BlockTime, c.TicketId, modify, c.reveal).Cmp(diff) < 0 {
+			return c, diff, modify, nil
 		}
-
-		privHash, err := genPrivHash(priv, ticketID)
-		if err != nil {
-			tlog.Error("Client searchTargetTicket genPrivHash ", "error", err)
-			continue
-		}
-		currentdiff := client.getCurrentTarget(block.BlockTime, ticket.TicketId, modify, privHash)
-		if currentdiff.Cmp(diff) >= 0 { //难度要大于前一个，注意数字越小难度越大
-			continue
-		}
-		tlog.Info("currentdiff", "hex", printBInt(currentdiff))
-		tlog.Info("FindBlock", "height------->", block.Height, "ntx", len(block.Txs))
-		return ticket, priv, diff, modify, ticketID, nil
 	}
-	return nil, nil, nil, nil, "", nil
+	return nil, nil, nil, nil
 }
 
 func (client *Client) delTicket(ticketID string) {
@@ -635,21 +532,19 @@ func (client *Client) delTicket(ticketID string) {
 func (client *Client) Miner(block *types.Block) error {
 	//add miner address
 	parentBlock := client.GetCurrentBlock()
-	ticket, priv, diff, modify, ticketID, err := client.searchTargetTicket(parentBlock, block)
+	ticket, diff, modify, err := client.searchTargetTicket(parentBlock, block)
 	if err != nil {
 		tlog.Error("Miner", "err", err)
-		lastBlock, err := client.RequestLastBlock()
-		if err != nil {
-			tlog.Error("Miner.RequestLastBlock", "err", err)
+		if lastBlock, refreshErr := client.RequestLastBlock(); refreshErr == nil && lastBlock != nil {
+			client.SetCurrentBlock(lastBlock)
 		}
-		client.SetCurrentBlock(lastBlock)
 		return err
 	}
 	if ticket == nil {
-		return errors.New("ticket is nil")
+		return ty.ErrNoTicket
 	}
 	newBlock := *block
-	err = client.addMinerTx(parentBlock, &newBlock, diff, priv, ticket.TicketId, modify)
+	err = client.addMinerTx(parentBlock, &newBlock, diff, ticket, modify)
 	if err != nil {
 		return err
 	}
@@ -663,7 +558,7 @@ func (client *Client) Miner(block *types.Block) error {
 	if err != nil {
 		return err
 	}
-	client.delTicket(ticketID)
+	client.delTicket(ticket.TicketId)
 	return nil
 }
 
@@ -684,28 +579,44 @@ func genPrivHash(priv crypto.PrivKey, tid string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		privStr := fmt.Sprintf("%x:%d:%s", priv.Bytes(), countNum, seed)
-		privHash = common.Sha256([]byte(privStr))
+		privHash = ty.TicketPrivHash(priv, countNum, seed)
 	}
 	return privHash, nil
 }
 
-func (client *Client) addMinerTx(parent, block *types.Block, diff *big.Int, priv crypto.PrivKey, tid string, modify []byte) error {
+func (client *Client) addMinerTx(parent, block *types.Block, diff *big.Int, c *candidate, modify []byte) error {
 	//return 0 always
 	cfg := client.GetAPI().GetConfig()
 	fee := calcTotalFee(block)
 
 	var ticketAction ty.TicketAction
 	miner := &ty.TicketMiner{}
-	miner.TicketId = tid
+	miner.TicketId = c.TicketId
 	miner.Bits = difficulty.BigToCompact(diff)
 	miner.Modify = modify
 	miner.Reward = ty.GetTicketMinerParam(cfg, block.Height).CoinReward + fee
-	privHash, err := genPrivHash(priv, tid)
-	if err != nil {
+	if err := client.eligible(c, cfg, block.Height); err != nil {
 		return err
 	}
-	miner.PrivHash = privHash
+	if c.MinerAddress != c.addr || ty.CheckMiningHash(c.Ticket, c.reveal) != nil {
+		return ty.ErrTicketIdentity
+	}
+	var legacy crypto.PrivKey
+	if !c.isPQ() {
+		wallet, err := localMiningWallet()
+		if err != nil {
+			return err
+		}
+		legacy, err = wallet.LegacyMiningKey(c.addr, block.Height)
+		if err != nil {
+			return err
+		}
+		hash, err := genPrivHash(legacy, c.TicketId)
+		if err != nil || !bytes.Equal(hash, c.reveal) || !bytes.Equal(legacy.PubKey().Bytes(), c.pubkey) {
+			return ty.ErrTicketIdentity
+		}
+	}
+	miner.PrivHash = c.reveal
 	//add vrf
 	if cfg.IsDappFork(block.Height, ty.TicketX, "ForkTicketVrf") {
 		var input []byte
@@ -719,7 +630,10 @@ func (client *Client) addMinerTx(parent, block *types.Block, diff *big.Int, priv
 		if input == nil {
 			input = miner.PrivHash
 		}
-		privKey, _ := secp256k1.PrivKeyFromBytes(priv.Bytes())
+		if legacy == nil {
+			return ty.ErrPQTicketVRF
+		}
+		privKey, _ := secp256k1.PrivKeyFromBytes(legacy.Bytes())
 		vrfPriv := &vrf.PrivateKey{PrivateKey: privKey.ToECDSA()}
 		vrfHash, vrfProof := vrfPriv.Evaluate(input)
 		miner.VrfHash = vrfHash[:]
@@ -728,16 +642,9 @@ func (client *Client) addMinerTx(parent, block *types.Block, diff *big.Int, priv
 
 	ticketAction.Value = &ty.TicketAction_Miner{Miner: miner}
 	ticketAction.Ty = ty.TicketActionMiner
-	tickerMinerAddr := strings.Split(tid, ":")[0]
-	var addressID = address.DefaultID
-	if common.IsHex(tickerMinerAddr) {
-		addressID = eth.ID
-	}
-	//构造transaction
-	tx := client.createMinerTx(&ticketAction, priv, int32(addressID))
-	//unshift
-	if tx == nil {
-		return ty.ErrEmptyMinerTx
+	tx, err := client.createMinerTx(&ticketAction, c, block.Height, legacy)
+	if err != nil {
+		return err
 	}
 	block.Difficulty = miner.Bits
 	//判断是替换还是append
@@ -749,16 +656,6 @@ func (client *Client) addMinerTx(parent, block *types.Block, diff *big.Int, priv
 		block.Txs[0] = tx
 	}
 	return nil
-}
-
-func (client *Client) createMinerTx(ticketAction proto.Message, priv crypto.PrivKey, addressID int32) *types.Transaction {
-	cfg := client.GetAPI().GetConfig()
-	tx, err := types.CreateFormatTx(cfg, "ticket", types.Encode(ticketAction))
-	if err != nil {
-		return nil
-	}
-	tx.Sign(types.EncodeSignID(types.SECP256K1, addressID), priv)
-	return tx
 }
 
 func (client *Client) createBlock() *types.Block {
@@ -809,6 +706,10 @@ func (client *Client) updateBlock(block *types.Block, txHashList [][]byte) (txLi
 
 // CreateBlock ticket create block func
 func (client *Client) CreateBlock() {
+	if err := ValidateMiningSchedule(client.GetAPI().GetConfig()); err != nil {
+		tlog.Error("ticket mining disabled: invalid CIP-002 deployment", "err", err)
+		return // sync/verification remains available for recovery
+	}
 	for {
 		if client.IsClosed() {
 			tlog.Info("create block stop")
@@ -827,7 +728,12 @@ func (client *Client) CreateBlock() {
 		block := client.createBlock()
 		txList := getTxHashes(block.Txs)
 		for err := client.Miner(block); err != nil; err = client.Miner(block) {
-			if err == queue.ErrIsQueueClosed {
+			if err == types.ErrWalletIsLocked || err == types.ErrOnlyTicketUnLocked {
+				client.flushTicket()
+			} else if err != ty.ErrNoTicket && err != queue.ErrIsQueueClosed {
+				tlog.Error("ticket mining failed", "height", block.Height, "err", err)
+			}
+			if err == queue.ErrIsQueueClosed || client.IsClosed() || !client.IsMining() || client.getTicketCount() == 0 {
 				break
 			}
 			//加入新的txs, 继续挖矿

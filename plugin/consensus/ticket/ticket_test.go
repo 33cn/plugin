@@ -128,41 +128,22 @@ func createBindMiner(cfg *types.Chain33Config, t *testing.T, m, r string, priv c
 	assert.Nil(t, err)
 	tx, err = types.FormatTx(cfg, "ticket", tx)
 	assert.Nil(t, err)
-	tx.Sign(types.SECP256K1, priv)
+	assert.NoError(t, ty.QuoteTicketFee(tx, r, cfg.GetMinTxFeeRate(), cfg.GetMaxTxFee(1)))
+	assert.NoError(t, tx.SignTx(types.SECP256K1, priv))
+	assert.True(t, tx.CheckSign(1))
 	return tx
 }
 
 func TestTicketMap(t *testing.T) {
 	c := Client{}
-	ticketList := &ty.ReplyTicketList{}
-	ticketList.Tickets = []*ty.Ticket{
-		{TicketId: "1111"},
-		{TicketId: "2222"},
-		{TicketId: "3333"},
-		{TicketId: "4444"},
-	}
-	privmap := make(map[string]crypto.PrivKey)
-	//通过privkey生成一个pubkey然后换算成对应的addr
-	cr, _ := crypto.Load("secp256k1", -1)
-	priv, _ := cr.PrivKeyFromBytes([]byte("2116459C0EC8ED01AA0EEAE35CAC5C96F94473F7816F114873291217303F6989"))
-	privmap["1111"] = priv
-	privmap["2222"] = priv
-	privmap["3333"] = priv
-	privmap["4444"] = priv
-
+	tickets := map[string]*candidate{"1111": {}, "2222": {}, "3333": {}, "4444": {}}
 	assert.Equal(t, c.getTicketCount(), int64(0))
-	c.setTicket(ticketList, privmap)
+	c.setTickets(tickets)
 	assert.Equal(t, c.getTicketCount(), int64(4))
 	c.delTicket("3333")
 	assert.Equal(t, c.getTicketCount(), int64(3))
 
-	c.setTicket(ticketList, nil)
-	assert.Equal(t, c.getTicketCount(), int64(0))
-
-	c.setTicket(nil, privmap)
-	assert.Equal(t, c.getTicketCount(), int64(0))
-
-	c.setTicket(nil, nil)
+	c.setTickets(nil)
 	assert.Equal(t, c.getTicketCount(), int64(0))
 	_, err := c.Query_GetTicketCount(&types.ReqNil{})
 	assert.Nil(t, err)
