@@ -30,13 +30,13 @@ import (
 
 // Exec 本合约执行逻辑
 func (evm *EVMExecutor) Exec(tx *types.Transaction, index int) (*types.Receipt, error) {
-	evm.CheckInit()
 	// 先转换消息
-	msg, err := evm.GetMessage(tx, index, nil)
+	msg, err := evm.getMessage(tx, index, nil, true)
 	if err != nil {
 		return nil, err
 	}
 
+	evm.CheckInit()
 	cfg := evm.GetAPI().GetConfig()
 	if !evmDebugInited {
 		conf := types.ConfSub(cfg, evmtypes.ExecutorName)
@@ -324,6 +324,16 @@ func (evm *EVMExecutor) CheckInit() {
 
 // GetMessage 目前的交易中，如果是coins交易，金额是放在payload的，但是合约不行，需要修改Transaction结构
 func (evm *EVMExecutor) GetMessage(tx *types.Transaction, index int, fromPtr *common.Address) (msg *common.Message, err error) {
+	return evm.getMessage(tx, index, fromPtr, false)
+}
+
+func (evm *EVMExecutor) getMessage(tx *types.Transaction, index int, fromPtr *common.Address, executing bool) (msg *common.Message, err error) {
+	if tx == nil {
+		return nil, types.ErrInvalidParam
+	}
+	if err := evmtypes.CheckCallerSignID(tx.GetSignature().GetTy()); err != nil {
+		return nil, err
+	}
 	var action evmtypes.EVMContractAction
 	err = types.Decode(tx.Payload, &action)
 	if err != nil {
@@ -332,7 +342,16 @@ func (evm *EVMExecutor) GetMessage(tx *types.Transaction, index int, fromPtr *co
 	// 此处暂时不考虑消息发送签名的处理，chain33在mempool中对签名做了检查
 	var from common.Address
 	if fromPtr == nil {
-		from = getCaller(tx)
+		from, err = getCaller(tx)
+		if err != nil {
+			// Only legacy (non-PQ) caller decode failures reached the old nil
+			// dereference. Preserve the historical fee receipt's error bytes
+			// without panicking; queries always get the actual decode error.
+			if executing && !evm.GetAPI().GetConfig().IsFork(evm.GetHeight(), types.ForkQuantumV1) {
+				return nil, types.ErrExecPanic
+			}
+			return nil, err
+		}
 	} else {
 		from = *fromPtr
 	}
@@ -454,9 +473,25 @@ func getDataHashKey(addr common.Address) []byte {
 	return []byte(fmt.Sprintf("mavl-%v-data-hash:%v", evmtypes.ExecutorName, addr))
 }
 
-// 从交易信息中获取交易发起人地址
-func getCaller(tx *types.Transaction) common.Address {
-	return *common.StringToAddress(tx.From())
+// The core owns signature validation at the block height. Only guard the
+// prerequisites of tx.From here; do not re-select crypto drivers on replay.
+func canDeriveCaller(sig *types.Signature) bool {
+	id := types.ExtractAddressID(sig.GetTy())
+	return address.CanPubKeyToAddr(id) && (id != types.EthAddressID || len(sig.GetPubkey()) != 0)
+}
+
+func getCaller(tx *types.Transaction) (common.Address, error) {
+	if err := evmtypes.CheckCallerSignID(tx.GetSignature().GetTy()); err != nil {
+		return common.Address{}, err
+	}
+	if !canDeriveCaller(tx.GetSignature()) {
+		return common.Address{}, types.ErrSign
+	}
+	from := common.StringToAddress(tx.From())
+	if from == nil {
+		return common.Address{}, types.ErrInvalidAddress
+	}
+	return *from, nil
 }
 
 // checkEvmBlockedAccount 在 EVM 执行内部拦截命中黑名单的地址（发送方/接收方/合约地址）。
