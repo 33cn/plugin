@@ -68,6 +68,11 @@ func TestQuantumTemplates(t *testing.T) {
 			cfg := types.NewChain33Config(raw)
 			require.Empty(t, tc.wantErr)
 			require.False(t, cfg.GetModuleConfig().DisableForkCheck)
+			for _, k := range []string{"token.ForkTokenBatchTransfer", "evm.ForkEVMPQVerify", "rollup.ForkRollupNativeTx"} {
+				if cfg.HasFork(k) {
+					require.Equal(t, int64(types.MaxHeight), cfg.GetFork(k), k)
+				}
+			}
 			pq.Init("pq", cfg, nil)
 			execName := cfg.ExecName("pq")
 			require.Equal(t, chain == "para", strings.HasPrefix(execName, "user.p."))
