@@ -493,27 +493,22 @@ func getTokenAssetsKey(addr string, db dbm.KVDB) (*types.ReplyStrings, error) {
 
 // AddTokenToAssets 添加个人资产列表
 func AddTokenToAssets(addr string, db dbm.KVDB, symbol string) []*types.KeyValue {
-	tokenAssets, err := getTokenAssetsKey(addr, db)
-	if err != nil {
-		return nil
-	}
-	if tokenAssets == nil {
-		tokenAssets = &types.ReplyStrings{}
-	}
+	kvs, _ := tokenAssetKVs(addr, db, symbol)
+	return kvs
+}
 
-	var found = false
-	for _, sym := range tokenAssets.Datas {
+func tokenAssetKVs(addr string, db dbm.KVDB, symbol string) ([]*types.KeyValue, error) {
+	assets, err := getTokenAssetsKey(addr, db)
+	if err != nil {
+		return nil, err
+	}
+	for _, sym := range assets.Datas {
 		if sym == symbol {
-			found = true
-			break
+			return []*types.KeyValue{{Key: calcTokenAssetsKey(addr), Value: types.Encode(assets)}}, nil
 		}
 	}
-	if !found {
-		tokenAssets.Datas = append(tokenAssets.Datas, symbol)
-	}
-	var kv []*types.KeyValue
-	kv = append(kv, &types.KeyValue{Key: calcTokenAssetsKey(addr), Value: types.Encode(tokenAssets)})
-	return kv
+	assets.Datas = append(assets.Datas, symbol)
+	return []*types.KeyValue{{Key: calcTokenAssetsKey(addr), Value: types.Encode(assets)}}, nil
 }
 
 func inBlacklist(symbol, key string, db dbm.KV) (bool, error) {

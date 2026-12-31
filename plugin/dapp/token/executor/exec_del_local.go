@@ -28,60 +28,33 @@ func (t *token) execDelLocal(receiptData *types.ReceiptData) ([]*types.KeyValue,
 }
 
 func (t *token) ExecDelLocal_Transfer(payload *types.AssetsTransfer, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecDelLocalLocalTransWithdraw(tx, receiptData, index)
-	if err != nil {
-		return nil, err
-	}
-	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.ActionTransfer,
-			Value: &tokenty.TokenAction_Transfer{
-				Transfer: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, true)
-		if err != nil {
-			return nil, err
-		}
-		set.KV = append(set.KV, kvs...)
-	}
-	return set, nil
+	return t.undoTransferIndex(tx, receiptData, index, payload.Cointoken)
 }
 
 func (t *token) ExecDelLocal_Withdraw(payload *types.AssetsWithdraw, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecDelLocalLocalTransWithdraw(tx, receiptData, index)
-	if err != nil {
-		return nil, err
-	}
-	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.ActionWithdraw,
-			Value: &tokenty.TokenAction_Withdraw{
-				Withdraw: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, true)
-		if err != nil {
-			return nil, err
-		}
-		set.KV = append(set.KV, kvs...)
-	}
-	return set, nil
+	return t.undoTransferIndex(tx, receiptData, index, payload.Cointoken)
 }
 
 func (t *token) ExecDelLocal_TransferToExec(payload *types.AssetsTransferToExec, tx *types.Transaction, receiptData *types.ReceiptData, index int) (*types.LocalDBSet, error) {
-	set, err := t.ExecDelLocalLocalTransWithdraw(tx, receiptData, index)
+	return t.undoTransferIndex(tx, receiptData, index, payload.Cointoken)
+}
+
+func (t *token) undoTransferIndex(tx *types.Transaction, rd *types.ReceiptData, index int, symbol string) (*types.LocalDBSet, error) {
+	if rd.GetTy() != types.ExecOk {
+		return &types.LocalDBSet{}, nil
+	}
+	if t.GetAPI().GetConfig().IsFork(t.GetHeight(), types.ForkQuantumV1) {
+		// Databases indexed by older nodes may not have a rollback journal.
+		if kvs, err := t.DelRollbackKV(tx, tx.Execer); err != nil || len(kvs) != 0 {
+			return &types.LocalDBSet{KV: kvs}, err
+		}
+	}
+	set, err := t.ExecDelLocalLocalTransWithdraw(tx, rd, index)
 	if err != nil {
 		return nil, err
 	}
 	if subCfg.SaveTokenTxList {
-		tokenAction := tokenty.TokenAction{
-			Ty: tokenty.TokenActionTransferToExec,
-			Value: &tokenty.TokenAction_TransferToExec{
-				TransferToExec: payload,
-			},
-		}
-		kvs, err := t.makeTokenTxKvs(tx, &tokenAction, receiptData, index, true)
+		kvs, err := tokenTxKvs(tx, symbol, t.GetHeight(), int64(index), true)
 		if err != nil {
 			return nil, err
 		}
