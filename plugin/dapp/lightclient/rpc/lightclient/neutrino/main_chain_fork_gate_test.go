@@ -311,6 +311,7 @@ func newSuccessfulSubmitChain(t *testing.T, forks map[string]int64, height int64
 			tx := &types.Transaction{Execer: in.GetExecer(), Payload: in.GetPayload()}
 			return &types.UnsignTx{Data: types.Encode(tx)}, nil
 		}, nil)
+	chain.On("GetChainConfig", mock.Anything, mock.Anything).Return(&types.ChainConfigInfo{MinTxFeeRate: 1000, MaxTxFee: 1e8}, nil)
 	chain.On("GetProperFee", mock.Anything, mock.Anything).Return(
 		&types.ReplyProperFee{ProperFee: 1000}, nil)
 	chain.On("SendTransaction", mock.Anything, mock.Anything).Return(

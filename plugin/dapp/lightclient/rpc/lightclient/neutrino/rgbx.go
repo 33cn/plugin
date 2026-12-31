@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -21,7 +20,6 @@ import (
 
 type rgbx struct {
 	client                   *neutrinoClient
-	commitTxKey              crypto.PrivKey
 	pendingTxConfirmedHeight int64
 	pendingTxPullHeight      int64
 
@@ -63,7 +61,6 @@ func newRGBX() *rgbx {
 func (r *rgbx) start(cli *neutrinoClient) {
 	log.Debug("init rgbx service start")
 	r.client = cli
-	r.commitTxKey = cli.commitSigner.getKey()
 	r.requiredConfs = int64(cli.cfg.mainChainConfirmations())
 
 	// 获取 rgbx 确认高度。RGB20 场景下主链 grpc GetConfirmedHeight（QueryChain）在并发/时序下

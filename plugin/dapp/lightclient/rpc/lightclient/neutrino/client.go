@@ -21,7 +21,6 @@ import (
 	"github.com/33cn/chain33/client"
 	"github.com/33cn/chain33/queue"
 	"github.com/33cn/chain33/rpc/grpcclient"
-	"github.com/33cn/chain33/system/crypto/secp256k1"
 	"github.com/33cn/chain33/system/crypto/tss/cggmp"
 	"github.com/33cn/chain33/types"
 	"github.com/lightninglabs/neutrino/headerfs"
@@ -71,7 +70,6 @@ type neutrinoClient struct {
 	rgb20           *rgb20.Adapter
 	bestBlock       *headerfs.BlockStamp
 	lock            sync.RWMutex
-	chain33FeeRate  int64
 	withdrawReqChan chan *rtypes.PendingTx
 	// bridgeConfig 链上桥配置（rgbx 治理）的带缓存读取器。nil 表示未初始化，取值函数
 	// 一律回退到内置默认值（见 bridgeconfig.go）。
@@ -125,20 +123,12 @@ func (n *neutrinoClient) Init(ctx context.Context, q queue.Queue, cfg *lightclie
 	n.ctx = ctx
 	n.qclient = q.Client()
 	n.chain33Api, _ = client.New(n.qclient, nil)
-	n.chain33FeeRate = 100000
 	n.commitAddr = cfg.CommitAddr
-	signer, err := newCommitSigner(n.commitAddr)
+	signer, err := configuredCommitSigner(n.commitAddr, cfg.CommitSignType, cfg.CommitKey)
 	if err != nil {
 		return fmt.Errorf("init commit signer: %w", err)
 	}
 	n.commitSigner = signer
-	if cfg.CommitKey != "" {
-		_, key, err := getPrivKey(secp256k1.Name, cfg.CommitKey)
-		if err != nil {
-			return err
-		}
-		n.commitSigner.setKey(key)
-	}
 	subCfg, _ := json.Marshal(cfg.Neutrino)
 	types.MustDecode(subCfg, &n.cfg)
 	chainCfg := q.GetConfig()
@@ -478,7 +468,9 @@ func (n *neutrinoClient) Start() {
 			panic(err)
 		}
 	}
-	n.commitSigner.initWalletKey(n)
+	if err := n.commitSigner.initWalletKey(n); err != nil {
+		panic(fmt.Errorf("init commit wallet: %w", err))
+	}
 	// TSS share ↔ 链上组公钥一致性自检（fail-closed，见 checkTssShareAgainstChain）。
 	// 放在 tss/rgbx 任何后台流程之前：不一致的节点一旦跑起来，就会以"能参与签名但产出无人认"
 	// 的静默失灵形态存在，比直接拒绝启动危险得多。

@@ -263,16 +263,10 @@ func (n *neutrinoClient) submitSignedUnlockTx(p *rtypes.PendingTx, msg *rtypes.U
 		log.Error("submitSignedUnlockTx createTx", "err", err)
 		return "", err
 	}
+	if err = n.signCommitTx(tx); err != nil {
+		return "", fmt.Errorf("sign commit transaction: %w", err)
+	}
 	txHash := hex.EncodeToString(tx.Hash())
-	tx.Fee, err = n.commitSigner.EstimateFee(tx, n.getProperFeeRate())
-	if err != nil {
-		log.Error("submitSignedUnlockTx EstimateFee", "txHash", txHash, "err", err)
-		return "", err
-	}
-	if err = n.commitSigner.Sign(tx); err != nil {
-		log.Error("submitSignedUnlockTx sign", "txHash", txHash, "err", err)
-		return "", err
-	}
 	burnTxHash := p.GetTxHash()
 	if err := n.persistSignedUnlockTx(burnTxHash, tx); err != nil {
 		return "", fmt.Errorf("persist signed unlock tx: %w", err)

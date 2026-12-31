@@ -423,6 +423,7 @@ EOF
         cat >>"${main_cfg}" <<'EOF'
 
 [fork.sub.evm]
+ForkEVMPQVerify=-1
 Enable=0
 ForkEVMState=0
 ForkEVMKVHash=0
