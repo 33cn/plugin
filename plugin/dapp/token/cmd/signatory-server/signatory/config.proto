@@ -1,10 +1,16 @@
 syntax = "proto3";
 
 package signatory;
+option go_package = "github.com/33cn/plugin/plugin/dapp/token/cmd/signatory-server/signatory";
 
 // Config token相关cmd配置
 message Config {
     repeated string whitelist    = 1;
     string          jrpcBindAddr = 2;
     string          privkey      = 3;
+    // Zero values preserve the original chain-0 secp256k1 service.
+    int32           signID       = 4;
+    int32           chainID      = 5;
+    int64           minFeeRate   = 6;
+    int64           maxTxFee     = 7;
 }

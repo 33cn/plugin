@@ -250,6 +250,10 @@ ticketPrice = 3000
 ticketPrice = 6000
 
 [fork.system]
+# CIP-002: 默认关闭，pq.Enable 由 ForkQuantumV1 同步
+ForkQuantumV1=-1
+ForkQuantumEnrollClose=-1
+ForkQuantumSunset=-1
 ForkChainParamV1= 10
 ForkChainParamV2= 20
 ForkStateDBSet=-1
@@ -276,6 +280,9 @@ ForkRootHash=1
 #地址key格式化, 主要针对eth地址
 ForkFormatAddressKey=0
 ForkTxChainIDStrict=-1
+[fork.sub.pq]
+Enable=-1
+
 [fork.sub.coins]
 Enable=0
 
@@ -304,6 +311,7 @@ ForkManageExec=100000
 ForkManageAutonomyEnable=-1
 
 [fork.sub.token]
+ForkTokenBatchTransfer=-1
 Enable=0
 ForkTokenBlackList= 0
 ForkBadTokenSymbol= 0
@@ -337,6 +345,7 @@ ForkParaAutonomySuperGroup=-1
 ForkParaFreeRegister=0
 
 [fork.sub.evm]
+ForkEVMPQVerify=-1
 Enable=0
 ForkEVMState=0
 ForkEVMABI=0

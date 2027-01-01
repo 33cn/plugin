@@ -86,7 +86,7 @@ func (cache *Queue) GetProperFee() int64 {
 		if count := item.Value.GetGroupCount(); count > 0 {
 			unitFeeNum = int(count)
 			txs, err := item.Value.GetTxGroup()
-			if err != nil {
+			if err == nil {
 				for _, tx := range txs.GetTxs() {
 					unitFeeNum += proto.Size(tx) / 1000
 				}

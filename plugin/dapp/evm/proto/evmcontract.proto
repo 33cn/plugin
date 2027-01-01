@@ -160,6 +160,7 @@ message EvmContractCreateReq {
     string expire   = 7;
     string paraName = 8;
     int64 amount    = 9;
+    int32 signID = 10; // optional fee hint; zero = signer unknown
 }
 
 message EvmContractCallReq {
@@ -171,6 +172,7 @@ message EvmContractCallReq {
     string expire        = 6;
     string paraName      = 7;
     string abi           = 8;
+    int32 signID = 9; // optional fee hint; zero = signer unknown
 }
 
 message EvmTransferOnlyReq {
@@ -178,6 +180,8 @@ message EvmTransferOnlyReq {
     int64  amount     = 2;
     string paraName   = 3;
     string note       = 4;
+    int32 signID = 5; // optional fee hint; zero = signer unknown
+    int64 fee = 6; // optional EVM gas budget, like create/call
 }
 
 message EvmGetNonceReq {
