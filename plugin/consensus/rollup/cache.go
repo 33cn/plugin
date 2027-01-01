@@ -38,7 +38,10 @@ func (c *commitCache) getCheckPoint(round int64) *rtypes.CheckPoint {
 
 	c.lock.RLock()
 	defer c.lock.RUnlock()
-	return c.commitList[round].cp
+	if info := c.commitList[round]; info != nil {
+		return info.cp
+	}
+	return nil
 }
 
 func (c *commitCache) addValidatorSign(isSelf bool, sign *rtypes.ValidatorSignMsg) {
@@ -55,8 +58,12 @@ func (c *commitCache) addValidatorSign(isSelf bool, sign *rtypes.ValidatorSignMs
 	}
 
 	// 检测是否有重复
-	for _, other := range set.others {
+	if set.self != nil && !bytes.Equal(set.self.MsgHash, sign.MsgHash) {
+		return
+	}
+	for i, other := range set.others {
 		if bytes.Equal(sign.PubKey, other.PubKey) {
+			set.others[i] = sign
 			return
 		}
 	}
@@ -79,13 +86,23 @@ func (c *commitCache) cleanHistory(currRound int64) {
 	}
 }
 
-//
+func (c *commitCache) localSign(round int64) *rtypes.ValidatorSignMsg {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	if set := c.signList[round]; set != nil {
+		return set.self
+	}
+	return nil
+}
 
 func (c *commitCache) getPreparedCommit(round int64, aggreSign aggreSignFunc) *commitInfo {
 
-	c.lock.RLock()
-	defer c.lock.RUnlock()
+	c.lock.Lock()
+	defer c.lock.Unlock()
 
+	if c.commitList[round] == nil {
+		return nil
+	}
 	signSet := c.signList[round]
 	pubs, aSign := aggreSign(signSet)
 	if pubs == nil {
@@ -93,7 +110,9 @@ func (c *commitCache) getPreparedCommit(round int64, aggreSign aggreSignFunc) *c
 	}
 	info := c.commitList[round]
 
-	info.cp.ValidatorPubs = pubs
-	info.cp.AggregateValidatorSign = aSign
-	return info
+	cp := info.cp
+	return &commitInfo{startIndex: info.startIndex, crossTx: info.crossTx, cp: &rtypes.CheckPoint{
+		ChainTitle: cp.ChainTitle, CommitRound: cp.CommitRound, Batch: cp.Batch,
+		CrossTxSyncedHeight: cp.CrossTxSyncedHeight, ValidatorPubs: pubs, AggregateValidatorSign: aSign,
+	}}
 }

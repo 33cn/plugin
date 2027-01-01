@@ -8,6 +8,7 @@ import (
 	"github.com/33cn/chain33/common/crypto"
 
 	"github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/crypto/bls"
 	ptypes "github.com/33cn/plugin/plugin/dapp/paracross/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rollup/types"
 )
@@ -96,6 +97,14 @@ func (r *rollup) checkCommit(cp *rtypes.CheckPoint) error {
 		return errorOrder("commit round", 0)
 	}
 
+	batch := cp.Batch
+	if status.BlockFragIndex > 0 && batch.TxVersion != status.FragmentTxVersion {
+		return rtypes.ErrBatchVersion
+	}
+	if batch.TxVersion != 0 && (batch.TxVersion != rtypes.NativeTxVersion || !r.isSecurityHardeningForkActive() ||
+		!r.GetAPI().GetConfig().IsDappFork(r.GetHeight(), rtypes.RollupX, rtypes.ForkRollupNativeTx)) {
+		return rtypes.ErrBatchVersion
+	}
 	parentHash := status.CommitBlockHash
 	parentHeight := status.CommitBlockHeight
 
@@ -150,7 +159,10 @@ func (r *rollup) checkCommit(cp *rtypes.CheckPoint) error {
 				"commitRound", commitRound, "invalid validator pub", hexPub)
 			return ErrInvalidValidator
 		}
-		blsPub, _ := blsDriver.PubKeyFromBytes(pub)
+		blsPub, err := blsDriver.PubKeyFromBytes(pub)
+		if err != nil {
+			return ErrInvalidBlsPub
+		}
 		blsPubs = append(blsPubs, blsPub)
 	}
 
@@ -161,6 +173,10 @@ func (r *rollup) checkCommit(cp *rtypes.CheckPoint) error {
 			"signCount", signCount, "valCount", valCount, "err", "not enough validator")
 		return ErrInvalidValidator
 	}
+	if batch.TxVersion == rtypes.NativeTxVersion && (signCount != len(cp.ValidatorPubs) ||
+		len(cp.AggregateValidatorSign) != bls.BLSSignatureLength) {
+		return ErrInvalidValidatorSign
+	}
 	blsSig, _ := blsDriver.SignatureFromBytes(cp.GetAggregateValidatorSign())
 	signMsg := common.Sha256(types.Encode(cp.GetBatch()))
 	aggreDriver := blsDriver.(crypto.AggregateCrypto)
@@ -169,6 +185,11 @@ func (r *rollup) checkCommit(cp *rtypes.CheckPoint) error {
 		elog.Error("checkCommit", "title", cp.GetChainTitle(),
 			"commitRound", commitRound, "verify bls sig err", err)
 		return ErrInvalidValidatorSign
+	}
+
+	// V1 never takes the legacy empty-list shortcut, even for empty blocks.
+	if batch.TxVersion == rtypes.NativeTxVersion {
+		return rtypes.CheckNativeBatch(batch, status.BlockFragIndex, cp.ChainTitle, r.GetAPI().GetConfig().GetChainID(), r.GetHeight())
 	}
 
 	// 精简模式, 不校验交易数据

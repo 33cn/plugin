@@ -178,9 +178,10 @@ authKey=""
 # 即从钱包中获取对应的私钥, 节点需要创建钱包并解锁导入对应的私钥
 authAccount=""
 
-# 全量数据即提交所有交易源数据, 此时交易签名必须为bls类型
-# 默认关闭, 即仅提交区块header数据
+# 默认只提交区块头；全量模式 v0 仅支持 BLS 交易，不能携带 PQ 交易。
+# v1 需先确认主链 ForkSecurityHardening、ForkRollupNativeTx 和双方 ChainID。
 fullDataCommit=false
+fullDataVersion=0
 # 最大状态提交间隔时长
 # 最低60s, 默认5min
 maxCommitInterval=300 #seconds
@@ -496,6 +497,7 @@ Enable=0
 Enable=0
 
 [fork.sub.rollup]
+ForkRollupNativeTx=-1
 Enable=-1
 ForkSecurityHardening=0
 

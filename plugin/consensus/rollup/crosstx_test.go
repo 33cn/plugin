@@ -86,7 +86,7 @@ func TestRefreshSyncedHeight(t *testing.T) {
 	tx.Payload = types.Encode(&pt.ParacrossAction{Ty: pt.ParacrossActionCrossAssetTransfer})
 	h.addMainChainCrossTx(2, []*types.Transaction{tx})
 	require.Equal(t, 1, len(h.txIdxCache))
-	info := h.txIdxCache[shortHash(tx.Hash())]
+	info := h.txIdxCache[string(tx.Hash())]
 	require.Equal(t, int64(1), h.refreshSyncedHeight())
 	info.enterTimestamp = types.Now().Unix() - 600
 	require.Equal(t, int64(2), h.refreshSyncedHeight())

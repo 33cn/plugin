@@ -75,7 +75,8 @@ func Test_getProperFeeRate(t *testing.T) {
 	mock, r := newTestNode(t)
 	defer mock.Close()
 
-	rate := r.getProperFeeRate()
+	rate, err := r.getProperFeeRate()
+	require.NoError(t, err)
 	require.Equal(t, r.chainCfg.GetMinTxFeeRate(), rate)
 }
 

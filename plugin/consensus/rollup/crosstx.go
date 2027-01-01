@@ -57,7 +57,7 @@ func (h *crossTxHandler) addMainChainCrossTx(mainHeight int64, filterTxs []*type
 				FilterIndex: filterIdx,
 			},
 		}
-		h.txIdxCache[shortHash(tx.Hash())] = info
+		h.txIdxCache[string(tx.Hash())] = info
 		filterIdx++
 	}
 }
@@ -74,7 +74,7 @@ func (h *crossTxHandler) removePackedCrossTx(hashList [][]byte) []*pt.CrossTxInd
 
 	for _, hash := range hashList {
 
-		short := shortHash(hash)
+		short := string(hash)
 		info, ok := h.txIdxCache[short]
 		var txIdx *pt.CrossTxIndex
 		if ok {
@@ -137,7 +137,7 @@ func (h *crossTxHandler) removeErrTxs(errList []*types.Transaction) {
 	for _, tx := range errList {
 
 		rlog.Error("removeErrTxs", "txHash", hex.EncodeToString(tx.Hash()))
-		delete(h.txIdxCache, shortHash(tx.Hash()))
+		delete(h.txIdxCache, string(tx.Hash()))
 	}
 }
 

@@ -75,16 +75,15 @@ func (r *RollUp) createTx(exec, action string, payload []byte) (*types.Transacti
 	return tx, err
 }
 
-func (r *RollUp) getProperFeeRate() int64 {
-
+func (r *RollUp) getProperFeeRate() (int64, error) {
 	reply, err := r.mainChainGrpc.GetProperFee(r.ctx, &types.ReqProperFee{})
 	if err != nil {
-		rlog.Error("getProperFeeRate", "err", err)
-	} else {
-		r.lastFeeRate = reply.GetProperFee()
+		return 0, err
 	}
-
-	return r.lastFeeRate
+	if reply == nil || reply.ProperFee < 0 {
+		return 0, types.ErrInvalidParam
+	}
+	return reply.ProperFee, nil
 }
 
 func (r *RollUp) sendTx2MainChain(tx *types.Transaction) error {

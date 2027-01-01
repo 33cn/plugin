@@ -2,19 +2,16 @@ package rollup
 
 import (
 	"encoding/hex"
-	"strings"
 	"time"
 
-	pt "github.com/33cn/plugin/plugin/dapp/paracross/types"
-
-	"github.com/33cn/plugin/plugin/dapp/paracross/executor"
-
 	"github.com/33cn/chain33/types"
+	"github.com/33cn/plugin/plugin/dapp/paracross/executor"
+	rtypes "github.com/33cn/plugin/plugin/dapp/rollup/types"
 	"github.com/pkg/errors"
 )
 
 // 本地获取批量提交数据, 需要确保数据一致性
-func (r *RollUp) getNextBatchBlocks(startHeight int64) ([]*types.BlockDetail, bool) {
+func (r *RollUp) getNextBatchBlocks(startHeight int64, startIndex int32) ([]*types.BlockDetail, bool) {
 
 	req := &types.ReqBlocks{
 		Start:    startHeight,
@@ -25,6 +22,11 @@ func (r *RollUp) getNextBatchBlocks(startHeight int64) ([]*types.BlockDetail, bo
 	if err != nil || header.GetHeight() < startHeight {
 		rlog.Debug("getNextBatchBlocks", "startHeight", startHeight, "err", err)
 		return nil, false
+	}
+	if startIndex > 0 {
+		req.End = startHeight
+	} else if req.End > header.GetHeight() {
+		req.End = header.GetHeight()
 	}
 	details, err := r.base.GetAPI().GetBlocks(req)
 	if err != nil || len(details.GetItems()) == 0 {
@@ -102,10 +104,6 @@ func (r *RollUp) isChainSync() bool {
 	return reply.GetIsOk()
 }
 
-func shortHash(hash []byte) string {
-	return types.CalcTxShortHash(hash)
-}
-
 func filterParaTx(cfg *types.Chain33Config, detail *types.ParaTxDetail) []*types.Transaction {
 	return executor.FilterTxsForPara(cfg, detail)
 }
@@ -113,21 +111,7 @@ func filterParaTx(cfg *types.Chain33Config, detail *types.ParaTxDetail) []*types
 // 检测是否跨链交易
 func isCrossChainTx(tx *types.Transaction) bool {
 
-	execer := string(tx.GetExecer())
-	if strings.HasSuffix(execer, pt.ParaX) && types.IsParaExecName(execer) {
-
-		var payload pt.ParacrossAction
-		err := types.Decode(tx.Payload, &payload)
-		if err != nil {
-			rlog.Error("isCrossChainTx decode tx payload", "txhash", hex.EncodeToString(tx.Hash()), "err", err.Error())
-			return false
-		}
-		if payload.Ty == pt.ParacrossActionCrossAssetTransfer {
-			return true
-		}
-	}
-
-	return false
+	return rtypes.IsCrossChainTx(tx)
 }
 
 // 检测为包含跨链交易的交易组

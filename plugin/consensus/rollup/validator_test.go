@@ -28,7 +28,9 @@ func newTestVal() (*validator, *rtypes.ValidatorPubs, string) {
 	}
 	_, blsKey := bls.MustPrivKeyFromBytes(priv.Bytes())
 	valPubs.BlsPubs = append(valPubs.BlsPubs, common.ToHex(blsKey.PubKey().Bytes()))
-	val.init(cfg.AuthKey, valPubs, &rtypes.RollupStatus{})
+	if err := val.init(cfg, valPubs, &rtypes.RollupStatus{}); err != nil {
+		panic(err)
+	}
 	return val, valPubs, commitAddr
 }
 
@@ -74,6 +76,7 @@ func TestIsMyCommitTurn(t *testing.T) {
 	// 完全超时, 触发提交
 	val.status.CommitAddr = "test-addr"
 	val.status.Timestamp = types.Now().Unix() - maxInterval - 300
+	nextRound, isTurn = val.isMyCommitTurn(maxInterval)
 	require.True(t, 4 == nextRound)
 	require.True(t, isTurn)
 }
@@ -132,7 +135,7 @@ func TestAggreSign(t *testing.T) {
 
 	// 只有一个节点
 	val.validators = make(map[string]int)
-	val.validators[valPubs.BlsPubs[3]] = 0
+	val.validators[rtypes.FormatHexPubKey(valPubs.BlsPubs[3])] = 0
 	signSet.self = val.sign(1, &rtypes.BlockBatch{})
 	pubs, sign = val.aggregateSign(signSet)
 	require.Equal(t, 1, len(pubs))
@@ -145,7 +148,8 @@ func TestAggreSign(t *testing.T) {
 	require.Nil(t, val.blsDriver.Validate(signSet.self.MsgHash, pubs[0], sign))
 
 	// 有2个节点, 签名数量不足
-	val.validators["other-node"] = 1
+	blsKey, _ := val.blsDriver.GenKey()
+	val.validators[hex.EncodeToString(blsKey.PubKey().Bytes())] = 1
 	pubs, _ = val.aggregateSign(signSet)
 	require.Nil(t, pubs)
 
@@ -157,10 +161,8 @@ func TestAggreSign(t *testing.T) {
 	require.Equal(t, 0, len(signSet.others))
 
 	// 包非法签名, 但正确签名数量满足要求, 正确流程
-	blsKey, _ := val.blsDriver.GenKey()
 	pubKeys = append(pubKeys, blsKey.PubKey())
-	val.blsKey = blsKey
-	otherSign := val.sign(1, &rtypes.BlockBatch{})
+	otherSign := (&validator{blsKey: blsKey}).sign(1, &rtypes.BlockBatch{})
 	signSet.others = append(signSet.others, errSign, otherSign)
 	pubs, sign = val.aggregateSign(signSet)
 	require.Equal(t, 1, len(signSet.others))
