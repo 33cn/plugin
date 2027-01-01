@@ -723,7 +723,8 @@ EOF
     #   - top-level DisableForkCheck=true so chain33 does not panic on the unlisted registered
     #     forks (only checks are skipped; the listed values still apply);
     #   - a complete [fork.system] with the setLocalFork() equivalent values (all registered
-    #     system forks from chain33.system.fork.toml = 0, ForkBlockHash=1, ForkRootHash=1),
+    #     system forks from chain33.system.fork.toml = 0, ForkBlockHash=1, ForkRootHash=1,
+    #     ForkQuantumV1/EnrollClose/Sunset=-1 (disabled)),
     #     keeping system-fork behavior identical to the default local-title config (e.g.
     #     ForkStateDBSet=0) instead of falling back to mainnet/registered defaults; the two
     #     blacklist forks enabled at 0 require empty [mver.blacklist.*] sections or chain33
@@ -743,8 +744,12 @@ EOF
         [ -f "$system_fork_toml" ] ||
             fail "chain33.system.fork.toml not found in the chain33 module: $system_fork_toml"
         local system_fork_keys
-        system_fork_keys="$(grep -E '^[A-Za-z][A-Za-z0-9_]*=' "$system_fork_toml" |
-            cut -d= -f1 | sort -u)"
+        # Take keys from the [fork.system] table only. The file also carries [fork.sub.pq]
+        # (Enable=...), which must not leak into the rendered [fork.system].
+        system_fork_keys="$(awk '
+            /^[[:space:]]*\[/ { in_sys = ($0 ~ /^[[:space:]]*\[fork\.system\][[:space:]]*(#.*)?$/); next }
+            in_sys && /^[A-Za-z][A-Za-z0-9_]*[[:space:]]*=/ { sub(/[[:space:]]*=.*/, ""); print }
+        ' "$system_fork_toml" | sort -u)"
         [ -n "$system_fork_keys" ] || fail "chain33.system.fork.toml has no system fork keys"
         cat >>"$main_cfg" <<EOF
 
@@ -758,6 +763,8 @@ EOF
                 [ -n "$fork_key" ] || continue
                 case "$fork_key" in
                 ForkBlockHash | ForkRootHash) echo "${fork_key}=1" ;;
+                # Quantum forks stay disabled like in every template; 0 would make Sunset <= V1 and panic.
+                ForkQuantumV1 | ForkQuantumEnrollClose | ForkQuantumSunset) echo "${fork_key}=-1" ;;
                 *) echo "${fork_key}=0" ;;
                 esac
             done <<<"$system_fork_keys"
