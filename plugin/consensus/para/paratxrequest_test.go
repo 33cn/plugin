@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/33cn/chain33/common"
+	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/common/crypto"
 	"github.com/33cn/chain33/common/log"
 	"github.com/stretchr/testify/mock"
@@ -41,6 +42,13 @@ func getPrivKey(t *testing.T) crypto.PrivKey {
 	return priKey
 }
 
+func mockCommitMain(rpc *typesmocks.Chain33Client, account string) {
+	rpc.On("GetChainConfig", mock.Anything, mock.Anything).Return(&types.ChainConfigInfo{ChainID: 33, MinTxFeeRate: 100000}, nil)
+	rpc.On("GetFork", mock.Anything, mock.Anything).Return(&types.Int64{Data: types.MaxHeight}, nil)
+	rpc.On("GetLastHeader", mock.Anything, mock.Anything).Return(&types.Header{Height: 10}, nil)
+	rpc.On("QueryChain", mock.Anything, mock.Anything).Return(&types.Reply{IsOk: true, Msg: types.Encode(&types.ReplyConfig{Value: account})}, nil)
+}
+
 func TestCalcCommitMsgTxs(t *testing.T) {
 	cfg := types.NewChain33Config(testnode.DefaultConfig)
 	api := new(apimocks.QueueProtocolAPI)
@@ -52,17 +60,21 @@ func TestCalcCommitMsgTxs(t *testing.T) {
 
 	priKey := getPrivKey(t)
 	client := &commitMsgClient{
-		privateKey: priKey,
-		paraClient: para,
+		privateKey:  priKey,
+		authAccount: address.PubKeyToAddr(0, priKey.PubKey().Bytes()),
+		paraClient:  para,
 	}
 	para.commitMsgClient = client
+	rpc := &typesmocks.Chain33Client{}
+	mockCommitMain(rpc, client.authAccount)
+	para.grpcClient = rpc
 	nt1 := &pt.ParacrossNodeStatus{
 		Height: 1,
-		Title:  "user.p.para",
+		Title:  cfg.GetTitle(),
 	}
 	nt2 := &pt.ParacrossNodeStatus{
 		Height: 2,
-		Title:  "user.p.para",
+		Title:  cfg.GetTitle(),
 	}
 	commit1 := &pt.ParacrossCommitAction{Status: nt1}
 	notify := []*pt.ParacrossCommitAction{commit1}
@@ -78,9 +90,10 @@ func TestCalcCommitMsgTxs(t *testing.T) {
 	assert.Equal(t, int64(2), count)
 	assert.NotNil(t, tx)
 
-	tx, err = client.singleCalcTx(commit1, 0)
-	assert.Nil(t, err)
-	assert.NotNil(t, tx)
+	group, err := tx.GetTxGroup()
+	assert.NoError(t, err)
+	assert.True(t, group.CheckSign(10))
+	assert.Equal(t, client.authAccount, group.Txs[1].From())
 
 }
 
@@ -138,23 +151,30 @@ func TestSendCommitMsg(t *testing.T) {
 	commitCli.paraClient = para
 	commitCli.quit = make(chan struct{})
 
+	commitCli.minerSwitch = 1
+	commitCli.authAccountIn.Store(true)
+	commitCli.privateKey = getPrivKey(t)
+	commitCli.authAccount = address.PubKeyToAddr(0, commitCli.privateKey.PubKey().Bytes())
+	mockCommitMain(grpcClient, commitCli.authAccount)
+	tx, _, err := commitCli.createCommitMsgTxs([]*pt.ParacrossCommitAction{{Status: &pt.ParacrossNodeStatus{Title: cfg.GetTitle(), Height: 1}}})
+	if !assert.NoError(t, err) {
+		return
+	}
+	sent := make(chan struct{}, 2)
+	grpcClient.On("SendTransaction", mock.Anything, tx).Run(func(mock.Arguments) { sent <- struct{}{} }).Return(nil, types.ErrNotFound).Once()
+	grpcClient.On("SendTransaction", mock.Anything, tx).Run(func(mock.Arguments) { sent <- struct{}{} }).Return(&types.Reply{IsOk: true}, nil).Once()
 	commitCli.paraClient.wg.Add(1)
 	commitCli.sendMsgCh = make(chan *types.Transaction, 1)
 	go commitCli.sendCommitMsg()
-
-	//reply := &types.Reply{
-	//	IsOk: true,
-	//	Msg:  types.Encode(status),
-	//}
-	grpcClient.On("SendTransaction", mock.Anything, mock.Anything).Return(nil, types.ErrNotFound).Twice()
-	tx := &types.Transaction{}
-
-	commitCli.sendMsgCh <- tx
-	time.Sleep(3 * time.Second)
-
-	//para.BaseClient.Close()
-	close(commitCli.quit)
-
+	defer func() { close(commitCli.quit); para.wg.Wait() }()
+	commitCli.pushCommitTx(tx)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-sent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("commit not sent/retried")
+		}
+	}
 }
 
 func TestVerifyMainBlocks(t *testing.T) {

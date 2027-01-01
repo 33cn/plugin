@@ -238,26 +238,14 @@ func CalcMinerHeightKey(title string, height int64) []byte {
 	return []byte(fmt.Sprintf(paraVoteHeightKey+"%s-%012d", title, height))
 }
 
-// CreateRawCommitTx4MainChain create commit tx to main chain
-func CreateRawCommitTx4MainChain(cfg *types.Chain33Config, status *ParacrossCommitAction, name string, fee int64) (*types.Transaction, error) {
-	return createRawCommitTx(cfg, status, name, fee)
-}
-
-func createRawCommitTx(cfg *types.Chain33Config, commit *ParacrossCommitAction, name string, feeRate int64) (*types.Transaction, error) {
-	action := &ParacrossAction{
-		Ty:    ParacrossActionCommit,
-		Value: &ParacrossAction_Commit{commit},
-	}
-	tx := &types.Transaction{
-		Execer:  []byte(name),
-		Payload: types.Encode(action),
-		To:      address.ExecAddress(name),
-		Expire:  types.Now().Unix() + int64(120), //120s
-	}
-	tx, err := types.FormatTx(cfg, name, tx)
+// CreateRawCommitTx4MainChain returns an unsigned quote. Without a sign type
+// the final signer must reprice the transaction (and the whole group, if any).
+func CreateRawCommitTx4MainChain(cfg *types.Chain33Config, status *ParacrossCommitAction, name string, feeRate int64) (*types.Transaction, error) {
+	tx, err := createRawCommitTx(cfg.GetChainID(), status, name, cfg.GetMinTxFeeRate(), nil)
 	if err != nil {
 		return nil, err
 	}
+	// Keep the historical second quote (including the initial fee field).
 	if feeRate != 0 {
 		tx.Fee, err = tx.GetRealFee(feeRate)
 		if err != nil {
@@ -265,6 +253,38 @@ func createRawCommitTx(cfg *types.Chain33Config, commit *ParacrossCommitAction, 
 		}
 	}
 	return tx, nil
+}
+
+// CreateRawCommitTxForSign quotes a main-chain Commit with the intended sign ID.
+// Keep the empty signature hint for CreateTxGroup; it is NOT a signed transaction.
+func CreateRawCommitTxForSign(chainID int32, commit *ParacrossCommitAction, name string, feeRate int64, signID int32) (*types.Transaction, error) {
+	addrID := types.ExtractAddressID(signID)
+	switch types.ExtractCryptoID(signID) {
+	case types.PQCryptoID:
+		if signID != types.EncodeSignID(types.PQCryptoID, types.PQAddressID) || addrID != types.PQAddressID {
+			return nil, types.ErrNotSupport
+		}
+		if _, _, ok := types.SignSizeHint(name, signID); !ok {
+			return nil, types.ErrNotSupport
+		}
+	case types.SECP256K1:
+		if !address.CanPubKeyToAddr(addrID) || address.GetCryptoID(addrID) != 0 || signID != types.EncodeSignID(types.SECP256K1, addrID) {
+			return nil, types.ErrNotSupport
+		}
+	default:
+		return nil, types.ErrNotSupport
+	}
+	if commit.GetStatus() == nil || feeRate < 0 {
+		return nil, types.ErrInvalidParam
+	}
+	return createRawCommitTx(chainID, commit, name, feeRate, &types.Signature{Ty: signID})
+}
+
+func createRawCommitTx(chainID int32, commit *ParacrossCommitAction, name string, feeRate int64, hint *types.Signature) (*types.Transaction, error) {
+	action := &ParacrossAction{Ty: ParacrossActionCommit, Value: &ParacrossAction_Commit{commit}}
+	return types.FormatTxExt(chainID, true, feeRate, name, &types.Transaction{
+		Payload: types.Encode(action), Expire: types.Now().Unix() + 120, Signature: hint,
+	})
 }
 
 // CreateRawAssetTransferTx create asset transfer tx
@@ -319,7 +339,13 @@ func CreateRawMinerTx(cfg *types.Chain33Config, value *ParacrossMinerAction) (*t
 		To:      address.ExecAddress(cfg.ExecName(ParaX)),
 		ChainID: cfg.GetChainID(),
 	}
+	// Historical miners used the unsigned 300-byte allowance. Only change
+	// that byte-for-byte consensus rule at the para chain's own sunset.
+	if value.GetStatus() != nil && cfg.IsFork(value.Status.Height, types.ForkQuantumSunset) {
+		tx.Signature = &types.Signature{Ty: types.EncodeSignID(types.PQCryptoID, types.PQAddressID)}
+	}
 	err := tx.SetRealFee(cfg.GetMinTxFeeRate())
+	tx.Signature = nil
 	if err != nil {
 		return nil, err
 	}

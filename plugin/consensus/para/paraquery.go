@@ -88,6 +88,8 @@ func (client *client) Query_BlsPubKey(req *types.ReqString) (types.Message, erro
 		return &pub, nil
 	}
 	//缺省获取钱包的
+	client.commitMsgClient.keyMu.Lock()
+	defer client.commitMsgClient.keyMu.Unlock()
 	if nil != client.blsSignCli.blsPubKey {
 		t := client.blsSignCli.blsPubKey.Bytes()
 		pub.Key = common.ToHex(t[:])
