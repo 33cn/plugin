@@ -177,6 +177,7 @@ ForkTxGroupPara=0
 ForkTxHeight=0
 ForkWithdraw=0
 # CIP-002: 默认关闭，pq.Enable 由 ForkQuantumV1 同步
+# 保持 -1（关闭）：三项同为 0 会因 ForkQuantumSunset 必须大于 ForkQuantumV1 而在加载配置时 panic；需要启用时请设置具体高度
 ForkQuantumV1=-1
 ForkQuantumEnrollClose=-1
 ForkQuantumSunset=-1
