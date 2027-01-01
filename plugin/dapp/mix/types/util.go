@@ -95,11 +95,12 @@ func CommitValueVerify(cs frontend.API, amount, amountRandom,
 func ReadWitnessCompatible(buf []byte) (witness.Witness, error) {
 	if len(buf)%32 == 4 && len(buf) >= 4 {
 		// 旧格式（v0.5.2）
-		n := binary.BigEndian.Uint32(buf[:4])
-		if int(n)*32+4 != len(buf) {
+		n := uint64(binary.BigEndian.Uint32(buf[:4]))
+		// 用 uint64 校验，避免 32 位平台上 int(n)*32 溢出绕过检查后触发异常分配
+		if n*32+4 != uint64(len(buf)) {
 			return nil, errors.Errorf("old witness length mismatch n=%d bufLen=%d", n, len(buf))
 		}
-		vec := make([]fr.Element, n)
+		vec := make([]fr.Element, int(n))
 		dec := ecc_bn254.NewDecoder(bytes.NewReader(buf[4:]))
 		for i := range vec {
 			if err := dec.Decode(&vec[i]); err != nil {
@@ -123,6 +124,11 @@ func ReadWitnessCompatible(buf []byte) (witness.Witness, error) {
 	// 新格式（v0.9.0）：总长必须为 %32==12，否则视为非法输入而非静默交给 ReadFrom
 	if len(buf)%32 != 12 || len(buf) < 12 {
 		return nil, errors.Errorf("invalid witness format len=%d (expect %%32==4 old or %%32==12 new)", len(buf))
+	}
+	// gnark v0.9.x 的 witness.ReadFrom 会按 [nbPub][nbSec][len] 中声明的 len 直接 make 向量，
+	// 声明值超过缓冲区剩余可容纳的元素数时先拒绝，避免畸形公参触发巨量内存分配（OOM）。
+	if n := uint64(binary.BigEndian.Uint32(buf[8:12])); n > uint64(len(buf)-12)/32 {
+		return nil, errors.Errorf("new witness length mismatch n=%d bufLen=%d", n, len(buf))
 	}
 	w, err := witness.New(ecc.BN254.ScalarField())
 	if err != nil {
