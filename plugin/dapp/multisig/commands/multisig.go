@@ -50,6 +50,7 @@ func MultiSigAccountCmd() *cobra.Command {
 		GetMultiSigAccCountCmd(),
 		GetMultiSigAccountsCmd(),
 		GetMultiSigAccountInfoCmd(),
+		pqWeightCmd(),
 		GetMultiSigAccUnSpentTodayCmd(),
 		GetMultiSigAccAssetsCmd(),
 		GetMultiSigAccAllAddressCmd(),
