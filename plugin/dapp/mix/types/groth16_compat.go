@@ -2,6 +2,7 @@ package types
 
 import (
 	"bytes"
+	"encoding/binary"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254"
 	groth16bn254 "github.com/consensys/gnark/backend/groth16/bn254"
@@ -65,6 +66,35 @@ func ReadVerifyingKeyCompatible(buf []byte) (*groth16bn254.VerifyingKey, error) 
 	return vkOld, nil
 }
 
+// checkProofCommitmentsLen 校验新格式 proof 中 Commitments 的声明元素数不超过缓冲区容量。
+// 旧格式（Ar|Bs|Krs，无 Commitments 字段）及无法解析前缀的输入返回 nil，由原有回退逻辑处理。
+func checkProofCommitmentsLen(buf []byte) error {
+	dec := bn254.NewDecoder(bytes.NewReader(buf))
+	var ar bn254.G1Affine
+	var bs bn254.G2Affine
+	var krs bn254.G1Affine
+	if err := dec.Decode(&ar); err != nil {
+		return nil
+	}
+	if err := dec.Decode(&bs); err != nil {
+		return nil
+	}
+	if err := dec.Decode(&krs); err != nil {
+		return nil
+	}
+	pos := int(dec.BytesRead())
+	// 旧格式到 Ar|Bs|Krs 即结束；其余不足 4 字节的输入同样不会触发向量分配
+	if pos >= len(buf) || len(buf)-pos < 4 {
+		return nil
+	}
+	n := binary.BigEndian.Uint32(buf[pos : pos+4])
+	// 每个 Commitment 至少占 32 字节（压缩 G1 点），按剩余长度上限校验声明值
+	if uint64(n) > uint64(len(buf)-pos-4)/32 {
+		return errors.Errorf("proof commitments length mismatch n=%d bufLen=%d", n, len(buf))
+	}
+	return nil
+}
+
 // ReadProofCompatible 兼容读取 groth16 Proof 字节：
 //
 //   - 新格式（gnark v0.9.0）：Ar|Bs|Krs + Commitments + CommitmentPok
@@ -74,6 +104,12 @@ func ReadVerifyingKeyCompatible(buf []byte) (*groth16bn254.VerifyingKey, error) 
 // 此时回退到旧格式手动解析（前三部分，Commitments 为空、CommitmentPok 为零点）。
 // mix/zksync 电路不使用 gnark commitment，空 commitment 的 proof 可被 groth16.Verify 正常验证。
 func ReadProofCompatible(buf []byte) (*groth16bn254.Proof, error) {
+	// 新格式的 Commitments 计数在 Ar|Bs|Krs 之后；gnark v0.9.x 解码器会按该计数直接
+	// make 切片，畸形输入可触发巨量内存分配（gnark-crypto GHSA-fj2x-735w-74vq 等未修复告警）。
+	// 先校验计数不超过缓冲区可容纳的元素数，再交给标准 ReadFrom。
+	if err := checkProofCommitmentsLen(buf); err != nil {
+		return nil, err
+	}
 	// 先尝试新格式（v0.9.0）
 	proof := &groth16bn254.Proof{}
 	if _, err := proof.ReadFrom(bytes.NewReader(buf)); err == nil {

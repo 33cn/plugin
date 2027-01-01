@@ -75,3 +75,14 @@ func TestReadWitnessCompatibleInvalidLength(t *testing.T) {
 	_, err := ReadWitnessCompatible(badBuf)
 	require.Error(t, err, "长度不匹配应报错")
 }
+
+// TestReadWitnessCompatibleRejectsOversizedVector 新格式头部声明的元素数超过缓冲区可容纳数量时，
+// 必须在分配向量前拒绝，避免畸形公参触发巨量内存分配（OOM）。
+func TestReadWitnessCompatibleRejectsOversizedVector(t *testing.T) {
+	// 带 1 个元素容量的新格式缓冲区，却声明了 0xffffffff 个元素
+	badBuf := make([]byte, 12+32)
+	binary.BigEndian.PutUint32(badBuf[:4], 1)
+	binary.BigEndian.PutUint32(badBuf[8:12], 0xffffffff)
+	_, err := ReadWitnessCompatible(badBuf)
+	require.Error(t, err, "新格式声明元素数超过缓冲区容量应报错")
+}

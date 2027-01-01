@@ -4,6 +4,7 @@ package types
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -105,4 +106,17 @@ func TestReadGroth16CompatibleTruncatedInvalid(t *testing.T) {
 	badProof := newProof[:len(newProof)-20]
 	_, err = ReadProofCompatible(badProof)
 	require.Error(t, err, "非完整旧/新格式 proof 应报错")
+}
+
+// TestReadProofCompatibleRejectsOversizedCommitments Commitments 声明数量超过缓冲区容量时，
+// 必须在 gnark 解码器分配切片前拒绝，避免畸形 proof 触发巨量内存分配（OOM）。
+func TestReadProofCompatibleRejectsOversizedCommitments(t *testing.T) {
+	_, _, newProof, _, _ := newFormatVKProof(t)
+	// 取旧格式前缀 Ar|Bs|Krs（新格式去掉 4B count + 32B CommitmentPok），追加伪造的超大 count
+	oldLen := len(newProof) - 36
+	badProof := make([]byte, oldLen+4)
+	copy(badProof, newProof[:oldLen])
+	binary.BigEndian.PutUint32(badProof[oldLen:], 0xffffffff)
+	_, err := ReadProofCompatible(badProof)
+	require.Error(t, err, "Commitments 声明数量超过缓冲区容量应报错")
 }
