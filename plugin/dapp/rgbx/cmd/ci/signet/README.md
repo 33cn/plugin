@@ -189,7 +189,8 @@ for the default `Title="local"` (`needSetForkZero()` resets every fork to 0 and 
   requires every registered system and dapp fork to be declared and panics otherwise;
   `DisableForkCheck` skips only that check, the declared values still apply;
 * appends a complete `[fork.system]` generated from chain33's `chain33.system.fork.toml`: every
-  key `=0` except `ForkBlockHash=1` and `ForkRootHash=1`, matching the default local
+  key of the `[fork.system]` table (not `[fork.sub.pq]`) `=0` except `ForkBlockHash=1`, `ForkRootHash=1`
+  and the three `ForkQuantum*` keys (`=-1`, disabled), matching the default local
   `setLocalFork()` values (e.g. `ForkStateDBSet=0`); mainnet/registered defaults are not used.
   Because `ForkAccountBlacklist`/`ForkAccountBlacklistV2` are enabled at 0, empty
   `[mver.blacklist.ForkAccountBlacklist]` and `[mver.blacklist.ForkAccountBlacklistV2]` sections

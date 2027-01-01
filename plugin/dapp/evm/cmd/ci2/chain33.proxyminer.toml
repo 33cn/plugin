@@ -504,6 +504,10 @@ layer2FeeAddr="2c4a5c378be2424fa7585320630eceba764833f1ec1ffb2fafc1af97f27baf5a"
 
 
 [fork.system]
+# CIP-002: 默认关闭，pq.Enable 由 ForkQuantumV1 同步
+ForkQuantumV1=-1
+ForkQuantumEnrollClose=-1
+ForkQuantumSunset=-1
 # eth-signed transaction envelope checks; -1 keeps the code default (off) and lets each chain opt in at its own height
 ForkEthSignEnvelope=-1
 ForkEthSignEnvelopeV2=-1
@@ -544,6 +548,9 @@ ForkEthAddressFormat=0
 ForkTxChainIDStrict=-1
 # 创世动作(Genesis)执行高度限制：启用后框架统一拒绝 height != 0 的 Exec_Genesis，防止执行器漏写 height 校验被创世重入；-1 表示关闭
 ForkGenesisOnlyAtHeightZero=0
+
+[fork.sub.pq]
+Enable=-1
 
 [fork.sub.none]
 ForkUseTimeDelay=0
